@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -825,9 +826,10 @@ func resolvedPath(path string) string {
 
 // writeTarget is the file a write replaces: the target of a symlink, so --force updates a linked file
 // (such as certbot's live/ links) instead of replacing the link. A link whose target doesn't exist yet,
-// such as one set up before the first certificate, yields that target and the write creates it.
+// such as one set up before the first certificate, yields that target and the write creates it. A
+// missing file is resolved too, since a directory link above it may dangle the same way.
 func writeTarget(path string) string {
-	if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink == 0 {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink == 0 {
 		return path
 	}
 	hops := 0
@@ -838,35 +840,74 @@ func writeTarget(path string) string {
 }
 
 // followLinks resolves every symlink in path as the OS would once missing directories are created,
-// including dangling ones. It resolves a link's directory before joining a relative target to it, since
-// a lexical join would apply ".." before the directory's own link is followed.
+// including dangling ones. It walks the components in order, so a ".." applies to the directory a link
+// before it leads to, not to the link's own name as a lexical clean would.
 func followLinks(path string, hops *int) (string, bool) {
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		return resolved, true
 	}
-	parent := filepath.Dir(path)
-	if parent == path {
-		return path, true
+	// Windows applies ".." to the text before following links, as filepath.Abs does, and Abs also
+	// handles a path rooted without a drive letter (\certs\cert.pem) or relative to one (C:cert.pem).
+	if runtime.GOOS == "windows" {
+		absolute, err := filepath.Abs(path)
+		if err != nil {
+			return "", false
+		}
+		path = absolute
+	} else if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", false
+		}
+		path = wd + string(filepath.Separator) + path
 	}
-	dir, ok := followLinks(parent, hops)
-	if !ok {
-		return "", false
+	volume := filepath.VolumeName(path)
+	current := volume + string(filepath.Separator)
+	for _, part := range strings.FieldsFunc(path[len(volume):], func(r rune) bool { return r < 128 && os.IsPathSeparator(uint8(r)) }) {
+		switch part {
+		case ".":
+			continue
+		case "..":
+			current = filepath.Dir(current)
+			continue
+		}
+		next := filepath.Join(current, part)
+		if info, err := os.Lstat(next); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			current = next
+			continue
+		}
+		if *hops++; *hops > 40 {
+			return "", false
+		}
+		link, err := os.Readlink(next)
+		if err != nil {
+			return "", false
+		}
+		if !filepath.IsAbs(link) {
+			link = current + string(filepath.Separator) + link
+		}
+		resolved, ok := followLinks(link, hops)
+		if !ok {
+			return "", false
+		}
+		current = resolved
 	}
-	joined := filepath.Join(dir, filepath.Base(path))
-	if info, err := os.Lstat(joined); err != nil || info.Mode()&os.ModeSymlink == 0 {
-		return joined, true
+	return current, true
+}
+
+// newFileTarget follows links in the path's directory but not in its final name, so the exclusive
+// create still refuses a symlink that appears there after checkOverwrite. The parts are joined as
+// text: filepath.Join would apply a ".." before the link in front of it.
+func newFileTarget(path string) string {
+	i := strings.LastIndexFunc(path, func(r rune) bool { return r < 128 && os.IsPathSeparator(uint8(r)) })
+	if i < 0 {
+		return path
 	}
-	if *hops++; *hops > 40 {
-		return "", false
+	dir := writeTarget(path[:i+1])
+	if !os.IsPathSeparator(dir[len(dir)-1]) {
+		dir += string(filepath.Separator)
 	}
-	link, err := os.Readlink(joined)
-	if err != nil {
-		return "", false
-	}
-	if !filepath.IsAbs(link) {
-		link = filepath.Join(dir, link)
-	}
-	return followLinks(link, hops)
+	return dir + path[i+1:]
 }
 
 // checkOverwrite compares paths without letter case: on a case-insensitive volume, Pair.pem and
@@ -874,6 +915,11 @@ func followLinks(path string, hops *int) (string, bool) {
 func (f certOutputFiles) checkOverwrite() *util.CLIError {
 	seen := map[string]string{}
 	for _, file := range f.destinations() {
+		// A missing path ending in a separator would otherwise be written as a file inside a new
+		// directory of that name.
+		if os.IsPathSeparator(file.path[len(file.path)-1]) {
+			return errInvalidFlag(file.flag, fmt.Sprintf("%s ends in a path separator: pass a file path", quoted(file.path, "file")))
+		}
 		resolved := strings.ToLower(resolvedPath(writeTarget(file.path)))
 		if other, ok := seen[resolved]; ok {
 			return errFlagsConflict(file.flag, other, "they name the same file")
@@ -973,13 +1019,14 @@ func (f certOutputFiles) write(bundle api.CertificateData) ([]string, error) {
 	if !f.Force {
 		var created []string
 		for _, file := range f.destinations() {
-			if err := writeNewCertFile(file.path, ensureTrailingNewline(contents[file.flag])); err != nil {
+			target := newFileTarget(file.path)
+			if err := writeNewCertFile(target, ensureTrailingNewline(contents[file.flag])); err != nil {
 				for _, path := range created {
 					_ = os.Remove(path)
 				}
 				return nil, certFileError(file, err)
 			}
-			created = append(created, file.path)
+			created = append(created, target)
 			written = append(written, file.path)
 		}
 		return written, nil
@@ -991,11 +1038,22 @@ func (f certOutputFiles) write(bundle api.CertificateData) ([]string, error) {
 			_ = os.Remove(path)
 		}
 	}()
+	// A directory link can be repointed while a request waits for approval, so the targets are compared
+	// again before anything is staged: two renames onto one file would replace the new key.
 	targets := map[string]string{}
-	previous := map[string]*previousCertFile{}
+	seen := map[string]certOutputFile{}
 	for _, file := range f.destinations() {
 		target := writeTarget(file.path)
+		resolved := strings.ToLower(resolvedPath(target))
+		if other, ok := seen[resolved]; ok {
+			return nil, fmt.Errorf("--%s %s and --%s %s now name the same file", other.flag, quoted(other.path, "file"), file.flag, quoted(file.path, "file"))
+		}
+		seen[resolved] = file
 		targets[file.flag] = target
+	}
+	previous := map[string]*previousCertFile{}
+	for _, file := range f.destinations() {
+		target := targets[file.flag]
 		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 			return nil, certFileError(file, err)
 		}

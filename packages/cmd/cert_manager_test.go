@@ -403,7 +403,7 @@ func TestCertOutputFilesRefuseOverwriteAndWritePrivately(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != want.mode {
+		if runtime.GOOS != "windows" && info.Mode().Perm() != want.mode {
 			t.Errorf("%s mode = %v, want %v", path, info.Mode().Perm(), want.mode)
 		}
 		if contents, _ := os.ReadFile(path); string(contents) != want.contents {
@@ -607,15 +607,137 @@ func TestCertOutputFilesForceFollowsARelativeLinkInsideALinkedDirectory(t *testi
 // Creating the key's directory would make the certificate's dangling directory link lead to the key.
 func TestCertOutputFilesCatchOneFileThroughADanglingDirectoryLink(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.Symlink(filepath.Join("releases", "v1"), filepath.Join(dir, "current")); err != nil {
-		t.Skip("symlinks unavailable:", err)
-	}
+	danglingDirectoryLink(t, dir)
 	if err := os.Symlink(filepath.Join("current", "pair.pem"), filepath.Join(dir, "cert.pem")); err != nil {
 		t.Fatal(err)
 	}
-	files := certOutputFiles{Key: filepath.Join(dir, "releases", "v1", "pair.pem"), Cert: filepath.Join(dir, "cert.pem"), Force: true}
-	if err := files.checkOverwrite(); err == nil || !strings.Contains(err.Message, "same file") {
-		t.Errorf("got %v, want the two flags refused as one file", err)
+	key := filepath.Join(dir, "releases", "v1", "pair.pem")
+	for _, cert := range []string{filepath.Join(dir, "cert.pem"), filepath.Join(dir, "current", "pair.pem")} {
+		files := certOutputFiles{Key: key, Cert: cert, Force: true}
+		if err := files.checkOverwrite(); err == nil || !strings.Contains(err.Message, "same file") {
+			t.Errorf("%s: got %v, want the two flags refused as one file", cert, err)
+		}
+	}
+}
+
+// danglingDirectoryLink makes dir/current a directory link to the missing dir/releases/v1. Windows
+// picks a link's kind when it is created, so the target exists until then.
+func danglingDirectoryLink(t *testing.T, dir string) {
+	t.Helper()
+	release := filepath.Join(dir, "releases", "v1")
+	if err := os.MkdirAll(release, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("releases", "v1"), filepath.Join(dir, "current")); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	if err := os.Remove(release); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCertOutputFilesWriteThroughADanglingDirectoryLink(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		dir := t.TempDir()
+		danglingDirectoryLink(t, dir)
+		files := certOutputFiles{Cert: filepath.Join(dir, "current", "pair.pem"), Force: force}
+		if err := files.checkOverwrite(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := files.write(api.CertificateData{Certificate: "NEW"}); err != nil {
+			t.Fatalf("force=%v: %v", force, err)
+		}
+		if info, err := os.Lstat(filepath.Join(dir, "current")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("force=%v: the directory link was replaced: %v, %v", force, info, err)
+		}
+		if contents, _ := os.ReadFile(filepath.Join(dir, "releases", "v1", "pair.pem")); string(contents) != "NEW\n" {
+			t.Errorf("force=%v: target = %q, want the new certificate", force, contents)
+		}
+	}
+}
+
+// The OS applies a ".." after the directory link before it, so current/../cert.pem is releases/cert.pem,
+// never the cert.pem beside current.
+func TestCertOutputFilesForceAppliesDotDotAfterADirectoryLink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows applies \"..\" before following the link")
+	}
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "releases", "v1"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("releases", "v1"), filepath.Join(dir, "current")); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	sibling := filepath.Join(dir, "cert.pem")
+	if err := os.WriteFile(sibling, []byte("OTHER\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sep := string(filepath.Separator)
+	files := certOutputFiles{Cert: dir + sep + "current" + sep + ".." + sep + "cert.pem", Force: true}
+	if err := files.checkOverwrite(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := files.write(api.CertificateData{Certificate: "NEW"}); err != nil {
+		t.Fatal(err)
+	}
+	if contents, _ := os.ReadFile(filepath.Join(dir, "releases", "cert.pem")); string(contents) != "NEW\n" {
+		t.Errorf("requested file = %q, want the new certificate", contents)
+	}
+	if contents, _ := os.ReadFile(sibling); string(contents) != "OTHER\n" {
+		t.Errorf("unrelated file = %q, want it untouched", contents)
+	}
+}
+
+// A directory link repointed at the key's directory while a request waits for approval must not let
+// the certificate replace the new key.
+func TestCertOutputFilesForceRecheckTargetsBeforeWriting(t *testing.T) {
+	dir := t.TempDir()
+	danglingDirectoryLink(t, dir)
+	key := filepath.Join(dir, "releases", "v2", "pair.pem")
+	files := certOutputFiles{Key: key, Cert: filepath.Join(dir, "current", "pair.pem"), Force: true}
+	if err := files.checkOverwrite(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "current")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("releases", "v2"), filepath.Join(dir, "current")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := files.write(api.CertificateData{PrivateKey: "KEY", Certificate: "CERT"}); err == nil || !strings.Contains(err.Error(), "same file") {
+		t.Errorf("got %v, want the converged destinations refused", err)
+	}
+	if _, err := os.Lstat(key); err == nil {
+		t.Error("a file was written although the destinations converged")
+	}
+}
+
+// A symlink planted at the output name while a request waits for approval must not redirect a write
+// without --force.
+func TestCertOutputFilesRefuseALinkPlantedAfterTheCheck(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cert.pem")
+	files := certOutputFiles{Cert: path}
+	if err := files.checkOverwrite(); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := filepath.Join(dir, "elsewhere.pem")
+	if err := os.Symlink(elsewhere, path); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	if _, err := files.write(api.CertificateData{Certificate: "CERT"}); err == nil {
+		t.Error("the write followed a link planted after the check")
+	}
+	if _, err := os.Lstat(elsewhere); err == nil {
+		t.Error("the link's target was created")
+	}
+}
+
+func TestCertOutputFilesRejectAPathEndingInASeparator(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out") + string(filepath.Separator)
+	if err := (certOutputFiles{Cert: path, Force: true}).checkOverwrite(); err == nil || !strings.Contains(err.Message, "separator") {
+		t.Errorf("got %v, want a path ending in a separator refused", err)
 	}
 }
 
