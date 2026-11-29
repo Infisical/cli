@@ -74,6 +74,24 @@ func TestUploadChunk_RealInvalidUploadTokenIsDropped(t *testing.T) {
 	}
 }
 
+func TestUploadChunk_RealBodyTooLargeIsDropped(t *testing.T) {
+	setupTestDir(t)
+
+	cu, hits := newChunkUploaderAgainst(t, http.StatusRequestEntityTooLarge,
+		`{"statusCode":413,"code":"FST_ERR_CTP_BODY_TOO_LARGE","error":"Payload Too Large","message":"Request body is too large"}`)
+	pc := queuedChunk(t, "sess")
+
+	if err := cu.UploadChunk("sess", pc); err == nil {
+		t.Fatal("expected UploadChunk to surface the 413")
+	}
+	if *hits != 1 {
+		t.Errorf("server saw %d requests, want 1", *hits)
+	}
+	if _, err := os.Stat(chunkPendingFile("sess", 0)); !os.IsNotExist(err) {
+		t.Error("a 413 is permanent: the same bytes are rejected on every retry, so the chunk must be dropped")
+	}
+}
+
 func TestUploadChunk_RealRateLimitIsRetained(t *testing.T) {
 	setupTestDir(t)
 

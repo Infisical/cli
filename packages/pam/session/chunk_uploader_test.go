@@ -360,7 +360,7 @@ func TestIsPermanentUploadFailure(t *testing.T) {
 		{"missing token may be an unreplicated session", &api.APIError{StatusCode: http.StatusBadRequest, Name: "PamUploadTokenMissing"}, false},
 		{"session not found may be an unreplicated session", &api.APIError{StatusCode: http.StatusNotFound}, false},
 		{"forbidden gateway", &api.APIError{StatusCode: http.StatusForbidden}, false},
-		{"body too large", &api.APIError{StatusCode: http.StatusRequestEntityTooLarge}, false},
+		{"body too large", &api.APIError{StatusCode: http.StatusRequestEntityTooLarge}, true},
 		{"rate limited", &api.APIError{StatusCode: http.StatusTooManyRequests}, false},
 		{"server error", &api.APIError{StatusCode: http.StatusInternalServerError}, false},
 		{"unauthorized retries after token refresh", &api.APIError{StatusCode: http.StatusUnauthorized}, false},
