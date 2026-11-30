@@ -18,7 +18,7 @@ var pamVerifyDeviceCmd = &cobra.Command{
 	Long: `Check this device against the device posture policy of a PAM account, to finish a check
 started in the browser. The browser shows a code; run this command on the same device with that
 code. The CLI reads this device's hardware serial number, and Infisical looks the device up in
-your device management provider.
+your endpoint security provider, such as SentinelOne.
 
 The code works once and expires after 5 minutes. On Linux, the serial number must be
 readable by your user.`,

@@ -216,24 +216,24 @@ func runPAMAccess(cmd *cobra.Command, args []string) {
 
 func openPAMSession(cmd *cobra.Command, httpClient *resty.Client, opts *pam.AccessOptions, f pamAccessFailure) (*api.PAMAccessResponse, error) {
 	response, err := pam.OpenSession(httpClient, *opts, true)
-	if err == nil {
-		return response, nil
-	}
-	verificationID, handled, deviceErr := pam.ResolveDeviceGate(httpClient, err, util.GetStderrWriter(), false)
-	if !handled {
-		return nil, err
-	}
-	if deviceErr != nil {
-		exitWithError(cmd, classifyPAMDeviceError(deviceErr, opts.Path, f.machineIdentity), "Failed to check this device")
-	}
-	opts.DeviceVerificationId = verificationID
-	response, err = pam.OpenSession(httpClient, *opts, true)
-	if verification, failed := pam.DevicePostureFailedFrom(err); failed {
-		pam.PrintDeviceChecks(util.GetStderrWriter(), pam.CheckingDeviceHeader(verification, ""), verification, api.PAMDeviceInfo{})
-		exitWithError(cmd, errPAMDevicePostureFailed(opts.Path, err))
+	// A second round covers a check that expired while the user finished MFA
+	for attempt := 0; err != nil && attempt < 2; attempt++ {
+		verificationID, handled, deviceErr := pam.ResolveDeviceGate(httpClient, err, util.GetStderrWriter(), false)
+		if !handled {
+			return nil, err
+		}
+		if deviceErr != nil {
+			exitWithError(cmd, classifyPAMDeviceError(deviceErr, opts.Path, f.machineIdentity), "Failed to check this device")
+		}
+		opts.DeviceVerificationId = verificationID
+		response, err = pam.OpenSession(httpClient, *opts, true)
+		if verification, failed := pam.DevicePostureFailedFrom(err); failed {
+			pam.PrintDeviceChecks(util.GetStderrWriter(), pam.CheckingDeviceHeader(verification, ""), verification, api.PAMDeviceInfo{})
+			exitWithError(cmd, devicePostureFailure(opts.Path, verification, err))
+		}
 	}
 	if _, required := pam.DeviceVerificationRequiredFrom(err); required {
-		exitWithError(cmd, errPAMDevicePostureFailed(opts.Path, err))
+		exitWithError(cmd, errPAMDeviceCheckExpired(err))
 	}
 	return response, err
 }
@@ -244,7 +244,7 @@ func classifyPAMDeviceError(err error, path string, machineIdentity bool) error 
 		if postureErr.Verification != nil && postureErr.Verification.Status == api.PAMDeviceVerificationError {
 			return errPAMDeviceCheckUnavailable(err)
 		}
-		return errPAMDevicePostureFailed(path, err)
+		return devicePostureFailure(path, postureErr.Verification, err)
 	}
 	var infoErr *util.DeviceInfoError
 	if errors.As(err, &infoErr) {

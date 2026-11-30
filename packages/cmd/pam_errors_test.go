@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/Infisical/infisical-merge/packages/util"
 )
 
@@ -14,6 +15,8 @@ func pamConstructedErrors() []*util.CLIError {
 	invocation := pamAccessInvocation{Path: "prod/orders-db", HasCommand: true}
 	return []*util.CLIError{
 		errPAMAuthRequired(cause),
+		errPAMWrongDevice(cause),
+		errPAMDeviceCheckExpired(cause),
 		errPAMAccountNotFound("prod/orders-db", cause),
 		errPAMAccountOrFolderNotFound("prod"),
 		errPAMInvalidPath("prod"),
@@ -112,5 +115,23 @@ func TestPAMApprovalPendingAgentSentenceOnlyWithoutTerminal(t *testing.T) {
 	person := errPAMApprovalPending(pamAccessInvocation{Path: "prod/db", Interactive: true}, "", false).Message
 	if !strings.Contains(agent, "Don't look for another way") || strings.Contains(person, "Don't look for another way") {
 		t.Errorf("agent: %q\nperson: %q", agent, person)
+	}
+}
+
+func TestDevicePostureFailureNamesTheWrongDevice(t *testing.T) {
+	cause := errors.New("cause")
+	wrongDevice := &api.PAMDeviceVerification{Checks: []api.PAMDeviceCheck{
+		{Check: "protected-device", Passed: true},
+		{Check: pamApprovedDeviceCheck, Passed: false},
+	}}
+	if got := devicePostureFailure("prod/db", wrongDevice, cause).Message; !strings.Contains(got, "approved for another device") {
+		t.Errorf("wrong device: got %q", got)
+	}
+	failedCheck := &api.PAMDeviceVerification{Checks: []api.PAMDeviceCheck{{Check: "disk-encrypted", Passed: false}}}
+	if got := devicePostureFailure("prod/db", failedCheck, cause).Message; !strings.Contains(got, "Fix the failed checks") {
+		t.Errorf("failed check: got %q", got)
+	}
+	if got := devicePostureFailure("prod/db", nil, cause).Message; !strings.Contains(got, "Fix the failed checks") {
+		t.Errorf("no verification: got %q", got)
 	}
 }

@@ -80,7 +80,7 @@ func DevicePostureFailedFrom(err error) (*api.PAMDeviceVerification, bool) {
 	return &verification, true
 }
 
-func ResolveDeviceGate(httpClient *resty.Client, err error, w io.Writer, forAutoApproval bool) (verificationID string, handled bool, failure error) {
+func ResolveDeviceGate(httpClient *resty.Client, err error, w io.Writer, forRequest bool) (verificationID string, handled bool, failure error) {
 	if verification, ok := DevicePostureFailedFrom(err); ok {
 		PrintDeviceChecks(w, CheckingDeviceHeader(verification, ""), verification, api.PAMDeviceInfo{})
 		return "", true, &DevicePostureError{Verification: verification}
@@ -99,7 +99,8 @@ func ResolveDeviceGate(httpClient *resty.Client, err error, w io.Writer, forAuto
 	response, checkErr := api.CallPAMCheckDevice(httpClient, api.PAMCheckDeviceRequest{
 		AccountId:       requirement.AccountID,
 		AccessType:      requirement.AccessType,
-		ForAutoApproval: forAutoApproval,
+		ForAutoApproval: forRequest,
+		ForRequest:      forRequest,
 		Device:          &device,
 	})
 	if checkErr != nil {
@@ -157,6 +158,7 @@ func checkDeviceBeforeRequest(httpClient *resty.Client, path string, w io.Writer
 	response, checkErr := api.CallPAMCheckDevice(httpClient, api.PAMCheckDeviceRequest{
 		AccountId:       account.Id,
 		ForAutoApproval: true,
+		ForRequest:      true,
 		Device:          &device,
 	})
 	if checkErr != nil {
@@ -189,7 +191,7 @@ func containsString(values []string, value string) bool {
 }
 
 func CheckingDeviceHeader(verification *api.PAMDeviceVerification, accountPath string) string {
-	providers := "your device management provider"
+	providers := "your endpoint security provider"
 	if verification != nil && len(verification.Providers) > 0 {
 		providers = strings.Join(verification.Providers, " and ")
 	}

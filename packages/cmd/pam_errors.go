@@ -299,6 +299,29 @@ func errPAMDevicePostureFailed(path string, cause error) *util.CLIError {
 		Message: fmt.Sprintf("Access denied. This device doesn't meet the device posture policy for %s. Fix the failed checks above and try again. Changes can take a few minutes to show up.", pamAccountArg(path))}
 }
 
+const pamApprovedDeviceCheck = "approved-device"
+
+func errPAMWrongDevice(cause error) *util.CLIError {
+	return &util.CLIError{Code: errCodeDevicePostureFailed, Cause: cause,
+		Message: "This access was approved for another device. Use that device, or request access again from this one."}
+}
+
+func errPAMDeviceCheckExpired(cause error) *util.CLIError {
+	return &util.CLIError{Code: errCodeDevicePostureFailed, Cause: cause,
+		Message: "The device check expired before the session started. Run the command again."}
+}
+
+func devicePostureFailure(path string, verification *api.PAMDeviceVerification, cause error) *util.CLIError {
+	if verification != nil {
+		for _, check := range verification.Checks {
+			if check.Check == pamApprovedDeviceCheck && !check.Passed {
+				return errPAMWrongDevice(cause)
+			}
+		}
+	}
+	return errPAMDevicePostureFailed(path, cause)
+}
+
 func errPAMDeviceCheckUnavailable(cause error) *util.CLIError {
 	return &util.CLIError{Code: errCodeDevicePostureFailed, Cause: cause,
 		Message: "Infisical couldn't check this device. Try again in a few minutes, or contact your admin if it keeps happening."}
@@ -327,7 +350,7 @@ func errPAMVerificationCode(statusCode int, cause error) *util.CLIError {
 	var message string
 	switch statusCode {
 	case 404:
-		message = "No device check is waiting for this code. Check the code your browser shows and try again."
+		message = "No device check is waiting for this code. Check the code your browser shows, and that this CLI is logged in to the same organization as the browser."
 	case 400:
 		message = "This code expired. Start the device check again in your browser to get a new code."
 	case 409:

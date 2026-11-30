@@ -1117,6 +1117,7 @@ type PAMCheckDeviceRequest struct {
 	AccountId       string         `json:"accountId"`
 	AccessType      string         `json:"accessType,omitempty"`
 	ForAutoApproval bool           `json:"forAutoApproval,omitempty"`
+	ForRequest      bool           `json:"forRequest,omitempty"`
 	Device          *PAMDeviceInfo `json:"device,omitempty"`
 }
 
