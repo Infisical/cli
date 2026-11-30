@@ -1,6 +1,7 @@
 package adcs
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -222,14 +223,19 @@ func (d kdcDialer) Dial(network, addr string) (net.Conn, error) {
 }
 
 var (
-	errKDCReplyTooLarge = errors.New("KDC reply too large")
-	errKDCWeakPreAuth   = errors.New("KDC asked for non-AES pre-authentication")
+	errKDCReplyTooLarge  = errors.New("KDC reply too large")
+	errKDCWeakKey        = errors.New("KDC asked for a non-AES key")
+	errKDCIterationCount = errors.New("KDC asked for a non-default AES iteration count")
 )
 
+// aesDefaultS2KParams is RFC 3962's default of 4096 PBKDF2 iterations. AD always uses it and omits the field.
+var aesDefaultS2KParams = []byte{0x00, 0x00, 0x10, 0x00}
+
 // kdcConn checks a KDC's reply before gokrb5 reads it. gokrb5 allocates whatever length the reply claims before
-// anything is verified, and encrypts the pre-auth timestamp with whatever encryption type the KDC names without
-// checking PermittedEnctypeIDs, so a fake KDC could exhaust the gateway's memory or ask for RC4, whose key is the
-// password's NT hash. gokrb5 opens one connection per reply, so only the first reply is checked.
+// anything is verified, and derives the password key with whatever encryption type and PBKDF2 iteration count the
+// KDC names, without checking PermittedEnctypeIDs. A fake KDC could exhaust the gateway's memory, ask for RC4
+// (whose key is the password's NT hash) or one iteration to make the pre-auth timestamp cheap to guess, or billions
+// of iterations to tie up a CPU. gokrb5 opens one connection per reply, so only the first reply is checked.
 type kdcConn struct {
 	net.Conn
 	checked bool
@@ -268,26 +274,41 @@ func readKDCReply(r io.Reader) ([]byte, error) {
 	if _, err := io.ReadFull(r, reply[4:]); err != nil {
 		return nil, err
 	}
-	if err := checkPreAuthETypes(reply[4:]); err != nil {
+	if err := checkKDCReplyKeyParams(reply[4:]); err != nil {
 		return nil, err
 	}
 	return reply, nil
 }
 
-// checkPreAuthETypes refuses a KRB-ERROR that offers a non-AES pre-auth encryption type. Every entry is checked
-// rather than only the one gokrb5 picks, since AD only lists types from our AES-only request. Anything that is not
-// a parseable KRB-ERROR passes through for gokrb5 to handle.
-func checkPreAuthETypes(body []byte) error {
-	var krbErr messages.KRBError
-	if len(body) == 0 || body[0] != 0x60|asnAppTag.KRBError || krbErr.Unmarshal(body) != nil || len(krbErr.EData) == 0 {
+// checkKDCReplyKeyParams refuses a KRB-ERROR or AS-REP that names a non-AES key or a non-default AES iteration
+// count, since gokrb5 derives the password key from either one's padata. Every entry is checked rather than only
+// the one gokrb5 picks, since AD only lists types from our AES-only request. Anything else, or anything that does not
+// parse, passes through for gokrb5 to handle.
+func checkKDCReplyKeyParams(body []byte) error {
+	if len(body) == 0 {
 		return nil
 	}
 	var pas types.PADataSequence
-	if pas.Unmarshal(krbErr.EData) != nil {
+	switch body[0] {
+	case 0x60 | asnAppTag.KRBError:
+		var krbErr messages.KRBError
+		if krbErr.Unmarshal(body) != nil || len(krbErr.EData) == 0 || pas.Unmarshal(krbErr.EData) != nil {
+			return nil
+		}
+	case 0x60 | asnAppTag.ASREP:
+		var asRep messages.ASRep
+		if asRep.Unmarshal(body) != nil {
+			return nil
+		}
+		if !slices.Contains(aesEnctypeIDs, asRep.EncPart.EType) {
+			return fmt.Errorf("%w: etype %d", errKDCWeakKey, asRep.EncPart.EType)
+		}
+		pas = asRep.PAData
+	default:
 		return nil
 	}
+
 	for _, pa := range pas {
-		var offered []int32
 		switch pa.PADataType {
 		case patype.PA_ETYPE_INFO2:
 			info, err := pa.GetETypeInfo2()
@@ -295,7 +316,12 @@ func checkPreAuthETypes(body []byte) error {
 				return nil
 			}
 			for _, entry := range info {
-				offered = append(offered, entry.EType)
+				if !slices.Contains(aesEnctypeIDs, entry.EType) {
+					return fmt.Errorf("%w: etype %d", errKDCWeakKey, entry.EType)
+				}
+				if len(entry.S2KParams) > 0 && !bytes.Equal(entry.S2KParams, aesDefaultS2KParams) {
+					return fmt.Errorf("%w: %x", errKDCIterationCount, entry.S2KParams)
+				}
 			}
 		case patype.PA_ETYPE_INFO:
 			info, err := pa.GetETypeInfo()
@@ -303,12 +329,9 @@ func checkPreAuthETypes(body []byte) error {
 				return nil
 			}
 			for _, entry := range info {
-				offered = append(offered, entry.EType)
-			}
-		}
-		for _, id := range offered {
-			if !slices.Contains(aesEnctypeIDs, id) {
-				return fmt.Errorf("%w: etype %d", errKDCWeakPreAuth, id)
+				if !slices.Contains(aesEnctypeIDs, entry.EType) {
+					return fmt.Errorf("%w: etype %d", errKDCWeakKey, entry.EType)
+				}
 			}
 		}
 	}
