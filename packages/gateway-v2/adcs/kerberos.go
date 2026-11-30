@@ -1,0 +1,266 @@
+package adcs
+
+import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/oiweiwei/go-msrpc/config"
+	"github.com/oiweiwei/go-msrpc/dcerpc"
+	"github.com/oiweiwei/go-msrpc/smb2"
+	"github.com/oiweiwei/go-msrpc/ssp"
+	"github.com/oiweiwei/go-msrpc/ssp/credential"
+	"github.com/oiweiwei/go-msrpc/ssp/gssapi"
+	"github.com/oiweiwei/go-msrpc/ssp/krb5"
+	krbconfig "github.com/oiweiwei/gokrb5.fork/v9/config"
+	"github.com/oiweiwei/gokrb5.fork/v9/iana/etypeID"
+)
+
+const (
+	AuthMethodUsernamePassword = "username-password"
+	AuthMethodKerberos         = "kerberos"
+
+	kdcDialTimeout = 5 * time.Second
+)
+
+// ErrUnsupportedAuthMethod is returned for an auth method this gateway does not know, so a newer platform
+// never gets a silent NTLM sign-in for a method it asked to be something else.
+var ErrUnsupportedAuthMethod = errors.New("unsupported authentication method")
+
+var ErrRealmRequired = errors.New("realm is required for Kerberos")
+
+func (c Credentials) IsKerberos() bool {
+	return c.AuthMethod == AuthMethodKerberos
+}
+
+// Validate rejects credentials the gateway cannot sign in with as asked. An empty method is NTLM so that
+// platforms predating the field keep working.
+func (c Credentials) Validate() error {
+	switch c.AuthMethod {
+	case "", AuthMethodUsernamePassword:
+		return nil
+	case AuthMethodKerberos:
+		if strings.TrimSpace(c.Realm) == "" {
+			return ErrRealmRequired
+		}
+		return nil
+	default:
+		return ErrUnsupportedAuthMethod
+	}
+}
+
+// Kerberos error codes sent to the platform, which owns the wording shown to the user.
+const (
+	KerberosCodeUserUnknown     = "kerberos_user_unknown"
+	KerberosCodeSPNUnknown      = "kerberos_spn_unknown"
+	KerberosCodeBadPassword     = "kerberos_bad_password"
+	KerberosCodeAccountRevoked  = "kerberos_account_revoked"
+	KerberosCodePasswordExpired = "kerberos_password_expired"
+	KerberosCodeNoAESKeys       = "kerberos_no_aes_keys"
+	KerberosCodeClockSkew       = "kerberos_clock_skew"
+	KerberosCodeWrongRealm      = "kerberos_wrong_realm"
+	KerberosCodeKDCNotFound     = "kerberos_kdc_not_found"
+	KerberosCodeKDCUnreachable  = "kerberos_kdc_unreachable"
+	KerberosCodeFailed          = "kerberos_failed"
+)
+
+// KerberosError is a Kerberos sign-in failure reduced to a code and values the admin typed or that are safe to
+// show. The library's own text is never carried, since it can name internal domain controllers found through DNS.
+type KerberosError struct {
+	Code    string
+	Details map[string]any
+	// cause is the library's own error, kept for the gateway's local log only.
+	cause error
+}
+
+func (e *KerberosError) Cause() error {
+	return e.cause
+}
+
+func (e *KerberosError) Error() string {
+	return "Kerberos sign-in failed (" + e.Code + ")"
+}
+
+var (
+	krbErrorPattern  = regexp.MustCompile(`KRB Error: \((\d+)\) (\S+)`)
+	requestedSPNText = regexp.MustCompile(`when requesting for (\S+?):?(\s|$)`)
+)
+
+var krbErrorCodes = map[int]string{
+	6:  KerberosCodeUserUnknown,
+	7:  KerberosCodeSPNUnknown,
+	14: KerberosCodeNoAESKeys,
+	18: KerberosCodeAccountRevoked,
+	23: KerberosCodePasswordExpired,
+	24: KerberosCodeBadPassword,
+	37: KerberosCodeClockSkew,
+	68: KerberosCodeWrongRealm,
+}
+
+// classifyKerberosError maps a sign-in failure to a KerberosError. gokrb5 flattens KDC errors into text with no
+// unwrappable type, but always prints the code as "KRB Error: (N) NAME", so the number is read from there.
+// Errors that did not come from Kerberos (for example the CA refusing the TCP connection) are returned unchanged.
+func classifyKerberosError(err error, creds Credentials) error {
+	if err == nil || !creds.IsKerberos() {
+		return err
+	}
+	var already *KerberosError
+	if errors.As(err, &already) {
+		return err
+	}
+	classified := classifyKerberosText(err.Error(), creds)
+	if classified == nil {
+		return err
+	}
+	classified.cause = err
+	return classified
+}
+
+func classifyKerberosText(msg string, creds Credentials) *KerberosError {
+	if m := krbErrorPattern.FindStringSubmatch(msg); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		code, ok := krbErrorCodes[n]
+		switch {
+		case code == KerberosCodeSPNUnknown:
+			// The SPN in the text is the one we asked for, built from what the admin typed, so it is safe to show.
+			spn := rpcSPN(creds)
+			if s := requestedSPNText.FindStringSubmatch(msg); s != nil {
+				spn = s[1]
+			}
+			return &KerberosError{Code: code, Details: map[string]any{"spn": spn}}
+		case ok:
+			return &KerberosError{Code: code}
+		default:
+			return &KerberosError{Code: KerberosCodeFailed, Details: map[string]any{"krbCode": n, "krbName": m[2]}}
+		}
+	}
+
+	switch {
+	case strings.Contains(msg, "clock skew with KDC too large"):
+		return &KerberosError{Code: KerberosCodeClockSkew}
+	// AD accepts the NetBIOS domain name as a realm but answers with the DNS realm, which gokrb5 rejects.
+	case strings.Contains(msg, "CRealm in response does not match"):
+		return &KerberosError{Code: KerberosCodeWrongRealm}
+	case strings.Contains(msg, "no KDC SRV records found"),
+		strings.Contains(msg, "lookup _kerberos."),
+		strings.Contains(msg, "no KDCs defined in configuration"):
+		return &KerberosError{Code: KerberosCodeKDCNotFound}
+	case strings.Contains(msg, "Networking_Error"), strings.Contains(msg, "error establishing connection to"):
+		details := map[string]any{}
+		if creds.KDCAddress != "" {
+			details["kdcAddress"] = creds.KDCAddress
+		}
+		return &KerberosError{Code: KerberosCodeKDCUnreachable, Details: details}
+	case strings.Contains(msg, "krb5:"):
+		return &KerberosError{Code: KerberosCodeFailed}
+	}
+	return nil
+}
+
+// kerberosServiceName is the CA host as Kerberos knows it: the override's host part, or CA Host itself. The
+// service class is chosen per protocol, because Windows SMB clients ask for cifs/ and servers that enforce SMB
+// SPN validation expect it, while RPC is served under host/.
+func kerberosServiceName(creds Credentials) string {
+	if spn := strings.TrimSpace(creds.SPN); spn != "" {
+		if i := strings.Index(spn, "/"); i >= 0 {
+			return spn[i+1:]
+		}
+		return spn
+	}
+	return strings.TrimSuffix(creds.Host, ".")
+}
+
+func rpcSPN(creds Credentials) string {
+	if spn := strings.TrimSpace(creds.SPN); spn != "" {
+		return spn
+	}
+	return "host/" + kerberosServiceName(creds)
+}
+
+func smbSPN(creds Credentials) string {
+	return "cifs/" + kerberosServiceName(creds)
+}
+
+// kerberosPrincipal is DOMAIN\user with the realm as the domain, because go-msrpc takes the Kerberos realm from
+// the credential's domain part and a typed CORP\ or @corp.example.com would point it at the wrong realm.
+func kerberosPrincipal(creds Credentials) string {
+	user := creds.Username
+	if i := strings.LastIndex(user, `\`); i >= 0 {
+		user = user[i+1:]
+	} else if i := strings.Index(user, "@"); i >= 0 {
+		user = user[:i]
+	}
+	return creds.Realm + `\` + user
+}
+
+type kdcDialer struct{ ctx context.Context }
+
+func (d kdcDialer) Dial(network, addr string) (net.Conn, error) {
+	return (&net.Dialer{Timeout: kdcDialTimeout}).DialContext(d.ctx, network, addr)
+}
+
+var clearCCacheEnv sync.Once
+
+func kerberosMechanismConfig(ctx context.Context, creds Credentials) *krb5.Config {
+	// go-msrpc falls back to a ticket cache named by KRB5_CCACHE, which could sign in as someone other than
+	// the connection's account.
+	clearCCacheEnv.Do(func() { _ = os.Unsetenv("KRB5_CCACHE") })
+
+	kc := krbconfig.New()
+	kc.LibDefaults.DefaultRealm = creds.Realm
+	// TCP only: with UDP first, every exchange stalls for seconds where only TCP 88 is open.
+	kc.LibDefaults.UDPPreferenceLimit = 1
+	ids := []int32{etypeID.AES256_CTS_HMAC_SHA1_96, etypeID.AES128_CTS_HMAC_SHA1_96}
+	kc.LibDefaults.DefaultTktEnctypeIDs = ids
+	kc.LibDefaults.DefaultTGSEnctypeIDs = ids
+	kc.LibDefaults.PermittedEnctypeIDs = ids
+	// DNS stays on even with a typed KDC: the typed one still wins for the realm, and a referral to another
+	// realm can only be followed through DNS.
+	kc.LibDefaults.DNSLookupKDC = true
+	if creds.KDCAddress != "" {
+		kdc := creds.KDCAddress
+		if _, _, err := net.SplitHostPort(kdc); err != nil {
+			kdc = net.JoinHostPort(strings.Trim(kdc, "[]"), "88")
+		}
+		kc.Realms = []krbconfig.Realm{{Realm: creds.Realm, KDC: []string{kdc}}}
+	}
+
+	return &krb5.Config{
+		KRB5Config:         kc,
+		DCEStyle:           true,
+		DisablePAFXFAST:    true,
+		AnyServiceClassSPN: true,
+		KDCDialer:          kdcDialer{ctx: ctx},
+	}
+}
+
+// applyKerberos switches cfg to Kerberos-only and returns the options to add. clientOpts go on every client and
+// bind: dcerpc merges dial and bind options, so a mechanism on both lists is registered twice and panics.
+// smbDialOpts replace the SMB dialer cfg.DialOptions always builds, which would otherwise carry no mechanism.
+func applyKerberos(ctx context.Context, cfg *config.Config, creds Credentials) (clientOpts, smbDialOpts []dcerpc.Option) {
+	cfg.Auth.Types = nil
+	cfg.Auth.SPNEGO = false
+	cfg.Username = kerberosPrincipal(creds)
+	cfg.Credential.Password = creds.Password
+
+	mech := kerberosMechanismConfig(ctx, creds)
+
+	clientOpts = []dcerpc.Option{
+		dcerpc.WithMechanism(ssp.SPNEGO),
+		dcerpc.WithMechanism(ssp.KRB5, mech),
+		dcerpc.WithTargetName(rpcSPN(creds)),
+	}
+	smbDialOpts = []dcerpc.Option{dcerpc.WithSMBDialer(smb2.NewDialer(smb2.WithSecurity(
+		gssapi.WithMechanismFactory(ssp.SPNEGO),
+		gssapi.WithMechanismFactory(ssp.KRB5, mech),
+		gssapi.WithTargetName(smbSPN(creds)),
+		gssapi.WithCredential(credential.NewFromPassword(cfg.Username, creds.Password)),
+	)))}
+	return clientOpts, smbDialOpts
+}
