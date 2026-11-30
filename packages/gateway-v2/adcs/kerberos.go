@@ -478,6 +478,6 @@ func kerberosOptions(ctx context.Context, cfg *config.Config, creds Credentials,
 		gssapi.WithMechanismFactory(ssp.KRB5, mech),
 		gssapi.WithTargetName(smbSPN(creds)),
 		gssapi.WithCredential(cred),
-	)))}
+	), smb2.WithSign()))}
 	return clientOpts, smbDialOpts
 }

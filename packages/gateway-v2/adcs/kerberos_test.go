@@ -178,6 +178,9 @@ func TestApplyKerberosSMBDialer(t *testing.T) {
 	if got := fmt.Sprint(initiator.OID()); got != "1.3.6.1.5.5.2" {
 		t.Fatalf("SMB initiator offers %q, want SPNEGO", got)
 	}
+	if !transport.SMBDialer.Negotiator.RequireMessageSigning {
+		t.Fatal("SMB dialer does not require message signing")
+	}
 }
 
 func TestClassifyKerberosError(t *testing.T) {
