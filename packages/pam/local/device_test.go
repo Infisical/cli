@@ -20,21 +20,21 @@ func TestPrintDeviceChecks(t *testing.T) {
 	verification := &api.PAMDeviceVerification{
 		Status:      api.PAMDeviceVerificationFailed,
 		AccountName: "prod-dbs/pg-bg",
-		Providers:   []string{"Rippling"},
+		Providers:   []string{"SentinelOne"},
 		Device:      &api.PAMVerifiedDevice{Serial: "C02FX4ZHMD6R", Model: "MacBook Pro (14-inch, M3)", OS: "macOS 15.4.1"},
 		Checks: []api.PAMDeviceCheck{
-			{Provider: "Rippling", Label: "Managed Device", Passed: true, Detail: "Enrolled in Rippling and assigned to you."},
-			{Provider: "Rippling", Label: "Disk Encrypted", Passed: false, Detail: "FileVault is off."},
+			{Provider: "SentinelOne", Label: "Protected Device", Passed: true, Detail: "SentinelOne is active and protecting this device, with no threats."},
+			{Provider: "SentinelOne", Label: "Disk Encrypted", Passed: false, Detail: "FileVault is off."},
 		},
 	}
 	var out bytes.Buffer
 	PrintDeviceChecks(&out, CheckingDeviceHeader(verification, verification.AccountName), verification, api.PAMDeviceInfo{})
 
-	want := "Checking this device with Rippling for prod-dbs/pg-bg...\n" +
+	want := "Checking this device with SentinelOne for prod-dbs/pg-bg...\n" +
 		"  Device  MacBook Pro (14-inch, M3), macOS 15.4.1, serial C02FX4ZHMD6R\n" +
 		"\n" +
-		"  Rippling\n" +
-		"    ✔ Managed Device        Enrolled in Rippling and assigned to you.\n" +
+		"  SentinelOne\n" +
+		"    ✔ Protected Device      SentinelOne is active and protecting this device, with no threats.\n" +
 		"    ✘ Disk Encrypted        FileVault is off.\n" +
 		"\n"
 	if out.String() != want {
@@ -45,23 +45,23 @@ func TestPrintDeviceChecks(t *testing.T) {
 func TestPrintDeviceChecksGroupsProvidersInArrivalOrder(t *testing.T) {
 	color.NoColor = true
 	verification := &api.PAMDeviceVerification{
-		Providers: []string{"Rippling", "SentinelOne"},
+		Providers: []string{"CrowdStrike", "SentinelOne"},
 		Checks: []api.PAMDeviceCheck{
 			{Provider: "SentinelOne", Label: "Agent Running", Passed: true},
-			{Provider: "Rippling", Label: "Managed Device", Passed: true},
+			{Provider: "CrowdStrike", Label: "Sensor Online", Passed: true},
 			{Provider: "SentinelOne", Label: "No Threats", Passed: true},
 		},
 	}
 	var out bytes.Buffer
 	PrintDeviceChecks(&out, CheckingDeviceHeader(verification, ""), verification, api.PAMDeviceInfo{SerialNumber: "X1", Model: "Mac16,7", OSName: "macOS", OSVersion: "15.4.1"})
 	got := out.String()
-	want := "Checking this device with Rippling and SentinelOne...\n" +
+	want := "Checking this device with CrowdStrike and SentinelOne...\n" +
 		"  Device  Mac16,7, macOS 15.4.1, serial X1\n" +
 		"\n  SentinelOne\n" +
 		"    ✔ Agent Running\n" +
 		"    ✔ No Threats\n" +
-		"\n  Rippling\n" +
-		"    ✔ Managed Device\n" +
+		"\n  CrowdStrike\n" +
+		"    ✔ Sensor Online\n" +
 		"\n"
 	if got != want {
 		t.Errorf("got:\n%q\nwant:\n%q", got, want)
@@ -83,8 +83,8 @@ func TestDeviceGateParsing(t *testing.T) {
 	failed := &api.APIError{StatusCode: 403, Details: map[string]any{
 		"code": "DEVICE_POSTURE_FAILED",
 		"verification": map[string]any{
-			"id": "v1", "status": "failed", "providers": []any{"Rippling"},
-			"checks": []any{map[string]any{"provider": "Rippling", "label": "Disk Encrypted", "passed": false}},
+			"id": "v1", "status": "failed", "providers": []any{"SentinelOne"},
+			"checks": []any{map[string]any{"provider": "SentinelOne", "label": "Disk Encrypted", "passed": false}},
 		},
 	}}
 	verification, ok := DevicePostureFailedFrom(failed)
@@ -145,7 +145,7 @@ const stubAccounts = `{"accounts":[{"id":"acc-1","name":"pg-bg","folderName":"pr
 const stubCreated = `{"request":{"id":"req-1","status":"approved"}}`
 
 func verificationJSON(status string, appliesTo string) string {
-	return `{"verification":{"id":"ver-1","status":"` + status + `","providers":["Rippling"],"checks":[{"provider":"Rippling","label":"Disk Encrypted","passed":` +
+	return `{"verification":{"id":"ver-1","status":"` + status + `","providers":["SentinelOne"],"checks":[{"provider":"SentinelOne","label":"Disk Encrypted","passed":` +
 		map[bool]string{true: "true", false: "false"}[status == "passed"] + `}]},"appliesTo":` + appliesTo + `}`
 }
 
