@@ -144,14 +144,14 @@ func rerunWithYes(cmd *cobra.Command, args []string, scope []scopeFlag) string {
 				if !rerunIdentifierFlags[f.Name] {
 					value = "<" + f.Name + ">"
 				}
-				parts = append(parts, "--"+f.Name+" "+util.SuggestedValue(value, f.Name))
+				parts = append(parts, "--"+f.Name+" "+rerunValue(f.Name, value))
 			}
 		}
 	})
 
 	for _, f := range scope {
 		if f.Value != "" && !cmd.Flags().Changed(f.Name) {
-			parts = append(parts, "--"+f.Name+" "+util.SuggestedValue(f.Value, f.Name))
+			parts = append(parts, "--"+f.Name+" "+rerunValue(f.Name, f.Value))
 		}
 	}
 	if domain := unpinnedDomain(cmd); domain != "" {
@@ -189,7 +189,9 @@ func instanceFlags(cmd *cobra.Command) string {
 	}
 	if cmd.Flags().Changed("profile") {
 		profile, _ := cmd.Flags().GetString("profile")
-		flags += " --profile " + util.SuggestedValue(profile, "profile")
+		flags += " --profile " + suggestedProfile(profile)
+	} else if profile := strings.TrimSpace(os.Getenv(util.INFISICAL_PROFILE_ENV_NAME)); profile != "" {
+		flags += " --profile " + suggestedProfile(profile)
 	}
 	if org, _ := cmd.Flags().GetString("org"); cmd.Flags().Changed("org") {
 		flags += " --org " + util.SuggestedValue(org, "org")
@@ -197,6 +199,22 @@ func instanceFlags(cmd *cobra.Command) string {
 		flags += " --org " + util.SuggestedValue(org, "org")
 	}
 	return flags
+}
+
+func rerunValue(flag, value string) string {
+	if flag == "profile" {
+		return suggestedProfile(value)
+	}
+	return util.SuggestedValue(value, flag)
+}
+
+// suggestedProfile keeps any valid profile name, such as one a login derives from an email: its
+// characters (@ . _ + -) are safe in a shell, and SuggestedValue would make it a placeholder.
+func suggestedProfile(name string) string {
+	if util.ValidateProfileName(name) == nil && util.RedactCredentials(name) == name {
+		return name
+	}
+	return util.SuggestedValue(name, "profile")
 }
 
 // requireConfirmation gives cmd -y/--yes and makes it confirm before its Run deletes anything.

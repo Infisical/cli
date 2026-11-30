@@ -46,7 +46,7 @@ func TestCertOutputFilesForceKeepsTheCertificateGroupOnly(t *testing.T) {
 		}
 	}
 
-	if _, err := (certOutputFiles{Cert: certPath, Key: keyPath, Force: true}).write(api.CertificateData{Certificate: "NEW", PrivateKey: "KEY"}); err != nil {
+	if err := (certOutputFiles{Cert: certPath, Key: keyPath, Force: true}).write(api.CertificateData{Certificate: "NEW", PrivateKey: "KEY"}); err != nil {
 		t.Fatal(err)
 	}
 	for path, want := range map[string]int{certPath: group, keyPath: newFileGroup} {

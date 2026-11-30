@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -193,7 +194,7 @@ infisical cert-manager certificates get <certificate-id> --application payments-
 	addCertApplicationFlag(getCmd)
 	getCmd.Flags().String("certificate-profile", "", "List only certificates issued from this certificate profile")
 	getCmd.Flags().String("status", "", "List only certificates with this status: "+strings.Join(certStatuses, ", "))
-	getCmd.Flags().String("expires-within", "", "List only certificates that haven't expired and expire within this duration, such as 30d or 12h")
+	getCmd.Flags().String("expires-within", "", "List only certificates that haven't expired and expire within this duration, such as 30d or 12h, up to 36500d")
 	addCertFileFlags(getCmd)
 	addCertCommonFlags(getCmd, "The output to format the certificates in")
 	certificatesCmd.AddCommand(getCmd)
@@ -295,10 +296,12 @@ func addCertApplicationFlag(cmd *cobra.Command) {
 }
 
 func addCertWaitFlags(cmd *cobra.Command, noWait bool) {
-	cmd.Flags().Duration("timeout", certDefaultTimeout, "How long to wait for an approval or a pending certificate")
-	if noWait {
-		cmd.Flags().Bool("no-wait", false, "Don't wait for an approval or a pending certificate: if the operation is pending, print its request ID and exit")
+	if !noWait {
+		cmd.Flags().Duration("timeout", certDefaultTimeout, "How long --wait waits for a pending certificate. Requires --wait")
+		return
 	}
+	cmd.Flags().Duration("timeout", certDefaultTimeout, "How long to wait for an approval or a pending certificate. Can't be used with --no-wait")
+	cmd.Flags().Bool("no-wait", false, "Don't wait for an approval or a pending certificate: if the operation is pending, print its request ID and exit. Can't be used with --timeout")
 }
 
 func addCertFileFlags(cmd *cobra.Command) {
@@ -309,7 +312,7 @@ func addCertFileFlags(cmd *cobra.Command) {
 	}
 	cmd.Flags().String("output-private-key-file", "", "Write the private key to this file (mode 0600)")
 	cmd.Flags().String("output-chain-file", "", "Write the certificate chain to this file")
-	cmd.Flags().Bool("force", false, "Overwrite files that already exist. A replaced certificate or chain keeps its mode, and outside Windows its owner and group, so run as a user allowed to set them, such as root")
+	cmd.Flags().Bool("force", false, "Overwrite files that already exist. A symlink in an output path must lead to an existing file or directory. A replaced certificate or chain keeps its mode, and outside Windows its owner and group, so run as a user allowed to set them, such as root")
 	cmd.Flags().Bool("include-private-key", false, "Print the private key, and include it as privateKey in -o json or yaml")
 }
 
@@ -396,17 +399,22 @@ func resolveCertApplication(cmd *cobra.Command, client *resty.Client, nameOrID s
 	if err != nil {
 		exitCertError(cmd, applicationLookupError(err, nameOrID), "Unable to get the application")
 	}
+	// A reply that isn't an application, such as a proxy's 200 HTML page, decodes as one without an ID.
+	if application.ID == "" {
+		exitCertError(cmd, errors.New("the reply had no application ID"), fmt.Sprintf("Unable to get application %s. Check that --domain points at Infisical", quoted(nameOrID, "application")))
+	}
 	return application
 }
 
-// applicationLookupError reports an application the caller isn't a member of the same way as one that
-// doesn't exist: the backend answers 403 ForbiddenError for it, and the CLI doesn't confirm it exists.
+// applicationLookupError reports an application the caller isn't a member of with the same code and
+// message as one that doesn't exist. The backend answers 403 ForbiddenError for it, and structured
+// output still carries that status.
 func applicationLookupError(err error, nameOrID string) error {
 	var apiErr *api.APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == 403 && apiErr.Name == "ForbiddenError" {
 		return errApplicationNotFound(nameOrID, err)
 	}
-	return classifyAPIError(err, errorScope{}, func(cause error) *util.CLIError {
+	return classifyCertError(err, func(cause error) *util.CLIError {
 		return errApplicationNotFound(nameOrID, cause)
 	})
 }
@@ -414,7 +422,7 @@ func applicationLookupError(err error, nameOrID string) error {
 func listCertApplicationProfiles(cmd *cobra.Command, client *resty.Client, application api.PkiApplication) []api.PkiApplicationProfile {
 	profiles, err := api.CallListPkiApplicationProfiles(client, application.ID)
 	if err != nil {
-		exitCertError(cmd, classifyAPIError(err, errorScope{}, func(cause error) *util.CLIError {
+		exitCertError(cmd, classifyCertError(err, func(cause error) *util.CLIError {
 			return errApplicationNotFound(application.Name, cause)
 		}), "Unable to list the application's profiles")
 	}
@@ -732,6 +740,9 @@ func readWaitFlags(cmd *cobra.Command) (time.Duration, bool, *util.CLIError) {
 		return 0, false, errInvalidFlag("timeout", "must be a positive duration, such as 5m")
 	}
 	noWait, _ := cmd.Flags().GetBool("no-wait")
+	if noWait && cmd.Flags().Changed("timeout") {
+		return 0, false, errFlagsConflict("timeout", "no-wait", "--no-wait returns without waiting, so there's nothing to time out")
+	}
 	return timeout, noWait, nil
 }
 
@@ -748,7 +759,7 @@ func (f certOutputFiles) wantsKey() bool { return f.Key != "" || f.IncludeKey }
 func (f certOutputFiles) flags() string {
 	var flags string
 	for _, file := range f.destinations() {
-		flags += " --" + file.flag + " " + util.SuggestedValue(file.path, file.flag)
+		flags += " --" + file.flag + " " + suggestedPath(file)
 	}
 	if f.Force {
 		flags += " --force"
@@ -803,128 +814,166 @@ func (f certOutputFiles) destinations() []certOutputFile {
 	return files
 }
 
-// resolvedPath follows symlinks in the path's nearest existing ancestor, so two flags naming one file
-// through a symlinked directory compare equal, even when directories below it are still to be created.
-func resolvedPath(path string) string {
-	absolute, err := filepath.Abs(path)
-	if err != nil {
-		absolute = filepath.Clean(path)
+func isSeparatorRune(r rune) bool { return r < 128 && os.IsPathSeparator(uint8(r)) }
+
+// splitPath splits off the final name as text: filepath.Dir would apply a ".." before the link in
+// front of it, which the OS doesn't.
+func splitPath(path string) (dir, name string) {
+	i := strings.LastIndexFunc(path, isSeparatorRune)
+	if i < 0 {
+		return ".", path
 	}
-	missing := ""
-	for existing := absolute; ; {
-		if resolved, err := filepath.EvalSymlinks(existing); err == nil {
-			return filepath.Join(resolved, missing)
-		}
-		parent := filepath.Dir(existing)
-		if parent == existing {
-			return absolute
-		}
-		missing = filepath.Join(filepath.Base(existing), missing)
-		existing = parent
-	}
+	return path[:i+1], path[i+1:]
 }
 
-// writeTarget is the file a write replaces: the target of a symlink, so --force updates a linked file
-// (such as certbot's live/ links) instead of replacing the link. A link whose target doesn't exist yet,
-// such as one set up before the first certificate, yields that target and the write creates it. A
-// missing file is resolved too, since a directory link above it may dangle the same way.
-func writeTarget(path string) string {
-	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink == 0 {
-		return path
+// osPath is path as the OS reads it. Windows applies a ".." and a drive-relative path such as
+// C:cert.pem as text before following links, as filepath.Abs does, while splitPath would lose the
+// drive and filepath.EvalSymlinks would follow the link before the "..".
+func osPath(path string) (string, error) {
+	if runtime.GOOS != "windows" {
+		return path, nil
 	}
-	hops := 0
-	if resolved, ok := followLinks(path, &hops); ok {
-		return resolved
-	}
-	return path
+	return filepath.Abs(path)
 }
 
-// followLinks resolves every symlink in path as the OS would once missing directories are created,
-// including dangling ones. It walks the components in order, so a ".." applies to the directory a link
-// before it leads to, not to the link's own name as a lexical clean would.
-func followLinks(path string, hops *int) (string, bool) {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved, true
-	}
-	// Windows applies ".." to the text before following links, as filepath.Abs does, and Abs also
-	// handles a path rooted without a drive letter (\certs\cert.pem) or relative to one (C:cert.pem).
+// absolutePath is path from the root. On Unix it starts from the working directory with its links
+// resolved: os.Getwd can return the shell's PWD through a link, and a ".." after it would then step
+// out of the link instead of the directory it leads to.
+func absolutePath(path string) (string, error) {
 	if runtime.GOOS == "windows" {
-		absolute, err := filepath.Abs(path)
-		if err != nil {
-			return "", false
-		}
-		path = absolute
-	} else if !filepath.IsAbs(path) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return "", false
-		}
-		path = wd + string(filepath.Separator) + path
+		return filepath.Abs(path)
+	}
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	if wd, err = filepath.EvalSymlinks(wd); err != nil {
+		return "", err
+	}
+	return wd + string(filepath.Separator) + path, nil
+}
+
+// missingPathKey names a destination that doesn't exist yet, for comparing as text: its deepest
+// existing directory with links resolved (on Unix; Windows follows its own), then the missing names
+// as typed. It refuses a link to a missing target, since creating the directories would fail there
+// after the certificate is issued, and a ".." after a missing directory, which it doesn't resolve.
+func missingPathKey(path string) (string, error) {
+	path, err := absolutePath(path)
+	if err != nil {
+		return "", err
 	}
 	volume := filepath.VolumeName(path)
-	current := volume + string(filepath.Separator)
-	for _, part := range strings.FieldsFunc(path[len(volume):], func(r rune) bool { return r < 128 && os.IsPathSeparator(uint8(r)) }) {
-		switch part {
-		case ".":
-			continue
-		case "..":
-			current = filepath.Dir(current)
-			continue
-		}
-		next := filepath.Join(current, part)
-		if info, err := os.Lstat(next); err != nil || info.Mode()&os.ModeSymlink == 0 {
-			current = next
-			continue
-		}
-		if *hops++; *hops > 40 {
-			return "", false
-		}
-		link, err := os.Readlink(next)
-		if err != nil {
-			return "", false
-		}
-		if !filepath.IsAbs(link) {
-			link = current + string(filepath.Separator) + link
-		}
-		resolved, ok := followLinks(link, hops)
-		if !ok {
-			return "", false
-		}
-		current = resolved
+	current := volume
+	if rest := path[len(volume):]; rest != "" && isSeparatorRune(rune(rest[0])) {
+		current += string(filepath.Separator)
 	}
-	return current, true
+	var missing []string
+	for _, part := range strings.FieldsFunc(path[len(volume):], isSeparatorRune) {
+		if len(missing) > 0 {
+			if part == ".." {
+				return "", errors.New(`a ".." in it follows a missing directory`)
+			}
+			if part != "." {
+				missing = append(missing, part)
+			}
+			continue
+		}
+		next := part
+		if current != "" {
+			next = current + part
+			if !isSeparatorRune(rune(current[len(current)-1])) {
+				next = current + string(filepath.Separator) + part
+			}
+		}
+		if _, err := os.Lstat(next); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				return "", err
+			}
+			missing = append(missing, part)
+			continue
+		}
+		if _, err := os.Stat(next); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return "", errors.New("a link in it leads to a missing file or directory")
+			}
+			return "", err
+		}
+		current = next
+	}
+	if runtime.GOOS != "windows" {
+		if current, err = filepath.EvalSymlinks(current); err != nil {
+			return "", err
+		}
+	}
+	return filepath.Join(append([]string{current}, missing...)...), nil
 }
 
-// newFileTarget follows links in the path's directory but not in its final name, so the exclusive
-// create still refuses a symlink that appears there after checkOverwrite. The parts are joined as
-// text: filepath.Join would apply a ".." before the link in front of it.
-func newFileTarget(path string) string {
-	i := strings.LastIndexFunc(path, func(r rune) bool { return r < 128 && os.IsPathSeparator(uint8(r)) })
-	if i < 0 {
-		return path
+// destinationIdentity is the existing file path names, or a key for comparing a missing one.
+func destinationIdentity(path string) (info os.FileInfo, key string, err error) {
+	if info, err := os.Stat(path); err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return info, "", err
 	}
-	dir := writeTarget(path[:i+1])
-	if !os.IsPathSeparator(dir[len(dir)-1]) {
-		dir += string(filepath.Separator)
+	if _, err := os.Lstat(path); err == nil {
+		return nil, "", errDanglingLink
 	}
-	return dir + path[i+1:]
+	key, err = missingPathKey(path)
+	return nil, key, err
 }
 
-// checkOverwrite compares paths without letter case: on a case-insensitive volume, Pair.pem and
-// pair.pem are one file, and the certificate would replace the key.
+var errDanglingLink = errors.New("it is a link whose target doesn't exist")
+
+// sameMissingPath compares missing destinations without letter case on macOS and Windows, whose
+// default volumes ignore it.
+func sameMissingPath(a, b string) bool {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// sharedDestination returns two destinations that are one file: existing files as the OS identifies
+// them, missing ones by name. It only reads, so a volume that joins names the text comparison keeps
+// apart is caught when writing: by the exclusive create, or by write's check before each forced
+// rename. err names a destination that can't be written.
+func sharedDestination(files []certOutputFile) (file, other certOutputFile, shared bool, err error) {
+	type known struct {
+		file certOutputFile
+		info os.FileInfo
+		key  string
+	}
+	var seen []known
+	for _, current := range files {
+		info, key, idErr := destinationIdentity(current.path)
+		if idErr != nil {
+			return current, certOutputFile{}, false, idErr
+		}
+		for _, k := range seen {
+			if (info != nil && k.info != nil && os.SameFile(info, k.info)) || (key != "" && k.key != "" && sameMissingPath(key, k.key)) {
+				return current, k.file, true, nil
+			}
+		}
+		seen = append(seen, known{current, info, key})
+	}
+	return certOutputFile{}, certOutputFile{}, false, nil
+}
+
+func errUnwritableOutput(file certOutputFile, err error) *util.CLIError {
+	return errInvalidFlag(file.flag, fmt.Sprintf("%s can't be written: %s. Create any missing directory it goes through, point the link at an existing file, or pass the destination directly", quoted(file.path, "file"), util.SanitizeDisplay(pathErrorReason(err))))
+}
+
 func (f certOutputFiles) checkOverwrite() *util.CLIError {
-	seen := map[string]string{}
 	for _, file := range f.destinations() {
-		// A missing path ending in a separator would otherwise be written as a file inside a new
-		// directory of that name.
+		// A missing path ending in a separator, "." or ".." would otherwise be written as a file named
+		// after the directory.
 		if os.IsPathSeparator(file.path[len(file.path)-1]) {
 			return errInvalidFlag(file.flag, fmt.Sprintf("%s ends in a path separator: pass a file path", quoted(file.path, "file")))
 		}
-		resolved := strings.ToLower(resolvedPath(writeTarget(file.path)))
-		if other, ok := seen[resolved]; ok {
-			return errFlagsConflict(file.flag, other, "they name the same file")
+		if _, name := splitPath(file.path); name == "." || name == ".." {
+			return errInvalidFlag(file.flag, fmt.Sprintf("%s ends in %q, which names a directory: pass a file path", quoted(file.path, "file"), name))
 		}
-		seen[resolved] = file.flag
 		// Lstat, so a symlink whose target is missing still counts as an existing name.
 		if _, err := os.Lstat(file.path); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
@@ -932,47 +981,112 @@ func (f certOutputFiles) checkOverwrite() *util.CLIError {
 			}
 			return errInvalidFlag(file.flag, fmt.Sprintf("%s can't be checked (%s)", quoted(file.path, "file"), util.SanitizeDisplay(pathErrorReason(err))))
 		}
-		if info, err := os.Stat(file.path); err == nil {
-			if info.IsDir() {
-				return errInvalidFlag(file.flag, fmt.Sprintf("%s is a directory: pass a file path", quoted(file.path, "file")))
-			}
-			// A pipe or device would block or never end when --force reads it to keep a copy, after the
-			// certificate is already issued.
-			if !info.Mode().IsRegular() {
-				return errInvalidFlag(file.flag, fmt.Sprintf("%s is a device or pipe, not a regular file: pass the path of a regular file, such as cert.pem", quoted(file.path, "file")))
-			}
+		info, err := os.Stat(file.path)
+		// A dangling link, a link loop or an unreadable target would otherwise only fail on the write,
+		// after issuance.
+		if errors.Is(err, fs.ErrNotExist) {
+			return errUnwritableOutput(file, errDanglingLink)
+		}
+		if err != nil {
+			return errUnwritableOutput(file, err)
+		}
+		if info.IsDir() {
+			return errInvalidFlag(file.flag, fmt.Sprintf("%s is a directory: pass a file path", quoted(file.path, "file")))
+		}
+		// A pipe or device would block or never end when --force reads it to keep a copy, after the
+		// certificate is already issued.
+		if !info.Mode().IsRegular() {
+			return errInvalidFlag(file.flag, fmt.Sprintf("%s is a device or pipe, not a regular file: pass the path of a regular file, such as cert.pem", quoted(file.path, "file")))
 		}
 		if !f.Force {
 			return errOutputFileExists(file.flag, file.path)
 		}
 	}
+	file, other, shared, err := sharedDestination(f.destinations())
+	if err != nil {
+		return errUnwritableOutput(file, err)
+	}
+	if shared {
+		return errFlagsConflict(file.flag, other.flag, "they name the same file")
+	}
 	return nil
 }
 
-func writeNewCertFile(path, contents string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
+// writeNewCertFile reports whether it created the file, so the caller removes it when the write fails.
+func writeNewCertFile(path, contents string) (bool, error) {
+	path, err := osPath(path)
+	if err != nil {
+		return false, err
 	}
-	// O_EXCL so a file created since readCertOutputFiles checked the path is never overwritten.
+	dir, _ := splitPath(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return false, err
+	}
+	// O_EXCL so a file created since readCertOutputFiles checked the path, or one an earlier output
+	// already created under another spelling, is never overwritten, and a symlink in its final name is
+	// never followed.
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, writeErr := file.WriteString(contents)
-	if err := errors.Join(writeErr, file.Close()); err != nil {
-		_ = os.Remove(path)
-		return err
-	}
-	return nil
+	return true, errors.Join(writeErr, file.Close())
 }
 
-// pathErrorReason is the OS error without the path-bearing fs.PathError wrapper.
+// pathErrorReason is the OS error without the path-bearing fs.PathError or os.LinkError wrapper: a
+// rename's paths are resolved ones the user never typed.
 func pathErrorReason(err error) string {
 	var pathErr *fs.PathError
+	var linkErr *os.LinkError
 	if errors.As(err, &pathErr) {
 		err = pathErr.Err
+	} else if errors.As(err, &linkErr) {
+		err = linkErr.Err
 	}
 	return err.Error()
+}
+
+// forcedTarget is the file a forced write replaces, through every link, so --force updates a linked
+// file (such as certbot's live/ links) instead of replacing the link. Its directory exists by now.
+func forcedTarget(path string) (string, error) {
+	path, err := osPath(path)
+	if err != nil {
+		return "", err
+	}
+	// Windows follows the directory links in a path itself, and filepath.EvalSymlinks fails at a
+	// junction in the middle of one.
+	if runtime.GOOS == "windows" {
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) || err == nil && info.Mode()&os.ModeSymlink == 0 {
+			return path, nil
+		}
+	}
+	if target, err := filepath.EvalSymlinks(path); err == nil || !errors.Is(err, fs.ErrNotExist) {
+		return target, err
+	}
+	if _, err := os.Lstat(path); err == nil {
+		return "", errDanglingLink
+	}
+	dir, name := splitPath(path)
+	target, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(target, name), nil
+}
+
+// recheckDestinations runs before anything is written: a directory link can be repointed, or a
+// directory removed, while a request waits for approval, and two writes onto one file would replace
+// the new key.
+func (f certOutputFiles) recheckDestinations() error {
+	file, other, shared, err := sharedDestination(f.destinations())
+	if err != nil {
+		return certFileError(file, err)
+	}
+	if shared {
+		return fmt.Errorf("--%s %s and --%s %s now name the same file", other.flag, quoted(other.path, "file"), file.flag, quoted(file.path, "file"))
+	}
+	return nil
 }
 
 func certFileError(file certOutputFile, err error) error {
@@ -1010,59 +1124,74 @@ func readReplacedCertFile(target string) (*previousCertFile, error) {
 	return &previousCertFile{contents, info}, nil
 }
 
-// write leaves the files as they were when it fails: without --force it removes the files it created,
-// and with --force every file is staged before any existing one is replaced, and the replaced ones are
-// put back. The caller checks first that a requested key is there.
-func (f certOutputFiles) write(bundle api.CertificateData) ([]string, error) {
+// write tries to leave the files as they were when it fails: without --force it removes the files it
+// created, and with --force every file is staged before any existing one is replaced, and the replaced
+// ones are put back. The error names any file it couldn't remove or put back. The caller checks first
+// that a requested key is there.
+func (f certOutputFiles) write(bundle api.CertificateData) (err error) {
 	contents := map[string]string{"output-private-key-file": bundle.PrivateKey, "output-certificate-file": bundle.Certificate, "output-chain-file": bundle.CertificateChain}
-	var written []string
+	if err := f.recheckDestinations(); err != nil {
+		return err
+	}
 	if !f.Force {
-		var created []string
-		for _, file := range f.destinations() {
-			target := newFileTarget(file.path)
-			if err := writeNewCertFile(target, ensureTrailingNewline(contents[file.flag])); err != nil {
-				for _, path := range created {
-					_ = os.Remove(path)
-				}
-				return nil, certFileError(file, err)
+		created := map[string]bool{}
+		for i, file := range f.destinations() {
+			var made bool
+			if made, err = writeNewCertFile(file.path, ensureTrailingNewline(contents[file.flag])); made {
+				created[file.flag] = true
 			}
-			created = append(created, target)
-			written = append(written, file.path)
+			if err != nil {
+				err = certFileError(file, err)
+				for _, done := range f.destinations()[:i+1] {
+					if !created[done.flag] {
+						continue
+					}
+					if removeErr := removeIfThere(done.path); removeErr != nil {
+						err = fmt.Errorf("%w; --%s %s couldn't be removed and holds some or all of the new file, so delete it before running the command again (%s)", err, done.flag, quoted(done.path, "file"), util.SanitizeDisplay(pathErrorReason(removeErr)))
+					}
+				}
+				return err
+			}
 		}
-		return written, nil
+		return nil
 	}
 
 	staged := map[string]string{}
 	defer func() {
-		for _, path := range staged {
-			_ = os.Remove(path)
+		for _, file := range f.destinations() {
+			path, ok := staged[file.flag]
+			if !ok {
+				continue
+			}
+			if removeErr := removeIfThere(path); removeErr != nil && err != nil {
+				err = fmt.Errorf("%w; the temporary file %s beside --%s %s couldn't be removed and holds the new file (%s)", err, quoted(filepath.Base(path), "file"), file.flag, quoted(file.path, "file"), util.SanitizeDisplay(pathErrorReason(removeErr)))
+			}
 		}
 	}()
-	// A directory link can be repointed while a request waits for approval, so the targets are compared
-	// again before anything is staged: two renames onto one file would replace the new key.
-	targets := map[string]string{}
-	seen := map[string]certOutputFile{}
 	for _, file := range f.destinations() {
-		target := writeTarget(file.path)
-		resolved := strings.ToLower(resolvedPath(target))
-		if other, ok := seen[resolved]; ok {
-			return nil, fmt.Errorf("--%s %s and --%s %s now name the same file", other.flag, quoted(other.path, "file"), file.flag, quoted(file.path, "file"))
+		path, err := osPath(file.path)
+		if err != nil {
+			return certFileError(file, err)
 		}
-		seen[resolved] = file
-		targets[file.flag] = target
+		dir, _ := splitPath(path)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return certFileError(file, err)
+		}
 	}
+	targets := map[string]string{}
 	previous := map[string]*previousCertFile{}
 	for _, file := range f.destinations() {
-		target := targets[file.flag]
-		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-			return nil, certFileError(file, err)
+		target, err := forcedTarget(file.path)
+		if err != nil {
+			return certFileError(file, err)
 		}
+		targets[file.flag] = target
 		mode := os.FileMode(0600)
 		var prepare func(*os.File) error
 		var ownerErr error
 		old, err := readReplacedCertFile(target)
 		if err != nil {
-			return nil, certFileError(file, err)
+			return certFileError(file, err)
 		}
 		if old != nil {
 			previous[file.flag] = old
@@ -1078,43 +1207,77 @@ func (f certOutputFiles) write(bundle api.CertificateData) ([]string, error) {
 			}
 		}
 		path, err := util.StageFile(target, []byte(ensureTrailingNewline(contents[file.flag])), mode, prepare)
+		if path != "" {
+			staged[file.flag] = path
+		}
 		if ownerErr != nil {
-			return nil, fmt.Errorf("unable to keep the owner and group of --%s %s: %s", file.flag, quoted(file.path, "file"), util.SanitizeDisplay(pathErrorReason(ownerErr)))
+			return fmt.Errorf("unable to keep the owner and group of --%s %s: %s", file.flag, quoted(file.path, "file"), util.SanitizeDisplay(pathErrorReason(ownerErr)))
 		}
 		if err != nil {
-			return nil, certFileError(file, err)
+			return certFileError(file, err)
 		}
-		staged[file.flag] = path
 	}
+	replaced := map[string]os.FileInfo{}
 	for i, file := range f.destinations() {
-		if err := os.Rename(staged[file.flag], targets[file.flag]); err != nil {
-			failed := certFileError(file, err)
+		var failed error
+		// The volume can join two names the check compared as different, such as Pair.pem and pair.pem
+		// on a case-insensitive Linux mount: renaming the second would replace the first.
+		if info, err := os.Stat(targets[file.flag]); err == nil {
+			for _, done := range f.destinations()[:i] {
+				if os.SameFile(info, replaced[done.flag]) {
+					failed = fmt.Errorf("--%s %s and --%s %s now name the same file", done.flag, quoted(done.path, "file"), file.flag, quoted(file.path, "file"))
+					break
+				}
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			failed = certFileError(file, err)
+		}
+		if failed == nil {
+			if err := renameCertFile(staged[file.flag], targets[file.flag]); err != nil {
+				failed = certFileError(file, err)
+			}
+		}
+		if failed != nil {
 			for _, done := range f.destinations()[:i] {
 				if restoreErr := restoreCertFile(targets[done.flag], previous[done.flag]); restoreErr != nil {
 					failed = fmt.Errorf("%w; --%s %s couldn't be put back and holds the new file (%s)", failed, done.flag, quoted(done.path, "file"), util.SanitizeDisplay(pathErrorReason(restoreErr)))
 				}
 			}
-			return nil, failed
+			return failed
 		}
 		delete(staged, file.flag)
-		written = append(written, file.path)
+		replaced[file.flag], _ = os.Stat(targets[file.flag])
 	}
-	return written, nil
+	return nil
 }
+
+// renameCertFile is os.Rename, swapped in tests to fail a later file after an earlier one is replaced.
+var renameCertFile = os.Rename
 
 // restoreCertFile puts back a file write replaced, or removes one it created.
 func restoreCertFile(target string, previous *previousCertFile) error {
 	if previous == nil {
-		return os.Remove(target)
+		return removeIfThere(target)
 	}
 	path, err := util.StageFile(target, previous.contents, previous.info.Mode().Perm(), func(f *os.File) error {
 		return keepOwner(f, previous.info)
 	})
-	if err != nil {
-		return err
+	if err == nil {
+		if err = os.Rename(path, target); err == nil {
+			return nil
+		}
 	}
-	if err := os.Rename(path, target); err != nil {
-		_ = os.Remove(path)
+	if path != "" {
+		if removeErr := removeIfThere(path); removeErr != nil {
+			return fmt.Errorf("%s, and the temporary file %s beside it, which holds the old file, couldn't be removed (%s)", pathErrorReason(err), quoted(filepath.Base(path), "file"), pathErrorReason(removeErr))
+		}
+	}
+	return err
+}
+
+// removeIfThere counts a file that is already gone as removed.
+func removeIfThere(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -1147,9 +1310,8 @@ func writeCertificateFiles(cmd *cobra.Command, files certOutputFiles, bundle api
 	if !files.any() {
 		return
 	}
-	if _, err := files.write(bundle); err != nil {
-		exitCertError(cmd, err, fmt.Sprintf("Certificate %s is in Infisical, but its files weren't written. Fix the problem above, then download it with: %s",
-			util.SanitizeDisplay(bundle.CertificateID), retry))
+	if err := files.write(bundle); err != nil {
+		exitCertError(cmd, errCertificateNotWritten(bundle.CertificateID, retry, err))
 	}
 }
 
@@ -1185,10 +1347,27 @@ func printCertificateOutput(cmd *cobra.Command, files certOutputFiles, bundle ap
 // so a credential pasted into a file flag isn't repeated. suggestablePath is too strict here: it hides
 // cert.pem.
 func writtenFileLabel(file certOutputFile) string {
-	if displayablePath.MatchString(file.path) && util.RedactCredentials(file.path) == file.path {
+	if isDisplayablePath(file.path) {
 		return file.path
 	}
 	return "--" + file.flag
+}
+
+// suggestedPath is a file flag's value in a suggested command. util.SuggestedValue accepts only
+// absolute paths without dots, so it would turn cert.pem into a placeholder.
+func suggestedPath(file certOutputFile) string {
+	// A shell expands a leading ~ in a pasted command, so the path would change.
+	if isDisplayablePath(file.path) && strings.HasPrefix(file.path, "~") {
+		return "'" + file.path + "'"
+	}
+	if isDisplayablePath(file.path) {
+		return file.path
+	}
+	return "<" + file.flag + ">"
+}
+
+func isDisplayablePath(path string) bool {
+	return displayablePath.MatchString(path) && util.RedactCredentials(path) == path
 }
 
 var displayablePath = regexp.MustCompile(`^[A-Za-z0-9._~/-]{1,64}$`)
@@ -1277,6 +1456,20 @@ func isPendingRequestStatus(status string) bool {
 		status == api.CertificateRequestStatusPendingValidation
 }
 
+func isKnownRequestStatus(status string) bool {
+	return isPendingRequestStatus(status) || status == api.CertificateRequestStatusIssued ||
+		status == api.CertificateRequestStatusFailed || status == api.CertificateRequestStatusRejected
+}
+
+// unreadableRequestReply is for a reply that isn't a request, such as a proxy's 200 HTML page, which
+// decodes without a status.
+func unreadableRequestReply(status string) error {
+	if status == "" {
+		return errors.New("the reply had no request status")
+	}
+	return fmt.Errorf("the reply had status %s", quoted(status, "status"))
+}
+
 func requestBundle(cmd *cobra.Command, client *resty.Client, request *api.GetCertificateRequestResponse, application, requestID, pickupFlags string, wantKey bool) api.CertificateData {
 	bundle, ok := request.IssuedCertificateData()
 	if !ok {
@@ -1285,7 +1478,7 @@ func requestBundle(cmd *cobra.Command, client *resty.Client, request *api.GetCer
 	// The request endpoint returns the key only to callers who can read private keys; the bundle
 	// endpoint tells a missing permission apart from a certificate that has no key.
 	if wantKey && bundle.PrivateKey == "" {
-		full, err := getCertificateBundle(client, bundle.CertificateID)
+		full, err := api.CallGetCertificateBundle(client, bundle.CertificateID)
 		if err != nil {
 			exitWithPickup(cmd, err, requestID, application, pickupFlags, "Unable to get the certificate's private key")
 		}
@@ -1302,41 +1495,11 @@ func requestBundle(cmd *cobra.Command, client *resty.Client, request *api.GetCer
 	return bundle
 }
 
-// getCertificateBundle reads a certificate with its private key. A caller who can read the
-// certificate but not its key gets a 403 ForbiddenError.
-func getCertificateBundle(client *resty.Client, certificateID string) (*api.CertificateBundleResponse, error) {
-	bundle, err := api.CallGetCertificateBundle(client, certificateID)
-	if err != nil {
-		return nil, forbiddenAsPermissionDenied(err)
-	}
-	return bundle, nil
-}
-
-// forbiddenAsPermissionDenied maps Certificate Manager's role denials, a 403 ForbiddenError that
-// classifyAPIError leaves unclassified, to permission_denied.
-func forbiddenAsPermissionDenied(err error) error {
-	var apiErr *api.APIError
-	if errors.As(err, &apiErr) && apiErr.StatusCode == 403 && apiErr.Name == "ForbiddenError" {
-		return errPermissionDenied(apiErr.ErrorMessage, err)
-	}
-	return err
-}
-
-// revocationDenied is forbiddenAsPermissionDenied for revoke, whose denials already say who can revoke
-// the certificate, such as an Application Admin, so the generic advice to ask a project admin is left out.
-func revocationDenied(err error) error {
-	var apiErr *api.APIError
-	if errors.As(err, &apiErr) && apiErr.StatusCode == 403 && apiErr.Name == "ForbiddenError" {
-		return &util.CLIError{Code: errCodePermissionDenied, Cause: err, Message: util.SanitizeDisplay(apiErr.ErrorMessage)}
-	}
-	return err
-}
-
 // exitWithPickup is exitWithError for a failure while a request is open, so the request ID isn't
 // lost and the certificate can still be picked up.
 func exitWithPickup(cmd *cobra.Command, err error, requestID, application, pickupFlags, message string) {
 	pickup := util.NextStep{Purpose: "To pick up the certificate later", Command: certificateRequestPickup(requestID, application, pickupFlags)}
-	classified := classifyAPIError(err, errorScope{}, nil)
+	classified := classifyCertError(err, nil)
 	var cliErr *util.CLIError
 	if errors.As(classified, &cliErr) {
 		cliErr.Next = append(cliErr.Next, pickup)
@@ -1414,6 +1577,11 @@ func waitForCertificateRequest(cmd *cobra.Command, client *resty.Client, request
 		if err != nil {
 			return false, pollFailure(ctx, err, &lastErr)
 		}
+		// A reply that isn't a request, such as a proxy's 200 HTML page, decodes without a status; it
+		// must not end the wait as if the request were rejected.
+		if !isKnownRequestStatus(latest.Status) {
+			return false, pollFailure(ctx, unreadableRequestReply(latest.Status), &lastErr)
+		}
 		request, lastErr = latest, nil
 		if !isPendingRequestStatus(request.Status) {
 			return true, nil
@@ -1474,9 +1642,9 @@ func withKey(cmd *cobra.Command, client *resty.Client, bundle api.CertificateDat
 	if bundle.PrivateKey != "" || bundle.CertificateID == "" {
 		return bundle
 	}
-	full, err := getCertificateBundle(client, bundle.CertificateID)
+	full, err := api.CallGetCertificateBundle(client, bundle.CertificateID)
 	if err != nil {
-		exitCertError(cmd, withContext(classifyAPIError(err, errorScope{}, nil), fmt.Sprintf("Certificate %s was issued, but its private key couldn't be read", util.SanitizeDisplay(bundle.CertificateID))))
+		exitCertError(cmd, withContext(classifyCertError(err, nil), fmt.Sprintf("Certificate %s was issued, but its private key couldn't be read", util.SanitizeDisplay(bundle.CertificateID))))
 	}
 	bundle.PrivateKey = full.PrivateKey
 	return bundle
@@ -1511,6 +1679,14 @@ func withContext(err error, context string) error {
 // for a pending one (unless noWait), then prints the result.
 func finishIssuance(cmd *cobra.Command, client *resty.Client, application string, options issuanceOptions, result certificateIssueResult, issued *api.CertificateData) {
 	requestID := result.CertificateRequestID
+	// The request may have been made even though its reply can't be read, so it isn't reported as rejected.
+	if issued == nil && !isKnownRequestStatus(result.Status) {
+		err := unreadableRequestReply(result.Status)
+		if requestID != "" {
+			exitWithPickup(cmd, err, requestID, application, options.pickupFlags(cmd), "Unable to read the reply")
+		}
+		exitCertError(cmd, err, fmt.Sprintf("Unable to read the reply, so the certificate may have been issued. Check that --domain points at Infisical, then look for the certificate with: %s certificates get%s%s", certManagerPrefix, applicationFlag(application), instanceFlags(cmd)))
+	}
 	if issued == nil && isPendingRequestStatus(result.Status) && !options.noWait {
 		request, lastErr, err := waitForCertificateRequest(cmd, client, &api.GetCertificateRequestResponse{Status: result.Status, PendingMessage: result.Message}, requestID, options.timeout)
 		if err != nil {
@@ -1601,7 +1777,7 @@ func runCertApplicationsGet(cmd *cobra.Command, args []string) {
 			return page.Applications, page.Total, err
 		})
 		if err != nil {
-			exitCertError(cmd, classifyAPIError(err, errorScope{}, nil), "Unable to list applications")
+			exitCertError(cmd, classifyCertManagerError(err), "Unable to list applications")
 		}
 		items := make([]applicationItem, 0, len(applications))
 		rows := make([][]string, 0, len(applications))
@@ -1697,7 +1873,7 @@ func runCertIssue(cmd *cobra.Command, args []string) {
 		Metadata:             metadata,
 	})
 	if err != nil {
-		exitCertError(cmd, classifyAPIError(err, errorScope{}, nil), "Unable to issue the certificate")
+		exitCertError(cmd, classifyCertError(err, nil), "Unable to issue the certificate")
 	}
 
 	issued := response.Certificate
@@ -1715,12 +1891,13 @@ func runCertIssue(cmd *cobra.Command, args []string) {
 func certificateInApplication(cmd *cobra.Command, client *resty.Client, certificateID string, application api.PkiApplication) *api.RetrieveCertificateResponse {
 	certificate, err := api.CallRetrieveCertificate(context.Background(), client, certificateID)
 	if err != nil {
-		// Another organization's certificate gets a 403 ForbiddenError, reported like one that doesn't exist.
+		// A certificate in an application the caller isn't a member of gets a 403 ForbiddenError. The message
+		// matches one that doesn't exist; structured output still carries the 403.
 		var apiErr *api.APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == 403 && apiErr.Name == "ForbiddenError" {
 			exitCertError(cmd, errCertificateNotFound(certificateID, application.Name, err))
 		}
-		exitCertError(cmd, classifyAPIError(err, errorScope{}, func(cause error) *util.CLIError {
+		exitCertError(cmd, classifyCertError(err, func(cause error) *util.CLIError {
 			return errCertificateNotFound(certificateID, application.Name, cause)
 		}), "Unable to get the certificate")
 	}
@@ -1774,7 +1951,10 @@ func runCertRenew(cmd *cobra.Command, args []string) {
 	}
 	response, err := api.CallRenewCertificate(client, certificateID, request)
 	if err != nil {
-		exitCertError(cmd, classifyAPIError(err, errorScope{}, func(cause error) *util.CLIError {
+		if refused, ok := refusedAs(err, errCertificateNotRenewable); ok {
+			exitCertError(cmd, refused)
+		}
+		exitCertError(cmd, classifyCertError(err, func(cause error) *util.CLIError {
 			return errCertificateNotFound(certificateID, application.Name, cause)
 		}), "Unable to renew the certificate")
 	}
@@ -1848,15 +2028,15 @@ func runCertGet(cmd *cobra.Command, args []string) {
 		return errCertificateNotFound(certificateID, application.Name, cause)
 	}
 	if files.wantsKey() {
-		full, err := getCertificateBundle(client, certificateID)
+		full, err := api.CallGetCertificateBundle(client, certificateID)
 		if err != nil {
-			exitCertError(cmd, classifyAPIError(err, errorScope{}, notFound), "Unable to get the certificate's private key")
+			exitCertError(cmd, classifyCertError(err, notFound), "Unable to get the certificate's private key")
 		}
 		bundle.Certificate, bundle.CertificateChain, bundle.PrivateKey = full.Certificate, full.CertificateChain, full.PrivateKey
 	} else {
 		body, err := api.CallGetCertificateBody(client, certificateID)
 		if err != nil {
-			exitCertError(cmd, classifyAPIError(err, errorScope{}, notFound), "Unable to get the certificate")
+			exitCertError(cmd, classifyCertError(err, notFound), "Unable to get the certificate")
 		}
 		bundle.Certificate, bundle.CertificateChain = body.Certificate, body.CertificateChain
 	}
@@ -2050,6 +2230,10 @@ func optionalFlag(cmd *cobra.Command, flag string) (string, *util.CLIError) {
 	return value, nil
 }
 
+const maxExpiresWithinDays = 36500
+
+const maxExpiresWithin = maxExpiresWithinDays * 24 * time.Hour
+
 func listCertificates(cmd *cobra.Command, applicationName, outputFormat string) {
 	status, invalid := optionalFlag(cmd, "status")
 	if invalid != nil {
@@ -2067,8 +2251,17 @@ func listCertificates(cmd *cobra.Command, applicationName, outputFormat string) 
 	request := api.SearchCertificatesRequest{Limit: certListPageSize}
 	if expiresWithin != "" {
 		within, err := parseDurationWithDays(expiresWithin)
+		// parseDurationWithDays wraps around past about 292 years either way, so a day count is clamped
+		// before it's multiplied.
+		if days, isDays := strings.CutSuffix(expiresWithin, "d"); isDays && err == nil {
+			n, _ := strconv.Atoi(days)
+			within = time.Duration(min(max(n, -1), maxExpiresWithinDays+1)) * 24 * time.Hour
+		}
 		if err != nil || within <= 0 {
 			exitCertError(cmd, errInvalidFlag("expires-within", fmt.Sprintf("%s isn't a duration such as 30d or 12h", quoted(expiresWithin, "expires-within"))))
+		}
+		if within > maxExpiresWithin {
+			exitCertError(cmd, errInvalidFlag("expires-within", fmt.Sprintf("can be at most %dd", maxExpiresWithinDays)))
 		}
 		now := time.Now().UTC()
 		request.NotAfterFrom, request.NotAfterTo = now.Format(time.RFC3339), now.Add(within).Format(time.RFC3339)
@@ -2092,7 +2285,11 @@ func listCertificates(cmd *cobra.Command, applicationName, outputFormat string) 
 			for _, profile := range profiles {
 				attached = append(attached, profile.ProfileSlug)
 			}
-			exitCertError(cmd, errProfileNotFound(profileName, application.Name, attached))
+			// Any attached profile filters the list, and the message names them all; applications get, which
+			// the error suggests, lists only the ones to issue from.
+			notFound := errProfileNotFound(profileName, application.Name, attached)
+			notFound.Next = nil
+			exitCertError(cmd, notFound)
 		}
 		request.ProfileIDs = []string{profiles[index].ProfileID}
 	}
@@ -2103,7 +2300,7 @@ func listCertificates(cmd *cobra.Command, applicationName, outputFormat string) 
 		return page.Certificates, page.TotalCount, err
 	})
 	if err != nil {
-		exitCertError(cmd, classifyAPIError(err, errorScope{}, nil), "Unable to list the certificates")
+		exitCertError(cmd, classifyCertError(err, nil), "Unable to list the certificates")
 	}
 
 	type certificateItem struct {
@@ -2151,6 +2348,9 @@ func revokeConfirmation(certificateID string, certificate api.RetrievedCertifica
 		Label:        label,
 		Description:  fmt.Sprintf("certificate %s (%sserial %s) in application %s, for reason %s", certificateID, names, certificate.SerialNumber, application, strings.ToLower(reason)),
 		Verb:         verbRevoke,
+		// The rerun repeats only typed flags, so it would otherwise lose the login the environment picked.
+		Scope: []scopeFlag{{Name: "profile", Value: strings.TrimSpace(os.Getenv(util.INFISICAL_PROFILE_ENV_NAME))},
+			{Name: "org", Value: strings.TrimSpace(os.Getenv(util.INFISICAL_ORG_ENV_NAME))}},
 	}
 }
 
@@ -2176,7 +2376,8 @@ func runCertRevoke(cmd *cobra.Command, args []string) {
 	certificate := certificateInApplication(cmd, client, certificateID, application).Certificate
 
 	if err := confirmDestructive(cmd, args, revokeConfirmation(certificateID, certificate, application.Name, reason)); err != nil {
-		// The rerun it suggests already repeats the instance flags.
+		// The rerun it suggests repeats the instance flags: the typed ones, and the action's Scope for the
+		// environment's.
 		exitWithError(cmd, err)
 	}
 	// The certificate could have moved to another application while the question was open.
@@ -2186,7 +2387,12 @@ func runCertRevoke(cmd *cobra.Command, args []string) {
 
 	response, err := api.CallRevokeCertificate(client, certificateID, api.RevokeCertificateRequest{RevocationReason: reason})
 	if err != nil {
-		exitCertError(cmd, classifyAPIError(revocationDenied(err), errorScope{}, func(cause error) *util.CLIError {
+		if refused, ok := refusedAs(err, func(serverMessage string, cause error) *util.CLIError {
+			return &util.CLIError{Code: errCodePermissionDenied, Cause: cause, Message: serverSentence(serverMessage)}
+		}); ok {
+			exitCertError(cmd, refused)
+		}
+		exitCertError(cmd, classifyCertError(err, func(cause error) *util.CLIError {
 			return errCertificateNotFound(certificateID, application.Name, cause)
 		}), "Unable to revoke the certificate")
 	}
@@ -2272,7 +2478,7 @@ func waitForRevocation(cmd *cobra.Command, client *resty.Client, certificateID, 
 			approval, err := api.CallGetCertificateRevocationApproval(ctx, client, approvalRequestID)
 			if err != nil {
 				if err := pollFailure(ctx, err, &lastErr); err != nil {
-					return false, withContext(classifyAPIError(err, errorScope{}, nil), fmt.Sprintf("Unable to check approval request %s for the revocation of certificate %s", approvalRequestID, certificateID))
+					return false, withContext(classifyCertError(err, nil), fmt.Sprintf("Unable to check approval request %s for the revocation of certificate %s", approvalRequestID, certificateID))
 				}
 				return false, nil
 			}
@@ -2285,7 +2491,7 @@ func waitForRevocation(cmd *cobra.Command, client *resty.Client, certificateID, 
 		certificate, err := api.CallRetrieveCertificate(ctx, client, certificateID)
 		if err != nil {
 			if err := pollFailure(ctx, err, &lastErr); err != nil {
-				return false, withContext(classifyAPIError(err, errorScope{}, nil), fmt.Sprintf("Approval request %s for the revocation of certificate %s was approved, but the certificate couldn't be read", approvalRequestID, certificateID))
+				return false, withContext(classifyCertError(err, nil), fmt.Sprintf("Approval request %s for the revocation of certificate %s was approved, but the certificate couldn't be read", approvalRequestID, certificateID))
 			}
 			return false, nil
 		}
@@ -2344,9 +2550,12 @@ func runCertRequestsGet(cmd *cobra.Command, args []string) {
 	application := resolveCertApplication(cmd, client, applicationName)
 	request, err := api.CallGetCertificateRequest(context.Background(), client, requestID)
 	if err != nil {
-		exitCertError(cmd, classifyAPIError(err, errorScope{}, func(cause error) *util.CLIError {
+		exitCertError(cmd, classifyCertError(err, func(cause error) *util.CLIError {
 			return errCertificateRequestNotFound(requestID, application.Name, cause)
 		}), "Unable to get the certificate request")
+	}
+	if !isKnownRequestStatus(request.Status) {
+		exitCertError(cmd, unreadableRequestReply(request.Status), fmt.Sprintf("Unable to read certificate request %s. Check that --domain points at Infisical", util.SanitizeDisplay(requestID)))
 	}
 	if request.ApplicationID == nil {
 		exitCertError(cmd, errCertificateRequestWithoutApplication(requestID, application.Name))
@@ -2383,7 +2592,7 @@ func runCertRequestsGet(cmd *cobra.Command, args []string) {
 		if isPendingRequestStatus(request.Status) {
 			exitCertError(cmd, errCertificateRequestPending(requestID, request.Status, application.Name, pickupFlags, waitDetail(pendingMessage(request), lastErr)))
 		}
-		exitCertError(cmd, errCertificateRequestRejected(requestID, request.Status, errorMessage(request), "issue"))
+		exitCertError(cmd, errCertificateRequestRejected(requestID, request.Status, errorMessage(request), "issue or renew"))
 	}
 
 	bundle := requestBundle(cmd, client, request, application.Name, requestID, pickupFlags, files.wantsKey())
@@ -2450,7 +2659,7 @@ func listCertificateRequests(cmd *cobra.Command, applicationName, outputFormat s
 		return page.CertificateRequests, page.TotalCount, err
 	})
 	if err != nil {
-		exitCertError(cmd, classifyAPIError(err, errorScope{}, nil), "Unable to list the certificate requests")
+		exitCertError(cmd, classifyCertError(err, nil), "Unable to list the certificate requests")
 	}
 
 	type requestItem struct {
@@ -2471,6 +2680,8 @@ func listCertificateRequests(cmd *cobra.Command, applicationName, outputFormat s
 	switch {
 	case outputFormat != "":
 		printFormattedOutput(outputFormat, items)
+	case len(items) == 0 && status != "":
+		printProjectsTip(cmd, fmt.Sprintf("No certificate requests in application %s match the filters. To see them all, run [%s certificates requests get%s%s].", util.SanitizeDisplay(application.Name), certManagerPrefix, applicationFlag(application.Name), instanceFlags(cmd)))
 	case len(items) == 0:
 		printProjectsTip(cmd, fmt.Sprintf("No certificate requests found in application %s.", util.SanitizeDisplay(application.Name)))
 	default:

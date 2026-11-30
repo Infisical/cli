@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -21,19 +22,57 @@ const (
 	errCodeCertificateRevocationRejected = "certificate_revocation_rejected"
 	errCodePrivateKeyUnavailable         = "private_key_unavailable"
 	errCodeCertificateUnavailable        = "certificate_unavailable"
+	errCodeCertificateNotRenewable       = "certificate_not_renewable"
+	errCodeCertificateNotWritten         = "certificate_not_written"
 )
 
 var certManagerErrorCodes = []string{
 	errCodeApplicationNotFound, errCodeProfileNotFound, errCodeProfileNotAPIEnabled, errCodeProfileRequired,
 	errCodeCertificateNotFound, errCodeCertificateRequestNotFound, errCodeCertificateRequestPending,
 	errCodeCertificateRequestRejected, errCodeCertificateRevocationPending, errCodeCertificateRevocationRejected,
-	errCodePrivateKeyUnavailable, errCodeCertificateUnavailable,
+	errCodePrivateKeyUnavailable, errCodeCertificateUnavailable, errCodeCertificateNotRenewable,
+	errCodeCertificateNotWritten,
 }
 
 const certManagerPrefix = "infisical cert-manager"
 
 func applicationFlag(application string) string {
 	return " --application " + util.SuggestedValue(application, "application")
+}
+
+// classifyCertError is classifyAPIError for Certificate Manager, which has applications rather than
+// projects, so nothing it reports points at a project or a project admin. It's for a call about one
+// application: a denial points at that application's admins.
+func classifyCertError(err error, notFound func(cause error) *util.CLIError) error {
+	return classifyCertErrorFor(err, notFound, "an admin of the application")
+}
+
+// classifyCertManagerError is classifyCertError for a call that isn't about one application, such as
+// listing the applications: the backend checks it against the caller's Certificate Manager role.
+func classifyCertManagerError(err error) error {
+	return classifyCertErrorFor(err, nil, "a Certificate Manager admin")
+}
+
+// Certificate Manager reports a role denial as a 403 ForbiddenError or PermissionDenied, and a caller
+// without any access to Certificate Manager in the organization as ProjectMembershipNotFound.
+func classifyCertErrorFor(err error, notFound func(cause error) *util.CLIError, admin string) error {
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+	switch {
+	case apiErr.StatusCode == 401, apiErr.StatusCode == 403 && apiErr.Name == "TokenError":
+		return errAuthRequired(err)
+	case apiErr.StatusCode == 403 && (apiErr.Name == "ForbiddenError" || apiErr.Name == "PermissionDenied"):
+		return &util.CLIError{Code: errCodePermissionDenied, Cause: err,
+			Message: fmt.Sprintf("You don't have permission to do this (%s). Ask %s for access.", util.SanitizeDisplay(strings.TrimSuffix(apiErr.ErrorMessage, ".")), admin)}
+	case apiErr.StatusCode == 403 && apiErr.Name == "ProjectMembershipNotFound" && notFound == nil:
+		return &util.CLIError{Code: errCodePermissionDenied, Cause: err,
+			Message: "You don't have access to Certificate Manager in this organization. Ask a Certificate Manager admin for access."}
+	case apiErr.StatusCode == 403 && apiErr.Name == "ProjectMembershipNotFound", apiErr.StatusCode == 404 && notFound != nil:
+		return notFound(err)
+	}
+	return err
 }
 
 func errApplicationRequired() *util.CLIError {
@@ -60,7 +99,7 @@ func profileNames(names []string) string {
 func errProfileNotFound(profile, application string, usable []string) *util.CLIError {
 	return &util.CLIError{Code: errCodeProfileNotFound,
 		Message: fmt.Sprintf("Profile %s isn't attached to application %s. Profiles you can use here: %s.", quoted(profile, "profile"), quoted(application, "application"), profileNames(usable)),
-		Next:    []util.NextStep{{Purpose: "To see the application's profiles", Command: certManagerPrefix + " applications get " + util.SuggestedValue(application, "application")}}}
+		Next:    []util.NextStep{{Purpose: "To see the profiles with API enrollment, the ones you can issue from", Command: certManagerPrefix + " applications get " + util.SuggestedValue(application, "application")}}}
 }
 
 func errProfileNotAPIEnabled(profile, application string) *util.CLIError {
@@ -132,7 +171,32 @@ func errCertificateUnavailable(requestID string) *util.CLIError {
 		Message: fmt.Sprintf("Certificate request %s was issued, but its certificate is no longer in Infisical (it was deleted). Nothing was written: issue the certificate again.", quoted(requestID, "request-id"))}
 }
 
-// action is the command to run again, "issue" or "renew".
+func errCertificateNotWritten(certificateID, retry string, cause error) *util.CLIError {
+	return &util.CLIError{Code: errCodeCertificateNotWritten, Cause: cause,
+		Message: fmt.Sprintf("Certificate %s is in Infisical, but writing its files failed: %s.", quoted(certificateID, "certificate-id"), strings.TrimSuffix(cause.Error(), ".")),
+		Next:    []util.NextStep{{Purpose: "To download it once that is fixed", Command: retry}}}
+}
+
+func errCertificateNotRenewable(serverMessage string, cause error) *util.CLIError {
+	return &util.CLIError{Code: errCodeCertificateNotRenewable, Cause: cause, Message: serverSentence(serverMessage)}
+}
+
+func serverSentence(serverMessage string) string {
+	return strings.TrimSuffix(util.SanitizeDisplay(serverMessage), ".") + "."
+}
+
+// refusedAs reports a 403 ForbiddenError with refused. Renew uses it because its ForbiddenErrors aren't
+// role denials (those are PermissionDenied) but say the certificate can't be renewed, such as one issued
+// through ACME. Revoke uses it to print only Infisical's message, which already says who can revoke.
+func refusedAs(err error, refused func(serverMessage string, cause error) *util.CLIError) (*util.CLIError, bool) {
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == 403 && apiErr.Name == "ForbiddenError" {
+		return refused(apiErr.ErrorMessage, err), true
+	}
+	return nil, false
+}
+
+// action is the command to run again: "issue", "renew", or "issue or renew" when it isn't known.
 func errCertificateRequestRejected(requestID, status, reason, action string) *util.CLIError {
 	outcome, advice := "was "+status, "Fix the request and "+action+" the certificate again."
 	if status == api.CertificateRequestStatusFailed {
