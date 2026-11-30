@@ -254,7 +254,7 @@ func errFlagsConflict(flag, other, why string) *util.CLIError {
 
 func errOutputFileExists(flag, path string) *util.CLIError {
 	return &util.CLIError{Code: errCodeInvalidFlagValue,
-		Message: fmt.Sprintf("--%s %s already exists: pass --force to overwrite it, or choose another path. Nothing was sent or written.", flag, quoted(path, "file"))}
+		Message: fmt.Sprintf("--%s %s already exists: pass --force to overwrite it, or choose another path. Nothing was sent or written.", flag, quotedPath(path))}
 }
 
 func errNotAnID(kind, value string) *util.CLIError {

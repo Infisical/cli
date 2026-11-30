@@ -529,7 +529,7 @@ func readCSRFile(path string) (string, *util.CLIError) {
 		if unwrapped := errors.Unwrap(err); unwrapped != nil {
 			cause = unwrapped
 		}
-		return errInvalidFlag("csr", fmt.Sprintf("%s can't be read (%s)", quoted(path, "file"), util.SanitizeDisplay(cause.Error())))
+		return errInvalidFlag("csr", fmt.Sprintf("%s can't be read (%s)", quotedPath(path), util.SanitizeDisplay(cause.Error())))
 	}
 	// A FIFO or device could block the read before anything is checked.
 	info, err := os.Stat(path)
@@ -537,7 +537,7 @@ func readCSRFile(path string) (string, *util.CLIError) {
 		return "", unreadable(err)
 	}
 	if !info.Mode().IsRegular() {
-		return "", errInvalidFlag("csr", fmt.Sprintf("%s isn't a regular file", quoted(path, "file")))
+		return "", errInvalidFlag("csr", fmt.Sprintf("%s isn't a regular file", quotedPath(path)))
 	}
 	file, err := os.Open(path)
 	if err != nil {
@@ -549,15 +549,15 @@ func readCSRFile(path string) (string, *util.CLIError) {
 		return "", unreadable(err)
 	}
 	if len(contents) > certCSRMaxBytes {
-		return "", errInvalidFlag("csr", fmt.Sprintf("%s is larger than a certificate signing request can be (128 KiB)", quoted(path, "file")))
+		return "", errInvalidFlag("csr", fmt.Sprintf("%s is larger than a certificate signing request can be (128 KiB)", quotedPath(path)))
 	}
 	trimmed := bytes.TrimSpace(contents)
 	block, rest := pem.Decode(trimmed)
 	if block == nil || (block.Type != "CERTIFICATE REQUEST" && block.Type != "NEW CERTIFICATE REQUEST") {
-		return "", errInvalidFlag("csr", fmt.Sprintf("%s isn't a PEM certificate signing request", quoted(path, "file")))
+		return "", errInvalidFlag("csr", fmt.Sprintf("%s isn't a PEM certificate signing request", quotedPath(path)))
 	}
 	if !bytes.HasPrefix(trimmed, []byte("-----BEGIN")) || len(bytes.TrimSpace(rest)) > 0 {
-		return "", errInvalidFlag("csr", fmt.Sprintf("%s holds more than a certificate signing request: pass a file with only the CSR, so nothing else, such as a private key, is sent", quoted(path, "file")))
+		return "", errInvalidFlag("csr", fmt.Sprintf("%s holds more than a certificate signing request: pass a file with only the CSR, so nothing else, such as a private key, is sent", quotedPath(path)))
 	}
 	return string(pem.EncodeToMemory(&pem.Block{Type: block.Type, Bytes: block.Bytes})), nil
 }
@@ -961,7 +961,7 @@ func sharedDestination(files []certOutputFile) (file, other certOutputFile, shar
 }
 
 func errUnwritableOutput(file certOutputFile, err error) *util.CLIError {
-	return errInvalidFlag(file.flag, fmt.Sprintf("%s can't be written: %s. Create any missing directory it goes through, point the link at an existing file, or pass the destination directly", quoted(file.path, "file"), util.SanitizeDisplay(pathErrorReason(err))))
+	return errInvalidFlag(file.flag, fmt.Sprintf("%s can't be written: %s. Create any missing directory it goes through, point the link at an existing file, or pass the destination directly", quotedPath(file.path), util.SanitizeDisplay(pathErrorReason(err))))
 }
 
 func (f certOutputFiles) checkOverwrite() *util.CLIError {
@@ -969,17 +969,17 @@ func (f certOutputFiles) checkOverwrite() *util.CLIError {
 		// A missing path ending in a separator, "." or ".." would otherwise be written as a file named
 		// after the directory.
 		if os.IsPathSeparator(file.path[len(file.path)-1]) {
-			return errInvalidFlag(file.flag, fmt.Sprintf("%s ends in a path separator: pass a file path", quoted(file.path, "file")))
+			return errInvalidFlag(file.flag, fmt.Sprintf("%s ends in a path separator: pass a file path", quotedPath(file.path)))
 		}
 		if _, name := splitPath(file.path); name == "." || name == ".." {
-			return errInvalidFlag(file.flag, fmt.Sprintf("%s ends in %q, which names a directory: pass a file path", quoted(file.path, "file"), name))
+			return errInvalidFlag(file.flag, fmt.Sprintf("%s ends in %q, which names a directory: pass a file path", quotedPath(file.path), name))
 		}
 		// Lstat, so a symlink whose target is missing still counts as an existing name.
 		if _, err := os.Lstat(file.path); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
-			return errInvalidFlag(file.flag, fmt.Sprintf("%s can't be checked (%s)", quoted(file.path, "file"), util.SanitizeDisplay(pathErrorReason(err))))
+			return errInvalidFlag(file.flag, fmt.Sprintf("%s can't be checked (%s)", quotedPath(file.path), util.SanitizeDisplay(pathErrorReason(err))))
 		}
 		info, err := os.Stat(file.path)
 		// A dangling link, a link loop or an unreadable target would otherwise only fail on the write,
@@ -991,12 +991,12 @@ func (f certOutputFiles) checkOverwrite() *util.CLIError {
 			return errUnwritableOutput(file, err)
 		}
 		if info.IsDir() {
-			return errInvalidFlag(file.flag, fmt.Sprintf("%s is a directory: pass a file path", quoted(file.path, "file")))
+			return errInvalidFlag(file.flag, fmt.Sprintf("%s is a directory: pass a file path", quotedPath(file.path)))
 		}
 		// A pipe or device would block or never end when --force reads it to keep a copy, after the
 		// certificate is already issued.
 		if !info.Mode().IsRegular() {
-			return errInvalidFlag(file.flag, fmt.Sprintf("%s is a device or pipe, not a regular file: pass the path of a regular file, such as cert.pem", quoted(file.path, "file")))
+			return errInvalidFlag(file.flag, fmt.Sprintf("%s is a device or pipe, not a regular file: pass the path of a regular file, such as cert.pem", quotedPath(file.path)))
 		}
 		if !f.Force {
 			return errOutputFileExists(file.flag, file.path)
@@ -1084,13 +1084,13 @@ func (f certOutputFiles) recheckDestinations() error {
 		return certFileError(file, err)
 	}
 	if shared {
-		return fmt.Errorf("--%s %s and --%s %s now name the same file", other.flag, quoted(other.path, "file"), file.flag, quoted(file.path, "file"))
+		return fmt.Errorf("--%s %s and --%s %s now name the same file", other.flag, quotedPath(other.path), file.flag, quotedPath(file.path))
 	}
 	return nil
 }
 
 func certFileError(file certOutputFile, err error) error {
-	return fmt.Errorf("unable to write --%s %s: %s", file.flag, quoted(file.path, "file"), util.SanitizeDisplay(pathErrorReason(err)))
+	return fmt.Errorf("unable to write --%s %s: %s", file.flag, quotedPath(file.path), util.SanitizeDisplay(pathErrorReason(err)))
 }
 
 type previousCertFile struct {
@@ -1147,7 +1147,7 @@ func (f certOutputFiles) write(bundle api.CertificateData) (err error) {
 						continue
 					}
 					if removeErr := removeIfThere(done.path); removeErr != nil {
-						err = fmt.Errorf("%w; --%s %s couldn't be removed and holds some or all of the new file, so delete it before running the command again (%s)", err, done.flag, quoted(done.path, "file"), util.SanitizeDisplay(pathErrorReason(removeErr)))
+						err = fmt.Errorf("%w; --%s %s couldn't be removed and holds some or all of the new file, so delete it before running the command again (%s)", err, done.flag, quotedPath(done.path), util.SanitizeDisplay(pathErrorReason(removeErr)))
 					}
 				}
 				return err
@@ -1164,7 +1164,7 @@ func (f certOutputFiles) write(bundle api.CertificateData) (err error) {
 				continue
 			}
 			if removeErr := removeIfThere(path); removeErr != nil && err != nil {
-				err = fmt.Errorf("%w; the temporary file %s beside --%s %s couldn't be removed and holds the new file (%s)", err, quoted(filepath.Base(path), "file"), file.flag, quoted(file.path, "file"), util.SanitizeDisplay(pathErrorReason(removeErr)))
+				err = fmt.Errorf("%w; the temporary file %s beside --%s %s couldn't be removed and holds the new file (%s)", err, quotedPath(filepath.Base(path)), file.flag, quotedPath(file.path), util.SanitizeDisplay(pathErrorReason(removeErr)))
 			}
 		}
 	}()
@@ -1211,7 +1211,7 @@ func (f certOutputFiles) write(bundle api.CertificateData) (err error) {
 			staged[file.flag] = path
 		}
 		if ownerErr != nil {
-			return fmt.Errorf("unable to keep the owner and group of --%s %s: %s", file.flag, quoted(file.path, "file"), util.SanitizeDisplay(pathErrorReason(ownerErr)))
+			return fmt.Errorf("unable to keep the owner and group of --%s %s: %s", file.flag, quotedPath(file.path), util.SanitizeDisplay(pathErrorReason(ownerErr)))
 		}
 		if err != nil {
 			return certFileError(file, err)
@@ -1225,7 +1225,7 @@ func (f certOutputFiles) write(bundle api.CertificateData) (err error) {
 		if info, err := os.Stat(targets[file.flag]); err == nil {
 			for _, done := range f.destinations()[:i] {
 				if os.SameFile(info, replaced[done.flag]) {
-					failed = fmt.Errorf("--%s %s and --%s %s now name the same file", done.flag, quoted(done.path, "file"), file.flag, quoted(file.path, "file"))
+					failed = fmt.Errorf("--%s %s and --%s %s now name the same file", done.flag, quotedPath(done.path), file.flag, quotedPath(file.path))
 					break
 				}
 			}
@@ -1240,7 +1240,7 @@ func (f certOutputFiles) write(bundle api.CertificateData) (err error) {
 		if failed != nil {
 			for _, done := range f.destinations()[:i] {
 				if restoreErr := restoreCertFile(targets[done.flag], previous[done.flag]); restoreErr != nil {
-					failed = fmt.Errorf("%w; --%s %s couldn't be put back and holds the new file (%s)", failed, done.flag, quoted(done.path, "file"), util.SanitizeDisplay(pathErrorReason(restoreErr)))
+					failed = fmt.Errorf("%w; --%s %s couldn't be put back and holds the new file (%s)", failed, done.flag, quotedPath(done.path), util.SanitizeDisplay(pathErrorReason(restoreErr)))
 				}
 			}
 			return failed
@@ -1269,7 +1269,7 @@ func restoreCertFile(target string, previous *previousCertFile) error {
 	}
 	if path != "" {
 		if removeErr := removeIfThere(path); removeErr != nil {
-			return fmt.Errorf("%s, and the temporary file %s beside it, which holds the old file, couldn't be removed (%s)", pathErrorReason(err), quoted(filepath.Base(path), "file"), pathErrorReason(removeErr))
+			return fmt.Errorf("%s, and the temporary file %s beside it, which holds the old file, couldn't be removed (%s)", pathErrorReason(err), quotedPath(filepath.Base(path)), pathErrorReason(removeErr))
 		}
 	}
 	return err
@@ -1371,6 +1371,16 @@ func isDisplayablePath(path string) bool {
 }
 
 var displayablePath = regexp.MustCompile(`^[A-Za-z0-9._~/-]{1,64}$`)
+
+// quotedPath is how a message names a file. quoted() would hide almost every real path, since it
+// accepts only identifiers; this hides only a credential-shaped one, because errors that aren't a
+// CLIError reach util.HandleError, which doesn't redact.
+func quotedPath(path string) string {
+	if util.RedactCredentials(path) != path {
+		return "<file>"
+	}
+	return strconv.Quote(util.SanitizeDisplay(path))
+}
 
 func rfc3339(t time.Time) *string {
 	if t.IsZero() {

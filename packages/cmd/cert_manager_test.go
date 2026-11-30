@@ -482,6 +482,19 @@ func TestSuggestedPathQuotesALeadingTilde(t *testing.T) {
 	}
 }
 
+func TestQuotedPathShowsPathsButNotCredentials(t *testing.T) {
+	for path, want := range map[string]string{
+		"cert.pem":                         `"cert.pem"`,
+		".tmp-3829104":                     `".tmp-3829104"`,
+		"./my certs/key.pem":               `"./my certs/key.pem"`,
+		"ghp_" + strings.Repeat("a1B2", 9): "<file>",
+	} {
+		if got := quotedPath(path); got != want {
+			t.Errorf("quotedPath(%q) = %s, want %s", path, got, want)
+		}
+	}
+}
+
 func TestRenewTakesExtensionsWithACSR(t *testing.T) {
 	csrPath := filepath.Join(t.TempDir(), "req.csr")
 	if err := os.WriteFile(csrPath, []byte("-----BEGIN CERTIFICATE REQUEST-----\nMAA=\n-----END CERTIFICATE REQUEST-----\n"), 0600); err != nil {
