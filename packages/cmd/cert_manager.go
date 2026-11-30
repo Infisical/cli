@@ -1373,13 +1373,14 @@ func isDisplayablePath(path string) bool {
 var displayablePath = regexp.MustCompile(`^[A-Za-z0-9._~/-]{1,64}$`)
 
 // quotedPath is how a message names a file. quoted() would hide almost every real path, since it
-// accepts only identifiers; this hides only a credential-shaped one, because errors that aren't a
-// CLIError reach util.HandleError, which doesn't redact.
+// accepts only identifiers. Anything beyond a plain path stays hidden, because a value pasted into
+// the wrong flag can be a secret, and errors that aren't a CLIError reach util.HandleError, which
+// doesn't redact.
 func quotedPath(path string) string {
-	if util.RedactCredentials(path) != path {
+	if !isDisplayablePath(path) {
 		return "<file>"
 	}
-	return strconv.Quote(util.SanitizeDisplay(path))
+	return strconv.Quote(path)
 }
 
 func rfc3339(t time.Time) *string {

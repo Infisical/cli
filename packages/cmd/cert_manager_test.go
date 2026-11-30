@@ -482,11 +482,14 @@ func TestSuggestedPathQuotesALeadingTilde(t *testing.T) {
 	}
 }
 
-func TestQuotedPathShowsPathsButNotCredentials(t *testing.T) {
+func TestQuotedPathShowsOnlyPlainPaths(t *testing.T) {
 	for path, want := range map[string]string{
 		"cert.pem":                         `"cert.pem"`,
+		"/etc/ssl/private/key.pem":         `"/etc/ssl/private/key.pem"`,
 		".tmp-3829104":                     `".tmp-3829104"`,
-		"./my certs/key.pem":               `"./my certs/key.pem"`,
+		"./my certs/key.pem":               "<file>",
+		"DB_PASSWORD=hunter2!":             "<file>",
+		"/" + strings.Repeat("a", 64):      "<file>",
 		"ghp_" + strings.Repeat("a1B2", 9): "<file>",
 	} {
 		if got := quotedPath(path); got != want {
