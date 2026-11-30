@@ -2,10 +2,14 @@ package adcs
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +23,11 @@ import (
 	"github.com/oiweiwei/go-msrpc/ssp/gssapi"
 	"github.com/oiweiwei/go-msrpc/ssp/krb5"
 	krbconfig "github.com/oiweiwei/gokrb5.fork/v9/config"
+	"github.com/oiweiwei/gokrb5.fork/v9/iana/asnAppTag"
 	"github.com/oiweiwei/gokrb5.fork/v9/iana/etypeID"
+	"github.com/oiweiwei/gokrb5.fork/v9/iana/patype"
+	"github.com/oiweiwei/gokrb5.fork/v9/messages"
+	"github.com/oiweiwei/gokrb5.fork/v9/types"
 )
 
 const (
@@ -27,7 +35,11 @@ const (
 	AuthMethodKerberos         = "kerberos"
 
 	kdcDialTimeout = 5 * time.Second
+	// AD replies stay under 64 KB, the most MaxTokenSize can be raised to.
+	maxKDCReplySize = 1 << 20
 )
+
+var aesEnctypeIDs = []int32{etypeID.AES256_CTS_HMAC_SHA1_96, etypeID.AES128_CTS_HMAC_SHA1_96}
 
 // ErrUnsupportedAuthMethod is returned for an auth method this gateway does not know, so a newer platform
 // never gets a silent NTLM sign-in for a method it asked to be something else.
@@ -202,7 +214,105 @@ func kerberosPrincipal(creds Credentials) string {
 type kdcDialer struct{ ctx context.Context }
 
 func (d kdcDialer) Dial(network, addr string) (net.Conn, error) {
-	return (&net.Dialer{Timeout: kdcDialTimeout}).DialContext(d.ctx, network, addr)
+	conn, err := (&net.Dialer{Timeout: kdcDialTimeout}).DialContext(d.ctx, network, addr)
+	if err != nil || network != "tcp" {
+		return conn, err
+	}
+	return &kdcConn{Conn: conn}, nil
+}
+
+var (
+	errKDCReplyTooLarge = errors.New("KDC reply too large")
+	errKDCWeakPreAuth   = errors.New("KDC asked for non-AES pre-authentication")
+)
+
+// kdcConn checks a KDC's reply before gokrb5 reads it. gokrb5 allocates whatever length the reply claims before
+// anything is verified, and encrypts the pre-auth timestamp with whatever encryption type the KDC names without
+// checking PermittedEnctypeIDs, so a fake KDC could exhaust the gateway's memory or ask for RC4, whose key is the
+// password's NT hash. gokrb5 opens one connection per reply, so only the first reply is checked.
+type kdcConn struct {
+	net.Conn
+	checked bool
+	reply   []byte
+}
+
+func (c *kdcConn) Read(p []byte) (int, error) {
+	if !c.checked {
+		c.checked = true
+		reply, err := readKDCReply(c.Conn)
+		if err != nil {
+			return 0, err
+		}
+		c.reply = reply
+	}
+	if len(c.reply) > 0 {
+		n := copy(p, c.reply)
+		c.reply = c.reply[n:]
+		return n, nil
+	}
+	return c.Conn.Read(p)
+}
+
+// readKDCReply reads one length-prefixed KDC reply (RFC 4120 7.2.2) and returns it with its prefix.
+func readKDCReply(r io.Reader) ([]byte, error) {
+	header := make([]byte, 4)
+	if _, err := io.ReadFull(r, header); err != nil {
+		return nil, err
+	}
+	size := binary.BigEndian.Uint32(header)
+	if size > maxKDCReplySize {
+		return nil, fmt.Errorf("%w: %d bytes", errKDCReplyTooLarge, size)
+	}
+	reply := make([]byte, 4+int(size))
+	copy(reply, header)
+	if _, err := io.ReadFull(r, reply[4:]); err != nil {
+		return nil, err
+	}
+	if err := checkPreAuthETypes(reply[4:]); err != nil {
+		return nil, err
+	}
+	return reply, nil
+}
+
+// checkPreAuthETypes refuses a KRB-ERROR that offers a non-AES pre-auth encryption type. Every entry is checked
+// rather than only the one gokrb5 picks, since AD only lists types from our AES-only request. Anything that is not
+// a parseable KRB-ERROR passes through for gokrb5 to handle.
+func checkPreAuthETypes(body []byte) error {
+	var krbErr messages.KRBError
+	if len(body) == 0 || body[0] != 0x60|asnAppTag.KRBError || krbErr.Unmarshal(body) != nil || len(krbErr.EData) == 0 {
+		return nil
+	}
+	var pas types.PADataSequence
+	if pas.Unmarshal(krbErr.EData) != nil {
+		return nil
+	}
+	for _, pa := range pas {
+		var offered []int32
+		switch pa.PADataType {
+		case patype.PA_ETYPE_INFO2:
+			info, err := pa.GetETypeInfo2()
+			if err != nil {
+				return nil
+			}
+			for _, entry := range info {
+				offered = append(offered, entry.EType)
+			}
+		case patype.PA_ETYPE_INFO:
+			info, err := pa.GetETypeInfo()
+			if err != nil {
+				return nil
+			}
+			for _, entry := range info {
+				offered = append(offered, entry.EType)
+			}
+		}
+		for _, id := range offered {
+			if !slices.Contains(aesEnctypeIDs, id) {
+				return fmt.Errorf("%w: etype %d", errKDCWeakPreAuth, id)
+			}
+		}
+	}
+	return nil
 }
 
 var clearCCacheEnv sync.Once
@@ -216,10 +326,9 @@ func kerberosMechanismConfig(ctx context.Context, creds Credentials) *krb5.Confi
 	kc.LibDefaults.DefaultRealm = creds.Realm
 	// TCP only: with UDP first, every exchange stalls for seconds where only TCP 88 is open.
 	kc.LibDefaults.UDPPreferenceLimit = 1
-	ids := []int32{etypeID.AES256_CTS_HMAC_SHA1_96, etypeID.AES128_CTS_HMAC_SHA1_96}
-	kc.LibDefaults.DefaultTktEnctypeIDs = ids
-	kc.LibDefaults.DefaultTGSEnctypeIDs = ids
-	kc.LibDefaults.PermittedEnctypeIDs = ids
+	kc.LibDefaults.DefaultTktEnctypeIDs = aesEnctypeIDs
+	kc.LibDefaults.DefaultTGSEnctypeIDs = aesEnctypeIDs
+	kc.LibDefaults.PermittedEnctypeIDs = aesEnctypeIDs
 	// DNS stays on even with a typed KDC: the typed one still wins for the realm, and a referral to another
 	// realm can only be followed through DNS.
 	kc.LibDefaults.DNSLookupKDC = true

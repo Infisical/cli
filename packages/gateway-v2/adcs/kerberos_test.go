@@ -1,17 +1,30 @@
 package adcs
 
 import (
+	"bytes"
 	"context"
+	"encoding/asn1"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/oiweiwei/go-msrpc/config"
 	"github.com/oiweiwei/go-msrpc/dcerpc"
 	iobjectexporter "github.com/oiweiwei/go-msrpc/msrpc/dcom/iobjectexporter/v0"
 	"github.com/oiweiwei/go-msrpc/smb2"
 	"github.com/oiweiwei/go-msrpc/ssp/gssapi"
+	krbclient "github.com/oiweiwei/gokrb5.fork/v9/client"
 	krbconfig "github.com/oiweiwei/gokrb5.fork/v9/config"
+	"github.com/oiweiwei/gokrb5.fork/v9/iana/errorcode"
+	"github.com/oiweiwei/gokrb5.fork/v9/iana/etypeID"
+	"github.com/oiweiwei/gokrb5.fork/v9/iana/patype"
+	"github.com/oiweiwei/gokrb5.fork/v9/messages"
+	"github.com/oiweiwei/gokrb5.fork/v9/types"
 )
 
 var kerberosCreds = Credentials{
@@ -235,5 +248,158 @@ func TestClassifyKerberosErrorPassesOthersThrough(t *testing.T) {
 	}
 	if got := classifyKerberosError(nil, kerberosCreds); got != nil {
 		t.Fatalf("nil error became %v", got)
+	}
+}
+
+func framed(body []byte) []byte {
+	return binary.BigEndian.AppendUint32(nil, uint32(len(body)))
+}
+
+func preAuthRequired(t *testing.T, etype int32) []byte {
+	t.Helper()
+	info, err := asn1.Marshal(types.ETypeInfo2{{EType: etype}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edata, err := asn1.Marshal(types.PADataSequence{{PADataType: patype.PA_ETYPE_INFO2, PADataValue: info}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	krbErr := messages.NewKRBError(types.NewPrincipalName(2, "krbtgt/"+kerberosCreds.Realm), kerberosCreds.Realm, errorcode.KDC_ERR_PREAUTH_REQUIRED, "")
+	krbErr.EData = edata
+	b, err := krbErr.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// fakeKDC answers the first AS-REQ with reply and records every request it receives.
+func fakeKDC(t *testing.T, reply []byte) (addr string, requests func() [][]byte) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var mu sync.Mutex
+	var got [][]byte
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			header := make([]byte, 4)
+			if _, err := io.ReadFull(conn, header); err == nil {
+				req := make([]byte, binary.BigEndian.Uint32(header))
+				_, _ = io.ReadFull(conn, req)
+				mu.Lock()
+				got = append(got, req)
+				first := len(got) == 1
+				mu.Unlock()
+				if first {
+					_, _ = conn.Write(reply)
+				}
+			}
+			_ = conn.Close()
+		}
+	}()
+	return ln.Addr().String(), func() [][]byte {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([][]byte(nil), got...)
+	}
+}
+
+func loginThroughFakeKDC(addr string) error {
+	creds := kerberosCreds
+	creds.KDCAddress = addr
+	mech := kerberosMechanismConfig(context.Background(), creds)
+	kc := mech.KRB5Config.(*krbconfig.Config)
+	kc.LibDefaults.DNSLookupKDC = false
+	cl := krbclient.NewWithPassword(creds.Username, creds.Realm, creds.Password, kc,
+		krbclient.DisablePAFXFAST(true), krbclient.Dialer(mech.KDCDialer))
+	err := cl.Login()
+	return classifyKerberosError(err, creds)
+}
+
+func TestKDCReplyTooLargeIsRefused(t *testing.T) {
+	addr, _ := fakeKDC(t, append(binary.BigEndian.AppendUint32(nil, 0xFFFFFFF0), make([]byte, 1<<16)...))
+	start := time.Now()
+	err := loginThroughFakeKDC(addr)
+	var krbErr *KerberosError
+	if !errors.As(err, &krbErr) || krbErr.Code != KerberosCodeKDCUnreachable || krbErr.Details["kdcAddress"] != addr {
+		t.Fatalf("err = %v, want %s for %s", err, KerberosCodeKDCUnreachable, addr)
+	}
+	if !bytes.Contains([]byte(krbErr.Cause().Error()), []byte(errKDCReplyTooLarge.Error())) {
+		t.Fatalf("cause = %v, want %v", krbErr.Cause(), errKDCReplyTooLarge)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("refusal took %s", time.Since(start))
+	}
+}
+
+func TestReadKDCReplySizeLimit(t *testing.T) {
+	for _, tc := range []struct {
+		size    uint32
+		wantErr bool
+	}{{maxKDCReplySize, false}, {maxKDCReplySize + 1, true}} {
+		reply := append(binary.BigEndian.AppendUint32(nil, tc.size), make([]byte, tc.size)...)
+		got, err := readKDCReply(bytes.NewReader(reply))
+		if tc.wantErr != errors.Is(err, errKDCReplyTooLarge) {
+			t.Fatalf("size %d: err = %v", tc.size, err)
+		}
+		if !tc.wantErr && !bytes.Equal(got, reply) {
+			t.Fatalf("size %d: reply changed", tc.size)
+		}
+	}
+}
+
+func TestKDCWeakPreAuthIsRefused(t *testing.T) {
+	body := preAuthRequired(t, etypeID.RC4_HMAC)
+	addr, requests := fakeKDC(t, append(framed(body), body...))
+	err := loginThroughFakeKDC(addr)
+	var krbErr *KerberosError
+	if !errors.As(err, &krbErr) || krbErr.Code != KerberosCodeKDCUnreachable {
+		t.Fatalf("err = %v, want %s", err, KerberosCodeKDCUnreachable)
+	}
+	if !bytes.Contains([]byte(krbErr.Cause().Error()), []byte(errKDCWeakPreAuth.Error())) {
+		t.Fatalf("cause = %v, want %v", krbErr.Cause(), errKDCWeakPreAuth)
+	}
+	if n := len(requests()); n != 1 {
+		t.Fatalf("KDC received %d requests, want 1: no encrypted timestamp may be sent", n)
+	}
+}
+
+func TestKDCAESPreAuthProceeds(t *testing.T) {
+	body := preAuthRequired(t, etypeID.AES256_CTS_HMAC_SHA1_96)
+	addr, requests := fakeKDC(t, append(framed(body), body...))
+	_ = loginThroughFakeKDC(addr)
+	reqs := requests()
+	if len(reqs) != 2 {
+		t.Fatalf("KDC received %d requests, want the pre-authenticated retry", len(reqs))
+	}
+	var retry messages.ASReq
+	if err := retry.Unmarshal(reqs[1]); err != nil {
+		t.Fatal(err)
+	}
+	for _, pa := range retry.PAData {
+		if pa.PADataType == patype.PA_ENC_TIMESTAMP {
+			return
+		}
+	}
+	t.Fatal("retry carries no PA-ENC-TIMESTAMP")
+}
+
+func TestCheckPreAuthETypesPassesOtherReplies(t *testing.T) {
+	for name, body := range map[string][]byte{
+		"empty":       nil,
+		"not KRB-ERR": {0x6b, 0x03, 0x02, 0x01, 0x05},
+		"garbage KRB": {0x7e, 0x01, 0x00},
+	} {
+		if err := checkPreAuthETypes(body); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
 	}
 }
