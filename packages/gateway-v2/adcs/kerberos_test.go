@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/oiweiwei/go-msrpc/ssp/gssapi"
 	krbclient "github.com/oiweiwei/gokrb5.fork/v9/client"
 	krbconfig "github.com/oiweiwei/gokrb5.fork/v9/config"
+	"github.com/oiweiwei/gokrb5.fork/v9/credentials"
 	"github.com/oiweiwei/gokrb5.fork/v9/iana/errorcode"
 	"github.com/oiweiwei/gokrb5.fork/v9/iana/etypeID"
 	"github.com/oiweiwei/gokrb5.fork/v9/iana/patype"
@@ -129,7 +131,7 @@ func TestApplyKerberosBindOptions(t *testing.T) {
 	cfg := config.New()
 	cfg.Server = "ncacn_ip_tcp:" + kerberosCreds.Host
 	cfg.Auth.Level = "privacy"
-	clientOpts, _ := applyKerberos(context.Background(), cfg, kerberosCreds)
+	clientOpts, _ := kerberosOptions(context.Background(), cfg, kerberosCreds, testTicketCache(t))
 
 	sctx := gssapi.NewSecurityContext(context.Background())
 	opts := append(cfg.DialOptions(sctx), cfg.ClientOptions(sctx)...)
@@ -158,7 +160,7 @@ func TestApplyKerberosSMBDialer(t *testing.T) {
 	cfg.Protocol = "ncacn_np"
 	cfg.ServerAddress = kerberosCreds.Host
 	cfg.Auth.Level = "privacy"
-	_, smbDialOpts := applyKerberos(context.Background(), cfg, kerberosCreds)
+	_, smbDialOpts := kerberosOptions(context.Background(), cfg, kerberosCreds, testTicketCache(t))
 
 	transport := dcerpc.NewTransport()
 	for _, o := range append(cfg.DialOptions(context.Background()), smbDialOpts...) {
@@ -205,7 +207,13 @@ func TestClassifyKerberosError(t *testing.T) {
 			"other kdc error", kerberosCreds, asPrefix + "KRB Error: (12) KDC_ERR_POLICY KDC policy rejects request",
 			KerberosCodeFailed, map[string]any{"krbCode": 12, "krbName": "KDC_ERR_POLICY"},
 		},
-		{"no srv records", kerberosCreds, "security provider: krb5: init: apreq: affirm login: lookup _kerberos._tcp.CORP.EXAMPLE.COM on 127.0.0.53:53: no such host", KerberosCodeKDCNotFound, nil},
+		{"no srv records", kerberosCreds, "[Root cause: Networking_Error] Networking_Error: AS Exchange Error: failed sending AS_REQ to KDC: communication error with KDC via TCP: no KDC SRV records found for realm CORP.EXAMPLE.COM", KerberosCodeKDCNotFound, nil},
+		{"srv lookup failed", kerberosCreds, "[Root cause: Networking_Error] Networking_Error: AS Exchange Error: failed sending AS_REQ to KDC: communication error with KDC via TCP: lookup _kerberos._tcp.CORP.EXAMPLE.COM on 127.0.0.53:53: no such host", KerberosCodeKDCNotFound, nil},
+		{
+			"ca account has no aes", kerberosCreds,
+			"security provider: krb5: init: apreq: get service ticket: [Root cause: KDC_Error] KDC_Error: TGS Exchange Error: kerberos error response from KDC when requesting for host/ca01.corp.example.com: KRB Error: (14) KDC_ERR_ETYPE_NOSUPP KDC has no support for encryption type",
+			KerberosCodeSPNNoAES, map[string]any{"spn": "host/ca01.corp.example.com"},
+		},
 		{
 			"dc unreachable via dns", kerberosCreds,
 			"security provider: krb5: [Root cause: Networking_Error] Networking_Error: AS Exchange Error: failed sending AS_REQ to KDC: communication error with KDC via TCP: error sending to a KDC: error establishing connection to dc02.corp.internal:88: dial tcp: connect: connection refused",
@@ -316,13 +324,8 @@ func fakeKDC(t *testing.T, reply []byte) (addr string, requests func() [][]byte)
 func loginThroughFakeKDC(addr string) error {
 	creds := kerberosCreds
 	creds.KDCAddress = addr
-	mech := kerberosMechanismConfig(context.Background(), creds)
-	kc := mech.KRB5Config.(*krbconfig.Config)
-	kc.LibDefaults.DNSLookupKDC = false
-	cl := krbclient.NewWithPassword(creds.Username, creds.Realm, creds.Password, kc,
-		krbclient.DisablePAFXFAST(true), krbclient.Dialer(mech.KDCDialer))
-	err := cl.Login()
-	return classifyKerberosError(err, creds)
+	_, err := kerberosTicketCache(context.Background(), creds)
+	return err
 }
 
 func TestKDCReplyTooLargeIsRefused(t *testing.T) {
@@ -532,5 +535,60 @@ func TestCheckKDCReplyKeyParamsAcceptsRealAD(t *testing.T) {
 		if err := checkKDCReplyKeyParams(body); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
+	}
+}
+
+func testTicketCache(t *testing.T) *credentials.CCache {
+	t.Helper()
+	cc, err := ticketCacheFromASRep(testASRep())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cc
+}
+
+func testASRep() messages.ASRep {
+	now := time.Now().UTC().Truncate(time.Second)
+	return messages.ASRep{KDCRepFields: messages.KDCRepFields{
+		CRealm: kerberosCreds.Realm,
+		CName:  types.NewPrincipalName(1, "svc-pki"),
+		Ticket: messages.Ticket{TktVNO: 5, Realm: kerberosCreds.Realm, SName: types.NewPrincipalName(2, "krbtgt/"+kerberosCreds.Realm),
+			EncPart: types.EncryptedData{EType: etypeID.AES256_CTS_HMAC_SHA1_96, Cipher: make([]byte, 32)}},
+		DecryptedEncPart: messages.EncKDCRepPart{
+			Key:       types.EncryptionKey{KeyType: etypeID.AES256_CTS_HMAC_SHA1_96, KeyValue: make([]byte, 32)},
+			AuthTime:  now,
+			StartTime: now,
+			EndTime:   now.Add(10 * time.Hour),
+			RenewTill: now.Add(7 * 24 * time.Hour),
+		},
+	}}
+}
+
+// The cache must load as a session go-msrpc can request service tickets from, without the TGT renewal goroutine
+// that Login starts.
+func TestTicketCacheLoadsWithoutRenewal(t *testing.T) {
+	cc := testTicketCache(t)
+	krbtgt := types.NewPrincipalName(2, "krbtgt/"+kerberosCreds.Realm)
+	if !cc.Contains(krbtgt) || cc.DefaultPrincipal.Realm != kerberosCreds.Realm {
+		t.Fatalf("cache = %+v, want a krbtgt entry for %s", cc.DefaultPrincipal, kerberosCreds.Realm)
+	}
+	before := runtime.NumGoroutine()
+	cl, err := krbclient.NewFromCCacheOptionalTGT(cc, kerberosLibConfig(kerberosCreds))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cl.Credentials.HasPassword() {
+		t.Fatal("client built from the cache holds a password")
+	}
+	if after := runtime.NumGoroutine(); after != before {
+		t.Fatalf("goroutines %d -> %d, want no renewal goroutine", before, after)
+	}
+}
+
+func TestSignInErrorNeverPassesLibraryText(t *testing.T) {
+	err := signInError(errors.New("unexpected reply from dc07.corp.internal"), kerberosCreds)
+	var krbErr *KerberosError
+	if !errors.As(err, &krbErr) || krbErr.Code != KerberosCodeFailed {
+		t.Fatalf("err = %v, want %s", err, KerberosCodeFailed)
 	}
 }

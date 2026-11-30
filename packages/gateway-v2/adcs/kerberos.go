@@ -23,7 +23,9 @@ import (
 	"github.com/oiweiwei/go-msrpc/ssp/credential"
 	"github.com/oiweiwei/go-msrpc/ssp/gssapi"
 	"github.com/oiweiwei/go-msrpc/ssp/krb5"
+	krbclient "github.com/oiweiwei/gokrb5.fork/v9/client"
 	krbconfig "github.com/oiweiwei/gokrb5.fork/v9/config"
+	"github.com/oiweiwei/gokrb5.fork/v9/credentials"
 	"github.com/oiweiwei/gokrb5.fork/v9/iana/asnAppTag"
 	"github.com/oiweiwei/gokrb5.fork/v9/iana/etypeID"
 	"github.com/oiweiwei/gokrb5.fork/v9/iana/patype"
@@ -76,6 +78,7 @@ const (
 	KerberosCodeAccountRevoked  = "kerberos_account_revoked"
 	KerberosCodePasswordExpired = "kerberos_password_expired"
 	KerberosCodeNoAESKeys       = "kerberos_no_aes_keys"
+	KerberosCodeSPNNoAES        = "kerberos_spn_no_aes"
 	KerberosCodeClockSkew       = "kerberos_clock_skew"
 	KerberosCodeWrongRealm      = "kerberos_wrong_realm"
 	KerberosCodeKDCNotFound     = "kerberos_kdc_not_found"
@@ -147,6 +150,10 @@ func classifyKerberosText(msg string, creds Credentials) *KerberosError {
 				spn = s[1]
 			}
 			return &KerberosError{Code: code, Details: map[string]any{"spn": spn}}
+		// Only the service ticket request names an SPN, so ETYPE_NOSUPP there is about the CA server's account,
+		// not the user's.
+		case code == KerberosCodeNoAESKeys && requestedSPNText.MatchString(msg):
+			return &KerberosError{Code: KerberosCodeSPNNoAES, Details: map[string]any{"spn": requestedSPNText.FindStringSubmatch(msg)[1]}}
 		case ok:
 			return &KerberosError{Code: code}
 		default:
@@ -203,13 +210,18 @@ func smbSPN(creds Credentials) string {
 // kerberosPrincipal is DOMAIN\user with the realm as the domain, because go-msrpc takes the Kerberos realm from
 // the credential's domain part and a typed CORP\ or @corp.example.com would point it at the wrong realm.
 func kerberosPrincipal(creds Credentials) string {
+	return creds.Realm + `\` + kerberosUser(creds)
+}
+
+func kerberosUser(creds Credentials) string {
 	user := creds.Username
 	if i := strings.LastIndex(user, `\`); i >= 0 {
 		user = user[i+1:]
-	} else if i := strings.Index(user, "@"); i >= 0 {
+	}
+	if i := strings.Index(user, "@"); i >= 0 {
 		user = user[:i]
 	}
-	return creds.Realm + `\` + user
+	return user
 }
 
 type kdcDialer struct{ ctx context.Context }
@@ -340,11 +352,7 @@ func checkKDCReplyKeyParams(body []byte) error {
 
 var clearCCacheEnv sync.Once
 
-func kerberosMechanismConfig(ctx context.Context, creds Credentials) *krb5.Config {
-	// go-msrpc falls back to a ticket cache named by KRB5_CCACHE, which could sign in as someone other than
-	// the connection's account.
-	clearCCacheEnv.Do(func() { _ = os.Unsetenv("KRB5_CCACHE") })
-
+func kerberosLibConfig(creds Credentials) *krbconfig.Config {
 	kc := krbconfig.New()
 	kc.LibDefaults.DefaultRealm = creds.Realm
 	// TCP only: with UDP first, every exchange stalls for seconds where only TCP 88 is open.
@@ -362,9 +370,16 @@ func kerberosMechanismConfig(ctx context.Context, creds Credentials) *krb5.Confi
 		}
 		kc.Realms = []krbconfig.Realm{{Realm: creds.Realm, KDC: []string{kdc}}}
 	}
+	return kc
+}
+
+func kerberosMechanismConfig(ctx context.Context, creds Credentials) *krb5.Config {
+	// go-msrpc falls back to a ticket cache named by KRB5_CCACHE, which could sign in as someone other than
+	// the connection's account.
+	clearCCacheEnv.Do(func() { _ = os.Unsetenv("KRB5_CCACHE") })
 
 	return &krb5.Config{
-		KRB5Config:         kc,
+		KRB5Config:         kerberosLibConfig(creds),
 		DCEStyle:           true,
 		DisablePAFXFAST:    true,
 		AnyServiceClassSPN: true,
@@ -372,27 +387,97 @@ func kerberosMechanismConfig(ctx context.Context, creds Credentials) *krb5.Confi
 	}
 }
 
-// applyKerberos switches cfg to Kerberos-only and returns the options to add. clientOpts go on every client and
-// bind: dcerpc merges dial and bind options, so a mechanism on both lists is registered twice and panics.
-// smbDialOpts replace the SMB dialer cfg.DialOptions always builds, which would otherwise carry no mechanism.
-func applyKerberos(ctx context.Context, cfg *config.Config, creds Credentials) (clientOpts, smbDialOpts []dcerpc.Option) {
+// kerberosTicketCache signs in once and returns the TGT as an in-memory ticket cache. It uses ASExchange rather
+// than Login, and go-msrpc is given the cache rather than the password, because Login starts a TGT renewal
+// goroutine that holds the client, password included, until the ticket expires, and go-msrpc never stops it.
+// The cache also means one sign-in per request instead of one per RPC or SMB connection.
+func kerberosTicketCache(ctx context.Context, creds Credentials) (*credentials.CCache, error) {
+	kc := kerberosLibConfig(creds)
+	cl := krbclient.NewWithPassword(kerberosUser(creds), creds.Realm, creds.Password, kc,
+		krbclient.DisablePAFXFAST(true), krbclient.Dialer(kdcDialer{ctx: ctx}))
+	defer cl.Destroy()
+
+	asReq, err := messages.NewASReqForTGT(creds.Realm, kc, cl.Credentials.CName())
+	if err != nil {
+		return nil, signInError(err, creds)
+	}
+	asRep, err := cl.ASExchange(creds.Realm, asReq, 0)
+	if err != nil {
+		return nil, signInError(err, creds)
+	}
+	return ticketCacheFromASRep(asRep)
+}
+
+func ticketCacheFromASRep(asRep messages.ASRep) (*credentials.CCache, error) {
+	tgt, err := asRep.Ticket.Marshal()
+	if err != nil {
+		return nil, fmt.Errorf("marshal TGT: %w", err)
+	}
+	client := credentials.Principal{Realm: asRep.CRealm, PrincipalName: asRep.CName}
+	part := asRep.DecryptedEncPart
+	return &credentials.CCache{
+		Version:          4,
+		DefaultPrincipal: client,
+		Credentials: []*credentials.Credential{{
+			Client:      client,
+			Server:      credentials.Principal{Realm: asRep.Ticket.Realm, PrincipalName: asRep.Ticket.SName},
+			Key:         part.Key,
+			AuthTime:    part.AuthTime,
+			StartTime:   part.StartTime,
+			EndTime:     part.EndTime,
+			RenewTill:   part.RenewTill,
+			TicketFlags: part.Flags,
+			Ticket:      tgt,
+		}},
+	}, nil
+}
+
+// signInError classifies a failure of our own sign-in. Unlike go-msrpc's errors it carries no "krb5:" marker, so
+// anything unrecognised becomes kerberos_failed instead of passing the library's text through to the platform.
+func signInError(err error, creds Credentials) error {
+	classified := classifyKerberosError(err, creds)
+	var krbErr *KerberosError
+	if errors.As(classified, &krbErr) {
+		return classified
+	}
+	return &KerberosError{Code: KerberosCodeFailed, cause: err}
+}
+
+// applyKerberos signs in and switches cfg to Kerberos-only, returning the options to add. clientOpts go on every
+// client and bind: dcerpc merges dial and bind options, so a mechanism on both lists is registered twice and
+// panics. smbDialOpts replace the SMB dialer cfg.DialOptions always builds, which would otherwise carry no
+// mechanism. cfg adds no credentials of its own, since go-msrpc uses the first credential that fits and with no
+// password set that would be an anonymous one.
+func applyKerberos(ctx context.Context, cfg *config.Config, creds Credentials) (clientOpts, smbDialOpts []dcerpc.Option, err error) {
+	cc, err := kerberosTicketCache(ctx, creds)
+	if err != nil {
+		return nil, nil, err
+	}
+	clientOpts, smbDialOpts = kerberosOptions(ctx, cfg, creds, cc)
+	return clientOpts, smbDialOpts, nil
+}
+
+func kerberosOptions(ctx context.Context, cfg *config.Config, creds Credentials, cc *credentials.CCache) (clientOpts, smbDialOpts []dcerpc.Option) {
 	cfg.Auth.Types = nil
 	cfg.Auth.SPNEGO = false
 	cfg.Username = kerberosPrincipal(creds)
-	cfg.Credential.Password = creds.Password
+	cfg.Credential.Password = ""
+	cfg.UseGlobalCredentials()
 
 	mech := kerberosMechanismConfig(ctx, creds)
+	cred := credential.NewFromCCacheV9(cfg.Username, cc)
 
 	clientOpts = []dcerpc.Option{
 		dcerpc.WithMechanism(ssp.SPNEGO),
 		dcerpc.WithMechanism(ssp.KRB5, mech),
 		dcerpc.WithTargetName(rpcSPN(creds)),
+		dcerpc.WithCredentials(cred),
 	}
 	smbDialOpts = []dcerpc.Option{dcerpc.WithSMBDialer(smb2.NewDialer(smb2.WithSecurity(
 		gssapi.WithMechanismFactory(ssp.SPNEGO),
 		gssapi.WithMechanismFactory(ssp.KRB5, mech),
 		gssapi.WithTargetName(smbSPN(creds)),
-		gssapi.WithCredential(credential.NewFromPassword(cfg.Username, creds.Password)),
+		gssapi.WithCredential(cred),
 	)))}
 	return clientOpts, smbDialOpts
 }

@@ -158,7 +158,10 @@ func dialAndActivateWith(ctx context.Context, creds Credentials, clsid *uuid.UUI
 
 	var krbClientOpts []dcerpc.Option
 	if creds.IsKerberos() {
-		krbClientOpts, _ = applyKerberos(ctx, cfg, creds)
+		var err error
+		if krbClientOpts, _, err = applyKerberos(ctx, cfg, creds); err != nil {
+			return nil, err
+		}
 	}
 	clientOptions := func(ctx context.Context) []dcerpc.Option {
 		return append(cfg.ClientOptions(ctx), krbClientOpts...)
@@ -465,7 +468,10 @@ func discoverCAName(ctx context.Context, creds Credentials) (string, error) {
 
 	var krbClientOpts, krbSMBDialOpts []dcerpc.Option
 	if creds.IsKerberos() {
-		krbClientOpts, krbSMBDialOpts = applyKerberos(ctx, cfg, creds)
+		var err error
+		if krbClientOpts, krbSMBDialOpts, err = applyKerberos(ctx, cfg, creds); err != nil {
+			return "", err
+		}
 	}
 
 	sctx := gssapi.NewSecurityContext(ctx)
