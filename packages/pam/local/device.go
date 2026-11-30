@@ -1,11 +1,13 @@
 package pam
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/Infisical/infisical-merge/packages/util"
@@ -114,8 +116,32 @@ func ResolveDeviceGate(httpClient *resty.Client, err error, w io.Writer, forAuto
 	return response.Verification.Id, true, nil
 }
 
+const deviceCheckBeforeRequestTimeout = 20 * time.Second
+
 // Any failure skips the check: the server still enforces the policy when the request is created.
 func CheckDeviceBeforeRequest(httpClient *resty.Client, path string, w io.Writer) (verificationID string, err error) {
+	type outcome struct {
+		verificationID string
+		err            error
+		output         []byte
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var output bytes.Buffer
+		id, checkErr := checkDeviceBeforeRequest(httpClient, path, &output)
+		done <- outcome{id, checkErr, output.Bytes()}
+	}()
+	select {
+	case result := <-done:
+		_, _ = w.Write(result.output)
+		return result.verificationID, result.err
+	case <-time.After(deviceCheckBeforeRequestTimeout):
+		log.Debug().Msg("Skipping the device check before the access request: it timed out")
+		return "", nil
+	}
+}
+
+func checkDeviceBeforeRequest(httpClient *resty.Client, path string, w io.Writer) (string, error) {
 	account, found, lookupErr := LookupAccessibleAccount(httpClient, path)
 	if lookupErr != nil || !found || account.Id == "" {
 		log.Debug().Err(lookupErr).Msg("Skipping the device check before the access request: account lookup failed")
