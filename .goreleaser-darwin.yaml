@@ -7,6 +7,7 @@ builds:
   - id: darwin-amd64-rdp
     binary: infisical
     ldflags:
+      - -s -w
       - -X github.com/Infisical/infisical-merge/packages/util.CLI_VERSION={{ .Version }}
       - -X github.com/Infisical/infisical-merge/packages/telemetry.POSTHOG_API_KEY_FOR_CLI={{ .Env.POSTHOG_API_KEY_FOR_CLI }}
     flags:
@@ -24,6 +25,7 @@ builds:
   - id: darwin-arm64-rdp
     binary: infisical
     ldflags:
+      - -s -w
       - -X github.com/Infisical/infisical-merge/packages/util.CLI_VERSION={{ .Version }}
       - -X github.com/Infisical/infisical-merge/packages/telemetry.POSTHOG_API_KEY_FOR_CLI={{ .Env.POSTHOG_API_KEY_FOR_CLI }}
     flags:
