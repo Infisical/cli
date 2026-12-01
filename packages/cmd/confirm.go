@@ -187,13 +187,12 @@ func instanceFlags(cmd *cobra.Command) string {
 	} else if domain := unpinnedDomain(cmd); domain != "" {
 		flags += " --domain " + util.SuggestedDomain(domain)
 	}
-	if cmd.Flags().Changed("profile") {
-		profile, _ := cmd.Flags().GetString("profile")
+	if profile, _ := cmd.Flags().GetString("profile"); profile != "" {
 		flags += " --profile " + suggestedProfile(profile)
 	} else if profile := strings.TrimSpace(os.Getenv(util.INFISICAL_PROFILE_ENV_NAME)); profile != "" {
 		flags += " --profile " + suggestedProfile(profile)
 	}
-	if org, _ := cmd.Flags().GetString("org"); cmd.Flags().Changed("org") {
+	if org, _ := cmd.Flags().GetString("org"); org != "" {
 		flags += " --org " + util.SuggestedValue(org, "org")
 	} else if org := strings.TrimSpace(os.Getenv(util.INFISICAL_ORG_ENV_NAME)); org != "" {
 		flags += " --org " + util.SuggestedValue(org, "org")

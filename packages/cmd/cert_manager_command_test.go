@@ -34,6 +34,10 @@ type fakeCertManagerAPI struct {
 	renewForbidden  bool
 	revokeForbidden bool
 	listDenied      bool
+	// readDeniedAs makes the certificate and request reads a 403 with this error name: Infisical sends
+	// PermissionDenied for a role without certificate read and ForbiddenError for a caller who isn't a
+	// member of the certificate's application.
+	readDeniedAs string
 	// renewRequestID makes renew reply with a certificate request ID, as a renewal through a request does.
 	renewRequestID bool
 	// htmlPolls makes every read of the request after the first a proxy's 200 HTML page.
@@ -66,6 +70,9 @@ func (f *fakeCertManagerAPI) serve(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":"PermissionDenied","message":"You are not allowed to list on Application","reqId":"req-test"}`))
 		case r.Method == http.MethodGet && path == "/applications/by-name/payments-api":
 			_ = json.NewEncoder(w).Encode(map[string]any{"application": map[string]any{"id": testApplicationID, "name": "payments-api"}})
+		case r.Method == http.MethodGet && f.readDeniedAs != "" && (path == "/certificates/"+testCertificateID || path == "/certificates/certificate-requests/"+testRequestID):
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": f.readDeniedAs, "message": "You are not allowed to read on Certificates", "reqId": "req-test"})
 		case r.Method == http.MethodGet && path == "/certificates/"+testCertificateID:
 			_ = json.NewEncoder(w).Encode(map[string]any{"certificate": map[string]any{"id": testCertificateID, "status": "active",
 				"commonName": "app.example.com", "applicationId": owner(f.certificateApp), "hasPrivateKey": !f.noPrivateKey}})
@@ -206,6 +213,31 @@ func TestCertRequestsGetRefusesARequestFromAnotherApplication(t *testing.T) {
 		}
 		if _, err := os.Stat("cert.pem"); err == nil {
 			t.Errorf("owner %s: wrote cert.pem", owner)
+		}
+	}
+}
+
+// Infisical's 403 already says the certificate or request exists, and it can't be told apart from a
+// role denial, so it points at the application's admins.
+func TestCertReadsReportADenialAsPermissionDenied(t *testing.T) {
+	for _, deniedAs := range []string{"PermissionDenied", "ForbiddenError"} {
+		for _, args := range [][]string{
+			{"requests", "get", testRequestID, "--output-certificate-file", "cert.pem"},
+			{"get", testCertificateID, "--output-certificate-file", "cert.pem"},
+			{"renew", testCertificateID, "--output-certificate-file", "cert.pem", "--output-private-key-file", "key.pem"},
+			{"revoke", testCertificateID, "--reason", "superseded", "--yes"},
+		} {
+			fake := &fakeCertManagerAPI{readDeniedAs: deniedAs}
+			stderr, _, exited := runCertificates(t, fake, append(args, "--application", "payments-api", "-o", "json")...)
+			if !exited || errorCode(t, stderr) != errCodePermissionDenied || !strings.Contains(stderr, "Ask an admin of the application") {
+				t.Errorf("%s %v: exited=%v stderr=%s", deniedAs, args, exited, stderr)
+			}
+			if fake.sent("POST ") {
+				t.Errorf("%s %v: sent %v", deniedAs, args, fake.requests)
+			}
+			if _, err := os.Stat("cert.pem"); err == nil {
+				t.Errorf("%s %v: wrote cert.pem", deniedAs, args)
+			}
 		}
 	}
 }

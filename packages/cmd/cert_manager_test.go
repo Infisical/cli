@@ -468,6 +468,15 @@ func TestRevokeRerunKeepsTimeoutAndSuggestionsKeepOrg(t *testing.T) {
 		t.Errorf("instanceFlags = %q, want --profile globex from %s", flags, util.INFISICAL_PROFILE_ENV_NAME)
 	}
 
+	// An empty --profile= or --org=, such as an unset variable in a script, falls back to the
+	// environment, as in root.go.
+	cmd.Flags().String("profile", "", "")
+	setFlags(t, cmd, "profile", "", "org", "")
+	t.Setenv(util.INFISICAL_ORG_ENV_NAME, "staging")
+	if flags := instanceFlags(cmd); !strings.Contains(flags, "--profile globex") || !strings.Contains(flags, "--org staging") {
+		t.Errorf("instanceFlags = %q, want --profile globex and --org staging from the environment", flags)
+	}
+
 	for _, profile := range []string{"ops.prod", "scott@example.com--acme-x4k2"} {
 		t.Setenv(util.INFISICAL_PROFILE_ENV_NAME, profile)
 		if flags := instanceFlags(cmd); !strings.Contains(flags, "--profile "+profile) {
@@ -776,6 +785,21 @@ func TestCertOutputFilesForceAppliesDotDotAfterADirectoryLink(t *testing.T) {
 	}
 	if contents, _ := os.ReadFile(sibling); string(contents) != "OTHER\n" {
 		t.Errorf("unrelated file = %q, want it untouched", contents)
+	}
+
+	// Both now exist and their cleaned paths match, yet they are two files, so --force writes both.
+	files = certOutputFiles{Cert: files.Cert, Chain: sibling, Force: true}
+	if err := files.checkOverwrite(); err != nil {
+		t.Fatalf("refused two distinct files: %v", err)
+	}
+	if err := files.write(api.CertificateData{Certificate: "CERT", CertificateChain: "CHAIN"}); err != nil {
+		t.Fatal(err)
+	}
+	if contents, _ := os.ReadFile(filepath.Join(dir, "releases", "cert.pem")); string(contents) != "CERT\n" {
+		t.Errorf("requested file = %q, want the certificate", contents)
+	}
+	if contents, _ := os.ReadFile(sibling); string(contents) != "CHAIN\n" {
+		t.Errorf("sibling = %q, want the chain", contents)
 	}
 }
 

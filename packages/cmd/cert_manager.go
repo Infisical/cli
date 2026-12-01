@@ -323,8 +323,15 @@ func addCertAttributeFlags(cmd *cobra.Command) {
 	cmd.Flags().String("country", "", "Subject country (C), as a two-letter code")
 	cmd.Flags().String("state", "", "Subject state or province (ST)")
 	cmd.Flags().String("locality", "", "Subject locality (L)")
-	cmd.Flags().StringArray("domain-component", nil, "Subject domain component (DC) (repeatable)")
-	cmd.Flags().StringArray("subject-alternative-name", nil, "Subject alternative name: an IP address, an email, a URI, or a DNS name (repeatable)")
+	// Renewal replaces each list it is given rather than adding to it.
+	replaces := func(help, list, item string) string {
+		if cmd.Name() == "renew" {
+			return help + ". Replaces the certificate's " + list + ", so pass every " + item + " to keep"
+		}
+		return help
+	}
+	cmd.Flags().StringArray("domain-component", nil, replaces("Subject domain component (DC) (repeatable)", "domain components", "one"))
+	cmd.Flags().StringArray("subject-alternative-name", nil, replaces("Subject alternative name: an IP address, an email, a URI, or a DNS name (repeatable)", "names", "name"))
 	// Renewal takes no validity range: the backend's renew attributes have only a TTL.
 	if cmd.Name() == "renew" {
 		cmd.Flags().String("ttl", "", "Validity, such as 90d or 12h")
@@ -335,8 +342,8 @@ func addCertAttributeFlags(cmd *cobra.Command) {
 	}
 	cmd.Flags().String("key-algorithm", "", "Key algorithm: "+strings.Join(certKeyAlgorithms, ", "))
 	cmd.Flags().String("signature-algorithm", "", "Signature algorithm: "+strings.Join(certSignatureAlgorithms, ", "))
-	cmd.Flags().StringArray("key-usage", nil, "Key usage (repeatable): "+strings.Join(certKeyUsages, ", "))
-	cmd.Flags().StringArray("extended-key-usage", nil, "Extended key usage (repeatable): "+strings.Join(certExtendedKeyUsages, ", "))
+	cmd.Flags().StringArray("key-usage", nil, replaces("Key usage (repeatable): "+strings.Join(certKeyUsages, ", "), "key usages", "one"))
+	cmd.Flags().StringArray("extended-key-usage", nil, replaces("Extended key usage (repeatable): "+strings.Join(certExtendedKeyUsages, ", "), "extended key usages", "one"))
 	cmd.Flags().String("csr", "", "Path to a PEM certificate signing request; Infisical issues the certificate for its key")
 	cmd.Flags().Bool("is-ca", false, "Issue a CA certificate (basic constraints cA), if the profile's policy allows it")
 	if cmd.Name() == "renew" {
@@ -344,8 +351,12 @@ func addCertAttributeFlags(cmd *cobra.Command) {
 	} else {
 		cmd.Flags().Int("path-length", 0, "Path length constraint of a CA certificate (needs --is-ca)")
 	}
-	cmd.Flags().StringArray("custom-extension", nil, "Custom extension, as <oid>=<value> (repeatable)")
-	cmd.Flags().StringArray("critical-extension", nil, "Mark the custom extension with this OID critical (repeatable)")
+	cmd.Flags().StringArray("custom-extension", nil, replaces("Custom extension, as <oid>=<value> (repeatable)", "custom extensions", "one"))
+	if cmd.Name() == "renew" {
+		cmd.Flags().StringArray("critical-extension", nil, "Mark the custom extension with this OID critical (repeatable). It sets no value, so also pass the extension with --custom-extension. Replaces the certificate's custom extensions, so pass every one to keep with --custom-extension")
+	} else {
+		cmd.Flags().StringArray("critical-extension", nil, "Mark the custom extension with this OID critical (repeatable)")
+	}
 	cmd.Flags().Bool("remove-roots-from-chain", false, "Leave the root CA certificates out of the chain")
 }
 
@@ -580,7 +591,7 @@ func readCertRequestInput(cmd *cobra.Command) (certRequestInput, *util.CLIError)
 		}
 		for _, other := range conflicts {
 			if flags.Changed(other) {
-				return input, errFlagsConflict(other, "csr", "with a CSR, the subject, names and key come from the CSR and the rest from the profile")
+				return input, errFlagsConflict(other, "csr", "with a CSR, the subject, names and key come from the CSR")
 			}
 		}
 		csr, invalid := readCSRFile(csrPath)
@@ -951,13 +962,23 @@ func sharedDestination(files []certOutputFile) (file, other certOutputFile, shar
 			return current, certOutputFile{}, false, idErr
 		}
 		for _, k := range seen {
-			if (info != nil && k.info != nil && os.SameFile(info, k.info)) || (key != "" && k.key != "" && sameMissingPath(key, k.key)) {
+			// os.SameFile is false on Windows when it can't reopen a path over 260 characters, so one
+			// existing path typed twice is also caught by the path the OS reads. On Unix that is the
+			// path as typed: a cleaned path drops ".." before a directory link is followed, which joins
+			// distinct files.
+			if (info != nil && k.info != nil && (os.SameFile(info, k.info) || sameOSPath(current.path, k.file.path))) || (key != "" && k.key != "" && sameMissingPath(key, k.key)) {
 				return current, k.file, true, nil
 			}
 		}
 		seen = append(seen, known{current, info, key})
 	}
 	return certOutputFile{}, certOutputFile{}, false, nil
+}
+
+func sameOSPath(a, b string) bool {
+	a, errA := osPath(a)
+	b, errB := osPath(b)
+	return errA == nil && errB == nil && a == b
 }
 
 func errUnwritableOutput(file certOutputFile, err error) *util.CLIError {
@@ -1468,8 +1489,7 @@ func isPendingRequestStatus(status string) bool {
 }
 
 func isKnownRequestStatus(status string) bool {
-	return isPendingRequestStatus(status) || status == api.CertificateRequestStatusIssued ||
-		status == api.CertificateRequestStatusFailed || status == api.CertificateRequestStatusRejected
+	return slices.Contains(certRequestStatuses, status)
 }
 
 // unreadableRequestReply is for a reply that isn't a request, such as a proxy's 200 HTML page, which
@@ -1902,12 +1922,6 @@ func runCertIssue(cmd *cobra.Command, args []string) {
 func certificateInApplication(cmd *cobra.Command, client *resty.Client, certificateID string, application api.PkiApplication) *api.RetrieveCertificateResponse {
 	certificate, err := api.CallRetrieveCertificate(context.Background(), client, certificateID)
 	if err != nil {
-		// A certificate in an application the caller isn't a member of gets a 403 ForbiddenError. The message
-		// matches one that doesn't exist; structured output still carries the 403.
-		var apiErr *api.APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode == 403 && apiErr.Name == "ForbiddenError" {
-			exitCertError(cmd, errCertificateNotFound(certificateID, application.Name, err))
-		}
 		exitCertError(cmd, classifyCertError(err, func(cause error) *util.CLIError {
 			return errCertificateNotFound(certificateID, application.Name, cause)
 		}), "Unable to get the certificate")
