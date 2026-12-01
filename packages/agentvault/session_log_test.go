@@ -967,6 +967,37 @@ func TestARowReleasedBeforeCloseIsWrittenOnceWithItsUsage(t *testing.T) {
 	}
 }
 
+func TestNoHeldRowIsLostWhenItsBodyFinishesDuringClose(t *testing.T) {
+	for round := 0; round < 50; round++ {
+		shipper := &fakeShipper{}
+		log, _, _ := newTestLog(shipper)
+		const rows = 20
+		held := make([]*heldSessionLogRecord, rows)
+		for i := range held {
+			held[i] = log.holdForBody(testGrant("s1"), aRecord("api.anthropic.com"), &llmDetail{Provider: "anthropic", UnknownReason: llmUnknownIncomplete})
+		}
+
+		var wg sync.WaitGroup
+		for _, h := range held {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				log.releaseHeld(h, &llmDetail{Provider: "anthropic", Calls: []llmCall{{Model: "m", InputTokens: 1}}})
+			}()
+		}
+		log.close(context.Background())
+		wg.Wait()
+
+		shipped := 0
+		for _, upload := range shipper.uploadedRecords(t) {
+			shipped += len(upload)
+		}
+		if shipped != rows {
+			t.Fatalf("round %d shipped %d rows, want all %d, each written by its release or by close", round, shipped, rows)
+		}
+	}
+}
+
 func TestABlockedHostIsStillRecorded(t *testing.T) {
 	shipper := &fakeShipper{}
 	log, _, _ := newTestLog(shipper)

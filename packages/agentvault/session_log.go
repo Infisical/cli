@@ -116,7 +116,8 @@ type sessionLogRecorder struct {
 
 	closed bool
 
-	// heldMu guards held, apart from mu, since releasing a row records it under mu.
+	// heldMu guards held and is always taken before mu: a held row is recorded, and the recorder closed, under it,
+	// so a row released during shutdown can't fall between close's sweep and closed being set.
 	heldMu sync.Mutex
 	held   map[*heldSessionLogRecord]struct{}
 }
@@ -217,13 +218,12 @@ func (r *sessionLogRecorder) releaseHeld(h *heldSessionLogRecord, llm *llmDetail
 		return
 	}
 	r.heldMu.Lock()
+	defer r.heldMu.Unlock()
 	if h.written {
-		r.heldMu.Unlock()
 		return
 	}
 	h.written = true
 	delete(r.held, h)
-	r.heldMu.Unlock()
 	h.rec.LLM = llm
 	r.record(h.grant, h.rec)
 }
@@ -282,21 +282,16 @@ func (r *sessionLogRecorder) close(ctx context.Context) {
 	}
 	// Shutdown doesn't wait for CONNECT tunnels, so a response still streaming would lose its row.
 	r.heldMu.Lock()
-	cut := make([]*heldSessionLogRecord, 0, len(r.held))
 	for h := range r.held {
 		h.written = true
-		cut = append(cut, h)
-	}
-	clear(r.held)
-	r.heldMu.Unlock()
-	for _, h := range cut {
 		h.rec.LLM = h.ifCut
 		r.record(h.grant, h.rec)
 	}
-
+	clear(r.held)
 	r.mu.Lock()
 	r.closed = true
 	r.mu.Unlock()
+	r.heldMu.Unlock()
 
 	r.flush(ctx, flushFinal)
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -96,6 +97,11 @@ func TestLLMUsageFormats(t *testing.T) {
 			name: "anthropic json with a fallback attempt missing its counts is unrecognized", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
 			body: `{"model":"claude-opus-4-8","usage":{"input_tokens":50,"output_tokens":60,"iterations":[{"type":"message","model":"claude-fable-5-2"},{"type":"fallback_message","input_tokens":50,"output_tokens":60}]}}`,
 			want: llmDetail{Provider: "anthropic", Model: "claude-opus-4-8", UnknownReason: llmUnknownUnrecognized},
+		},
+		{
+			name: "anthropic json keeps only the first attempts of a long fallback chain", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
+			body: `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"iterations":[` + strings.TrimSuffix(strings.Repeat(`{"input_tokens":1,"output_tokens":1},`, maxLLMCallsPerRecord+5), ",") + `]}}`,
+			want: llmDetail{Provider: "anthropic", Model: "m", Calls: slices.Repeat([]llmCall{{Model: "m", InputTokens: 1, OutputTokens: 1}}, maxLLMCallsPerRecord)},
 		},
 		{
 			name: "anthropic json with a model outside the pattern keeps the usage", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,

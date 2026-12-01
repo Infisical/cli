@@ -605,11 +605,15 @@ func (u *anthropicUsage) calls(topModel string) ([]llmCall, bool) {
 		call.Model = topModel
 		return []llmCall{call}, true
 	}
-	calls := make([]llmCall, 0, len(u.iterations))
+	calls := make([]llmCall, 0, min(len(u.iterations), maxLLMCallsPerRecord))
 	anySearch := false
 	for _, it := range u.iterations {
 		if !it.hasInput || !it.hasOutput {
 			return nil, false
+		}
+		anySearch = anySearch || it.hasSearch
+		if len(calls) == maxLLMCallsPerRecord {
+			continue
 		}
 		call := it.call
 		if call.Model == "" {
@@ -624,14 +628,10 @@ func (u *anthropicUsage) calls(topModel string) ([]llmCall, bool) {
 		if call.InferenceGeo == "" {
 			call.InferenceGeo = u.call.InferenceGeo
 		}
-		anySearch = anySearch || it.hasSearch
 		calls = append(calls, call)
 	}
 	if !anySearch && u.call.WebSearchRequests > 0 {
 		calls[len(calls)-1].WebSearchRequests = u.call.WebSearchRequests
-	}
-	if len(calls) > maxLLMCallsPerRecord {
-		calls = calls[:maxLLMCallsPerRecord]
 	}
 	return calls, true
 }
