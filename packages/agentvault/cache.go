@@ -40,6 +40,9 @@ type credential struct {
 	value        []byte
 	username     string
 	password     []byte
+	// An ssh-key credential's key and optional certificate, for a database or SSH service's login.
+	privateKey  []byte
+	certificate string
 	// Only an OAuth token Infisical issued can be refreshed when the upstream rejects it.
 	refreshable bool
 }
@@ -60,19 +63,32 @@ type resolvedService struct {
 	id               string
 	name             string
 	kind             string
+	accessBundleID   string
 	accessBundleName string
 	// As Infisical sent it, so a credential refresh can name the destination the rejected token went to.
 	hostPattern  string
 	hostPatterns []hostPattern
-	// A nil map means every method is allowed; an empty slice of prefixes means every path.
+	// A nil map means every method is allowed; an empty slice of prefixes means every path. allowedTools is
+	// MCP only, the exact names tools/call may name, and nil means every tool.
 	allowedMethods      map[string]bool
 	allowedPathPrefixes []string
+	allowedTools        map[string]bool
 	credential          credential
 	customHeaders       []customHeader
 	substitutions       []substitution
 	// Set when the session's owner still has to set their personal values. The server sends the
 	// service with no credential, so forwarding it would reach the host unauthenticated.
 	personalValuesMissing bool
+	// Set for a database or SSH service, which is reached by name over its own protocol rather than by host.
+	native *nativeTarget
+	// Some credential field comes from each member, so a rejection is theirs to fix rather than an admin's.
+	memberProvided bool
+	// The OAuth variable the service signed in with was deleted, so it has no credential to send.
+	credentialRemoved bool
+	// The OAuth variable the service signs in with isn't connected, so it has no credential to send.
+	credentialNotConnected bool
+	// Asked before the credential is attached. Nil when the service has none.
+	hook *serviceHook
 }
 
 // lastSeen and fetchedAt are wall-clock (Round(0)) so time asleep counts toward the grace and idle windows.
@@ -83,8 +99,10 @@ type sessionEntry struct {
 	expiresAt  *time.Time
 	services   []*resolvedService
 	sessionLog *sessionLogGrant
-	lastSeen   time.Time
-	fetchedAt  time.Time
+	// What a hook is told about the session. Nil from servers that don't send it.
+	session   *api.AgentVaultResolvedSession
+	lastSeen  time.Time
+	fetchedAt time.Time
 	// Keyed by service ID. A poll whose resolve began before a swap can return the token that swap replaced,
 	// so the merge consults this to keep the newer one.
 	swaps map[string]*credentialSwap
@@ -141,6 +159,13 @@ type sessionCache struct {
 	reportedScopes map[string]refusedEntry
 	// Bumped under mu by every credential swap, so a poll can tell which swaps happened after it began.
 	swapGen uint64
+
+	// Open database and SSH connections per session, guarded by mu. A session with one is pinned: housekeeping
+	// never drops it and the poll loop keeps asking about it, so a revoke is noticed however idle it sits.
+	native     map[string]map[*nativeConn]struct{}
+	nativeOpen sync.WaitGroup
+	// Set by closeNative, so no connection is admitted once shutdown has cancelled the open ones.
+	closing bool
 }
 
 type refusedEntry struct {
@@ -148,8 +173,11 @@ type refusedEntry struct {
 	until time.Time
 }
 
+// SessionRefusalTTL is how long the proxy answers a refused session from memory before it asks Infisical again.
+const SessionRefusalTTL = 5 * time.Second
+
 const (
-	refusedTTL        = 5 * time.Second
+	refusedTTL        = SessionRefusalTTL
 	maxRefusedEntries = 4096
 )
 
@@ -190,7 +218,7 @@ func recentLocked(entries map[string]refusedEntry, key string) (refusedEntry, bo
 	return refusedEntry{}, false
 }
 
-var errSessionGone = errors.New("session is no longer valid")
+var errSessionGone = errors.New("session is no longer valid, or it belongs to a different Agent Vault project than this proxy")
 
 // The name the server puts on a 401 that is about this proxy's own token rather than the session it asked
 // about. Without it the two are the same status and the same error class.
@@ -199,6 +227,25 @@ const proxyTokenRejectedName = "ProxyTokenRejected"
 func isProxyTokenRejected(err error) bool {
 	var apiErr *api.APIError
 	return errors.As(err, &apiErr) && apiErr.Name == proxyTokenRejectedName
+}
+
+// The name the server puts on a refusal because the org used its free Agent Vault requests for the month. Not a
+// verdict on the session or the proxy: the proxy keeps running and brokers again once the org adds a payment method or the
+// month resets.
+const freeLimitReachedName = "AgentVaultFreeLimitReached"
+
+func isFreeLimitReached(err error) bool {
+	var apiErr *api.APIError
+	return errors.As(err, &apiErr) && apiErr.Name == freeLimitReachedName
+}
+
+// The server's message names the limit and the day it resets, so the agent gets it when there is one.
+func freeLimitReachedBody(err error) string {
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorMessage != "" {
+		return apiErr.ErrorMessage
+	}
+	return freeLimitReachedRefusal
 }
 
 // The names on Infisical's own 404s and 401s. A route miss, a middlebox or an auth proxy in front of Infisical
@@ -226,55 +273,67 @@ func isSessionGone(err error) bool {
 }
 
 func (c *sessionCache) get(sessionToken string) ([]*resolvedService, error) {
-	services, _, err := c.lookup(sessionToken)
-	return services, err
+	found, err := c.lookup(sessionToken, nil)
+	return found.services, err
+}
+
+// getAdmitted is get for a caller that rations lookups of tokens it hasn't seen: admit runs only when Infisical
+// would be asked, so a known session, or one already refused, never spends from the budget.
+func (c *sessionCache) getAdmitted(sessionToken string, admit func() bool) ([]*resolvedService, error) {
+	found, err := c.lookup(sessionToken, admit)
+	return found.services, err
 }
 
 type cacheLookup struct {
+	sessionID  string
 	services   []*resolvedService
 	sessionLog *sessionLogGrant
+	session    *api.AgentVaultResolvedSession
 }
 
-func (c *sessionCache) lookup(sessionToken string) ([]*resolvedService, *sessionLogGrant, error) {
+func (c *sessionCache) lookup(sessionToken string, admit func() bool) (cacheLookup, error) {
 	key := sessionKey(sessionToken)
 
 	c.mu.Lock()
 	entry, ok := c.entries[key]
 	if ok {
 		if entry.expiresAt != nil && time.Now().After(*entry.expiresAt) {
-			delete(c.entries, key)
-			delete(c.tokens, key)
+			c.forgetLocked(key, true)
 			c.mu.Unlock()
-			return nil, nil, errSessionGone
+			return cacheLookup{}, errSessionGone
 		}
 		// Past the grace window the entry is a miss, so a stalled refresh loop cannot keep an old credential alive.
 		if time.Since(entry.fetchedAt) > c.grace() {
-			delete(c.entries, key)
-			delete(c.tokens, key)
+			c.forgetLocked(key, false)
 		} else {
 			entry.lastSeen = time.Now().Round(0)
-			svcs, grant := entry.services, entry.sessionLog
+			found := cacheLookup{sessionID: entry.sessionID, services: entry.services, sessionLog: entry.sessionLog, session: entry.session}
 			c.mu.Unlock()
-			return svcs, grant, nil
+			return found, nil
 		}
 	}
 	if refused, ok := c.refused[key]; ok {
 		if time.Now().Before(refused.until) {
 			c.mu.Unlock()
-			return nil, nil, refused.err
+			return cacheLookup{}, refused.err
 		}
 		delete(c.refused, key)
 	}
 	c.mu.Unlock()
 
 	resolved, err, _ := c.inflight.Do(key, func() (any, error) {
+		// Inside the shared lookup, so connections waiting on the same token spend one ask, not one each.
+		if admit != nil && !admit() {
+			return nil, errResolveBudget
+		}
 		result, err := c.resolver.resolve(sessionToken, nil)
 		if err != nil {
 			// A rejected proxy token is remembered too: the poll loop exits after two such heartbeats, but
 			// until then every agent request would otherwise cost a resolve.
-			if isSessionGone(err) || isProxyTokenRejected(err) {
+			if isSessionGone(err) || isProxyTokenRejected(err) || isFreeLimitReached(err) {
 				c.mu.Lock()
 				c.rememberRefusalLocked(key, err)
+				c.forgetLocked(key, true)
 				c.mu.Unlock()
 			}
 			return nil, err
@@ -288,17 +347,18 @@ func (c *sessionCache) lookup(sessionToken string) ([]*resolvedService, *session
 			expiresAt:  result.ExpiresAt,
 			services:   result.Services,
 			sessionLog: result.SessionLog,
+			session:    result.Session,
 			lastSeen:   time.Now().Round(0),
 			fetchedAt:  time.Now().Round(0),
 		}
 		c.tokens[key] = sessionToken
-		return cacheLookup{services: result.Services, sessionLog: result.SessionLog}, nil
+		c.applyNativeLocked(key, result.Services, result.ExpiresAt)
+		return cacheLookup{sessionID: result.SessionID, services: result.Services, sessionLog: result.SessionLog, session: result.Session}, nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return cacheLookup{}, err
 	}
-	out := resolved.(cacheLookup)
-	return out.services, out.sessionLog, nil
+	return resolved.(cacheLookup), nil
 }
 
 func (c *sessionCache) evictIfFullLocked() {
@@ -310,6 +370,9 @@ func (c *sessionCache) evictIfFullLocked() {
 	var victim string
 	var oldest time.Time
 	for key, entry := range c.entries {
+		if c.pinnedLocked(key) {
+			continue
+		}
 		if now.Sub(entry.lastSeen) > sessionInactiveTTL {
 			victim = key
 			break
@@ -321,8 +384,7 @@ func (c *sessionCache) evictIfFullLocked() {
 	if victim == "" {
 		return
 	}
-	delete(c.entries, victim)
-	delete(c.tokens, victim)
+	c.forgetLocked(victim, false)
 }
 
 // refreshInBackground runs one refresh at a time off the caller's goroutine, so a slow control plane
@@ -343,17 +405,30 @@ func (c *sessionCache) refresh() {
 	targets := make(map[string]string, len(c.tokens))
 	now := time.Now()
 	for key, entry := range c.entries {
-		if now.Sub(entry.lastSeen) > sessionInactiveTTL {
-			delete(c.entries, key)
-			delete(c.tokens, key)
+		if entry.expiresAt != nil && now.After(*entry.expiresAt) {
+			c.forgetLocked(key, true)
 			continue
 		}
-		if entry.expiresAt != nil && now.After(*entry.expiresAt) {
-			delete(c.entries, key)
-			delete(c.tokens, key)
+		if now.Sub(entry.lastSeen) > sessionInactiveTTL && !c.pinnedLocked(key) {
+			c.forgetLocked(key, false)
 			continue
 		}
 		targets[key] = c.tokens[key]
+	}
+	// A pinned session whose entry went past the grace window during an outage is still asked about, and still
+	// ends at its expiry without Infisical saying so. Its connections end once the grace window has passed since
+	// Infisical last answered for it, the same window an HTTP request is served for.
+	for key := range c.native {
+		if _, ok := c.entries[key]; !ok && c.nativeExpiredLocked(key, now) {
+			c.forgetLocked(key, true)
+			continue
+		}
+		if c.nativeStaleLocked(key, now) {
+			c.endStaleNativeOneLocked(key)
+		}
+		if _, ok := targets[key]; !ok && c.tokens[key] != "" {
+			targets[key] = c.tokens[key]
+		}
 	}
 	c.mu.Unlock()
 
@@ -395,7 +470,23 @@ func (c *sessionCache) refreshOne(key, token string) {
 		entry.expiresAt = result.ExpiresAt
 		entry.services = keepNewerSwaps(entry, result.Services, startGen)
 		entry.sessionLog = result.SessionLog
+		entry.session = result.Session
 		entry.fetchedAt = time.Now().Round(0)
+		c.applyNativeLocked(key, entry.services, entry.expiresAt)
+		return
+	}
+	// A session that ended while this poll was out lost its token, and must not come back from the poll's answer.
+	if c.pinnedLocked(key) && c.tokens[key] == token {
+		c.entries[key] = &sessionEntry{
+			sessionID:  result.SessionID,
+			expiresAt:  result.ExpiresAt,
+			services:   result.Services,
+			sessionLog: result.SessionLog,
+			session:    result.Session,
+			lastSeen:   time.Now().Round(0),
+			fetchedAt:  time.Now().Round(0),
+		}
+		c.applyNativeLocked(key, result.Services, result.ExpiresAt)
 	}
 }
 
@@ -430,8 +521,19 @@ func (c *sessionCache) handleRefreshFailure(key string, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	// Checked here too, not only when a refresh starts: a slow refresh would otherwise hold database and SSH
+	// connections open past the grace window. Only a failed resolve counts, so a session still queued in a long
+	// refresh isn't mistaken for one Infisical can't answer for.
+	if c.nativeStaleLocked(key, time.Now()) {
+		c.endStaleNativeOneLocked(key)
+	}
+
 	entry, ok := c.entries[key]
 	if !ok {
+		// A pinned session whose entry is gone is still polled, and a verdict on it still ends its connections.
+		if c.pinnedLocked(key) && (isProxyTokenRejected(err) || isSessionGone(err) || isFreeLimitReached(err)) {
+			c.forgetLocked(key, true)
+		}
 		return
 	}
 
@@ -439,26 +541,43 @@ func (c *sessionCache) handleRefreshFailure(key string, err error) {
 	// may outlive it. Only the reason logged differs.
 	if isProxyTokenRejected(err) {
 		log.Warn().Err(err).Str("sessionId", entry.sessionID).Msg("agent-vault: Infisical rejected this proxy's token, dropping the session")
-		delete(c.entries, key)
-		delete(c.tokens, key)
+		c.forgetLocked(key, true)
 		return
 	}
 	if isSessionGone(err) {
 		log.Debug().Err(err).Str("sessionId", entry.sessionID).Msg("agent-vault: session no longer valid, dropping")
-		delete(c.entries, key)
-		delete(c.tokens, key)
+		c.forgetLocked(key, true)
+		return
+	}
+	// Dropped at once, not after the grace window: a credential must not outlive the org's free requests.
+	if isFreeLimitReached(err) {
+		log.Warn().Str("sessionId", entry.sessionID).Msg("agent-vault: this organization used its free Agent Vault requests for this month, dropping the session's credentials")
+		c.rememberRefusalLocked(key, err)
+		c.forgetLocked(key, true)
 		return
 	}
 
+	// Infisical being unreachable isn't a verdict on the session, so open connections stay and keep being polled
+	// until the grace window has passed since its last answer, when refresh closes them.
 	grace := c.grace()
 	if time.Since(entry.fetchedAt) > grace {
 		log.Warn().
 			Str("sessionId", entry.sessionID).
 			Dur("grace", grace).
 			Msg("agent-vault: could not reach Infisical within the grace window, dropping session")
-		delete(c.entries, key)
-		delete(c.tokens, key)
+		c.forgetLocked(key, false)
 	}
+}
+
+// The session's current log grant, nil when logs are off, and false once its entry is gone.
+func (c *sessionCache) currentGrant(key string) (*sessionLogGrant, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	return entry.sessionLog, true
 }
 
 func (c *sessionCache) grace() time.Duration {
@@ -469,8 +588,10 @@ func (c *sessionCache) close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for key := range c.entries {
-		delete(c.entries, key)
-		delete(c.tokens, key)
+		c.forgetLocked(key, true)
+	}
+	for key := range c.native {
+		c.endNativeLocked(key)
 	}
 }
 
@@ -482,20 +603,24 @@ var (
 
 // Infisical answered a refresh with the token the upstream rejected, or with one the upstream rejected too.
 // The status is Infisical's view of the service's OAuth connection, kept for the agent's message.
-type refreshNotRecoveredError struct{ status string }
+type refreshNotRecoveredError struct {
+	status string
+	// The upstream answered the refreshed token with an insufficient_scope challenge of its own.
+	scopeChallenged bool
+}
 
 func (e *refreshNotRecoveredError) Error() string {
 	return fmt.Sprintf("the refresh did not produce a token the upstream accepts (status %q)", e.status)
 }
 
-// The refusals that end the session itself. A 404 from credential-refresh can mean the service is gone
+// The refusals that drop the session's credentials. A 404 from credential-refresh can mean the service is gone
 // rather than the session, so it stays a credential failure.
 func refreshEndedSession(err error) bool {
 	var apiErr *api.APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
 		return false
 	}
-	return isProxyTokenRejected(err) || isSessionGone(err)
+	return isProxyTokenRejected(err) || isSessionGone(err) || isFreeLimitReached(err)
 }
 
 func credentialHash(cred *credential) string {
@@ -584,16 +709,15 @@ func (c *sessionCache) rememberRefreshFailure(flightKey string, err error) {
 
 // rememberRejectedRefresh records that the token a refresh produced was rejected by the upstream as well, so
 // the next 401 for it gets its answer without asking Infisical again within the window.
-func (c *sessionCache) rememberRejectedRefresh(sessionToken, serviceID, hostPattern string, rejected *credential, status string) {
+func (c *sessionCache) rememberRejectedRefresh(sessionToken, serviceID, hostPattern string, rejected *credential, status string, scopeChallenged bool) {
 	flightKey := credentialFlightKey(sessionKey(sessionToken), serviceID, hostPattern, credentialHash(rejected), nil)
-	c.rememberRefreshFailure(flightKey, &refreshNotRecoveredError{status: status})
+	c.rememberRefreshFailure(flightKey, &refreshNotRecoveredError{status: status, scopeChallenged: scopeChallenged})
 }
 
 func (c *sessionCache) dropSession(key string, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.entries, key)
-	delete(c.tokens, key)
+	c.forgetLocked(key, true)
 	c.rememberRefusalLocked(key, err)
 }
 
@@ -654,6 +778,8 @@ func (c *sessionCache) currentCredential(key, serviceID, hostPattern string) (cr
 // cached credential wins over a delayed refresh, including the credential returned for retry.
 // A poll that removed the session or the service during the refresh revoked that access, so the fresh token
 // is refused rather than handed to a retry.
+// Every refreshable service still holding the replaced token gets the new one too: services on one OAuth
+// variable share its token, and one left on the replaced token would send it upstream until the next poll.
 func (c *sessionCache) swapCredential(key, serviceID, hostPattern, replacedHash string, cred credential) (credential, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -661,44 +787,55 @@ func (c *sessionCache) swapCredential(key, serviceID, hostPattern, replacedHash 
 	if !ok {
 		return credential{}, errSessionGone
 	}
-	for i, svc := range entry.services {
-		if svc.id != serviceID {
+	asking := slices.IndexFunc(entry.services, func(svc *resolvedService) bool { return svc.id == serviceID })
+	if asking < 0 {
+		return credential{}, errServiceRemoved
+	}
+	svc := entry.services[asking]
+	if svc.hostPattern != hostPattern {
+		return credential{}, errServiceHostChanged
+	}
+	if !svc.credential.refreshable {
+		return credential{}, errCredentialNotRefreshable
+	}
+	if credentialHash(&svc.credential) != replacedHash {
+		return svc.credential, nil
+	}
+
+	services := append([]*resolvedService(nil), entry.services...)
+	c.swapGen++
+	if entry.swaps == nil {
+		entry.swaps = make(map[string]*credentialSwap)
+	}
+	for i, holder := range services {
+		if !holder.credential.refreshable || credentialHash(&holder.credential) != replacedHash {
 			continue
 		}
-		if svc.hostPattern != hostPattern {
-			return credential{}, errServiceHostChanged
+		// A sibling keeps its own header settings and takes only the new token.
+		installed := cred
+		if holder.id != serviceID {
+			installed = holder.credential
+			installed.value = cred.value
 		}
-		if !svc.credential.refreshable {
-			return credential{}, errCredentialNotRefreshable
-		}
-		if credentialHash(&svc.credential) != replacedHash {
-			return svc.credential, nil
-		}
-		updated := *svc
-		updated.credential = cred
-		services := append([]*resolvedService(nil), entry.services...)
+		updated := *holder
+		updated.credential = installed
 		services[i] = &updated
-		entry.services = services
 
-		c.swapGen++
-		if entry.swaps == nil {
-			entry.swaps = make(map[string]*credentialSwap)
-		}
-		swap, ok := entry.swaps[serviceID]
+		swap, ok := entry.swaps[holder.id]
 		if !ok {
 			swap = &credentialSwap{replaced: make(map[string]bool)}
-			entry.swaps[serviceID] = swap
+			entry.swaps[holder.id] = swap
 		}
-		swap.installed = cred
-		if swap.hostPattern != hostPattern {
-			swap.hostPattern = hostPattern
+		swap.installed = installed
+		if swap.hostPattern != holder.hostPattern {
+			swap.hostPattern = holder.hostPattern
 			clear(swap.replaced)
 		}
 		swap.replaced[replacedHash] = true
 		swap.gen = c.swapGen
 		// A refresh can hand back the token it replaced, which is then current rather than stale.
 		delete(swap.replaced, credentialHash(&cred))
-		return cred, nil
 	}
-	return credential{}, errServiceRemoved
+	entry.services = services
+	return cred, nil
 }

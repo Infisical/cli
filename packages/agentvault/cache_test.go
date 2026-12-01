@@ -248,6 +248,35 @@ func TestARejectedProxyTokenDropsTheSessionButIsNotASessionVerdict(t *testing.T)
 	}
 }
 
+func TestAFreeLimitRefusalDropsTheSessionAtOnceAndIsNotASessionVerdict(t *testing.T) {
+	err := &api.APIError{StatusCode: 400, Name: freeLimitReachedName, ErrorMessage: "This organization used its 5,000 free Agent Vault requests this month."}
+	if isSessionGone(err) || isProxyTokenRejected(err) {
+		t.Fatal("a free limit refusal was read as the session or the proxy being gone")
+	}
+
+	resolver := &stubResolver{result: &resolveResult{SessionID: "s1", Services: []*resolvedService{serviceWithSecret("v")}}}
+	cache := newTestCache(resolver)
+	if _, e := cache.get("tok"); e != nil {
+		t.Fatal(e)
+	}
+	resolver.err = err
+	cache.refresh()
+	if _, e := cache.get("tok"); !isFreeLimitReached(e) {
+		t.Fatalf("the credential kept flowing after the org used its free requests: %v", e)
+	}
+}
+
+func TestAFreeLimitRefusalIsNotReResolvedEveryRequest(t *testing.T) {
+	resolver := &stubResolver{err: &api.APIError{StatusCode: 400, Name: freeLimitReachedName}}
+	cache := newTestCache(resolver)
+	for i := 0; i < 20; i++ {
+		_, _ = cache.get("agv_tok")
+	}
+	if got := resolver.callCount(); got != 1 {
+		t.Fatalf("20 requests from an org past its free requests made %d resolves, want 1", got)
+	}
+}
+
 func TestAnUnnamed401StillEndsTheSession(t *testing.T) {
 	if !isSessionGone(&api.APIError{StatusCode: 401, Name: "UnauthorizedError", ErrorMessage: "Session revoked"}) {
 		t.Fatal("a plain 401 from an older server must still end the session")
@@ -397,5 +426,50 @@ func TestCacheTimesIgnoreTheSleepingClock(t *testing.T) {
 	cache.refresh()
 	if e := cache.entries[key]; e.fetchedAt != e.fetchedAt.Round(0) {
 		t.Fatal("a refresh stamps fetchedAt with a monotonic reading")
+	}
+}
+
+func TestTheSessionAHookIsToldAboutIsKeptAndRefreshed(t *testing.T) {
+	label := "Nightly refunds"
+	first := &api.AgentVaultResolvedSession{Label: &label, Actor: api.AgentVaultSessionActor{Type: "machineIdentity", ID: "a-1", Name: "agent"}}
+	svc := serviceWithSecret("v")
+	svc.hook = &serviceHook{secret: []byte("s")}
+	resolver := &stubResolver{result: &resolveResult{SessionID: "s1", Services: []*resolvedService{svc}, Session: first}}
+	cache := newTestCache(resolver)
+
+	found, err := cache.lookup("agv_token", nil)
+	if err != nil || found.session != first || found.sessionID != "s1" || found.services[0].hook != svc.hook {
+		t.Fatalf("lookup = %+v, %v", found, err)
+	}
+
+	second := &api.AgentVaultResolvedSession{Actor: api.AgentVaultSessionActor{Type: "user", ID: "u-1", Name: "Ana"}}
+	edited := serviceWithSecret("v")
+	edited.hook = &serviceHook{secret: []byte("edited")}
+	resolver.mu.Lock()
+	resolver.result = &resolveResult{SessionID: "s1", Services: []*resolvedService{edited}, Session: second}
+	resolver.mu.Unlock()
+	cache.refresh()
+	if found, _ := cache.lookup("agv_token", nil); found.session != second || found.services[0].hook != edited.hook {
+		t.Fatalf("the refresh kept the old session info: %+v, hook %+v", found.session, found.services[0].hook)
+	}
+
+	resolver.mu.Lock()
+	resolver.result = &resolveResult{SessionID: "s1", Services: []*resolvedService{serviceWithSecret("v")}, Session: second}
+	resolver.mu.Unlock()
+	cache.refresh()
+	if found, _ := cache.lookup("agv_token", nil); found.services[0].hook != nil {
+		t.Fatalf("a removed hook stayed on the service: %+v", found.services[0].hook)
+	}
+}
+
+func TestACredentialSwapKeepsThePolledHook(t *testing.T) {
+	polledHook := &serviceHook{secret: []byte("new")}
+	polled := &resolvedService{id: "svc-1", hostPattern: "h", credential: oauthToken("stale"), hook: polledHook}
+	entry := &sessionEntry{swaps: map[string]*credentialSwap{"svc-1": {
+		installed: oauthToken("fresh"), hostPattern: "h", replaced: map[string]bool{credentialHash(&polled.credential): true}, gen: 2,
+	}}}
+	got := keepNewerSwaps(entry, []*resolvedService{polled}, 1)
+	if string(got[0].credential.value) != "fresh" || got[0].hook != polledHook {
+		t.Fatalf("merged service = %+v", got[0])
 	}
 }

@@ -25,7 +25,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: "1.26.10"
+          go-version: "1.26.11"
 
       - name: Cache cargo registry + target
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -80,7 +80,7 @@ jobs:
           CGO_LDFLAGS="-L packages/pam/handlers/rdp/native/target/x86_64-unknown-linux-musl/release" \
           go build -trimpath \
             -tags=rdp,osusergo,netgo \
-            -ldflags "-X github.com/Infisical/infisical-merge/packages/util.CLI_VERSION=0.0.0-smoke -extldflags '-static'" \
+            -ldflags "-s -w -X github.com/Infisical/infisical-merge/packages/util.CLI_VERSION=0.0.0-smoke -extldflags '-static'" \
             -o infisical .
 
       - name: Install nfpm
@@ -174,6 +174,23 @@ jobs:
         with:
           name: smoke-test-packages
           path: artifacts
+
+      - name: Check rpm payload compression on ${{ matrix.distro }}
+        if: endsWith(matrix.pkg, '.rpm')
+        run: |
+          compressor=$(docker run --rm \
+            -v "${{ github.workspace }}/artifacts/smoke-tests/dist:/dist" \
+            ${{ matrix.image }} \
+            rpm -qp --qf '%{PAYLOADCOMPRESSOR}' /dist/${{ matrix.pkg }})
+          echo "payload compressor: $compressor"
+          test "$compressor" = "xz"
+
+      - name: Check deb payload compression on ${{ matrix.distro }}
+        if: endsWith(matrix.pkg, '.deb')
+        run: |
+          members=$(ar t artifacts/smoke-tests/dist/${{ matrix.pkg }})
+          echo "deb members: $members"
+          echo "$members" | grep -qx 'data.tar.xz'
 
       - name: Run smoke tests on ${{ matrix.distro }}
         run: |

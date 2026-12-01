@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -58,7 +59,7 @@ func TestAgentVaultCredentialCallsRefuseAnOversizedBody(t *testing.T) {
 
 func TestCreateAgentVaultSessionRequestSendsALabelOnlyWhenGiven(t *testing.T) {
 	// Without --label the request body stays exactly what it was before sessions had labels.
-	unlabeled, err := json.Marshal(CreateAgentVaultSessionRequest{AccessBundles: []string{"coding-agent"}, TTL: "never"})
+	unlabeled, err := json.Marshal(CreateAgentVaultSessionRequest{AccessBundle: "coding-agent", TTL: "never"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,12 +67,71 @@ func TestCreateAgentVaultSessionRequestSendsALabelOnlyWhenGiven(t *testing.T) {
 		t.Errorf("want no label key, got %s", unlabeled)
 	}
 
-	labeled, err := json.Marshal(CreateAgentVaultSessionRequest{AccessBundles: []string{"coding-agent"}, TTL: "never", Label: "nightly deploy"})
+	labeled, err := json.Marshal(CreateAgentVaultSessionRequest{AccessBundle: "coding-agent", TTL: "never", Label: "nightly deploy"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(string(labeled), `"label":"nightly deploy"`) {
 		t.Errorf("want the label in the body, got %s", labeled)
+	}
+}
+
+func TestCreateAgentVaultSessionRequestSendsMetadataOnlyWhenGiven(t *testing.T) {
+	without, err := json.Marshal(CreateAgentVaultSessionRequest{AccessBundle: "coding-agent", TTL: "never"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(without), "metadata") {
+		t.Errorf("want no metadata key, got %s", without)
+	}
+
+	with, err := json.Marshal(CreateAgentVaultSessionRequest{AccessBundle: "coding-agent", TTL: "never", Metadata: map[string]string{"runId": "8812"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(with), `"metadata":{"runId":"8812"}`) {
+		t.Errorf("want the metadata as an object in the body, got %s", with)
+	}
+}
+
+func TestCreateAgentVaultSessionRequestSendsTheProject(t *testing.T) {
+	body, err := json.Marshal(CreateAgentVaultSessionRequest{ProjectID: "p1", AccessBundle: "coding-agent", TTL: "never"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `"projectId":"p1"`) {
+		t.Errorf("want the project in the body, got %s", body)
+	}
+}
+
+func TestOnlyASkillCreateSendsTheProject(t *testing.T) {
+	created, _ := json.Marshal(CreateAgentVaultSkillRequest{ProjectID: "p1"})
+	published, _ := json.Marshal(AgentVaultSkillFilesRequest{})
+	if !strings.Contains(string(created), `"projectId":"p1"`) || strings.Contains(string(published), "projectId") {
+		t.Fatalf("create %s, publish %s", created, published)
+	}
+}
+
+func TestRevokeAgentVaultSessionByTokenUsesNoOtherCredential(t *testing.T) {
+	var auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"statusCode":401,"message":"Invalid session token"}`))
+	}))
+	defer srv.Close()
+	old := config.INFISICAL_URL
+	config.INFISICAL_URL = srv.URL + "/api"
+	t.Cleanup(func() { config.INFISICAL_URL = old })
+
+	_, err := CallRevokeAgentVaultSessionByToken(context.Background(), resty.New(), "agv_x")
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("err %v, want a 401", err)
+	}
+	if auth != "Bearer agv_x" {
+		t.Fatalf("Authorization %q", auth)
 	}
 }
 
@@ -90,7 +150,7 @@ func TestCreateAgentVaultSessionRejectsAnEmptySession(t *testing.T) {
 	config.INFISICAL_URL = srv.URL
 	defer func() { config.INFISICAL_URL = old }()
 
-	res, err := CallCreateAgentVaultSession(resty.New(), CreateAgentVaultSessionRequest{AccessBundles: []string{"coding-agent"}, TTL: "5m"})
+	res, err := CallCreateAgentVaultSession(resty.New(), CreateAgentVaultSessionRequest{AccessBundle: "coding-agent", TTL: "5m"})
 	if err == nil {
 		t.Fatalf("a login page was accepted as a session: %+v", res)
 	}
@@ -109,7 +169,7 @@ func TestCreateAgentVaultSessionReturnsTheMintedSession(t *testing.T) {
 	config.INFISICAL_URL = srv.URL
 	defer func() { config.INFISICAL_URL = old }()
 
-	res, err := CallCreateAgentVaultSession(resty.New(), CreateAgentVaultSessionRequest{AccessBundles: []string{"coding-agent"}, TTL: "never"})
+	res, err := CallCreateAgentVaultSession(resty.New(), CreateAgentVaultSessionRequest{AccessBundle: "coding-agent", TTL: "never"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +193,7 @@ func TestCreateAgentVaultSessionRejectsAPartlyEmptySession(t *testing.T) {
 			config.INFISICAL_URL = srv.URL
 			defer func() { config.INFISICAL_URL = old }()
 
-			if _, err := CallCreateAgentVaultSession(resty.New(), CreateAgentVaultSessionRequest{AccessBundles: []string{"coding-agent"}, TTL: "5m"}); err == nil {
+			if _, err := CallCreateAgentVaultSession(resty.New(), CreateAgentVaultSessionRequest{AccessBundle: "coding-agent", TTL: "5m"}); err == nil {
 				t.Fatal("a session missing its id or token was accepted")
 			}
 		})
