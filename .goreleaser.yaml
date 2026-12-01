@@ -7,6 +7,7 @@ builds:
   - id: linux-amd64-rdp
     binary: infisical
     ldflags:
+      - -s -w
       - -X github.com/Infisical/infisical-merge/packages/util.CLI_VERSION={{ .Version }}
       - -X github.com/Infisical/infisical-merge/packages/telemetry.POSTHOG_API_KEY_FOR_CLI={{ .Env.POSTHOG_API_KEY_FOR_CLI }}
       - -extldflags "-static"
@@ -25,6 +26,7 @@ builds:
   - id: linux-arm64-rdp
     binary: infisical
     ldflags:
+      - -s -w
       - -X github.com/Infisical/infisical-merge/packages/util.CLI_VERSION={{ .Version }}
       - -X github.com/Infisical/infisical-merge/packages/telemetry.POSTHOG_API_KEY_FOR_CLI={{ .Env.POSTHOG_API_KEY_FOR_CLI }}
       - -extldflags "-static"
@@ -43,6 +45,7 @@ builds:
   - id: windows-amd64-rdp
     binary: infisical
     ldflags:
+      - -s -w
       - -X github.com/Infisical/infisical-merge/packages/util.CLI_VERSION={{ .Version }}
       - -X github.com/Infisical/infisical-merge/packages/telemetry.POSTHOG_API_KEY_FOR_CLI={{ .Env.POSTHOG_API_KEY_FOR_CLI }}
       - -extldflags "-static"
@@ -62,6 +65,7 @@ builds:
   - id: linux-386-rdp
     binary: infisical
     ldflags:
+      - -s -w
       - -X github.com/Infisical/infisical-merge/packages/util.CLI_VERSION={{ .Version }}
       - -X github.com/Infisical/infisical-merge/packages/telemetry.POSTHOG_API_KEY_FOR_CLI={{ .Env.POSTHOG_API_KEY_FOR_CLI }}
       - -extldflags "-static"
@@ -80,6 +84,7 @@ builds:
   - id: linux-armv6-rdp
     binary: infisical
     ldflags:
+      - -s -w
       - -X github.com/Infisical/infisical-merge/packages/util.CLI_VERSION={{ .Version }}
       - -X github.com/Infisical/infisical-merge/packages/telemetry.POSTHOG_API_KEY_FOR_CLI={{ .Env.POSTHOG_API_KEY_FOR_CLI }}
       - -extldflags "-static"
@@ -100,6 +105,7 @@ builds:
   - id: linux-armv7-rdp
     binary: infisical
     ldflags:
+      - -s -w
       - -X github.com/Infisical/infisical-merge/packages/util.CLI_VERSION={{ .Version }}
       - -X github.com/Infisical/infisical-merge/packages/telemetry.POSTHOG_API_KEY_FOR_CLI={{ .Env.POSTHOG_API_KEY_FOR_CLI }}
       - -extldflags "-static"
@@ -124,6 +130,7 @@ builds:
   - id: linux-amd64-pkcs11
     binary: infisical-pkcs11
     ldflags:
+      - -s -w
       - -X github.com/Infisical/infisical-merge/packages/util.CLI_VERSION={{ .Version }}
       - -X github.com/Infisical/infisical-merge/packages/telemetry.POSTHOG_API_KEY_FOR_CLI={{ .Env.POSTHOG_API_KEY_FOR_CLI }}
     flags:
@@ -140,6 +147,7 @@ builds:
   - id: linux-arm64-pkcs11
     binary: infisical-pkcs11
     ldflags:
+      - -s -w
       - -X github.com/Infisical/infisical-merge/packages/util.CLI_VERSION={{ .Version }}
       - -X github.com/Infisical/infisical-merge/packages/telemetry.POSTHOG_API_KEY_FOR_CLI={{ .Env.POSTHOG_API_KEY_FOR_CLI }}
     flags:
@@ -159,6 +167,7 @@ builds:
       - CGO_ENABLED=0
     binary: infisical
     ldflags:
+      - -s -w
       - -X github.com/Infisical/infisical-merge/packages/util.CLI_VERSION={{ .Version }}
       - -X github.com/Infisical/infisical-merge/packages/telemetry.POSTHOG_API_KEY_FOR_CLI={{ .Env.POSTHOG_API_KEY_FOR_CLI }}
     flags:
@@ -258,6 +267,8 @@ nfpms:
       - apk
       - archlinux
     bindir: /usr/bin
+    rpm:
+      compression: xz
     contents:
       - src: ./completions/infisical.bash
         dst: /etc/bash_completion.d/infisical
