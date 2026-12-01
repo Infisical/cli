@@ -595,3 +595,55 @@ func TestSignInErrorNeverPassesLibraryText(t *testing.T) {
 		t.Fatalf("err = %v, want %s", err, KerberosCodeFailed)
 	}
 }
+
+func krbErrorWithPAData(t *testing.T, paType int32, value []byte) []byte {
+	t.Helper()
+	edata, err := asn1.Marshal(types.PADataSequence{{PADataType: paType, PADataValue: value}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	krbErr := messages.NewKRBError(types.NewPrincipalName(2, "krbtgt/"+kerberosCreds.Realm), kerberosCreds.Realm, errorcode.KDC_ERR_PREAUTH_REQUIRED, "")
+	krbErr.EData = edata
+	b, err := krbErr.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// gokrb5 reads the first entry of either list without checking its length, so an empty list must be refused before
+// gokrb5 sees it or the request panics.
+func TestKDCEmptyETypeListIsRefused(t *testing.T) {
+	emptyInfo2, err := asn1.Marshal(types.ETypeInfo2{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyInfo, err := asn1.Marshal(types.ETypeInfo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string][]byte{
+		"ETYPE-INFO2": krbErrorWithPAData(t, patype.PA_ETYPE_INFO2, emptyInfo2),
+		"ETYPE-INFO":  krbErrorWithPAData(t, patype.PA_ETYPE_INFO, emptyInfo),
+	} {
+		addr, _ := fakeKDC(t, append(framed(body), body...))
+		err := loginThroughFakeKDC(addr)
+		var krbErr *KerberosError
+		if !errors.As(err, &krbErr) || !bytes.Contains([]byte(krbErr.Cause().Error()), []byte("empty encryption type list")) {
+			t.Fatalf("%s: err = %v, want an empty-list refusal", name, err)
+		}
+	}
+
+	var rep messages.ASRep
+	if err := rep.Unmarshal(asRep(t, etypeID.AES256_CTS_HMAC_SHA1_96, nil)); err != nil {
+		t.Fatal(err)
+	}
+	rep.PAData = types.PADataSequence{{PADataType: patype.PA_ETYPE_INFO2, PADataValue: emptyInfo2}}
+	body, err := rep.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkKDCReplyKeyParams(body); !errors.Is(err, errKDCWeakKey) {
+		t.Fatalf("AS-REP with an empty ETYPE-INFO2: err = %v, want %v", err, errKDCWeakKey)
+	}
+}

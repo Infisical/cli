@@ -292,10 +292,10 @@ func readKDCReply(r io.Reader) ([]byte, error) {
 	return reply, nil
 }
 
-// checkKDCReplyKeyParams refuses a KRB-ERROR or AS-REP that names a non-AES key or a non-default AES iteration
-// count, since gokrb5 derives the password key from either one's padata. Every entry is checked rather than only
-// the one gokrb5 picks, since AD only lists types from our AES-only request. Anything else, or anything that does not
-// parse, passes through for gokrb5 to handle.
+// checkKDCReplyKeyParams refuses a KRB-ERROR or AS-REP that names a non-AES key, a non-default AES iteration count,
+// or no key at all (gokrb5 reads the first entry without checking), since gokrb5 derives the password key from either
+// one's padata. Every entry is checked rather than only the one gokrb5 picks, since AD only lists types from our
+// AES-only request. Anything else, or anything that does not parse, passes through for gokrb5 to handle.
 func checkKDCReplyKeyParams(body []byte) error {
 	if len(body) == 0 {
 		return nil
@@ -327,6 +327,9 @@ func checkKDCReplyKeyParams(body []byte) error {
 			if err != nil {
 				return nil
 			}
+			if len(info) == 0 {
+				return fmt.Errorf("%w: empty encryption type list", errKDCWeakKey)
+			}
 			for _, entry := range info {
 				if !slices.Contains(aesEnctypeIDs, entry.EType) {
 					return fmt.Errorf("%w: etype %d", errKDCWeakKey, entry.EType)
@@ -339,6 +342,9 @@ func checkKDCReplyKeyParams(body []byte) error {
 			info, err := pa.GetETypeInfo()
 			if err != nil {
 				return nil
+			}
+			if len(info) == 0 {
+				return fmt.Errorf("%w: empty encryption type list", errKDCWeakKey)
 			}
 			for _, entry := range info {
 				if !slices.Contains(aesEnctypeIDs, entry.EType) {
@@ -374,8 +380,7 @@ func kerberosLibConfig(creds Credentials) *krbconfig.Config {
 }
 
 func kerberosMechanismConfig(ctx context.Context, creds Credentials) *krb5.Config {
-	// go-msrpc falls back to a ticket cache named by KRB5_CCACHE, which could sign in as someone other than
-	// the connection's account.
+	// go-msrpc loads any ticket cache named by KRB5_CCACHE before it uses ours, and fails if that cache is broken.
 	clearCCacheEnv.Do(func() { _ = os.Unsetenv("KRB5_CCACHE") })
 
 	return &krb5.Config{
