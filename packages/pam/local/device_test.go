@@ -149,8 +149,8 @@ func verificationJSON(status string, appliesTo string) string {
 		map[bool]string{true: "true", false: "false"}[status == "passed"] + `}]},"appliesTo":` + appliesTo + `}`
 }
 
-func TestCreateAccessRequestSendsAPassedAutoApprovalCheck(t *testing.T) {
-	s := &deviceStubServer{accountsResponse: stubAccounts, checkStatus: 200, checkBody: verificationJSON("passed", `["auto-approval"]`),
+func TestCreateAccessRequestSendsAPassedCheck(t *testing.T) {
+	s := &deviceStubServer{accountsResponse: stubAccounts, checkStatus: 200, checkBody: verificationJSON("passed", `["template"]`),
 		createStatus: []int{200}, createBodies: []string{stubCreated}}
 	s.start(t)
 
@@ -158,7 +158,7 @@ func TestCreateAccessRequestSendsAPassedAutoApprovalCheck(t *testing.T) {
 	if err != nil || id != "ver-1" {
 		t.Fatalf("id %q, err %v", id, err)
 	}
-	if s.checkRequests[0]["forAutoApproval"] != true || s.checkRequests[0]["accountId"] != "acc-1" {
+	if s.checkRequests[0]["forRequest"] != true || s.checkRequests[0]["accountId"] != "acc-1" {
 		t.Errorf("unexpected check body %v", s.checkRequests[0])
 	}
 	if s.createRequests[0]["deviceVerificationId"] != "ver-1" {
@@ -166,22 +166,8 @@ func TestCreateAccessRequestSendsAPassedAutoApprovalCheck(t *testing.T) {
 	}
 }
 
-func TestCreateAccessRequestFailedAutoApprovalStillFiles(t *testing.T) {
-	s := &deviceStubServer{accountsResponse: stubAccounts, checkStatus: 200, checkBody: verificationJSON("failed", `["auto-approval"]`),
-		createStatus: []int{200}, createBodies: []string{`{"request":{"id":"req-1","status":"pending"}}`}}
-	s.start(t)
-
-	_, id, err := createAccessRequest(resty.New(), api.PAMCreateAccessRequestBody{Path: "prod-dbs/pg-bg"})
-	if err != nil || id != "" {
-		t.Fatalf("id %q, err %v", id, err)
-	}
-	if _, sent := s.createRequests[0]["deviceVerificationId"]; sent {
-		t.Errorf("a failed check must not be sent: %v", s.createRequests[0])
-	}
-}
-
 func TestCreateAccessRequestFailedTemplateStops(t *testing.T) {
-	s := &deviceStubServer{accountsResponse: stubAccounts, checkStatus: 200, checkBody: verificationJSON("failed", `["template","auto-approval"]`)}
+	s := &deviceStubServer{accountsResponse: stubAccounts, checkStatus: 200, checkBody: verificationJSON("failed", `["template"]`)}
 	s.start(t)
 
 	_, _, err := createAccessRequest(resty.New(), api.PAMCreateAccessRequestBody{Path: "prod-dbs/pg-bg"})

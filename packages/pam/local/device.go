@@ -97,11 +97,10 @@ func ResolveDeviceGate(httpClient *resty.Client, err error, w io.Writer, forRequ
 	}
 
 	response, checkErr := api.CallPAMCheckDevice(httpClient, api.PAMCheckDeviceRequest{
-		AccountId:       requirement.AccountID,
-		AccessType:      requirement.AccessType,
-		ForAutoApproval: forRequest,
-		ForRequest:      forRequest,
-		Device:          &device,
+		AccountId:  requirement.AccountID,
+		AccessType: requirement.AccessType,
+		ForRequest: forRequest,
+		Device:     &device,
 	})
 	if checkErr != nil {
 		return "", true, checkErr
@@ -156,10 +155,9 @@ func checkDeviceBeforeRequest(httpClient *resty.Client, path string, w io.Writer
 	}
 
 	response, checkErr := api.CallPAMCheckDevice(httpClient, api.PAMCheckDeviceRequest{
-		AccountId:       account.Id,
-		ForAutoApproval: true,
-		ForRequest:      true,
-		Device:          &device,
+		AccountId:  account.Id,
+		ForRequest: true,
+		Device:     &device,
 	})
 	if checkErr != nil {
 		log.Debug().Err(checkErr).Msg("Skipping the device check before the access request")
@@ -173,21 +171,7 @@ func checkDeviceBeforeRequest(httpClient *resty.Client, path string, w io.Writer
 	if response.Verification.Status == api.PAMDeviceVerificationPassed {
 		return response.Verification.Id, nil
 	}
-	if containsString(response.AppliesTo, api.PAMDevicePolicyTemplate) {
-		return "", &DevicePostureError{Verification: response.Verification}
-	}
-	fmt.Fprintln(w, "This device didn't pass, so the request goes to an approver instead of being approved automatically.")
-	fmt.Fprintln(w)
-	return "", nil
-}
-
-func containsString(values []string, value string) bool {
-	for _, v := range values {
-		if v == value {
-			return true
-		}
-	}
-	return false
+	return "", &DevicePostureError{Verification: response.Verification}
 }
 
 func CheckingDeviceHeader(verification *api.PAMDeviceVerification, accountPath string) string {

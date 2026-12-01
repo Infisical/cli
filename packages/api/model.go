@@ -1084,9 +1084,6 @@ const (
 	PAMDeviceVerificationFailed  = "failed"
 	PAMDeviceVerificationError   = "error"
 	PAMDeviceVerificationExpired = "expired"
-
-	PAMDevicePolicyTemplate     = "template"
-	PAMDevicePolicyAutoApproval = "auto-approval"
 )
 
 type PAMDeviceCheck struct {
@@ -1114,11 +1111,10 @@ type PAMDeviceVerification struct {
 }
 
 type PAMCheckDeviceRequest struct {
-	AccountId       string         `json:"accountId"`
-	AccessType      string         `json:"accessType,omitempty"`
-	ForAutoApproval bool           `json:"forAutoApproval,omitempty"`
-	ForRequest      bool           `json:"forRequest,omitempty"`
-	Device          *PAMDeviceInfo `json:"device,omitempty"`
+	AccountId  string         `json:"accountId"`
+	AccessType string         `json:"accessType,omitempty"`
+	ForRequest bool           `json:"forRequest,omitempty"`
+	Device     *PAMDeviceInfo `json:"device,omitempty"`
 }
 
 type PAMCheckDeviceResponse struct {
