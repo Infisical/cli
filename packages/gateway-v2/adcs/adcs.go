@@ -139,11 +139,17 @@ func (s *dcomSession) close(ctx context.Context) {
 // into a typed interface client.
 func dialAndActivate(ctx context.Context, creds Credentials, clsid *uuid.UUID, iid *dcom.IID, syntax *dcerpc.SyntaxID) (*dcomSession, error) {
 	sess, err := dialAndActivateWith(ctx, creds, clsid, iid, syntax)
-	if err != nil && !creds.IsKerberos() && strings.Contains(err.Error(), "invalid checksum") {
-		// A CA that restricts incoming NTLM fails the bind this way, while a wrong password is ACCESS_DENIED.
+	if err != nil && !creds.IsKerberos() && isRPCNTLMRefusal(err) {
 		return nil, fmt.Errorf("%w: %w", ErrNTLMRefused, err)
 	}
 	return sess, classifyKerberosError(err, creds)
+}
+
+// isRPCNTLMRefusal reports an NTLM bind refused by policy: a CA that restricts incoming NTLM fails it with an invalid
+// checksum, and a domain that restricts NTLM with RPC_S_SEC_PKG_ERROR. A wrong password is ACCESS_DENIED instead.
+func isRPCNTLMRefusal(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "invalid checksum") || strings.Contains(msg, "RPC_S_SEC_PKG_ERROR")
 }
 
 func dialAndActivateWith(ctx context.Context, creds Credentials, clsid *uuid.UUID, iid *dcom.IID, syntax *dcerpc.SyntaxID) (*dcomSession, error) {

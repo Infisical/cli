@@ -74,3 +74,15 @@ func TestWriteNTLMRefusedError(t *testing.T) {
 		t.Fatal("other connection errors keep the generic message")
 	}
 }
+
+// Revoke wraps a failed dial in ErrConnect, so the NTLM refusal has to be picked out first or the handler loses its code.
+func TestRevokeErrorKeepsNTLMRefused(t *testing.T) {
+	refused := fmt.Errorf("%w: %w", adcs.ErrConnect, fmt.Errorf("%w: bind: invalid checksum", adcs.ErrNTLMRefused))
+	if got := revokeError(refused); got != adcs.ErrNTLMRefused {
+		t.Fatalf("revokeError(NTLM refused) = %v, want %v", got, adcs.ErrNTLMRefused)
+	}
+	unreachable := fmt.Errorf("%w: dial tcp 10.0.4.20:135: connect: connection refused", adcs.ErrConnect)
+	if got := revokeError(unreachable); got != adcs.ErrConnect {
+		t.Fatalf("revokeError(unreachable) = %v, want %v", got, adcs.ErrConnect)
+	}
+}

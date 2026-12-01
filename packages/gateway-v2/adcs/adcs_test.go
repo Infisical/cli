@@ -90,3 +90,23 @@ func TestIsSMBNTLMRefusal(t *testing.T) {
 		}
 	}
 }
+
+func TestIsRPCNTLMRefusal(t *testing.T) {
+	// Captured from a Windows Server 2022 CA: NTLM denied on the CA, then denied only by the domain.
+	for _, msg := range []string{
+		"create object exporter client: bind: could not bind the selected transport: bind: bind: invalid checksum",
+		"create object exporter client: bind: could not bind the selected transport: bind: alter context: read packet: decode packet: win32: RPC_S_SEC_PKG_ERROR (0x00000721): A security package-specific error occurred.",
+	} {
+		if !isRPCNTLMRefusal(errors.New(msg)) {
+			t.Fatalf("NTLM refusal not detected: %s", msg)
+		}
+	}
+	for _, msg := range []string{
+		"create object exporter client: bind: could not bind the selected transport: bind: bind: ACCESS_DENIED",
+		"dial CA endpoint mapper (port 135): dial tcp 10.0.4.20:135: connect: connection refused",
+	} {
+		if isRPCNTLMRefusal(errors.New(msg)) {
+			t.Fatalf("misread as an NTLM refusal: %s", msg)
+		}
+	}
+}

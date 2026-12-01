@@ -283,21 +283,26 @@ func handleAdcsRevoke(ctx context.Context, _ *adcs.Client, env *adcsRequestEnvel
 	}
 	creds := env.credentials(adcsCAHostFromContext(ctx))
 	if err := adcs.Revoke(ctx, creds, env.CAName, p.SerialNumber, p.Reason); err != nil {
-		var krbErr *adcs.KerberosError
-		if errors.As(err, &krbErr) {
-			return nil, krbErr
-		}
-		if errors.Is(err, adcs.ErrNTLMRefused) {
-			log.Warn().Err(err).Msg("adcs: revoke NTLM sign-in refused")
-			return nil, adcs.ErrNTLMRefused
-		}
-		if errors.Is(err, adcs.ErrConnect) {
-			log.Warn().Err(err).Msg("adcs: revoke connection failed")
-			return nil, adcs.ErrConnect
-		}
-		return nil, err
+		return nil, revokeError(err)
 	}
 	return map[string]any{"ok": true}, nil
+}
+
+// revokeError keeps the sign-in failures the handler reports with a code, and hides the connection detail.
+func revokeError(err error) error {
+	var krbErr *adcs.KerberosError
+	if errors.As(err, &krbErr) {
+		return krbErr
+	}
+	if errors.Is(err, adcs.ErrNTLMRefused) {
+		log.Warn().Err(err).Msg("adcs: revoke NTLM sign-in refused")
+		return adcs.ErrNTLMRefused
+	}
+	if errors.Is(err, adcs.ErrConnect) {
+		log.Warn().Err(err).Msg("adcs: revoke connection failed")
+		return adcs.ErrConnect
+	}
+	return err
 }
 
 func validationMessage(err error) string {
