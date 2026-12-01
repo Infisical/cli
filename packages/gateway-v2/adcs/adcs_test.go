@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"math/big"
 	"testing"
 	"time"
@@ -71,5 +72,21 @@ func TestGetChainPemRequestsCurrentSigningCert(t *testing.T) {
 	}
 	if req.PropertyIndex != -1 {
 		t.Errorf("PropertyIndex = %d, want -1 (current CA signing cert); index 0 returns the original cert's chain on a renewed CA", req.PropertyIndex)
+	}
+}
+
+func TestIsSMBNTLMRefusal(t *testing.T) {
+	// Captured from a Windows Server 2022 CA with incoming NTLM denied.
+	refused := errors.New("create winreg client (is the Remote Registry service running?): bind: could not bind the selected transport: ncacn_np: open smb session: invalid response error: expected status: {Still Busy} The specified I/O request packet (IRP) cannot be disposed of because the I/O operation is not complete., got The request is not supported.")
+	if !isSMBNTLMRefusal(refused) {
+		t.Fatal("NTLM refused over SMB not detected")
+	}
+	for _, msg := range []string{
+		"create winreg client (is the Remote Registry service running?): bind: could not bind the selected transport: ncacn_np: open smb session: invalid response error: expected status: {Still Busy} The specified I/O request packet (IRP) cannot be disposed of because the I/O operation is not complete., got The attempted logon is invalid. This is either due to a bad username or authentication information.",
+		"dial remote registry: dial tcp 10.0.4.20:445: connect: connection refused",
+	} {
+		if isSMBNTLMRefusal(errors.New(msg)) {
+			t.Fatalf("misread as an NTLM refusal: %s", msg)
+		}
 	}
 }

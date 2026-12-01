@@ -449,7 +449,17 @@ const certSvcActiveValuePath = `SYSTEM\CurrentControlSet\Services\CertSvc\Config
 // using the same host and credentials as the WCCE path.
 func DiscoverCAName(ctx context.Context, creds Credentials) (string, error) {
 	name, err := discoverCAName(ctx, creds)
+	if err != nil && !creds.IsKerberos() && isSMBNTLMRefusal(err) {
+		return "", fmt.Errorf("%w: %w", ErrNTLMRefused, err)
+	}
 	return name, classifyKerberosError(err, creds)
+}
+
+// isSMBNTLMRefusal reports an NTLM SMB session setup that a server restricting incoming NTLM refused, which it
+// answers with STATUS_NOT_SUPPORTED rather than the logon failure a wrong password gets.
+func isSMBNTLMRefusal(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "open smb session") && strings.Contains(msg, "The request is not supported")
 }
 
 func discoverCAName(ctx context.Context, creds Credentials) (string, error) {
