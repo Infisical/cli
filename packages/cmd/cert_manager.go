@@ -334,7 +334,7 @@ func addCertAttributeFlags(cmd *cobra.Command) {
 	cmd.Flags().String("common-name", "", "Subject common name (CN)")
 	cmd.Flags().String("organization", "", "Subject organization (O)")
 	cmd.Flags().String("organizational-unit", "", "Subject organizational unit (OU)")
-	cmd.Flags().String("country", "", "Subject country (C), as a two-letter code")
+	cmd.Flags().String("country", "", "Subject country (C), as a two-letter ISO 3166 code such as US")
 	cmd.Flags().String("state", "", "Subject state or province (ST)")
 	cmd.Flags().String("locality", "", "Subject locality (L)")
 	// Renewal replaces each list it is given rather than adding to it.
@@ -597,7 +597,7 @@ func readCertRequestInput(cmd *cobra.Command) (certRequestInput, *util.CLIError)
 	if flags.Changed("csr") {
 		csrPath, _ := flags.GetString("csr")
 		if csrPath = strings.TrimSpace(csrPath); csrPath == "" {
-			return input, errInvalidFlag("csr", "can't be empty")
+			return input, errEmptyCertFlag("csr")
 		}
 		conflicts := csrConflicts
 		if cmd.Name() != "renew" {
@@ -635,7 +635,7 @@ func readCertRequestInput(cmd *cobra.Command) (certRequestInput, *util.CLIError)
 		}
 		value, _ := flags.GetString(f.flag)
 		if value = strings.TrimSpace(value); value == "" {
-			return input, errInvalidFlag(f.flag, "can't be empty")
+			return input, errEmptyCertFlag(f.flag)
 		}
 		if f.choices != nil {
 			if invalid := validateChoices(f.flag, []string{value}, f.choices); invalid != nil {
@@ -677,7 +677,7 @@ func readCertRequestInput(cmd *cobra.Command) (certRequestInput, *util.CLIError)
 	}
 	for _, san := range arrayFlag("subject-alternative-name") {
 		if san = strings.TrimSpace(san); san == "" {
-			return input, errInvalidFlag("subject-alternative-name", "can't be empty")
+			return input, errEmptyCertFlag("subject-alternative-name")
 		}
 		attributes.AltNames = append(attributes.AltNames, subjectAlternativeName(san))
 	}
@@ -720,7 +720,7 @@ func readCustomExtensions(cmd *cobra.Command) ([]api.CertificateCustomExtension,
 	var critical []string
 	for _, oid := range criticalFlags {
 		if oid = strings.TrimSpace(oid); oid == "" {
-			return nil, errInvalidFlag("critical-extension", "can't be empty")
+			return nil, errEmptyCertFlag("critical-extension")
 		}
 		if !slices.Contains(critical, oid) {
 			critical = append(critical, oid)
@@ -777,7 +777,7 @@ func optionalFlag(cmd *cobra.Command, flag string) (string, *util.CLIError) {
 	value, _ := cmd.Flags().GetString(flag)
 	value = strings.TrimSpace(value)
 	if cmd.Flags().Changed(flag) && value == "" {
-		return "", errInvalidFlag(flag, "can't be empty")
+		return "", errEmptyCertFlag(flag)
 	}
 	return value, nil
 }

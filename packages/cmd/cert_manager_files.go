@@ -63,7 +63,7 @@ func readCertOutputFiles(cmd *cobra.Command) (certOutputFiles, *util.CLIError) {
 	}{{"output-certificate-file", &files.Cert}, {"output-private-key-file", &files.Key}, {"output-chain-file", &files.Chain}} {
 		*f.path, _ = cmd.Flags().GetString(f.flag)
 		if cmd.Flags().Changed(f.flag) && strings.TrimSpace(*f.path) == "" {
-			return files, errInvalidFlag(f.flag, "can't be empty")
+			return files, errEmptyCertFlag(f.flag)
 		}
 	}
 	files.Force, _ = cmd.Flags().GetBool("force")

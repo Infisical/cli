@@ -248,6 +248,15 @@ func TestReadCertRequestInputReportsTheFirstInvalidFlag(t *testing.T) {
 	}
 }
 
+func TestBlankCertFlagsSayWhatToDo(t *testing.T) {
+	cmd := certSubcommand(t, "issue")
+	setFlags(t, cmd, "csr", " ")
+	want := "--csr can't be empty: pass a value, or leave out --csr. Nothing was sent."
+	if _, err := readCertRequestInput(cmd); err == nil || err.Message != want {
+		t.Errorf("blank --csr: got %v, want %q", err, want)
+	}
+}
+
 func TestWrittenFileLabelHidesUnsafePaths(t *testing.T) {
 	for path, want := range map[string]string{
 		"cert.pem":                       "cert.pem",

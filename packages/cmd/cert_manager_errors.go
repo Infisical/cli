@@ -247,6 +247,11 @@ func errInvalidFlag(flag, problem string) *util.CLIError {
 		Message: fmt.Sprintf("--%s %s. Nothing was sent.", flag, problem)}
 }
 
+func errEmptyCertFlag(flag string) *util.CLIError {
+	return &util.CLIError{Code: errCodeInvalidFlagValue,
+		Message: fmt.Sprintf("--%s can't be empty: pass a value, or leave out --%s. Nothing was sent.", flag, flag)}
+}
+
 func errFlagsConflict(flag, other, why string) *util.CLIError {
 	return &util.CLIError{Code: errCodeInvalidFlagValue,
 		Message: fmt.Sprintf("--%s can't be used with --%s: %s. Nothing was sent.", flag, other, why)}

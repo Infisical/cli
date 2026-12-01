@@ -225,7 +225,7 @@ func requestBundle(cmd *cobra.Command, client *resty.Client, request *api.GetCer
 		}
 		bundle.PrivateKey, bundle.CertificateChain = full.PrivateKey, full.CertificateChain
 	}
-	// The request endpoint returns no chain, so it's read from the issued certificate.
+	// Older servers return no chain with the request, so it's read from the issued certificate.
 	if bundle.CertificateChain == "" {
 		body, err := api.CallGetCertificateBody(client, bundle.CertificateID)
 		if err != nil {
