@@ -722,6 +722,7 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 	// requestPath rather than EscapedPath, so a brokered request is never recorded with a blank path.
 	reqPath := truncatePath(requestPath(r))
 	reqMethod := truncateLogged(r.Method, maxLoggedMethodLen)
+	startedAt := time.Now()
 
 	resp, matched, outcome, err := ps.forward(r, t)
 
@@ -819,14 +820,20 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 	}
 	event.Msg("agent-vault: request")
 
+	var meter *llmMeter
+	if err == nil && outcome.llm != llmEndpointNone && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		meter = newLLMMeter(outcome.llm, resp.Header)
+	}
+
 	// reqPath was taken before forward, so a credential substituted into the path never reaches the record.
+	var pending *sessionLogRecord
 	if outcome.sessionLog != nil {
 		var service, bundle, serviceType *string
 		if matched != nil {
 			kind := toServiceKind(matched.kind)
 			service, bundle, serviceType = &matched.name, &matched.accessBundleName, &kind
 		}
-		ps.sessionLogs.record(outcome.sessionLog, sessionLogRecord{
+		rec := sessionLogRecord{
 			Method:       reqMethod,
 			Host:         hostname,
 			Port:         port,
@@ -838,7 +845,15 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 			ServiceType:  serviceType,
 			MCP:          outcome.mcp,
 			Hook:         outcome.hook.sessionLogHook(),
-		})
+		}
+		if meter != nil {
+			// The usage arrives at the end of the body, so this row is written once the body is through, dated
+			// when the request started like a database or SSH row.
+			rec.at = startedAt
+			pending = &rec
+		} else {
+			ps.sessionLogs.record(outcome.sessionLog, rec)
+		}
 	}
 
 	if matched != nil {
@@ -877,7 +892,16 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 	// httputil.ReverseProxy does the same for the same reason.
 	w.WriteHeader(resp.StatusCode)
 	fw := &flushingWriter{ResponseWriter: w, rc: http.NewResponseController(w)}
-	if _, copyErr := io.Copy(fw, resp.Body); copyErr != nil {
+	var upstreamBody io.Reader = resp.Body
+	if meter != nil {
+		upstreamBody = meter.tee(resp.Body)
+	}
+	_, copyErr := io.Copy(fw, upstreamBody)
+	if pending != nil {
+		pending.LLM = meter.finish(copyErr == nil)
+		ps.sessionLogs.record(outcome.sessionLog, *pending)
+	}
+	if copyErr != nil {
 		// Only the upstream's failure is ours to report. A write error is the agent having stopped
 		// reading, which is its own business and what the standard library also stays quiet about. So is
 		// a cancelled context: the server cancels it when the agent hangs up, and that can reach the
@@ -908,6 +932,8 @@ type forwardOutcome struct {
 	sessionLog  *sessionLogGrant
 	mcp         *mcpDetail
 	hook        *hookOutcome
+	// Set only while the session records logs, the one place the usage is reported.
+	llm llmEndpoint
 }
 
 func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *resolvedService, forwardOutcome, error) {
@@ -933,6 +959,9 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 	// reaches this handler directly, so the refusal belongs here where both doors meet.
 	if req.URL.Opaque != "" {
 		return nil, nil, outcome, errOpaqueTarget
+	}
+	if grant != nil {
+		outcome.llm = llmEndpointFor(req.Method, hostname, req.URL.Path)
 	}
 
 	matched := bestMatch(services, hostname, port)
@@ -1059,6 +1088,11 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 			// can be filtered, and a legacy SSE stream watched, whatever encodings the agent accepts.
 			req.Header.Del("Accept-Encoding")
 		}
+	}
+
+	if outcome.llm != llmEndpointNone {
+		// Go then asks for gzip itself and hands back the body decompressed, so the usage in it can be read.
+		req.Header.Del("Accept-Encoding")
 	}
 
 	// Captured before the round trip, which consumes the body.
