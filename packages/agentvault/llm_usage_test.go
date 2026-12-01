@@ -93,6 +93,11 @@ func TestLLMUsageFormats(t *testing.T) {
 			}},
 		},
 		{
+			name: "anthropic json with a fallback attempt missing its counts is unrecognized", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
+			body: `{"model":"claude-opus-4-8","usage":{"input_tokens":50,"output_tokens":60,"iterations":[{"type":"message","model":"claude-fable-5-2"},{"type":"fallback_message","input_tokens":50,"output_tokens":60}]}}`,
+			want: llmDetail{Provider: "anthropic", Model: "claude-opus-4-8", UnknownReason: llmUnknownUnrecognized},
+		},
+		{
 			name: "anthropic json with a model outside the pattern keeps the usage", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
 			body: `{"model":"claude <script>","usage":{"input_tokens":1,"output_tokens":2,"speed":"FAST!"}}`,
 			want: llmDetail{Provider: "anthropic", Calls: []llmCall{{InputTokens: 1, OutputTokens: 2}}},

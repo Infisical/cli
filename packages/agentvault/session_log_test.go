@@ -930,6 +930,43 @@ func TestCloseFlushesAndThenStopsRecording(t *testing.T) {
 	}
 }
 
+func TestCloseWritesARowStillWaitingOnItsBodyAsCutShort(t *testing.T) {
+	shipper := &fakeShipper{}
+	log, _, _ := newTestLog(shipper)
+	cut := &llmDetail{Provider: "anthropic", Streamed: true, UnknownReason: llmUnknownIncomplete}
+
+	held := log.holdForBody(testGrant("s1"), aRecord("api.anthropic.com"), cut)
+	log.close(context.Background())
+	log.releaseHeld(held, &llmDetail{Provider: "anthropic", Calls: []llmCall{{Model: "late", InputTokens: 1}}})
+
+	uploads := shipper.uploadedRecords(t)
+	if len(uploads) != 1 || len(uploads[0]) != 1 {
+		t.Fatalf("shutdown shipped %v, want the one held row", uploads)
+	}
+	if got := uploads[0][0].LLM; got == nil || got.UnknownReason != llmUnknownIncomplete || len(got.Calls) != 0 {
+		t.Fatalf("the held row shipped as %+v, want it cut short as incomplete", got)
+	}
+}
+
+func TestARowReleasedBeforeCloseIsWrittenOnceWithItsUsage(t *testing.T) {
+	shipper := &fakeShipper{}
+	log, _, _ := newTestLog(shipper)
+	usage := &llmDetail{Provider: "openai", Calls: []llmCall{{Model: "gpt-5.4", InputTokens: 3, OutputTokens: 4}}}
+
+	held := log.holdForBody(testGrant("s1"), aRecord("api.openai.com"), &llmDetail{Provider: "openai", UnknownReason: llmUnknownIncomplete})
+	log.releaseHeld(held, usage)
+	log.releaseHeld(held, &llmDetail{Provider: "openai", UnknownReason: llmUnknownUnrecognized})
+	log.close(context.Background())
+
+	uploads := shipper.uploadedRecords(t)
+	if len(uploads) != 1 || len(uploads[0]) != 1 {
+		t.Fatalf("shipped %v, want the released row once", uploads)
+	}
+	if got := uploads[0][0].LLM; got == nil || len(got.Calls) != 1 || got.Calls[0].Model != "gpt-5.4" {
+		t.Fatalf("the released row shipped as %+v, want its usage", got)
+	}
+}
+
 func TestABlockedHostIsStillRecorded(t *testing.T) {
 	shipper := &fakeShipper{}
 	log, _, _ := newTestLog(shipper)

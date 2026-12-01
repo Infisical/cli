@@ -826,7 +826,7 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 	}
 
 	// reqPath was taken before forward, so a credential substituted into the path never reaches the record.
-	var pending *sessionLogRecord
+	var held *heldSessionLogRecord
 	if outcome.sessionLog != nil {
 		var service, bundle, serviceType *string
 		if matched != nil {
@@ -850,7 +850,7 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 			// The usage arrives at the end of the body, so this row is written once the body is through, dated
 			// when the request started like a database or SSH row.
 			rec.at = startedAt
-			pending = &rec
+			held = ps.sessionLogs.holdForBody(outcome.sessionLog, rec, meter.cutShort())
 		} else {
 			ps.sessionLogs.record(outcome.sessionLog, rec)
 		}
@@ -897,9 +897,8 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 		upstreamBody = meter.tee(resp.Body)
 	}
 	_, copyErr := io.Copy(fw, upstreamBody)
-	if pending != nil {
-		pending.LLM = meter.finish(copyErr == nil)
-		ps.sessionLogs.record(outcome.sessionLog, *pending)
+	if held != nil {
+		ps.sessionLogs.releaseHeld(held, meter.finish(copyErr == nil))
 	}
 	if copyErr != nil {
 		// Only the upstream's failure is ours to report. A write error is the agent having stopped

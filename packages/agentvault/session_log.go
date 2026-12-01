@@ -115,6 +115,10 @@ type sessionLogRecorder struct {
 	clockSkewReported bool
 
 	closed bool
+
+	// heldMu guards held, apart from mu, since releasing a row records it under mu.
+	heldMu sync.Mutex
+	held   map[*heldSessionLogRecord]struct{}
 }
 
 func newSessionLogRecorder(proxyID string, shipper sessionLogShipper) *sessionLogRecorder {
@@ -123,6 +127,7 @@ func newSessionLogRecorder(proxyID string, shipper sessionLogShipper) *sessionLo
 		shipper: shipper,
 		now:     time.Now,
 		spools:  make(map[string]*sessionLogSpool),
+		held:    make(map[*heldSessionLogRecord]struct{}),
 		wake:    make(chan struct{}, 1),
 	}
 }
@@ -187,6 +192,42 @@ func (r *sessionLogRecorder) record(g *sessionLogGrant, rec sessionLogRecord) {
 	}
 }
 
+// A row whose usage arrives only when its response body is through. Close writes it with ifCut if the body
+// hasn't finished by then; releaseHeld and close each write it at most once between them.
+type heldSessionLogRecord struct {
+	grant   *sessionLogGrant
+	rec     sessionLogRecord
+	ifCut   *llmDetail
+	written bool
+}
+
+func (r *sessionLogRecorder) holdForBody(g *sessionLogGrant, rec sessionLogRecord, ifCut *llmDetail) *heldSessionLogRecord {
+	if r == nil || g == nil {
+		return nil
+	}
+	h := &heldSessionLogRecord{grant: g, rec: rec, ifCut: ifCut}
+	r.heldMu.Lock()
+	r.held[h] = struct{}{}
+	r.heldMu.Unlock()
+	return h
+}
+
+func (r *sessionLogRecorder) releaseHeld(h *heldSessionLogRecord, llm *llmDetail) {
+	if r == nil || h == nil {
+		return
+	}
+	r.heldMu.Lock()
+	if h.written {
+		r.heldMu.Unlock()
+		return
+	}
+	h.written = true
+	delete(r.held, h)
+	r.heldMu.Unlock()
+	h.rec.LLM = llm
+	r.record(h.grant, h.rec)
+}
+
 // Also switches recording back on when a grant issued after logs went off arrives.
 func (r *sessionLogRecorder) admitLocked(g *sessionLogGrant, size int) bool {
 	if r.hold.off {
@@ -239,6 +280,20 @@ func (r *sessionLogRecorder) close(ctx context.Context) {
 	if r == nil {
 		return
 	}
+	// Shutdown doesn't wait for CONNECT tunnels, so a response still streaming would lose its row.
+	r.heldMu.Lock()
+	cut := make([]*heldSessionLogRecord, 0, len(r.held))
+	for h := range r.held {
+		h.written = true
+		cut = append(cut, h)
+	}
+	clear(r.held)
+	r.heldMu.Unlock()
+	for _, h := range cut {
+		h.rec.LLM = h.ifCut
+		r.record(h.grant, h.rec)
+	}
+
 	r.mu.Lock()
 	r.closed = true
 	r.mu.Unlock()

@@ -165,7 +165,6 @@ func jsonStringValue(raw []byte) string {
 	return s
 }
 
-// llmMeter reads one LLM response's usage from the bytes on their way to the agent.
 type llmMeter struct {
 	endpoint llmEndpoint
 	streamed bool
@@ -358,6 +357,16 @@ func (m *llmMeter) onOpenAIResponsesEvent(name string, data *jsonScanner) {
 
 // finish turns what the meter saw into the record's detail. bodyComplete is false when the copy to the agent
 // stopped early, from either side.
+// What the row says if the proxy shuts down before the body is through. Called before the body is read, since
+// the meter's later state belongs to the copy.
+func (m *llmMeter) cutShort() *llmDetail {
+	detail := &llmDetail{Provider: m.endpoint.provider(), Streamed: m.streamed, UnknownReason: llmUnknownIncomplete}
+	if m.reason != "" {
+		detail.UnknownReason = m.reason
+	}
+	return detail
+}
+
 func (m *llmMeter) finish(bodyComplete bool) *llmDetail {
 	detail := &llmDetail{Provider: m.endpoint.provider(), Streamed: m.streamed}
 	if m.reason != "" {
@@ -397,7 +406,12 @@ func (m *llmMeter) finishJSON(detail *llmDetail, bodyComplete bool) {
 			detail.UnknownReason = llmUnknownUnrecognized
 			return
 		}
-		detail.Calls = u.calls(detail.Model)
+		calls, ok := u.calls(detail.Model)
+		if !ok {
+			detail.UnknownReason = llmUnknownUnrecognized
+			return
+		}
+		detail.Calls = calls
 		return
 	}
 	parse := parseOpenAIChatUsage
@@ -431,7 +445,12 @@ func (m *llmMeter) finishStream(detail *llmDetail) {
 			detail.UnknownReason = llmUnknownUnrecognized
 			return
 		}
-		detail.Calls = merged.calls(detail.Model)
+		calls, ok := merged.calls(detail.Model)
+		if !ok {
+			detail.UnknownReason = llmUnknownUnrecognized
+			return
+		}
+		detail.Calls = calls
 	case llmEndpointOpenAIChat:
 		// Usage is the last chunk OpenAI sends, so once it arrives the request is over even if [DONE] was lost.
 		switch {
@@ -578,16 +597,20 @@ func mergeAnthropicUsage(start, delta *anthropicUsage) *anthropicUsage {
 }
 
 // With a server-side fallback, usage.iterations bills each model that ran and the top-level usage covers only
-// the last one, so the iterations are the calls.
-func (u *anthropicUsage) calls(topModel string) []llmCall {
+// the last one, so the iterations are the calls. One without its counts makes the whole request unknown: the
+// top-level counts would leave the other attempts out.
+func (u *anthropicUsage) calls(topModel string) ([]llmCall, bool) {
 	if len(u.iterations) == 0 {
 		call := u.call
 		call.Model = topModel
-		return []llmCall{call}
+		return []llmCall{call}, true
 	}
 	calls := make([]llmCall, 0, len(u.iterations))
 	anySearch := false
 	for _, it := range u.iterations {
+		if !it.hasInput || !it.hasOutput {
+			return nil, false
+		}
 		call := it.call
 		if call.Model == "" {
 			call.Model = topModel
@@ -610,7 +633,7 @@ func (u *anthropicUsage) calls(topModel string) []llmCall {
 	if len(calls) > maxLLMCallsPerRecord {
 		calls = calls[:maxLLMCallsPerRecord]
 	}
-	return calls
+	return calls, true
 }
 
 type openAICachedDetails struct {
