@@ -483,6 +483,8 @@ func (cu *ChunkUploader) CleanupSession(sessionID string) bool {
 	return true
 }
 
+const azureBlobImmutableErrorCode = "BlobImmutableDueToPolicy"
+
 func putCiphertext(presigned api.ChunkPresignedPutResponse, ciphertext []byte) error {
 	ctx, cancel := context.WithTimeout(context.Background(), objectStoragePutTimeout)
 	defer cancel()
@@ -506,6 +508,10 @@ func putCiphertext(presigned api.ChunkPresignedPutResponse, ciphertext []byte) e
 		return fmt.Errorf("PUT: %w", err)
 	}
 	defer resp.Body.Close()
+	// A retry after a failed metadata POST can't overwrite a blob under retention; the backend still checks its size
+	if resp.StatusCode == http.StatusConflict && resp.Header.Get("x-ms-error-code") == azureBlobImmutableErrorCode {
+		return nil
+	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("PUT returned %d: %s", resp.StatusCode, string(body))

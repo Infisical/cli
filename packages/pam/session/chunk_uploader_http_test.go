@@ -166,3 +166,29 @@ func TestPutCiphertext_SendsPresignedHeaders(t *testing.T) {
 		t.Fatalf("unexpected request: content-type=%q length=%d", gotContentType, gotLength)
 	}
 }
+
+func TestPutCiphertext_TreatsImmutableBlobAsUploaded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-ms-error-code", "BlobImmutableDueToPolicy")
+		w.WriteHeader(http.StatusConflict)
+	}))
+	t.Cleanup(srv.Close)
+
+	presigned := api.ChunkPresignedPutResponse{URL: srv.URL + "/container/chunk", Method: http.MethodPut}
+	if err := putCiphertext(presigned, []byte("ciphertext")); err != nil {
+		t.Fatalf("putCiphertext: %v", err)
+	}
+}
+
+func TestPutCiphertext_FailsOnOtherConflicts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-ms-error-code", "LeaseIdMissing")
+		w.WriteHeader(http.StatusConflict)
+	}))
+	t.Cleanup(srv.Close)
+
+	presigned := api.ChunkPresignedPutResponse{URL: srv.URL + "/container/chunk", Method: http.MethodPut}
+	if err := putCiphertext(presigned, []byte("ciphertext")); err == nil {
+		t.Fatal("expected an error for a conflict that is not an immutability policy")
+	}
+}
