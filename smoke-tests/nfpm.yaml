@@ -10,6 +10,9 @@ license: MIT
 rpm:
   compression: xz
 
+deb:
+  compression: xz
+
 contents:
   - src: ./infisical
     dst: /usr/bin/infisical

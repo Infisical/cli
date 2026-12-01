@@ -185,6 +185,13 @@ jobs:
           echo "payload compressor: $compressor"
           test "$compressor" = "xz"
 
+      - name: Check deb payload compression on ${{ matrix.distro }}
+        if: endsWith(matrix.pkg, '.deb')
+        run: |
+          members=$(ar t artifacts/smoke-tests/dist/${{ matrix.pkg }})
+          echo "deb members: $members"
+          echo "$members" | grep -qx 'data.tar.xz'
+
       - name: Run smoke tests on ${{ matrix.distro }}
         run: |
           chmod +x artifacts/smoke-tests/smoke.sh

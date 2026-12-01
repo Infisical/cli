@@ -269,6 +269,8 @@ nfpms:
     bindir: /usr/bin
     rpm:
       compression: xz
+    deb:
+      compression: xz
     contents:
       - src: ./completions/infisical.bash
         dst: /etc/bash_completion.d/infisical
