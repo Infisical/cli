@@ -106,7 +106,7 @@ With `-o json`, the same error is JSON on stderr:
 | `session_expired` | `pam access -- <command>`: the session's duration, or the AWS credentials of an account without a Gateway, ran out before the command finished, so the command was stopped |
 | `command_not_supported` | `pam access -- <command>` on an account type that can't run one (Windows). The session is ended |
 | `command_removed` | A removed command that is kept hidden, such as `pam agentic access`. Suggests its replacement |
-| `device_posture_failed` | `pam access`, or filing its access request, on an account whose device posture policy this device doesn't meet, or `pam verify-device` when the device check doesn't pass. The failed checks are printed above the error |
+| `device_posture_failed` | `pam access`, or filing its access request, on an account whose device posture policy this device doesn't meet, or `pam verify-device` when the device check doesn't pass. The CLI prints only whether the device passed; admins see the failed checks in the audit log |
 | `device_info_unavailable` | `pam verify-device`, or `pam access` on an account with a device posture policy, can't read this device's hardware serial number (on Linux, often because it needs root) |
 | `verification_code_invalid` | `pam verify-device` with a code that matches no waiting check (404), has expired (400), was already used (409), or belongs to another user (403) |
 | `skill_not_found` | An Agent Vault skills command names a skill the project doesn't have, or that the caller can't see |
