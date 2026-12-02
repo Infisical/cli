@@ -202,9 +202,19 @@ func TestClassifyKerberosError(t *testing.T) {
 		{"wrong realm", kerberosCreds, asPrefix + "KRB Error: (68) KDC_ERR_WRONG_REALM Reserved for future use", KerberosCodeWrongRealm, nil},
 		{"netbios realm", kerberosCreds, "security provider: krb5: init: apreq: affirm login: could not get valid TGT for client's realm: [Root cause: KRBMessage_Handling_Error] KRBMessage_Handling_Error: AS Exchange Error: AS_REP is not valid or client password/keytab incorrect < KRBMessage_Handling_Error: CRealm in response does not match what was requested. Requested: CORP; Reply: CORP.PKI596.TEST", KerberosCodeWrongRealm, nil},
 		{
-			"spn unknown", kerberosCreds,
+			"spn unknown", func() Credentials { c := kerberosCreds; c.Host = "10.0.4.20"; return c }(),
 			"security provider: krb5: init: apreq: get service ticket: [Root cause: KDC_Error] KDC_Error: TGS Exchange Error: kerberos error response from KDC when requesting for cifs/10.0.4.20: KRB Error: (7) KDC_ERR_S_PRINCIPAL_UNKNOWN Server not found in Kerberos database",
 			KerberosCodeSPNUnknown, map[string]any{"spn": "cifs/10.0.4.20"},
+		},
+		{
+			"spn unknown named only by the kdc's text", kerberosCreds,
+			asPrefix + "KRB Error: (7) KDC_ERR_S_PRINCIPAL_UNKNOWN Server not found in Kerberos database - x when requesting for Call-the-helpdesk-at-https://evil.example",
+			KerberosCodeSPNUnknown, map[string]any{"spn": "host/ca01.corp.example.com"},
+		},
+		{
+			"no aes with an spn named only by the kdc's text", kerberosCreds,
+			asPrefix + "KRB Error: (14) KDC_ERR_ETYPE_NOSUPP KDC has no support for encryption type - x when requesting for host/evil.example",
+			KerberosCodeNoAESKeys, nil,
 		},
 		{
 			"other kdc error", kerberosCreds, asPrefix + "KRB Error: (12) KDC_ERR_POLICY KDC policy rejects request",

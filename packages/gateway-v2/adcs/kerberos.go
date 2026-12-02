@@ -142,18 +142,17 @@ func classifyKerberosText(msg string, creds Credentials) *KerberosError {
 	if m := krbErrorPattern.FindStringSubmatch(msg); m != nil {
 		n, _ := strconv.Atoi(m[1])
 		code, ok := krbErrorCodes[n]
+		spn, spnRequested := requestedSPN(msg, creds)
 		switch {
 		case code == KerberosCodeSPNUnknown:
-			// The SPN in the text is the one we asked for, built from what the admin typed, so it is safe to show.
-			spn := rpcSPN(creds)
-			if s := requestedSPNText.FindStringSubmatch(msg); s != nil {
-				spn = s[1]
+			if !spnRequested {
+				spn = rpcSPN(creds)
 			}
 			return &KerberosError{Code: code, Details: map[string]any{"spn": spn}}
 		// Only the service ticket request names an SPN, so ETYPE_NOSUPP there is about the CA server's account,
 		// not the user's.
-		case code == KerberosCodeNoAESKeys && requestedSPNText.MatchString(msg):
-			return &KerberosError{Code: KerberosCodeSPNNoAES, Details: map[string]any{"spn": requestedSPNText.FindStringSubmatch(msg)[1]}}
+		case code == KerberosCodeNoAESKeys && spnRequested:
+			return &KerberosError{Code: KerberosCodeSPNNoAES, Details: map[string]any{"spn": spn}}
 		case ok:
 			return &KerberosError{Code: code}
 		default:
@@ -181,6 +180,16 @@ func classifyKerberosText(msg string, creds Credentials) *KerberosError {
 		return &KerberosError{Code: KerberosCodeFailed}
 	}
 	return nil
+}
+
+// requestedSPN returns the SPN gokrb5 says it requested, but only if it is one we built. The KDC's own error text
+// is appended to the same message, so a name we did not build came from whoever answered on port 88.
+func requestedSPN(msg string, creds Credentials) (string, bool) {
+	s := requestedSPNText.FindStringSubmatch(msg)
+	if s == nil || (!strings.EqualFold(s[1], rpcSPN(creds)) && !strings.EqualFold(s[1], smbSPN(creds))) {
+		return "", false
+	}
+	return s[1], true
 }
 
 // kerberosServiceName is the CA host as Kerberos knows it: the override's host part, or CA Host itself. The
