@@ -492,6 +492,10 @@ func CreateAzuriteContainer(t *testing.T, ctx context.Context) {
 				return helpers.ConditionWait
 			}
 			defer resp.Body.Close()
+			// A cached Compose stack keeps Azurite, and the container, across runs
+			if resp.StatusCode == http.StatusConflict && resp.Header.Get("x-ms-error-code") == "ContainerAlreadyExists" {
+				return helpers.ConditionSuccess
+			}
 			if resp.StatusCode != http.StatusCreated {
 				body, _ := io.ReadAll(resp.Body)
 				slog.Warn("Container creation returned non-201, retrying...", "status", resp.StatusCode, "body", string(body))
