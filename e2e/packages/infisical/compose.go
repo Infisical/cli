@@ -311,6 +311,31 @@ func WithLocalStackService(buckets ...string) StackOption {
 	}
 }
 
+// Resolves to 127.0.0.1 on the host (LocalStack's wildcard DNS) and to Azurite inside the network
+const AzuriteHost = "azurite.localhost.localstack.cloud"
+
+const AzuritePort = 10000
+
+func WithAzuriteService() StackOption {
+	return func(s *Stack) {
+		if s.Project.Services == nil {
+			s.Project.Services = types.Services{}
+		}
+		s.Project.Services["azurite"] = types.ServiceConfig{
+			Image: "mcr.microsoft.com/azure-storage/azurite:3.35.0@sha256:647c63a91102a9d8e8000aab803436e1fc85fbb285e7ce830a82ee5d6661cf37",
+			// Published on a fixed port so the gateway on the host can use the URLs Azurite's SAS links point at
+			Ports: []types.ServicePortConfig{{Published: fmt.Sprintf("%d", AzuritePort), Target: AzuritePort}},
+			Command: types.ShellCommand{
+				"azurite-blob", "--blobHost", "0.0.0.0", "--blobPort", fmt.Sprintf("%d", AzuritePort),
+				"--skipApiVersionCheck", "--loose", "--disableProductStyleUrl",
+			},
+			Networks: map[string]*types.ServiceNetworkConfig{
+				"default": {Aliases: []string{AzuriteHost}},
+			},
+		}
+	}
+}
+
 func WithPebbleService() StackOption {
 	return func(s *Stack) {
 		if s.Project.Services == nil {

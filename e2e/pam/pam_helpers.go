@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -78,6 +79,21 @@ func WithLocalStack() SetupPAMOption {
 		cfg.backendEnv = append(cfg.backendEnv,
 			"AWS_ENDPOINT_URL=http://localstack:4566",
 			fmt.Sprintf("AWS_ENDPOINT_URL_S3=http://%s:4566", infisicalpkg.LocalStackS3Endpoint))
+	}
+}
+
+// Azurite's built-in account, documented publicly for local development.
+const (
+	AzuriteAccountName = "devstoreaccount1"
+	AzuriteAccountKey  = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
+	RecordingContainer = "e2e-recordings"
+)
+
+func WithAzurite() SetupPAMOption {
+	return func(svc *helpers.InfisicalService, cfg *setupPAMConfig) {
+		infisicalpkg.WithAzuriteService()(svc.Stack)
+		cfg.backendEnv = append(cfg.backendEnv, fmt.Sprintf("AZURE_BLOB_STORAGE_DEVELOPMENT_ENDPOINT_URL=http://%s:%d",
+			infisicalpkg.AzuriteHost, infisicalpkg.AzuritePort))
 	}
 }
 
@@ -446,6 +462,92 @@ func CreateRecordingBucket(t *testing.T, ctx context.Context, infra *PAMTestInfr
 	slog.Info("Created recording bucket", "bucket", RecordingBucket)
 }
 
+// CreateAzuriteContainer creates the recording container, signing the request with Azurite's account key.
+func CreateAzuriteContainer(t *testing.T, ctx context.Context) {
+	path := fmt.Sprintf("/%s/%s", AzuriteAccountName, RecordingContainer)
+	containerUrl := fmt.Sprintf("http://127.0.0.1:%d%s?restype=container", infisicalpkg.AzuritePort, path)
+	key, err := base64.StdEncoding.DecodeString(AzuriteAccountKey)
+	require.NoError(t, err)
+
+	result := helpers.WaitFor(t, helpers.WaitForOptions{
+		Timeout:  60 * time.Second,
+		Interval: 2 * time.Second,
+		Condition: func() helpers.ConditionResult {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPut, containerUrl, nil)
+			require.NoError(t, reqErr)
+			date := time.Now().UTC().Format(http.TimeFormat)
+			req.Header.Set("x-ms-date", date)
+			req.Header.Set("x-ms-version", "2021-08-06")
+			stringToSign := "PUT\n\n\n\n\n\n\n\n\n\n\n\n" +
+				"x-ms-date:" + date + "\nx-ms-version:2021-08-06\n" +
+				"/" + AzuriteAccountName + path + "\nrestype:container"
+			mac := hmac.New(sha256.New, key)
+			mac.Write([]byte(stringToSign))
+			req.Header.Set("Authorization", fmt.Sprintf("SharedKey %s:%s", AzuriteAccountName,
+				base64.StdEncoding.EncodeToString(mac.Sum(nil))))
+
+			resp, callErr := http.DefaultClient.Do(req)
+			if callErr != nil {
+				slog.Warn("Container creation failed, retrying...", "error", callErr)
+				return helpers.ConditionWait
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusCreated {
+				body, _ := io.ReadAll(resp.Body)
+				slog.Warn("Container creation returned non-201, retrying...", "status", resp.StatusCode, "body", string(body))
+				return helpers.ConditionWait
+			}
+			return helpers.ConditionSuccess
+		},
+	})
+	require.Equal(t, helpers.WaitSuccess, result, "recording container creation should succeed")
+	slog.Info("Created recording container", "container", RecordingContainer)
+}
+
+// CreateAzuriteAppConnection creates an Azure Blob Storage connection holding Azurite's account key.
+func CreateAzuriteAppConnection(t *testing.T, ctx context.Context, infra *PAMTestInfra) openapitypes.UUID {
+	var created struct {
+		AppConnection struct {
+			Id openapitypes.UUID `json:"id"`
+		} `json:"appConnection"`
+	}
+	postJSON(t, ctx, fmt.Sprintf("%s/api/v1/app-connections/azure-blob-storage", infra.Infisical.ApiUrl(t)),
+		infra.ProvisionResult.Token, map[string]interface{}{
+			"name":   "e2e-azurite",
+			"method": "access-key",
+			"credentials": map[string]string{
+				"accountName": AzuriteAccountName,
+				"accountKey":  AzuriteAccountKey,
+			},
+		}, &created)
+	slog.Info("Created Azure Blob Storage app connection", "connectionId", created.AppConnection.Id)
+	return created.AppConnection.Id
+}
+
+// CreateAzureRecordingPamTemplate creates a template recording to Azurite. Creation writes and deletes a test blob.
+func CreateAzureRecordingPamTemplate(t *testing.T, ctx context.Context, infra *PAMTestInfra, name string,
+	accountType client.CreatePamAccountTemplateJSONBodyType, connectionId openapitypes.UUID) openapitypes.UUID {
+	var created struct {
+		Template struct {
+			Id openapitypes.UUID `json:"id"`
+		} `json:"template"`
+	}
+	postJSON(t, ctx, fmt.Sprintf("%s/api/v1/pam/account-templates", infra.Infisical.ApiUrl(t)),
+		infra.ProvisionResult.Token, map[string]interface{}{
+			"name":                  name,
+			"type":                  string(accountType),
+			"gatewayId":             infra.GatewayId.String(),
+			"recordingConnectionId": connectionId.String(),
+			"settings": map[string]interface{}{
+				"recordingEnabled":         true,
+				"recordingStorageBackend":  "azure-blob",
+				"recordingAzureBlobConfig": map[string]interface{}{"container": RecordingContainer},
+			},
+		}, &created)
+	slog.Info("Created Azure recording PAM template", "templateId", created.Template.Id, "name", name)
+	return created.Template.Id
+}
+
 // CreateAwsAppConnection creates an AWS connection holding LocalStack's dummy credentials.
 func CreateAwsAppConnection(t *testing.T, ctx context.Context, infra *PAMTestInfra) openapitypes.UUID {
 	body, err := json.Marshal(map[string]interface{}{
@@ -681,7 +783,7 @@ func ReadSessionRecording[T any](t *testing.T, ctx context.Context, infra *PAMTe
 		case "postgres":
 			ciphertext = getOK(t, ctx, fmt.Sprintf("%s/api/v1/pam/sessions/%s/chunks/%d/ciphertext",
 				infra.Infisical.ApiUrl(t), sessionId, chunk.ChunkIndex), infra.ProvisionResult.Token)
-		case "aws-s3":
+		case "aws-s3", "azure-blob":
 			require.NotNil(t, chunk.ExternalChunkObjectKey, "chunk %d has no object key", chunk.ChunkIndex)
 			require.Equal(t, fmt.Sprintf("%s/%s/chunk-%06d.json.enc", playback.ProjectId, sessionId, chunk.ChunkIndex),
 				*chunk.ExternalChunkObjectKey)
