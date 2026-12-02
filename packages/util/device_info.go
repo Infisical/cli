@@ -120,8 +120,8 @@ func parseIORegPlatformDevice(out string) (serial, model string) {
 	return serial, model
 }
 
-// Stop makes WMI failures exit non-zero instead of printing an empty serial. SentinelCtl is optional.
-const windowsDeviceScript = `$ErrorActionPreference = 'Stop'; $b = Get-CimInstance Win32_BIOS; $c = Get-CimInstance Win32_ComputerSystem; $o = Get-CimInstance Win32_OperatingSystem; "serial=$($b.SerialNumber)"; "model=$($c.Model)"; "osName=$($o.Caption)"; "osVersion=$($o.Version)"; try { $s = Get-ChildItem 'C:\Program Files\SentinelOne\Sentinel Agent*\SentinelCtl.exe' | Select-Object -First 1; if ($s) { "agentId=$((& $s.FullName agent_id) -join ' ')" } } catch {}`
+// Stop makes WMI failures exit non-zero instead of printing an empty serial. The agent ID is optional.
+const windowsDeviceScript = `$ErrorActionPreference = 'Stop'; $b = Get-CimInstance Win32_BIOS; $c = Get-CimInstance Win32_ComputerSystem; $o = Get-CimInstance Win32_OperatingSystem; "serial=$($b.SerialNumber)"; "model=$($c.Model)"; "osName=$($o.Caption)"; "osVersion=$($o.Version)"; try { "agentId=$((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\SentinelMonitor\Config').AgentUID)" } catch {}`
 
 func collectWindowsDeviceInfo() (api.PAMDeviceInfo, error) {
 	out, err := runDeviceCommand("powershell", "-NoProfile", "-NonInteractive", "-Command", windowsDeviceScript)

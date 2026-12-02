@@ -124,7 +124,7 @@ func TestParseDeviceAgentIDs(t *testing.T) {
 	if got := parseIORegPlatformUUID(sampleIOReg); got != "1B2C3D4E-0000-1111-2222-333344445555" {
 		t.Errorf("mac agent id: got %q", got)
 	}
-	info := parseWindowsDeviceOutput("serial=ABC123\nagentId=Agent ID: 0a1b2c3d4e5f60718293a4b5c6d7e8f9\n")
+	info := parseWindowsDeviceOutput("serial=ABC123\nagentId=0a1b2c3d4e5f60718293a4b5c6d7e8f9\n")
 	if info.AgentId != "0a1b2c3d4e5f60718293a4b5c6d7e8f9" {
 		t.Errorf("windows agent id: got %q", info.AgentId)
 	}
