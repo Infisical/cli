@@ -40,7 +40,6 @@ func certManagerConstructedErrors() []*util.CLIError {
 		errCertificateRequestWithoutApplication(testCertificateID, "payments-api"),
 		errPrivateKeyUnavailable(testCertificateID),
 		errCertificateUnavailable(testCertificateID),
-		errCertificateNotRenewable("Certificate is not eligible for renewal: ACME certificates cannot be renewed", cause),
 		errCertificateNotWritten(testCertificateID, "infisical cert-manager certificates get "+testCertificateID, cause),
 		errCertificateRevocationPending(testCertificateID, testProjectID, "payments-api", " --domain https://example.com", true, "The last check failed: 503."),
 		errInvalidChoice("key-usage", "signing", certKeyUsages),

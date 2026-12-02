@@ -283,9 +283,6 @@ func runCertRenew(cmd *cobra.Command, args []string) {
 	}
 	response, err := api.CallRenewCertificate(client, certificateID, request)
 	if err != nil {
-		if refused, ok := refusedAs(err, errCertificateNotRenewable); ok {
-			exitCertError(cmd, refused)
-		}
 		exitCertError(cmd, classifyCertError(err, func(cause error) *util.CLIError {
 			return errCertificateNotFound(certificateID, application.Name, cause)
 		}), "Unable to renew the certificate")

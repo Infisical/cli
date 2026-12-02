@@ -22,7 +22,6 @@ const (
 	errCodeCertificateRevocationRejected = "certificate_revocation_rejected"
 	errCodePrivateKeyUnavailable         = "private_key_unavailable"
 	errCodeCertificateUnavailable        = "certificate_unavailable"
-	errCodeCertificateNotRenewable       = "certificate_not_renewable"
 	errCodeCertificateNotWritten         = "certificate_not_written"
 )
 
@@ -30,8 +29,7 @@ var certManagerErrorCodes = []string{
 	errCodeApplicationNotFound, errCodeProfileNotFound, errCodeProfileNotAPIEnabled, errCodeProfileRequired,
 	errCodeCertificateNotFound, errCodeCertificateRequestNotFound, errCodeCertificateRequestPending,
 	errCodeCertificateRequestRejected, errCodeCertificateRevocationPending, errCodeCertificateRevocationRejected,
-	errCodePrivateKeyUnavailable, errCodeCertificateUnavailable, errCodeCertificateNotRenewable,
-	errCodeCertificateNotWritten,
+	errCodePrivateKeyUnavailable, errCodeCertificateUnavailable, errCodeCertificateNotWritten,
 }
 
 const certManagerPrefix = "infisical cert-manager"
@@ -177,17 +175,12 @@ func errCertificateNotWritten(certificateID, retry string, cause error) *util.CL
 		Next:    []util.NextStep{{Purpose: "To download it once that is fixed", Command: retry}}}
 }
 
-func errCertificateNotRenewable(serverMessage string, cause error) *util.CLIError {
-	return &util.CLIError{Code: errCodeCertificateNotRenewable, Cause: cause, Message: serverSentence(serverMessage)}
-}
-
 func serverSentence(serverMessage string) string {
 	return strings.TrimSuffix(util.SanitizeDisplay(serverMessage), ".") + "."
 }
 
-// refusedAs reports a 403 ForbiddenError with refused. Renew uses it because its ForbiddenErrors aren't
-// role denials (those are PermissionDenied) but say the certificate can't be renewed, such as one issued
-// through ACME. Revoke uses it to print only Infisical's message, which already says who can revoke.
+// refusedAs reports a 403 ForbiddenError with refused. Revoke uses it to print only Infisical's message,
+// which already says who can revoke.
 func refusedAs(err error, refused func(serverMessage string, cause error) *util.CLIError) (*util.CLIError, bool) {
 	var apiErr *api.APIError
 	if errors.As(err, &apiErr) && apiErr.StatusCode == 403 && apiErr.Name == "ForbiddenError" {

@@ -35,7 +35,6 @@ type fakeCertManagerAPI struct {
 	requestApp        string
 	requestStatus     string
 	noPrivateKey      bool
-	renewForbidden    bool
 	revokeForbidden   bool
 	listDenied        bool
 	// readDeniedAs makes the certificate and request reads a 403 with this error name: Infisical sends
@@ -82,9 +81,6 @@ func (f *fakeCertManagerAPI) serve(t *testing.T) {
 				"commonName": "app.example.com", "applicationId": owner(f.certificateApp), "hasPrivateKey": !f.noPrivateKey}})
 		case r.Method == http.MethodGet && path == "/certificates/"+testCertificateID+"/certificate":
 			_ = json.NewEncoder(w).Encode(api.CertificateBodyResponse{Certificate: testCertificatePEM})
-		case r.Method == http.MethodPost && path == "/certificates/"+testCertificateID+"/renew" && f.renewForbidden:
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"error":"ForbiddenError","message":"Certificate is not eligible for renewal: ACME certificates cannot be renewed","reqId":"req-test"}`))
 		case r.Method == http.MethodPost && path == "/certificates/"+testCertificateID+"/renew":
 			reply := api.RenewCertificateResponse{Certificate: testCertificatePEM, CertificateChain: testCertificatePEM, PrivateKey: "KEY", SerialNumber: "01", CertificateID: testCertificateID}
 			if f.renewRequestID {
@@ -278,14 +274,9 @@ func TestCertGetRefusesAKeyTheCertificateDoesntHave(t *testing.T) {
 	}
 }
 
-// Renew's ForbiddenError is a rule about the certificate, such as one issued through ACME, which no
-// admin can grant, and revoke's already says who can revoke.
-func TestCertRenewAndRevokeRefusalsGiveOnlyInfisicalsReason(t *testing.T) {
-	stderr, _, exited := runCertificates(t, &fakeCertManagerAPI{renewForbidden: true}, "renew", testCertificateID, "--application", "payments-api", "-o", "json")
-	if !exited || errorCode(t, stderr) != errCodeCertificateNotRenewable || !strings.Contains(stderr, "not eligible for renewal") || strings.Contains(strings.ToLower(stderr), "admin") {
-		t.Errorf("renew: exited=%v stderr=%s", exited, stderr)
-	}
-	stderr, _, exited = runCertificates(t, &fakeCertManagerAPI{revokeForbidden: true}, "revoke", testCertificateID, "--yes", "--reason", "superseded", "--application", "payments-api", "-o", "json")
+// Revoke's ForbiddenError already says who can revoke.
+func TestCertRevokeRefusalGivesOnlyInfisicalsReason(t *testing.T) {
+	stderr, _, exited := runCertificates(t, &fakeCertManagerAPI{revokeForbidden: true}, "revoke", testCertificateID, "--yes", "--reason", "superseded", "--application", "payments-api", "-o", "json")
 	if !exited || errorCode(t, stderr) != errCodePermissionDenied || !strings.Contains(stderr, "Only an Application Admin") || strings.Contains(stderr, "Ask ") {
 		t.Errorf("revoke: exited=%v stderr=%s", exited, stderr)
 	}
