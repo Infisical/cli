@@ -64,7 +64,7 @@ type PAMCredentials struct {
 type PAMRecordingSecrets struct {
 	SessionKey     []byte // 32 bytes, AES-256 key
 	UploadToken    string // base64-encoded 32 bytes
-	StorageBackend string // "postgres" or "aws-s3"
+	StorageBackend string // "postgres", "aws-s3" or "azure-blob"
 	ProjectId      string
 	SessionId      string
 }

@@ -8,6 +8,8 @@ const CapabilitySupportedAccountTypes = "supported_account_types"
 
 const CapabilityClickhouseNativeProtocol = "clickhouseNativeProtocol"
 
+const CapabilityAzureBlobRecording = "azureBlobRecording"
+
 const CapabilityOutputMasking = "outputMasking"
 
 const CapabilityCertificateScan = "certificateScan"
@@ -15,3 +17,5 @@ const CapabilityCertificateScan = "certificateScan"
 const CapabilityWindowsCertificateScan = "windowsCertificateScan"
 
 const CapabilityPkcs11MlDsa = "pkcs11MlDsa"
+
+const CapabilityAdcsKerberos = "adcsKerberos"

@@ -64,7 +64,7 @@ func startSSHContainer(t *testing.T, ctx context.Context, env map[string]string)
 // runSSHSessionAndVerify starts the SSH proxy (`pam access <folder>/<account>`), connects an SSH
 // client to the local port (the gateway injects credentials, so the client uses no auth), runs a
 // command, and verifies the output.
-func runSSHSessionAndVerify(t *testing.T, ctx context.Context, infra *PAMTestInfra, folderName, accountName, command, expectedOutput string) {
+func runSSHSessionAndVerify(t *testing.T, ctx context.Context, infra *PAMTestInfra, folderName, accountName, command, expectedOutput string) *helpers.Command {
 	freePort := helpers.GetFreePort()
 	pamCmd := helpers.Command{
 		Test:               t,
@@ -136,6 +136,7 @@ func runSSHSessionAndVerify(t *testing.T, ctx context.Context, infra *PAMTestInf
 	}
 	require.Equal(t, helpers.WaitSuccess, echoResult, "should run a command over the SSH proxy")
 	require.Contains(t, output, expectedOutput, "command output should contain %q", expectedOutput)
+	return &pamCmd
 }
 
 // runSSHCommandAndVerify runs `pam access <path> -- <command>`, which connects straight through.
