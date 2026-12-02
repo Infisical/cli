@@ -68,12 +68,12 @@ jobs:
 
       - name: Extract version
         run: |
-          VERSION=$(echo ${{ github.ref_name }} | sed 's/v//')
+          VERSION="${GITHUB_REF_NAME/v/}"
           echo "Version extracted: $VERSION"
           echo "CLI_VERSION=$VERSION" >> $GITHUB_ENV
 
       - name: Print version
-        run: echo ${{ env.CLI_VERSION }}
+        run: echo "$CLI_VERSION"
 
       # The real gate for this job. `npm install -g @infisical/cli` runs
       # npm/src/index.cjs at preinstall, which downloads
@@ -120,7 +120,7 @@ jobs:
 
       - name: Set NPM version
         working-directory: ${{ env.working-directory }}
-        run: npm version ${{ env.CLI_VERSION }} --allow-same-version --no-git-tag-version
+        run: npm version "$CLI_VERSION" --allow-same-version --no-git-tag-version
 
       - name: Pack NPM
         working-directory: ${{ env.working-directory }}
@@ -132,11 +132,11 @@ jobs:
       - name: Publish NPM
         working-directory: ${{ env.working-directory }}
         run: |
-          if npm view "@infisical/cli@${{ env.CLI_VERSION }}" version >/dev/null 2>&1; then
-            echo "@infisical/cli@${{ env.CLI_VERSION }} already published, skipping"
+          if npm view "@infisical/cli@$CLI_VERSION" version >/dev/null 2>&1; then
+            echo "@infisical/cli@$CLI_VERSION already published, skipping"
             exit 0
           fi
-          npm publish --tarball=./infisical-sdk-${{github.ref_name}} --access public
+          npm publish --tarball="./infisical-sdk-$GITHUB_REF_NAME" --access public
 
   goreleaser:
     runs-on: ubuntu-latest-8-cores
@@ -166,7 +166,7 @@ jobs:
       - name: 🔧 Set up Docker Buildx
         uses: docker/setup-buildx-action@885d1462b80bc1c1c7f0b00334ad271f09369c55 # v2.10.0
       - run: git fetch --force --tags
-      - run: echo "Ref name ${{github.ref_name}}"
+      - run: echo "Ref name $GITHUB_REF_NAME"
       - uses: actions/setup-go@be3c94b385c4f180051c996d336f57a34c397495 # v3.6.1
         with:
           go-version: "1.26.11"
