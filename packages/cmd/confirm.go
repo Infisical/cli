@@ -3,7 +3,6 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"slices"
 	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/util"
@@ -29,6 +28,8 @@ var (
 // Flags left out of a suggested rerun entirely: the user supplies them again (or through the
 // environment), and repeating even a placeholder would invite pasting a credential.
 var credentialFlags = map[string]bool{"token": true, "client-secret": true, "client-id": true, "password": true, "passphrase": true}
+
+var emptyMeansUnsetFlags = map[string]bool{"profile": true, "org": true}
 
 // Flags whose values a suggested rerun repeats, because they only ever hold identifiers. Any other
 // flag's value becomes a placeholder, so a secret in a flag nobody anticipated can't reach the
@@ -122,14 +123,11 @@ func rerunWithYes(cmd *cobra.Command, args []string, scope []scopeFlag) string {
 
 	passedEmpty := func(name string) bool {
 		flag := cmd.Flags().Lookup(name)
-		return flag != nil && flag.Changed && strings.TrimSpace(flag.Value.String()) == ""
-	}
-	isScope := func(name string) bool {
-		return slices.ContainsFunc(scope, func(s scopeFlag) bool { return s.Name == name })
+		return emptyMeansUnsetFlags[name] && flag != nil && flag.Changed && strings.TrimSpace(flag.Value.String()) == ""
 	}
 
 	cmd.Flags().Visit(func(f *pflag.Flag) {
-		if f.Name == "yes" || credentialFlags[f.Name] || (isScope(f.Name) && passedEmpty(f.Name)) {
+		if f.Name == "yes" || credentialFlags[f.Name] || passedEmpty(f.Name) {
 			return
 		}
 		switch {
