@@ -494,6 +494,27 @@ func TestRevokeRerunKeepsTimeoutAndSuggestionsKeepOrg(t *testing.T) {
 	}
 }
 
+func TestRevokeRerunFallsBackToTheEnvironmentForAnEmptyProfileOrOrg(t *testing.T) {
+	cmd := certSubcommand(t, "revoke")
+	cmd.Flags().String("profile", "", "")
+	cmd.Flags().String("org", "", "")
+	setFlags(t, cmd, "application", "payments-api", "reason", "superseded", "profile", "", "org", "")
+	scope := []scopeFlag{{Name: "profile", Value: "globex"}, {Name: "org", Value: "staging"}}
+
+	rerun := rerunWithYes(cmd, []string{testCertificateID}, scope)
+	if !strings.Contains(rerun, "--profile globex") || !strings.Contains(rerun, "--org staging") {
+		t.Errorf("rerun = %q, want --profile globex and --org staging from the environment", rerun)
+	}
+	if strings.Contains(rerun, "<profile>") || strings.Contains(rerun, "<org>") {
+		t.Errorf("rerun = %q, want no placeholder for a flag passed empty", rerun)
+	}
+
+	setFlags(t, cmd, "org", "acme")
+	if rerun := rerunWithYes(cmd, []string{testCertificateID}, scope); strings.Count(rerun, "--org") != 1 || strings.Contains(rerun, "--org staging") {
+		t.Errorf("rerun = %q, want one --org for the value that was typed, not the environment's", rerun)
+	}
+}
+
 func TestSuggestedPathQuotesALeadingTilde(t *testing.T) {
 	if got := suggestedPath(certOutputFile{"output-private-key-file", "~/tls/key.pem"}); got != "'~/tls/key.pem'" {
 		t.Errorf("suggestedPath = %s, want the path quoted so the shell doesn't expand ~", got)

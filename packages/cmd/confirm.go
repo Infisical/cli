@@ -3,6 +3,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/util"
@@ -119,8 +120,16 @@ func rerunWithYes(cmd *cobra.Command, args []string, scope []scopeFlag) string {
 		parts = append(parts, util.SuggestedValue(arg, "value"))
 	}
 
+	passedEmpty := func(name string) bool {
+		flag := cmd.Flags().Lookup(name)
+		return flag != nil && flag.Changed && strings.TrimSpace(flag.Value.String()) == ""
+	}
+	isScope := func(name string) bool {
+		return slices.ContainsFunc(scope, func(s scopeFlag) bool { return s.Name == name })
+	}
+
 	cmd.Flags().Visit(func(f *pflag.Flag) {
-		if f.Name == "yes" || credentialFlags[f.Name] {
+		if f.Name == "yes" || credentialFlags[f.Name] || (isScope(f.Name) && passedEmpty(f.Name)) {
 			return
 		}
 		switch {
@@ -150,7 +159,7 @@ func rerunWithYes(cmd *cobra.Command, args []string, scope []scopeFlag) string {
 	})
 
 	for _, f := range scope {
-		if f.Value != "" && !cmd.Flags().Changed(f.Name) {
+		if f.Value != "" && (!cmd.Flags().Changed(f.Name) || passedEmpty(f.Name)) {
 			parts = append(parts, "--"+f.Name+" "+rerunValue(f.Name, f.Value))
 		}
 	}

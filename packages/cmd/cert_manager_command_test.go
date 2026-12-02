@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -27,13 +29,15 @@ const (
 // application the certificate and the request belong to: testApplicationID unless set, and none when
 // set to "none".
 type fakeCertManagerAPI struct {
-	certificateApp  string
-	requestApp      string
-	requestStatus   string
-	noPrivateKey    bool
-	renewForbidden  bool
-	revokeForbidden bool
-	listDenied      bool
+	certificateApp string
+	// certificateStatus is the certificate's status as the server sends it: "active" unless set.
+	certificateStatus string
+	requestApp        string
+	requestStatus     string
+	noPrivateKey      bool
+	renewForbidden    bool
+	revokeForbidden   bool
+	listDenied        bool
 	// readDeniedAs makes the certificate and request reads a 403 with this error name: Infisical sends
 	// PermissionDenied for a role without certificate read and ForbiddenError for a caller who isn't a
 	// member of the certificate's application.
@@ -74,7 +78,7 @@ func (f *fakeCertManagerAPI) serve(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": f.readDeniedAs, "message": "You are not allowed to read on Certificates", "reqId": "req-test"})
 		case r.Method == http.MethodGet && path == "/certificates/"+testCertificateID:
-			_ = json.NewEncoder(w).Encode(map[string]any{"certificate": map[string]any{"id": testCertificateID, "status": "active",
+			_ = json.NewEncoder(w).Encode(map[string]any{"certificate": map[string]any{"id": testCertificateID, "status": cmp.Or(f.certificateStatus, "active"),
 				"commonName": "app.example.com", "applicationId": owner(f.certificateApp), "hasPrivateKey": !f.noPrivateKey}})
 		case r.Method == http.MethodGet && path == "/certificates/"+testCertificateID+"/certificate":
 			_ = json.NewEncoder(w).Encode(api.CertificateBodyResponse{Certificate: testCertificatePEM})
@@ -132,6 +136,27 @@ func runCertificates(t *testing.T, fake *fakeCertManagerAPI, args ...string) (st
 	t.Helper()
 	fake.serve(t)
 	return runUnderSecretsManager(t, buildCertManagerCertificatesCmd, append([]string{"certificates"}, args...)...)
+}
+
+// A value from the server can't move the cursor or retitle the terminal when the table prints it.
+func TestCertGetTableStripsControlCharactersFromServerValues(t *testing.T) {
+	fake := &fakeCertManagerAPI{certificateStatus: "active\x1b[2J\x1b]0;owned\x07"}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	realStdout := os.Stdout
+	os.Stdout = writer
+	_, _, exited := runCertificates(t, fake, "get", testCertificateID, "--application", "payments-api")
+	os.Stdout = realStdout
+	_ = writer.Close()
+	table, _ := io.ReadAll(reader)
+	if exited || !strings.Contains(string(table), "active") {
+		t.Fatalf("exited=%v table=%q", exited, table)
+	}
+	if strings.ContainsAny(string(table), "\x1b\x07") {
+		t.Errorf("table = %q, want no escape or bell characters", table)
+	}
 }
 
 // A certificate in another application, or in none, is reported as not found, and nothing is renewed,

@@ -380,7 +380,7 @@ func runCertGet(cmd *cobra.Command, args []string) {
 		printFormattedOutput(outputFormat, details)
 	} else {
 		visualize.GenericTable([]string{"CERTIFICATE ID", "COMMON NAME", "STATUS", "SERIAL NUMBER", "PROFILE", "NOT AFTER"},
-			[][]string{{details.CertificateID, display(details.CommonName), details.Status, details.SerialNumber, display(details.ProfileName), display(details.NotAfter)}})
+			[][]string{{util.SanitizeDisplay(details.CertificateID), display(details.CommonName), util.SanitizeDisplay(details.Status), util.SanitizeDisplay(details.SerialNumber), display(details.ProfileName), display(details.NotAfter)}})
 	}
 	printCertificateOutput(cmd, files, bundle, outputFormat)
 	captureCertEvent("certificates get", posthog.NewProperties().Set("download", files.any()))
