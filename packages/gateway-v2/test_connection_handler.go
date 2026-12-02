@@ -79,6 +79,7 @@ type sqlTestParams struct {
 	Username              string `json:"username"`
 	Password              string `json:"password"`
 	Database              string `json:"database"`
+	Schema                string `json:"schema"` // postgres only: the account's default schema, checked when set
 	SslEnabled            bool   `json:"sslEnabled"`
 	SslRejectUnauthorized *bool  `json:"sslRejectUnauthorized"`
 	SslCertificate        string `json:"sslCertificate"`
@@ -306,7 +307,43 @@ func doSQLConnectionTest(ctx context.Context, host string, port int, params sqlT
 	defer db.Close()
 
 	var result int
-	return sqlAuthFailure(params.Dialect, db.QueryRowContext(ctx, sqlVerifyQuery(params.Dialect)).Scan(&result))
+	if err := sqlAuthFailure(params.Dialect, db.QueryRowContext(ctx, sqlVerifyQuery(params.Dialect)).Scan(&result)); err != nil {
+		return err
+	}
+
+	if params.Dialect == "postgres" && params.Schema != "" {
+		return checkPostgresSchema(ctx, db, params)
+	}
+	return nil
+}
+
+// The search path skips a schema the user can't use as silently as one that doesn't exist, so both fail the
+// test. The name is matched exactly, as the search path matches it.
+const postgresSchemaQuery = `SELECT n.oid IS NOT NULL, COALESCE(has_schema_privilege(n.oid, 'USAGE'), false)
+FROM (SELECT $1::text AS name) AS wanted
+LEFT JOIN pg_catalog.pg_namespace AS n ON n.nspname = wanted.name`
+
+// Neither result is a refused credential or an unreachable target, so the error carries no failure kind.
+func checkPostgresSchema(ctx context.Context, db *sql.DB, params sqlTestParams) error {
+	var exists, usable bool
+	if err := db.QueryRowContext(ctx, postgresSchemaQuery, params.Schema).Scan(&exists, &usable); err != nil {
+		if isNetworkError(err) {
+			return connectFailure(err)
+		}
+		return fmt.Errorf("could not check the default schema: %w", err)
+	}
+	return postgresSchemaError(exists, usable)
+}
+
+// The names stay out of the message: they are unvalidated input, and the user sees them beside the error anyway.
+func postgresSchemaError(exists, usable bool) error {
+	if !exists {
+		return errors.New("the default schema doesn't exist in this database. Schema names are case-sensitive")
+	}
+	if !usable {
+		return errors.New("the user doesn't have USAGE on the default schema")
+	}
+	return nil
 }
 
 // doMongoConnectionTest authenticates against the target MongoDB and pings it
