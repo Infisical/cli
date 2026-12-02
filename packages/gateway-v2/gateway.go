@@ -474,6 +474,7 @@ func (g *Gateway) registerHeartBeat(ctx context.Context, errCh chan error) {
 		capabilities[CapabilityOutputMasking] = true
 		capabilities[CapabilityCertificateScan] = true
 		capabilities[CapabilityWindowsCertificateScan] = true
+		capabilities[CapabilityAdcsKerberos] = true
 		req := api.GatewayHeartbeatRequest{Capabilities: capabilities}
 		if err := api.CallGatewayHeartBeatV2(g.httpClient, req); err != nil {
 			log.Warn().Msgf("Heartbeat failed: %v", err)
