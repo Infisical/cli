@@ -332,15 +332,16 @@ func checkPostgresSchema(ctx context.Context, db *sql.DB, params sqlTestParams) 
 		}
 		return fmt.Errorf("could not check the default schema: %w", err)
 	}
-	return postgresSchemaError(params, exists, usable)
+	return postgresSchemaError(exists, usable)
 }
 
-func postgresSchemaError(params sqlTestParams, exists, usable bool) error {
+// The names stay out of the message: they are unvalidated input, and the user sees them beside the error anyway.
+func postgresSchemaError(exists, usable bool) error {
 	if !exists {
-		return fmt.Errorf("the default schema %q doesn't exist in database %q. Schema names are case-sensitive", params.Schema, params.Database)
+		return errors.New("the default schema doesn't exist in this database. Schema names are case-sensitive")
 	}
 	if !usable {
-		return fmt.Errorf("user %q doesn't have USAGE on the default schema %q", params.Username, params.Schema)
+		return errors.New("the user doesn't have USAGE on the default schema")
 	}
 	return nil
 }

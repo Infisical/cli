@@ -15,19 +15,12 @@ func TestSQLTestParamsCarryTheDefaultSchema(t *testing.T) {
 }
 
 func TestPostgresSchemaError(t *testing.T) {
-	params := sqlTestParams{Dialect: "postgres", Username: "reader", Database: "warehouse", Schema: "Analytics"}
-
-	require.NoError(t, postgresSchemaError(params, true, true))
-
-	missing := postgresSchemaError(params, false, false)
-	require.EqualError(t, missing, `the default schema "Analytics" doesn't exist in database "warehouse". Schema names are case-sensitive`)
-
-	unusable := postgresSchemaError(params, true, false)
-	require.EqualError(t, unusable, `user "reader" doesn't have USAGE on the default schema "Analytics"`)
+	require.NoError(t, postgresSchemaError(true, true))
+	require.EqualError(t, postgresSchemaError(false, false), "the default schema doesn't exist in this database. Schema names are case-sensitive")
+	require.EqualError(t, postgresSchemaError(true, false), "the user doesn't have USAGE on the default schema")
 }
 
 // A missing schema is a setting to fix, not a refused credential or an unreachable target.
 func TestPostgresSchemaErrorIsNotClassified(t *testing.T) {
-	params := sqlTestParams{Dialect: "postgres", Username: "reader", Database: "warehouse", Schema: "Analytics"}
-	require.Equal(t, failureKindUnknown, classifyTestConnFailure(postgresSchemaError(params, false, false)))
+	require.Equal(t, failureKindUnknown, classifyTestConnFailure(postgresSchemaError(false, false)))
 }
