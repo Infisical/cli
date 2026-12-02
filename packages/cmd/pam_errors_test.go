@@ -15,7 +15,7 @@ func pamConstructedErrors() []*util.CLIError {
 	invocation := pamAccessInvocation{Path: "prod/orders-db", HasCommand: true}
 	return []*util.CLIError{
 		errPAMAuthRequired(cause),
-		errPAMWrongDevice(cause),
+		devicePostureFailure(nil, cause),
 		errPAMDeviceCheckExpired(cause),
 		errPAMAccountNotFound("prod/orders-db", cause),
 		errPAMAccountOrFolderNotFound("prod"),
@@ -45,7 +45,6 @@ func pamConstructedErrors() []*util.CLIError {
 		errPAMApprovedRerun(invocation),
 		errPAMMFARequiredAfterApproval(invocation, "https://app.infisical.com/mfa-session/abc123", "abc123"),
 		errPAMNotMember(cause, true),
-		errPAMDevicePostureFailed("prod/orders-db", cause),
 		errPAMDeviceCheckFailed(nil),
 		errPAMDeviceInfoUnavailable(cause),
 		errPAMInvalidVerificationCode("abc; rm -rf /"),
@@ -118,20 +117,13 @@ func TestPAMApprovalPendingAgentSentenceOnlyWithoutTerminal(t *testing.T) {
 	}
 }
 
-func TestDevicePostureFailureNamesTheWrongDevice(t *testing.T) {
+func TestDevicePostureFailureUsesTheServerMessage(t *testing.T) {
 	cause := errors.New("cause")
-	wrongDevice := &api.PAMDeviceVerification{Checks: []api.PAMDeviceCheck{
-		{Check: "protected-device", Passed: true},
-		{Check: pamApprovedDeviceCheck, Passed: false},
-	}}
-	if got := devicePostureFailure("prod/db", wrongDevice, cause).Message; !strings.Contains(got, "approved for another device") {
+	wrongDevice := &api.PAMDeviceVerification{Message: "This access was approved for another device. Use that device, or request access again from this one."}
+	if got := devicePostureFailure(wrongDevice, cause).Message; !strings.Contains(got, "approved for another device") {
 		t.Errorf("wrong device: got %q", got)
 	}
-	failedCheck := &api.PAMDeviceVerification{Checks: []api.PAMDeviceCheck{{Check: "disk-encrypted", Passed: false}}}
-	if got := devicePostureFailure("prod/db", failedCheck, cause).Message; !strings.Contains(got, "Fix the failed checks") {
-		t.Errorf("failed check: got %q", got)
-	}
-	if got := devicePostureFailure("prod/db", nil, cause).Message; !strings.Contains(got, "Fix the failed checks") {
+	if got := devicePostureFailure(nil, cause).Message; !strings.Contains(got, "Contact your IT team") {
 		t.Errorf("no verification: got %q", got)
 	}
 }

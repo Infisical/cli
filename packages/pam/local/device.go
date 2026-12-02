@@ -185,77 +185,41 @@ func CheckingDeviceHeader(verification *api.PAMDeviceVerification, accountPath s
 	return fmt.Sprintf("Checking this device with %s...", providers)
 }
 
-// local fills in what the server's device record leaves out.
+// The server reports only whether the device passed; the device line comes from what this CLI read locally.
 func PrintDeviceChecks(w io.Writer, header string, verification *api.PAMDeviceVerification, local api.PAMDeviceInfo) {
 	fmt.Fprintln(w, util.SanitizeDisplay(header))
 	if verification == nil {
 		verification = &api.PAMDeviceVerification{}
 	}
 
-	if line := deviceLine(verification.Device, local); line != "" {
+	if line := deviceLine(local); line != "" {
 		fmt.Fprintf(w, "  Device  %s\n", util.SanitizeDisplay(line))
 	}
 
-	if verification.Status == api.PAMDeviceVerificationError && verification.Message != "" {
-		fmt.Fprintf(w, "\n  %s\n", util.SanitizeDisplay(verification.Message))
-	}
-	if verification.Status == api.PAMDeviceVerificationExpired && len(verification.Checks) == 0 {
+	switch verification.Status {
+	case api.PAMDeviceVerificationPassed:
+		fmt.Fprintf(w, "\n  %s Device check passed\n", color.New(color.FgGreen).Sprint("✔"))
+	case api.PAMDeviceVerificationFailed:
+		fmt.Fprintf(w, "\n  %s Device check failed\n", color.New(color.FgRed).Sprint("✘"))
+	case api.PAMDeviceVerificationExpired:
 		fmt.Fprintln(w, "\n  This device check expired.")
-	}
-
-	labelWidth := 20
-	for _, check := range verification.Checks {
-		if len(check.Label) > labelWidth {
-			labelWidth = len(check.Label)
-		}
-	}
-
-	var order []string
-	groups := map[string][]api.PAMDeviceCheck{}
-	for _, check := range verification.Checks {
-		if _, seen := groups[check.Provider]; !seen {
-			order = append(order, check.Provider)
-		}
-		groups[check.Provider] = append(groups[check.Provider], check)
-	}
-
-	passMark := color.New(color.FgGreen).Sprint("✔")
-	failMark := color.New(color.FgRed).Sprint("✘")
-	for _, provider := range order {
-		fmt.Fprintf(w, "\n  %s\n", util.SanitizeDisplay(provider))
-		for _, check := range groups[provider] {
-			mark := failMark
-			if check.Passed {
-				mark = passMark
-			}
-			line := fmt.Sprintf("    %s %-*s  %s", mark, labelWidth, util.SanitizeDisplay(check.Label), util.SanitizeDisplay(check.Detail))
-			fmt.Fprintln(w, strings.TrimRight(line, " "))
+	case api.PAMDeviceVerificationError:
+		if verification.Message != "" {
+			fmt.Fprintf(w, "\n  %s\n", util.SanitizeDisplay(verification.Message))
 		}
 	}
 	fmt.Fprintln(w)
 }
 
-func deviceLine(device *api.PAMVerifiedDevice, local api.PAMDeviceInfo) string {
-	model, osLabel, serial := local.Model, strings.TrimSpace(local.OSName+" "+local.OSVersion), local.SerialNumber
-	if device != nil {
-		if device.Model != "" {
-			model = device.Model
-		}
-		if device.OS != "" {
-			osLabel = device.OS
-		}
-		if device.Serial != "" {
-			serial = device.Serial
-		}
-	}
+func deviceLine(local api.PAMDeviceInfo) string {
 	var parts []string
-	for _, part := range []string{model, osLabel} {
+	for _, part := range []string{local.Model, strings.TrimSpace(local.OSName + " " + local.OSVersion)} {
 		if part != "" {
 			parts = append(parts, part)
 		}
 	}
-	if serial != "" {
-		parts = append(parts, "serial "+serial)
+	if local.SerialNumber != "" {
+		parts = append(parts, "serial "+local.SerialNumber)
 	}
 	return strings.Join(parts, ", ")
 }

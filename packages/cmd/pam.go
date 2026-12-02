@@ -229,7 +229,7 @@ func openPAMSession(cmd *cobra.Command, httpClient *resty.Client, opts *pam.Acce
 		response, err = pam.OpenSession(httpClient, *opts, true)
 		if verification, failed := pam.DevicePostureFailedFrom(err); failed {
 			pam.PrintDeviceChecks(util.GetStderrWriter(), pam.CheckingDeviceHeader(verification, ""), verification, api.PAMDeviceInfo{})
-			exitWithError(cmd, devicePostureFailure(opts.Path, verification, err))
+			exitWithError(cmd, devicePostureFailure(verification, err))
 		}
 	}
 	if _, required := pam.DeviceVerificationRequiredFrom(err); required {
@@ -244,7 +244,7 @@ func classifyPAMDeviceError(err error, path string, machineIdentity bool) error 
 		if postureErr.Verification != nil && postureErr.Verification.Status == api.PAMDeviceVerificationError {
 			return errPAMDeviceCheckUnavailable(err)
 		}
-		return devicePostureFailure(path, postureErr.Verification, err)
+		return devicePostureFailure(postureErr.Verification, err)
 	}
 	var infoErr *util.DeviceInfoError
 	if errors.As(err, &infoErr) {

@@ -15,56 +15,26 @@ import (
 	"github.com/go-resty/resty/v2"
 )
 
-func TestPrintDeviceChecks(t *testing.T) {
+func TestPrintDeviceChecksShowsOnlyTheResult(t *testing.T) {
 	color.NoColor = true
-	verification := &api.PAMDeviceVerification{
-		Status:      api.PAMDeviceVerificationFailed,
-		AccountName: "prod-dbs/pg-bg",
-		Providers:   []string{"SentinelOne"},
-		Device:      &api.PAMVerifiedDevice{Serial: "C02FX4ZHMD6R", Model: "MacBook Pro (14-inch, M3)", OS: "macOS 15.4.1"},
-		Checks: []api.PAMDeviceCheck{
-			{Provider: "SentinelOne", Label: "Protected Device", Passed: true, Detail: "SentinelOne is active and protecting this device, with no threats."},
-			{Provider: "SentinelOne", Label: "Disk Encrypted", Passed: false, Detail: "FileVault is off."},
-		},
+	local := api.PAMDeviceInfo{SerialNumber: "X1", Model: "Mac16,7", OSName: "macOS", OSVersion: "15.4.1"}
+	cases := map[string]struct {
+		verification *api.PAMDeviceVerification
+		want         string
+	}{
+		"passed": {&api.PAMDeviceVerification{Status: api.PAMDeviceVerificationPassed, Providers: []string{"SentinelOne"}},
+			"Checking this device with SentinelOne for prod-dbs/pg-bg...\n  Device  Mac16,7, macOS 15.4.1, serial X1\n\n  ✔ Device check passed\n\n"},
+		"failed": {&api.PAMDeviceVerification{Status: api.PAMDeviceVerificationFailed, Providers: []string{"SentinelOne"}},
+			"Checking this device with SentinelOne for prod-dbs/pg-bg...\n  Device  Mac16,7, macOS 15.4.1, serial X1\n\n  ✘ Device check failed\n\n"},
+		"error": {&api.PAMDeviceVerification{Status: api.PAMDeviceVerificationError, Message: "Couldn't reach SentinelOne"},
+			"Checking this device with your endpoint security provider for prod-dbs/pg-bg...\n  Device  Mac16,7, macOS 15.4.1, serial X1\n\n  Couldn't reach SentinelOne\n\n"},
 	}
-	var out bytes.Buffer
-	PrintDeviceChecks(&out, CheckingDeviceHeader(verification, verification.AccountName), verification, api.PAMDeviceInfo{})
-
-	want := "Checking this device with SentinelOne for prod-dbs/pg-bg...\n" +
-		"  Device  MacBook Pro (14-inch, M3), macOS 15.4.1, serial C02FX4ZHMD6R\n" +
-		"\n" +
-		"  SentinelOne\n" +
-		"    ✔ Protected Device      SentinelOne is active and protecting this device, with no threats.\n" +
-		"    ✘ Disk Encrypted        FileVault is off.\n" +
-		"\n"
-	if out.String() != want {
-		t.Errorf("got:\n%s\nwant:\n%s", out.String(), want)
-	}
-}
-
-func TestPrintDeviceChecksGroupsProvidersInArrivalOrder(t *testing.T) {
-	color.NoColor = true
-	verification := &api.PAMDeviceVerification{
-		Providers: []string{"CrowdStrike", "SentinelOne"},
-		Checks: []api.PAMDeviceCheck{
-			{Provider: "SentinelOne", Label: "Agent Running", Passed: true},
-			{Provider: "CrowdStrike", Label: "Sensor Online", Passed: true},
-			{Provider: "SentinelOne", Label: "No Threats", Passed: true},
-		},
-	}
-	var out bytes.Buffer
-	PrintDeviceChecks(&out, CheckingDeviceHeader(verification, ""), verification, api.PAMDeviceInfo{SerialNumber: "X1", Model: "Mac16,7", OSName: "macOS", OSVersion: "15.4.1"})
-	got := out.String()
-	want := "Checking this device with CrowdStrike and SentinelOne...\n" +
-		"  Device  Mac16,7, macOS 15.4.1, serial X1\n" +
-		"\n  SentinelOne\n" +
-		"    ✔ Agent Running\n" +
-		"    ✔ No Threats\n" +
-		"\n  CrowdStrike\n" +
-		"    ✔ Sensor Online\n" +
-		"\n"
-	if got != want {
-		t.Errorf("got:\n%q\nwant:\n%q", got, want)
+	for name, tc := range cases {
+		var out bytes.Buffer
+		PrintDeviceChecks(&out, CheckingDeviceHeader(tc.verification, "prod-dbs/pg-bg"), tc.verification, local)
+		if out.String() != tc.want {
+			t.Errorf("%s: got:\n%q\nwant:\n%q", name, out.String(), tc.want)
+		}
 	}
 }
 
@@ -84,11 +54,11 @@ func TestDeviceGateParsing(t *testing.T) {
 		"code": "DEVICE_POSTURE_FAILED",
 		"verification": map[string]any{
 			"id": "v1", "status": "failed", "providers": []any{"SentinelOne"},
-			"checks": []any{map[string]any{"provider": "SentinelOne", "label": "Disk Encrypted", "passed": false}},
+			"message": "This device doesn't meet your organization's device requirements. Contact your IT team.",
 		},
 	}}
 	verification, ok := DevicePostureFailedFrom(failed)
-	if !ok || verification.Id != "v1" || len(verification.Checks) != 1 || verification.Checks[0].Label != "Disk Encrypted" {
+	if !ok || verification.Id != "v1" || verification.Message == "" {
 		t.Errorf("got %+v, %v", verification, ok)
 	}
 

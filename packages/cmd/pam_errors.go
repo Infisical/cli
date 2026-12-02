@@ -294,32 +294,20 @@ func errPAMPermissionDenied(cause error, message string) *util.CLIError {
 		Next:    []util.NextStep{{Purpose: "To list the accounts you can access", Command: pamPrefix + " accounts get"}}}
 }
 
-func errPAMDevicePostureFailed(path string, cause error) *util.CLIError {
-	return &util.CLIError{Code: errCodeDevicePostureFailed, Cause: cause,
-		Message: fmt.Sprintf("Access denied. This device doesn't meet the device posture policy for %s. Fix the failed checks above and try again. Changes can take a few minutes to show up.", pamAccountArg(path))}
-}
-
-const pamApprovedDeviceCheck = "approved-device"
-
-func errPAMWrongDevice(cause error) *util.CLIError {
-	return &util.CLIError{Code: errCodeDevicePostureFailed, Cause: cause,
-		Message: "This access was approved for another device. Use that device, or request access again from this one."}
-}
+const pamDevicePostureFailedMessage = "This device doesn't meet your organization's device requirements. Contact your IT team."
 
 func errPAMDeviceCheckExpired(cause error) *util.CLIError {
 	return &util.CLIError{Code: errCodeDevicePostureFailed, Cause: cause,
 		Message: "The device check expired before the session started. Run the command again."}
 }
 
-func devicePostureFailure(path string, verification *api.PAMDeviceVerification, cause error) *util.CLIError {
-	if verification != nil {
-		for _, check := range verification.Checks {
-			if check.Check == pamApprovedDeviceCheck && !check.Passed {
-				return errPAMWrongDevice(cause)
-			}
-		}
+// The server's message says why without naming the device's details, such as access approved for another device
+func devicePostureFailure(verification *api.PAMDeviceVerification, cause error) *util.CLIError {
+	message := pamDevicePostureFailedMessage
+	if verification != nil && verification.Message != "" {
+		message = verification.Message
 	}
-	return errPAMDevicePostureFailed(path, cause)
+	return &util.CLIError{Code: errCodeDevicePostureFailed, Cause: cause, Message: "Access denied. " + message}
 }
 
 func errPAMDeviceCheckUnavailable(cause error) *util.CLIError {
@@ -327,9 +315,8 @@ func errPAMDeviceCheckUnavailable(cause error) *util.CLIError {
 		Message: "Infisical couldn't check this device. Try again in a few minutes, or contact your admin if it keeps happening."}
 }
 
-func errPAMDeviceCheckFailed(cause error) *util.CLIError {
-	return &util.CLIError{Code: errCodeDevicePostureFailed, Cause: cause,
-		Message: "Device check failed. Your browser shows which checks failed."}
+func errPAMDeviceCheckFailed(verification *api.PAMDeviceVerification) *util.CLIError {
+	return devicePostureFailure(verification, nil)
 }
 
 func errPAMDeviceInfoUnavailable(cause error) *util.CLIError {

@@ -1086,28 +1086,12 @@ const (
 	PAMDeviceVerificationExpired = "expired"
 )
 
-type PAMDeviceCheck struct {
-	Provider string `json:"provider"`
-	Check    string `json:"check"`
-	Label    string `json:"label"`
-	Passed   bool   `json:"passed"`
-	Detail   string `json:"detail"`
-}
-
-type PAMVerifiedDevice struct {
-	Serial string `json:"serial"`
-	Model  string `json:"model"`
-	OS     string `json:"os"`
-}
-
 type PAMDeviceVerification struct {
-	Id          string             `json:"id"`
-	Status      string             `json:"status"`
-	Message     string             `json:"message,omitempty"`
-	AccountName string             `json:"accountName"`
-	Providers   []string           `json:"providers"`
-	Device      *PAMVerifiedDevice `json:"device"`
-	Checks      []PAMDeviceCheck   `json:"checks"`
+	Id          string   `json:"id"`
+	Status      string   `json:"status"`
+	Message     string   `json:"message,omitempty"`
+	AccountName string   `json:"accountName"`
+	Providers   []string `json:"providers"`
 }
 
 type PAMCheckDeviceRequest struct {

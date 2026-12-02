@@ -59,7 +59,7 @@ func runPAMVerifyDevice(cmd *cobra.Command, args []string) {
 		exitWithError(cmd, errPAMDeviceCheckUnavailable(nil))
 	}
 	if verification.Status != api.PAMDeviceVerificationPassed {
-		exitWithError(cmd, errPAMDeviceCheckFailed(nil))
+		exitWithError(cmd, errPAMDeviceCheckFailed(&verification))
 	}
 	util.PrintlnStdout("Device verified.")
 	printProjectsTip(cmd, "Return to your browser to continue.")
