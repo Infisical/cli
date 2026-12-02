@@ -192,3 +192,29 @@ func TestPutCiphertext_FailsOnOtherConflicts(t *testing.T) {
 		t.Fatal("expected an error for a conflict that is not an immutability policy")
 	}
 }
+
+func TestPutCiphertext_TreatsRefusedOverwriteAsUploaded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-ms-error-code", "UnauthorizedBlobOverwrite")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+
+	presigned := api.ChunkPresignedPutResponse{URL: srv.URL + "/container/chunk", Method: http.MethodPut}
+	if err := putCiphertext(presigned, []byte("ciphertext")); err != nil {
+		t.Fatalf("putCiphertext: %v", err)
+	}
+}
+
+func TestPutCiphertext_FailsOnOtherForbidden(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("x-ms-error-code", "AuthorizationPermissionMismatch")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+
+	presigned := api.ChunkPresignedPutResponse{URL: srv.URL + "/container/chunk", Method: http.MethodPut}
+	if err := putCiphertext(presigned, []byte("ciphertext")); err == nil {
+		t.Fatal("expected an error for a 403 that is not a refused overwrite")
+	}
+}
