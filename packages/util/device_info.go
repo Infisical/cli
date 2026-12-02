@@ -78,7 +78,8 @@ func collectMacOSDeviceInfo() (api.PAMDeviceInfo, error) {
 	if serial == "" {
 		return api.PAMDeviceInfo{}, &DeviceInfoError{Message: "Couldn't read this Mac's serial number: ioreg didn't report IOPlatformSerialNumber."}
 	}
-	info := api.PAMDeviceInfo{SerialNumber: serial, Platform: DevicePlatformMacOS, Model: model, OSName: "macOS"}
+	// SentinelOne uses the Mac's hardware UUID as its agent ID
+	info := api.PAMDeviceInfo{SerialNumber: serial, Platform: DevicePlatformMacOS, Model: model, OSName: "macOS", AgentId: parseIORegPlatformUUID(out)}
 	if version, versionErr := runDeviceCommand("sw_vers", "-productVersion"); versionErr == nil {
 		info.OSVersion = strings.TrimSpace(version)
 	}
@@ -88,7 +89,26 @@ func collectMacOSDeviceInfo() (api.PAMDeviceInfo, error) {
 var (
 	ioregSerialPattern = regexp.MustCompile(`"IOPlatformSerialNumber"\s*=\s*"([^"]*)"`)
 	ioregModelPattern  = regexp.MustCompile(`"model"\s*=\s*<"([^"]*)">`)
+	ioregUUIDPattern   = regexp.MustCompile(`"IOPlatformUUID"\s*=\s*"([^"]*)"`)
+	agentIdPattern     = regexp.MustCompile(`[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}`)
 )
+
+func parseIORegPlatformUUID(out string) string {
+	if match := ioregUUIDPattern.FindStringSubmatch(out); match != nil {
+		return strings.TrimSpace(match[1])
+	}
+	return ""
+}
+
+func commandErrorDetail(err error) string {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if stderr := strings.TrimSpace(string(exitErr.Stderr)); stderr != "" {
+			return stderr
+		}
+	}
+	return err.Error()
+}
 
 func parseIORegPlatformDevice(out string) (serial, model string) {
 	if match := ioregSerialPattern.FindStringSubmatch(out); match != nil {
@@ -100,13 +120,14 @@ func parseIORegPlatformDevice(out string) (serial, model string) {
 	return serial, model
 }
 
-const windowsDeviceScript = `$b = Get-CimInstance Win32_BIOS; $c = Get-CimInstance Win32_ComputerSystem; $o = Get-CimInstance Win32_OperatingSystem; "serial=$($b.SerialNumber)"; "model=$($c.Model)"; "osName=$($o.Caption)"; "osVersion=$($o.Version)"`
+// Stop makes WMI failures exit non-zero instead of printing an empty serial. SentinelCtl is optional.
+const windowsDeviceScript = `$ErrorActionPreference = 'Stop'; $b = Get-CimInstance Win32_BIOS; $c = Get-CimInstance Win32_ComputerSystem; $o = Get-CimInstance Win32_OperatingSystem; "serial=$($b.SerialNumber)"; "model=$($c.Model)"; "osName=$($o.Caption)"; "osVersion=$($o.Version)"; try { $s = Get-ChildItem 'C:\Program Files\SentinelOne\Sentinel Agent*\SentinelCtl.exe' | Select-Object -First 1; if ($s) { "agentId=$((& $s.FullName agent_id) -join ' ')" } } catch {}`
 
 func collectWindowsDeviceInfo() (api.PAMDeviceInfo, error) {
 	out, err := runDeviceCommand("powershell", "-NoProfile", "-NonInteractive", "-Command", windowsDeviceScript)
 	if err != nil {
 		return api.PAMDeviceInfo{}, &DeviceInfoError{Cause: err,
-			Message: fmt.Sprintf("Couldn't read this PC's serial number: running PowerShell failed (%v). Check that powershell.exe is on PATH and try again.", err)}
+			Message: fmt.Sprintf("Couldn't read this PC's serial number: PowerShell failed (%s). Check that powershell.exe is on PATH and that WMI works on this PC, then try again.", commandErrorDetail(err))}
 	}
 	info := parseWindowsDeviceOutput(out)
 	if info.SerialNumber == "" {
@@ -133,6 +154,8 @@ func parseWindowsDeviceOutput(out string) api.PAMDeviceInfo {
 			info.OSName = strings.TrimPrefix(value, "Microsoft ")
 		case "osVersion":
 			info.OSVersion = value
+		case "agentId":
+			info.AgentId = agentIdPattern.FindString(value)
 		}
 	}
 	return info

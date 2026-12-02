@@ -25,6 +25,7 @@ var collectDeviceInfo = util.CollectDeviceInfo
 
 // The error name the server gives a browser code that has expired
 const DeviceVerificationCodeExpiredName = "DEVICE_VERIFICATION_CODE_EXPIRED"
+const DeviceVerificationOtherUserName = "DEVICE_VERIFICATION_OTHER_USER"
 
 type DeviceRequirement struct {
 	AccountID  string

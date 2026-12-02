@@ -367,7 +367,7 @@ func pamVerificationCodeStatus(err error) (int, bool) {
 	case 400:
 		return 400, apiErr.Name == pam.DeviceVerificationCodeExpiredName
 	case 403:
-		return 403, apiErr.Name != "TokenError"
+		return 403, apiErr.Name == pam.DeviceVerificationOtherUserName
 	}
 	return 0, false
 }

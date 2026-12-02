@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Infisical/infisical-merge/packages/api"
+	pam "github.com/Infisical/infisical-merge/packages/pam/local"
 	"github.com/Infisical/infisical-merge/packages/util"
 )
 
@@ -125,5 +126,14 @@ func TestDevicePostureFailureUsesTheServerMessage(t *testing.T) {
 	}
 	if got := devicePostureFailure(nil, cause).Message; !strings.Contains(got, "Contact your IT team") {
 		t.Errorf("no verification: got %q", got)
+	}
+}
+
+func TestVerificationCodeStatusOnlyClaimsTheOtherUserCase(t *testing.T) {
+	if status, ok := pamVerificationCodeStatus(&api.APIError{StatusCode: 403, Name: pam.DeviceVerificationOtherUserName}); !ok || status != 403 {
+		t.Errorf("other user: got %d, %v", status, ok)
+	}
+	if _, ok := pamVerificationCodeStatus(&api.APIError{StatusCode: 403, Name: "PermissionDenied"}); ok {
+		t.Error("a missing permission isn't a code that belongs to another user")
 	}
 }
