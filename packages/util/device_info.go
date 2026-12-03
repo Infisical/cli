@@ -78,8 +78,7 @@ func collectMacOSDeviceInfo() (api.PAMDeviceInfo, error) {
 	if serial == "" {
 		return api.PAMDeviceInfo{}, &DeviceInfoError{Message: "Couldn't read this Mac's serial number: ioreg didn't report IOPlatformSerialNumber."}
 	}
-	// SentinelOne uses the Mac's hardware UUID as its agent ID
-	info := api.PAMDeviceInfo{SerialNumber: serial, Platform: DevicePlatformMacOS, Model: model, OSName: "macOS", AgentId: parseIORegPlatformUUID(out)}
+	info := api.PAMDeviceInfo{SerialNumber: serial, Platform: DevicePlatformMacOS, Model: model, OSName: "macOS"}
 	if version, versionErr := runDeviceCommand("sw_vers", "-productVersion"); versionErr == nil {
 		info.OSVersion = strings.TrimSpace(version)
 	}
@@ -89,16 +88,7 @@ func collectMacOSDeviceInfo() (api.PAMDeviceInfo, error) {
 var (
 	ioregSerialPattern = regexp.MustCompile(`"IOPlatformSerialNumber"\s*=\s*"([^"]*)"`)
 	ioregModelPattern  = regexp.MustCompile(`"model"\s*=\s*<"([^"]*)">`)
-	ioregUUIDPattern   = regexp.MustCompile(`"IOPlatformUUID"\s*=\s*"([^"]*)"`)
-	agentIdPattern     = regexp.MustCompile(`[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}`)
 )
-
-func parseIORegPlatformUUID(out string) string {
-	if match := ioregUUIDPattern.FindStringSubmatch(out); match != nil {
-		return strings.TrimSpace(match[1])
-	}
-	return ""
-}
 
 func commandErrorDetail(err error) string {
 	var exitErr *exec.ExitError
@@ -120,8 +110,8 @@ func parseIORegPlatformDevice(out string) (serial, model string) {
 	return serial, model
 }
 
-// Stop makes WMI failures exit non-zero instead of printing an empty serial. The agent ID is optional.
-const windowsDeviceScript = `$ErrorActionPreference = 'Stop'; $b = Get-CimInstance Win32_BIOS; $c = Get-CimInstance Win32_ComputerSystem; $o = Get-CimInstance Win32_OperatingSystem; "serial=$($b.SerialNumber)"; "model=$($c.Model)"; "osName=$($o.Caption)"; "osVersion=$($o.Version)"; try { "agentId=$((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\SentinelMonitor\Config').AgentUID)" } catch {}`
+// Stop makes WMI failures exit non-zero instead of printing an empty serial.
+const windowsDeviceScript = `$ErrorActionPreference = 'Stop'; $b = Get-CimInstance Win32_BIOS; $c = Get-CimInstance Win32_ComputerSystem; $o = Get-CimInstance Win32_OperatingSystem; "serial=$($b.SerialNumber)"; "model=$($c.Model)"; "osName=$($o.Caption)"; "osVersion=$($o.Version)"`
 
 func collectWindowsDeviceInfo() (api.PAMDeviceInfo, error) {
 	out, err := runDeviceCommand("powershell", "-NoProfile", "-NonInteractive", "-Command", windowsDeviceScript)
@@ -154,8 +144,6 @@ func parseWindowsDeviceOutput(out string) api.PAMDeviceInfo {
 			info.OSName = strings.TrimPrefix(value, "Microsoft ")
 		case "osVersion":
 			info.OSVersion = value
-		case "agentId":
-			info.AgentId = agentIdPattern.FindString(value)
 		}
 	}
 	return info

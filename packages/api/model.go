@@ -1084,7 +1084,6 @@ type PAMDeviceInfo struct {
 	OSName       string `json:"osName,omitempty"`
 	OSVersion    string `json:"osVersion,omitempty"`
 	Hostname     string `json:"hostname,omitempty"`
-	AgentId      string `json:"agentId,omitempty"`
 }
 
 const (

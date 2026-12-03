@@ -13,7 +13,6 @@ const sampleIOReg = `+-o J516sAP  <class IOPlatformExpertDevice, id 0x100000215,
       "#address-cells" = <02000000>
       "model" = <"MacBookPro18,3">
       "IOPlatformSerialNumber" = "C02FX4ZHMD6R"
-      "IOPlatformUUID" = "1B2C3D4E-0000-1111-2222-333344445555"
       "manufacturer" = <"Apple Inc.">
     }
 `
@@ -117,18 +116,5 @@ func TestCollectDeviceInfoNoSerial(t *testing.T) {
 	withDeviceStubs(t, "darwin", func(string, ...string) (string, error) { return "", errors.New("exec: not found") }, nil)
 	if _, err := CollectDeviceInfo(); err == nil {
 		t.Error("expected an error when ioreg fails")
-	}
-}
-
-func TestParseDeviceAgentIDs(t *testing.T) {
-	if got := parseIORegPlatformUUID(sampleIOReg); got != "1B2C3D4E-0000-1111-2222-333344445555" {
-		t.Errorf("mac agent id: got %q", got)
-	}
-	info := parseWindowsDeviceOutput("serial=ABC123\nagentId=0a1b2c3d4e5f60718293a4b5c6d7e8f9\n")
-	if info.AgentId != "0a1b2c3d4e5f60718293a4b5c6d7e8f9" {
-		t.Errorf("windows agent id: got %q", info.AgentId)
-	}
-	if got := parseWindowsDeviceOutput("serial=ABC123\nagentId=\n").AgentId; got != "" {
-		t.Errorf("missing windows agent id: got %q", got)
 	}
 }
