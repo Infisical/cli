@@ -112,6 +112,7 @@ var discoveryMux = sync.OnceValue(func() *http.ServeMux {
 	mux.HandleFunc("/v1/exec", handleDiscoveryExec)
 	mux.HandleFunc("/v1/sweep", handleDiscoverySweep)
 	mux.HandleFunc("/v1/scan-certificates", handleDiscoveryScanCertificates)
+	mux.HandleFunc("/v1/scan-kubernetes-certificates", handleDiscoveryScanKubernetesCertificates)
 	return mux
 })
 

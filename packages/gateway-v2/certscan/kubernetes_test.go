@@ -1,0 +1,206 @@
+package certscan
+
+import (
+	"bytes"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/pem"
+	"math/big"
+	"testing"
+	"time"
+)
+
+func pemBundle(certs ...*x509.Certificate) string {
+	var buf bytes.Buffer
+	for _, c := range certs {
+		_ = pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func assertChain(t *testing.T, chain kubernetesChain, kind ChainKind, certs ...*x509.Certificate) {
+	t.Helper()
+	if chain.kind != kind {
+		t.Fatalf("expected a %s chain, got %s", kind, chain.kind)
+	}
+	if len(chain.certs) != len(certs) {
+		t.Fatalf("expected %d certificates in the chain, got %d", len(certs), len(chain.certs))
+	}
+	for i, c := range certs {
+		if !bytes.Equal(chain.certs[i].Raw, c.Raw) {
+			t.Fatalf("chain position %d holds %q, expected %q", i, chain.certs[i].Subject.CommonName, c.Subject.CommonName)
+		}
+	}
+}
+
+func TestKubernetesSecretChainsOrdersABundleFromItsLeaf(t *testing.T) {
+	p := newTestPKI(t)
+	orders := map[string][]*x509.Certificate{
+		"leaf first":   {p.leaf, p.inter, p.root},
+		"root first":   {p.root, p.inter, p.leaf},
+		"leaf between": {p.inter, p.leaf, p.root},
+	}
+	for name, bundle := range orders {
+		t.Run(name, func(t *testing.T) {
+			status, chains := kubernetesSecretChains(pemBundle(bundle...), "")
+			if status != StatusOK || len(chains) != 1 {
+				t.Fatalf("expected one chain and status ok, got %d chains and %s", len(chains), status)
+			}
+			assertChain(t, chains[0], ChainKindLeaf, p.leaf, p.inter, p.root)
+		})
+	}
+}
+
+func TestKubernetesSecretChainsTreatsACASecretAsItsCertificate(t *testing.T) {
+	p := newTestPKI(t)
+
+	status, chains := kubernetesSecretChains(pemBundle(p.inter), "")
+	if status != StatusOK || len(chains) != 1 {
+		t.Fatalf("expected one chain and status ok, got %d chains and %s", len(chains), status)
+	}
+	assertChain(t, chains[0], ChainKindCA, p.inter)
+
+	_, chains = kubernetesSecretChains(pemBundle(p.root, p.inter), "")
+	if len(chains) != 1 {
+		t.Fatalf("an intermediate and its root are one chain, got %d", len(chains))
+	}
+	assertChain(t, chains[0], ChainKindCA, p.inter, p.root)
+}
+
+func TestKubernetesSecretChainsReadsASelfSignedLeaf(t *testing.T) {
+	key := mustKey(t)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(9), Subject: pkix.Name{CommonName: "checkout.example.com"}, DNSNames: []string{"checkout.example.com"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), BasicConstraintsValid: true,
+	}
+	leaf := mustCert(t, tmpl, tmpl, &key.PublicKey, key)
+
+	status, chains := kubernetesSecretChains(pemBundle(leaf), "")
+	if status != StatusOK || len(chains) != 1 {
+		t.Fatalf("expected one chain and status ok, got %d chains and %s", len(chains), status)
+	}
+	assertChain(t, chains[0], ChainKindLeaf, leaf)
+}
+
+func TestKubernetesSecretChainsUsesCACrtOnlyToCompleteAChain(t *testing.T) {
+	p := newTestPKI(t)
+
+	_, chains := kubernetesSecretChains(pemBundle(p.leaf), pemBundle(p.root, p.inter))
+	if len(chains) != 1 {
+		t.Fatalf("ca.crt must not start a chain of its own, got %d chains", len(chains))
+	}
+	assertChain(t, chains[0], ChainKindLeaf, p.leaf, p.inter, p.root)
+
+	_, chains = kubernetesSecretChains(pemBundle(p.leaf), "not base64")
+	if len(chains) != 1 {
+		t.Fatalf("an unreadable ca.crt must not cost the secret its certificate, got %d chains", len(chains))
+	}
+	assertChain(t, chains[0], ChainKindLeaf, p.leaf)
+}
+
+func TestKubernetesSecretChainsDedupesRepeatedCertificates(t *testing.T) {
+	p := newTestPKI(t)
+	_, chains := kubernetesSecretChains(pemBundle(p.leaf, p.leaf, p.inter, p.inter), pemBundle(p.inter))
+	if len(chains) != 1 {
+		t.Fatalf("expected one chain, got %d", len(chains))
+	}
+	assertChain(t, chains[0], ChainKindLeaf, p.leaf, p.inter)
+}
+
+func TestKubernetesSecretChainsTellsEmptyFromUnreadable(t *testing.T) {
+	p := newTestPKI(t)
+	encode := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	mangled := "-----BEGIN CERTIFICATE-----\nnot a certificate\n-----END CERTIFICATE-----\n"
+
+	cases := map[string]struct {
+		tlsCrt string
+		status FileStatus
+	}{
+		"missing":                {"", StatusNoCertificates},
+		"empty":                  {encode(""), StatusNoCertificates},
+		"whitespace":             {encode("\n  \n"), StatusNoCertificates},
+		"not base64":             {"%%%", StatusParseError},
+		"text":                   {encode("this is not a certificate\n"), StatusParseError},
+		"mangled certificate":    {encode(mangled), StatusParseError},
+		"only a private key":     {encode("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"), StatusParseError},
+		"mangled then readable":  {base64.StdEncoding.EncodeToString(append([]byte(mangled), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.leaf.Raw})...)), StatusOK},
+		"readable among garbage": {base64.StdEncoding.EncodeToString(append([]byte("some text\n"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.leaf.Raw})...)), StatusOK},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			status, chains := kubernetesSecretChains(tc.tlsCrt, "")
+			if status != tc.status {
+				t.Fatalf("expected %s, got %s", tc.status, status)
+			}
+			if (status == StatusOK) != (len(chains) > 0) {
+				t.Fatalf("status %s came with %d chains", status, len(chains))
+			}
+		})
+	}
+}
+
+func TestKubernetesSecretChainsCapsUnrelatedCertificates(t *testing.T) {
+	var bundle []*x509.Certificate
+	for i := range maxKubernetesChainsPerSecret + 3 {
+		key := mustKey(t)
+		tmpl := caTemplate(int64(100+i), "Unrelated Root "+string(rune('A'+i)), byte(100+i), time.Now().Add(time.Hour))
+		bundle = append(bundle, mustCert(t, tmpl, tmpl, &key.PublicKey, key))
+	}
+	status, chains := kubernetesSecretChains(pemBundle(bundle...), "")
+	if status != StatusOK || len(chains) != maxKubernetesChainsPerSecret {
+		t.Fatalf("expected %d chains and status ok, got %d and %s", maxKubernetesChainsPerSecret, len(chains), status)
+	}
+}
+
+func TestKubernetesResultBuilderSharesIssuersInThePool(t *testing.T) {
+	p := newTestPKI(t)
+	otherKey := mustKey(t)
+	otherTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(4), Subject: pkix.Name{CommonName: "web.example.com"}, DNSNames: []string{"web.example.com"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), BasicConstraintsValid: true,
+	}
+	other := mustCert(t, otherTmpl, p.inter, &otherKey.PublicKey, p.interKey)
+
+	b := NewKubernetesResultBuilder(1024 * 1024)
+	if !b.AddSecret("prod", "api-tls", pemBundle(p.leaf, p.inter), "") || !b.AddSecret("prod", "web-tls", pemBundle(other, p.inter), "") {
+		t.Fatal("both secrets fit the budget")
+	}
+	if !b.AddSecret("prod", "pending-tls", "", "") {
+		t.Fatal("a secret without a certificate is still recorded")
+	}
+
+	if len(b.Pool()) != 3 {
+		t.Fatalf("the shared intermediate belongs in the pool once, got %d entries", len(b.Pool()))
+	}
+	secrets := b.Secrets()
+	if len(secrets) != 3 || secrets[0].Chains[0].Indexes[1] != secrets[1].Chains[0].Indexes[1] {
+		t.Fatalf("both chains should point at the same intermediate: %+v", secrets)
+	}
+	if secrets[2].Status != StatusNoCertificates || secrets[2].Chains == nil || len(secrets[2].Chains) != 0 {
+		t.Fatalf("a secret without a certificate has an empty chain list, got %+v", secrets[2])
+	}
+}
+
+func TestKubernetesResultBuilderRefusesASecretPastTheBudget(t *testing.T) {
+	p := newTestPKI(t)
+
+	pool := NewKubernetesResultBuilder(len(p.leaf.Raw) + len(p.inter.Raw))
+	if !pool.AddSecret("prod", "api-tls", pemBundle(p.leaf, p.inter), "") {
+		t.Fatal("the first secret fits exactly")
+	}
+	if pool.AddSecret("prod", "root-tls", pemBundle(p.root), "") {
+		t.Fatal("a certificate past the pool budget must be refused")
+	}
+	if len(pool.Secrets()) != 1 || len(pool.Pool()) != 2 {
+		t.Fatalf("a refused secret must leave nothing behind, got %d secrets and %d pool entries", len(pool.Secrets()), len(pool.Pool()))
+	}
+
+	chains := newKubernetesResultBuilder(1024*1024, kubernetesChainOverheadBytes+kubernetesChainIndexBytes)
+	if !chains.AddSecret("prod", "root-tls", pemBundle(p.root), "") {
+		t.Fatal("one single-certificate chain fits the chain budget")
+	}
+	if chains.AddSecret("prod", "again-tls", pemBundle(p.root), "") {
+		t.Fatal("chains count against their own budget even when the pool does not grow")
+	}
+}

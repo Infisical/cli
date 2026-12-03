@@ -1,0 +1,173 @@
+package gatewayv2
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Infisical/infisical-merge/packages/gateway-v2/certscan"
+	"github.com/rs/zerolog/log"
+)
+
+const (
+	maxKubernetesCertScanRequestBytes = 1024 * 1024
+	maxKubernetesCertScanNamespaces   = 100
+	maxKubernetesCertScanSecrets      = 5000
+	kubernetesCertScanConcurrency     = 4
+	kubernetesCertScanDefaultTimeout  = 5 * time.Minute
+	kubernetesCertScanMaxTimeout      = 10 * time.Minute
+
+	kubernetesAuthMethodGateway = "gateway"
+	kubernetesAuthMethodToken   = "token"
+)
+
+// A scan holds its certificate pool until the response is sent, so it gets as few slots as a Windows store scan.
+var kubernetesCertScanSlots = make(chan struct{}, kubernetesCertScanConcurrency)
+
+var kubernetesNamespacePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
+// The API server's host and port are deliberately not part of the request: they come from the signed gateway
+// certificate, or from the gateway's own pod when authMethod is "gateway".
+type kubernetesCertScanRequest struct {
+	AuthMethod    string   `json:"authMethod"`
+	Token         string   `json:"token"`
+	CACertificate string   `json:"caCertificate"`
+	Insecure      bool     `json:"insecure"`
+	Namespaces    []string `json:"namespaces"`
+	MaxSecrets    int      `json:"maxSecrets"`
+	TimeoutMs     int      `json:"timeoutMs"`
+}
+
+type kubernetesCertScanResponse struct {
+	Result certscan.KubernetesScanResponse `json:"result"`
+}
+
+func (req *kubernetesCertScanRequest) normalize() error {
+	switch req.AuthMethod {
+	case kubernetesAuthMethodGateway:
+	case kubernetesAuthMethodToken:
+		req.Token = strings.TrimSpace(req.Token)
+		if req.Token == "" {
+			return errors.New(`token is required when authMethod is "token"`)
+		}
+		// net/http refuses such a header value before dialing, which would read as an unreachable API server.
+		if strings.ContainsFunc(req.Token, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			return errors.New("token must not contain control characters")
+		}
+	default:
+		return errors.New(`authMethod must be "gateway" or "token"`)
+	}
+
+	if len(req.Namespaces) > maxKubernetesCertScanNamespaces {
+		return fmt.Errorf("at most %d namespaces can be scanned at once", maxKubernetesCertScanNamespaces)
+	}
+	seen := make(map[string]bool, len(req.Namespaces))
+	for _, namespace := range req.Namespaces {
+		if len(namespace) > maxKubernetesNamespaceLength {
+			return fmt.Errorf("namespace names can be at most %d characters long", maxKubernetesNamespaceLength)
+		}
+		if !kubernetesNamespacePattern.MatchString(namespace) {
+			return fmt.Errorf("invalid namespace name %q", namespace)
+		}
+		if seen[namespace] {
+			return fmt.Errorf("namespace %q is listed more than once", namespace)
+		}
+		seen[namespace] = true
+	}
+
+	if req.MaxSecrets < 1 || req.MaxSecrets > maxKubernetesCertScanSecrets {
+		return fmt.Errorf("maxSecrets must be between 1 and %d", maxKubernetesCertScanSecrets)
+	}
+	return nil
+}
+
+func kubernetesCertScanBudget(timeoutMs int) time.Duration {
+	if timeoutMs <= 0 {
+		return kubernetesCertScanDefaultTimeout
+	}
+	if timeoutMs >= int(kubernetesCertScanMaxTimeout/time.Millisecond) {
+		return kubernetesCertScanMaxTimeout
+	}
+	return time.Duration(timeoutMs) * time.Millisecond
+}
+
+func handleDiscoveryScanKubernetesCertificates(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeRPCError(w, http.StatusMethodNotAllowed, "Only POST is supported")
+		return
+	}
+	var req kubernetesCertScanRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxKubernetesCertScanRequestBytes)).Decode(&req); err != nil {
+		writeRPCError(w, http.StatusBadRequest, "Invalid request body")
+		return
+	}
+	if err := req.normalize(); err != nil {
+		writeRPCError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var apiTarget kubernetesAPITarget
+	if req.AuthMethod == kubernetesAuthMethodGateway {
+		// Read on every scan: the projected service account token rotates.
+		config, err := loadKubernetesInClusterConfig()
+		if err != nil {
+			log.Warn().Err(err).Msg("certscan: the gateway cannot scan its own Kubernetes cluster")
+			writeRPCErrorWithKind(w, http.StatusBadGateway, err.Error(), string(failureKindNotInCluster))
+			return
+		}
+		tlsConfig, err := buildTestTLSConfig(config.host, config.caCertificate, nil)
+		if err != nil {
+			writeRPCErrorWithKind(w, http.StatusBadGateway, "the gateway's Kubernetes service account CA certificate could not be parsed", string(failureKindNotInCluster))
+			return
+		}
+		apiTarget = kubernetesAPITarget{address: net.JoinHostPort(config.host, config.port), token: config.token, tlsConfig: tlsConfig}
+	} else {
+		target, _ := r.Context().Value(rpcTargetContextKey{}).(rpcTarget)
+		if target.host == "" || target.port <= 0 {
+			writeRPCError(w, http.StatusBadRequest, "The request is not bound to a Kubernetes API server address")
+			return
+		}
+		rejectUnauthorized := !req.Insecure
+		tlsConfig, err := buildTestTLSConfig(target.host, req.CACertificate, &rejectUnauthorized)
+		if err != nil {
+			writeRPCError(w, http.StatusBadRequest, "caCertificate is not a PEM encoded certificate")
+			return
+		}
+		apiTarget = kubernetesAPITarget{address: net.JoinHostPort(target.host, strconv.Itoa(target.port)), token: req.Token, tlsConfig: tlsConfig}
+	}
+
+	waitCtx, cancelWait := context.WithTimeout(r.Context(), certScanQueueWait)
+	defer cancelWait()
+	select {
+	case kubernetesCertScanSlots <- struct{}{}:
+		defer func() { <-kubernetesCertScanSlots }()
+	case <-waitCtx.Done():
+		log.Warn().Int("concurrency", kubernetesCertScanConcurrency).Msg("certscan: no free scan slot, rejecting Kubernetes certificate scan")
+		writeRPCError(w, http.StatusServiceUnavailable, "The gateway is busy with other certificate scans. Try again shortly.")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), kubernetesCertScanBudget(req.TimeoutMs))
+	defer cancel()
+
+	result, err := scanKubernetesCertificates(ctx, apiTarget, req.Namespaces, kubernetesScanLimits{maxSecrets: req.MaxSecrets, poolBudget: kubernetesScanPoolBudget})
+	if err != nil {
+		message := redactProbeSecrets(err.Error(), apiTarget.token, req.Token)
+		log.Warn().Str("address", apiTarget.address).Str("error", message).Msg("certscan: Kubernetes certificate scan failed")
+		if errors.Is(err, errKubernetesScanTimedOut) {
+			writeRPCError(w, http.StatusGatewayTimeout, "The certificate scan did not finish in time")
+			return
+		}
+		writeRPCErrorWithKind(w, http.StatusBadGateway, message, string(classifyTestConnFailure(err)))
+		return
+	}
+	writeRPCJSON(w, http.StatusOK, kubernetesCertScanResponse{Result: result})
+}
