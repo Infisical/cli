@@ -115,6 +115,11 @@ type sessionLogRecorder struct {
 	clockSkewReported bool
 
 	closed bool
+
+	// heldMu guards held and is always taken before mu: a held row is recorded, and the recorder closed, under it,
+	// so a row released during shutdown can't fall between close's sweep and closed being set.
+	heldMu sync.Mutex
+	held   map[*heldSessionLogRecord]struct{}
 }
 
 func newSessionLogRecorder(proxyID string, shipper sessionLogShipper) *sessionLogRecorder {
@@ -123,6 +128,7 @@ func newSessionLogRecorder(proxyID string, shipper sessionLogShipper) *sessionLo
 		shipper: shipper,
 		now:     time.Now,
 		spools:  make(map[string]*sessionLogSpool),
+		held:    make(map[*heldSessionLogRecord]struct{}),
 		wake:    make(chan struct{}, 1),
 	}
 }
@@ -187,6 +193,41 @@ func (r *sessionLogRecorder) record(g *sessionLogGrant, rec sessionLogRecord) {
 	}
 }
 
+// A row whose usage arrives only when its response body is through. Close writes it with ifCut if the body
+// hasn't finished by then; releaseHeld and close each write it at most once between them.
+type heldSessionLogRecord struct {
+	grant   *sessionLogGrant
+	rec     sessionLogRecord
+	ifCut   *llmDetail
+	written bool
+}
+
+func (r *sessionLogRecorder) holdForBody(g *sessionLogGrant, rec sessionLogRecord, ifCut *llmDetail) *heldSessionLogRecord {
+	if r == nil || g == nil {
+		return nil
+	}
+	h := &heldSessionLogRecord{grant: g, rec: rec, ifCut: ifCut}
+	r.heldMu.Lock()
+	r.held[h] = struct{}{}
+	r.heldMu.Unlock()
+	return h
+}
+
+func (r *sessionLogRecorder) releaseHeld(h *heldSessionLogRecord, llm *llmDetail) {
+	if r == nil || h == nil {
+		return
+	}
+	r.heldMu.Lock()
+	defer r.heldMu.Unlock()
+	if h.written {
+		return
+	}
+	h.written = true
+	delete(r.held, h)
+	h.rec.LLM = llm
+	r.record(h.grant, h.rec)
+}
+
 // Also switches recording back on when a grant issued after logs went off arrives.
 func (r *sessionLogRecorder) admitLocked(g *sessionLogGrant, size int) bool {
 	if r.hold.off {
@@ -239,9 +280,18 @@ func (r *sessionLogRecorder) close(ctx context.Context) {
 	if r == nil {
 		return
 	}
+	// Shutdown doesn't wait for CONNECT tunnels, so a response still streaming would lose its row.
+	r.heldMu.Lock()
+	for h := range r.held {
+		h.written = true
+		h.rec.LLM = h.ifCut
+		r.record(h.grant, h.rec)
+	}
+	clear(r.held)
 	r.mu.Lock()
 	r.closed = true
 	r.mu.Unlock()
+	r.heldMu.Unlock()
 
 	r.flush(ctx, flushFinal)
 
