@@ -1011,7 +1011,7 @@ func (g *Gateway) setupTLSConfig() error {
 		},
 		ClientCAs:  clientCAPool,
 		ClientAuth: tls.RequireAndVerifyClientCert,
-		MinVersion: tls.VersionTLS12,
+		MinVersion: tls.VersionTLS13,
 		NextProtos: nextProtosForGateway(g.pkcs11Module != nil),
 	}
 	g.tlsConfig.Store(tlsConfig)

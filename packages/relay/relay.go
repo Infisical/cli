@@ -375,7 +375,7 @@ func (r *Relay) setupTLSServer() error {
 		},
 		ClientCAs:  clientCAPool,
 		ClientAuth: tls.RequireAndVerifyClientCert,
-		MinVersion: tls.VersionTLS12,
+		MinVersion: tls.VersionTLS13,
 	}
 
 	return nil
