@@ -235,6 +235,16 @@ release:
 checksum:
   name_template: "checksums.txt"
 
+signs:
+  - cmd: cosign
+    artifacts: checksum
+    output: true
+    args:
+      - "sign-blob"
+      - "--yes"
+      - "--bundle=${signature}"
+      - "${artifact}"
+
 snapshot:
   name_template: "{{ .Version }}-devel"
 
@@ -372,3 +382,12 @@ docker_manifests:
     image_templates:
       - "infisical/cli:latest-amd64"
       - "infisical/cli:latest-arm64"
+
+docker_signs:
+  - cmd: cosign
+    artifacts: manifests
+    output: true
+    args:
+      - "sign"
+      - "--yes"
+      - "${artifact}@${digest}"
