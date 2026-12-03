@@ -1011,7 +1011,7 @@ func (g *Gateway) setupTLSConfig() error {
 		},
 		ClientCAs:  clientCAPool,
 		ClientAuth: tls.RequireAndVerifyClientCert,
-		MinVersion: tls.VersionTLS12,
+		MinVersion: tls.VersionTLS13,
 		NextProtos: nextProtosForGateway(g.pkcs11Module != nil),
 	}
 	g.tlsConfig.Store(tlsConfig)
@@ -1053,9 +1053,10 @@ func (g *Gateway) createSSHConfig() (*ssh.ClientConfig, error) {
 		Timeout:         30 * time.Second,
 		Config: ssh.Config{
 			KeyExchanges: []string{
+				"mlkem768x25519-sha256",
+				"curve25519-sha256",
+				"ecdh-sha2-nistp256",
 				"diffie-hellman-group14-sha256",
-				"diffie-hellman-group16-sha512",
-				"diffie-hellman-group18-sha512",
 			},
 			Ciphers: []string{
 				"aes128-ctr",
