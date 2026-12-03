@@ -1175,7 +1175,8 @@ func (g *Gateway) handleGatewayConnection(conn net.Conn, onHandshakeSettled func
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
 	settle()
-	log.Info().Msg("TLS handshake completed successfully")
+	connState := tlsConn.ConnectionState()
+	log.Info().Str("tlsVersion", tls.VersionName(connState.Version)).Str("keyExchange", connState.CurveID.String()).Msg("TLS handshake completed successfully")
 
 	// Create reader for the TLS connection
 	reader := bufio.NewReader(tlsConn)
