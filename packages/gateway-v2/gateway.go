@@ -1053,9 +1053,9 @@ func (g *Gateway) createSSHConfig() (*ssh.ClientConfig, error) {
 		Timeout:         30 * time.Second,
 		Config: ssh.Config{
 			KeyExchanges: []string{
+				"mlkem768x25519-sha256",
+				"curve25519-sha256",
 				"diffie-hellman-group14-sha256",
-				"diffie-hellman-group16-sha512",
-				"diffie-hellman-group18-sha512",
 			},
 			Ciphers: []string{
 				"aes128-ctr",
