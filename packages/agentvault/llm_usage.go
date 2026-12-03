@@ -87,10 +87,13 @@ type llmCall struct {
 	CacheReadInputTokens    int64  `json:"cacheReadInputTokens"`
 	CacheWrite5mInputTokens int64  `json:"cacheWrite5mInputTokens"`
 	CacheWrite1hInputTokens int64  `json:"cacheWrite1hInputTokens"`
-	WebSearchRequests       int64  `json:"webSearchRequests"`
-	Speed                   string `json:"speed,omitempty"`
-	ServiceTier             string `json:"serviceTier,omitempty"`
-	InferenceGeo            string `json:"inferenceGeo,omitempty"`
+	// OpenAI's cache lifetimes, which it bills at their own multiples of the input price.
+	CacheWrite30mInputTokens int64  `json:"cacheWrite30mInputTokens"`
+	CacheWrite12hInputTokens int64  `json:"cacheWrite12hInputTokens"`
+	WebSearchRequests        int64  `json:"webSearchRequests"`
+	Speed                    string `json:"speed,omitempty"`
+	ServiceTier              string `json:"serviceTier,omitempty"`
+	InferenceGeo             string `json:"inferenceGeo,omitempty"`
 }
 
 type llmDetail struct {
@@ -113,7 +116,8 @@ func (d *llmDetail) estimateSize() int {
 }
 
 func (c llmCall) promptBand() string {
-	prompt := c.InputTokens + c.CacheReadInputTokens + c.CacheWrite5mInputTokens + c.CacheWrite1hInputTokens
+	prompt := c.InputTokens + c.CacheReadInputTokens + c.CacheWrite5mInputTokens + c.CacheWrite1hInputTokens +
+		c.CacheWrite30mInputTokens + c.CacheWrite12hInputTokens
 	switch {
 	case prompt <= 100_000:
 		return llmBandUpTo100k
@@ -498,11 +502,14 @@ type anthropicUsageJSON struct {
 }
 
 type anthropicUsage struct {
-	call       llmCall
-	hasInput   bool
-	hasOutput  bool
-	hasSearch  bool
-	iterations []anthropicUsage
+	call      llmCall
+	hasInput  bool
+	hasOutput bool
+	hasSearch bool
+	// Whether the usage split its cache writes by lifetime, and the total it reported either way.
+	hasCacheSplit   bool
+	cacheWriteTotal int64
+	iterations      []anthropicUsage
 }
 
 func parseAnthropicUsage(raw []byte) (*anthropicUsage, bool) {
@@ -534,6 +541,7 @@ func convertAnthropicUsage(u anthropicUsageJSON) (*anthropicUsage, bool) {
 	total, ok[3] = llmCount(u.CacheCreationInputTokens)
 	ok[4], ok[5] = true, true
 	if u.CacheCreation != nil {
+		out.hasCacheSplit = true
 		out.call.CacheWrite5mInputTokens, ok[4] = llmCount(u.CacheCreation.Ephemeral5m)
 		out.call.CacheWrite1hInputTokens, ok[5] = llmCount(u.CacheCreation.Ephemeral1h)
 	}
@@ -542,6 +550,7 @@ func convertAnthropicUsage(u anthropicUsageJSON) (*anthropicUsage, bool) {
 			return nil, false
 		}
 	}
+	out.cacheWriteTotal = total
 	// Older responses carry only the total, which was always the five-minute cache.
 	if out.call.CacheWrite5mInputTokens+out.call.CacheWrite1hInputTokens == 0 {
 		out.call.CacheWrite5mInputTokens = total
@@ -575,8 +584,17 @@ func mergeAnthropicUsage(start, delta *anthropicUsage) *anthropicUsage {
 	pick(&merged.call.InputTokens, delta.call.InputTokens)
 	merged.call.OutputTokens = delta.call.OutputTokens
 	pick(&merged.call.CacheReadInputTokens, delta.call.CacheReadInputTokens)
-	pick(&merged.call.CacheWrite5mInputTokens, delta.call.CacheWrite5mInputTokens)
-	pick(&merged.call.CacheWrite1hInputTokens, delta.call.CacheWrite1hInputTokens)
+	if start.hasCacheSplit && !delta.hasCacheSplit {
+		// message_delta repeats only the total, which the split in message_start already covers. Reading it as
+		// five-minute writes would count a one-hour write twice; only a total past the split adds anything.
+		if extra := delta.cacheWriteTotal - start.call.CacheWrite5mInputTokens - start.call.CacheWrite1hInputTokens; extra > 0 {
+			merged.call.CacheWrite5mInputTokens += extra
+		}
+	} else {
+		pick(&merged.call.CacheWrite5mInputTokens, delta.call.CacheWrite5mInputTokens)
+		pick(&merged.call.CacheWrite1hInputTokens, delta.call.CacheWrite1hInputTokens)
+		merged.hasCacheSplit = start.hasCacheSplit || delta.hasCacheSplit
+	}
 	pick(&merged.call.WebSearchRequests, delta.call.WebSearchRequests)
 	if delta.call.Speed != "" {
 		merged.call.Speed = delta.call.Speed
@@ -612,9 +630,6 @@ func (u *anthropicUsage) calls(topModel string) ([]llmCall, bool) {
 			return nil, false
 		}
 		anySearch = anySearch || it.hasSearch
-		if len(calls) == maxLLMCallsPerRecord {
-			continue
-		}
 		call := it.call
 		if call.Model == "" {
 			call.Model = topModel
@@ -628,7 +643,20 @@ func (u *anthropicUsage) calls(topModel string) ([]llmCall, bool) {
 		if call.InferenceGeo == "" {
 			call.InferenceGeo = u.call.InferenceGeo
 		}
-		calls = append(calls, call)
+		if len(calls) < maxLLMCallsPerRecord {
+			calls = append(calls, call)
+			continue
+		}
+		// Past the cap, an iteration's tokens join a kept call of the same model, or the last one, so the totals
+		// stay whole even though the split between iterations doesn't.
+		target := len(calls) - 1
+		for i := range calls {
+			if calls[i].Model == call.Model {
+				target = i
+				break
+			}
+		}
+		calls[target].add(call)
 	}
 	if !anySearch && u.call.WebSearchRequests > 0 {
 		calls[len(calls)-1].WebSearchRequests = u.call.WebSearchRequests
@@ -636,8 +664,24 @@ func (u *anthropicUsage) calls(topModel string) ([]llmCall, bool) {
 	return calls, true
 }
 
+func (c *llmCall) add(o llmCall) {
+	c.InputTokens += o.InputTokens
+	c.OutputTokens += o.OutputTokens
+	c.CacheReadInputTokens += o.CacheReadInputTokens
+	c.CacheWrite5mInputTokens += o.CacheWrite5mInputTokens
+	c.CacheWrite1hInputTokens += o.CacheWrite1hInputTokens
+	c.CacheWrite30mInputTokens += o.CacheWrite30mInputTokens
+	c.CacheWrite12hInputTokens += o.CacheWrite12hInputTokens
+	c.WebSearchRequests += o.WebSearchRequests
+}
+
 type openAICachedDetails struct {
-	CachedTokens json.Number `json:"cached_tokens"`
+	CachedTokens            json.Number `json:"cached_tokens"`
+	CacheWriteTokens        json.Number `json:"cache_write_tokens"`
+	CacheWriteTokensDetails *struct {
+		TTL30m json.Number `json:"ttl_30m_tokens"`
+		TTL12h json.Number `json:"ttl_12h_tokens"`
+	} `json:"cache_write_tokens_details"`
 }
 
 func parseOpenAIChatUsage(raw []byte) (*llmCall, bool) {
@@ -664,19 +708,33 @@ func parseOpenAIResponsesUsage(raw []byte) (*llmCall, bool) {
 	return openAICall(u.InputTokens, u.OutputTokens, u.InputTokensDetails)
 }
 
-// OpenAI counts cached tokens inside the prompt count; the record keeps them apart, as Anthropic reports them.
+// OpenAI counts cached reads and cache writes inside the prompt count; the record keeps them apart, as Anthropic
+// reports them. Writes without a lifetime split are the default 30-minute cache, the only one Chat Completions has.
 func openAICall(prompt, output json.Number, details *openAICachedDetails) (*llmCall, bool) {
 	in, okIn := llmCount(prompt)
 	out, okOut := llmCount(output)
-	var cached int64
-	okCached := true
+	var cached, writes, writes30m, writes12h int64
+	ok := [4]bool{true, true, true, true}
 	if details != nil {
-		cached, okCached = llmCount(details.CachedTokens)
+		cached, ok[0] = llmCount(details.CachedTokens)
+		writes, ok[1] = llmCount(details.CacheWriteTokens)
+		if d := details.CacheWriteTokensDetails; d != nil {
+			writes30m, ok[2] = llmCount(d.TTL30m)
+			writes12h, ok[3] = llmCount(d.TTL12h)
+		}
 	}
-	if !okIn || !okOut || !okCached || cached > in {
+	if !okIn || !okOut || !ok[0] || !ok[1] || !ok[2] || !ok[3] || cached > in || writes30m+writes12h > writes {
 		return nil, false
 	}
-	return &llmCall{InputTokens: in - cached, OutputTokens: out, CacheReadInputTokens: cached}, true
+	writes30m += writes - writes30m - writes12h
+	uncached := in - cached
+	if writes <= uncached {
+		uncached -= writes
+	}
+	return &llmCall{
+		InputTokens: uncached, OutputTokens: out, CacheReadInputTokens: cached,
+		CacheWrite30mInputTokens: writes30m, CacheWrite12hInputTokens: writes12h,
+	}, true
 }
 
 type llmCallKey struct {
@@ -721,7 +779,9 @@ func aggregateLLMUsage(records []sessionLogRecord) *api.AgentVaultSessionLogLLMU
 			usage.Unknown[i].Requests++
 			continue
 		}
-		for _, call := range detail.Calls {
+		// One per record, under the model that answered, so a request with several iterations counts once and the
+		// totals match the session's request count.
+		for n, call := range detail.Calls {
 			key := llmCallKey{detail.Provider, call.Model, call.Speed, call.ServiceTier, call.InferenceGeo, call.promptBand()}
 			i, ok := callIndex[key]
 			if !ok {
@@ -737,12 +797,16 @@ func aggregateLLMUsage(records []sessionLogRecord) *api.AgentVaultSessionLogLLMU
 				})
 			}
 			agg := &usage.Calls[i]
-			agg.Requests++
+			if n == len(detail.Calls)-1 {
+				agg.Requests++
+			}
 			agg.InputTokens += call.InputTokens
 			agg.OutputTokens += call.OutputTokens
 			agg.CacheReadInputTokens += call.CacheReadInputTokens
 			agg.CacheWrite5mInputTokens += call.CacheWrite5mInputTokens
 			agg.CacheWrite1hInputTokens += call.CacheWrite1hInputTokens
+			agg.CacheWrite30mInputTokens += call.CacheWrite30mInputTokens
+			agg.CacheWrite12hInputTokens += call.CacheWrite12hInputTokens
 			agg.WebSearchRequests += call.WebSearchRequests
 		}
 	}

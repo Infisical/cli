@@ -99,9 +99,62 @@ func TestLLMUsageFormats(t *testing.T) {
 			want: llmDetail{Provider: "anthropic", Model: "claude-opus-4-8", UnknownReason: llmUnknownUnrecognized},
 		},
 		{
-			name: "anthropic json keeps only the first attempts of a long fallback chain", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
+			name: "anthropic json folds iterations past the cap into a kept call of the same model", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
 			body: `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"iterations":[` + strings.TrimSuffix(strings.Repeat(`{"input_tokens":1,"output_tokens":1},`, maxLLMCallsPerRecord+5), ",") + `]}}`,
-			want: llmDetail{Provider: "anthropic", Model: "m", Calls: slices.Repeat([]llmCall{{Model: "m", InputTokens: 1, OutputTokens: 1}}, maxLLMCallsPerRecord)},
+			want: llmDetail{Provider: "anthropic", Model: "m", Calls: append(
+				[]llmCall{{Model: "m", InputTokens: 6, OutputTokens: 6}},
+				slices.Repeat([]llmCall{{Model: "m", InputTokens: 1, OutputTokens: 1}}, maxLLMCallsPerRecord-1)...,
+			)},
+		},
+		{
+			name: "anthropic json folds iterations past the cap into the last call when no kept call shares the model", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
+			body: `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"iterations":[` + strings.Repeat(`{"model":"a","input_tokens":1,"output_tokens":1},`, maxLLMCallsPerRecord) + `{"model":"b","input_tokens":4,"output_tokens":5}]}}`,
+			want: llmDetail{Provider: "anthropic", Model: "m", Calls: append(
+				slices.Repeat([]llmCall{{Model: "a", InputTokens: 1, OutputTokens: 1}}, maxLLMCallsPerRecord-1),
+				llmCall{Model: "a", InputTokens: 5, OutputTokens: 6},
+			)},
+		},
+		{
+			name: "anthropic stream keeps the one-hour split when message_delta repeats only the total", endpoint: llmEndpointAnthropicMessages, ctype: sseType, complete: true,
+			body: sse(
+				anthropicEvent("message_start", `{"type":"message_start","message":{"model":"claude-haiku-5-5","usage":{"input_tokens":3,"cache_creation_input_tokens":17463,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":17463},"output_tokens":1}}}`),
+				anthropicEvent("message_delta", `{"type":"message_delta","usage":{"input_tokens":3,"cache_creation_input_tokens":17463,"cache_read_input_tokens":0,"output_tokens":40}}`),
+				anthropicEvent("message_stop", `{"type":"message_stop"}`),
+			),
+			want: llmDetail{Provider: "anthropic", Model: "claude-haiku-5-5", Streamed: true, Calls: []llmCall{{
+				Model: "claude-haiku-5-5", InputTokens: 3, OutputTokens: 40, CacheWrite1hInputTokens: 17463,
+			}}},
+		},
+		{
+			name: "anthropic stream adds a closing total past the opening split as five-minute writes", endpoint: llmEndpointAnthropicMessages, ctype: sseType, complete: true,
+			body: sse(
+				anthropicEvent("message_start", `{"type":"message_start","message":{"model":"claude-haiku-5-5","usage":{"input_tokens":3,"cache_creation_input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":100},"output_tokens":1}}}`),
+				anthropicEvent("message_delta", `{"type":"message_delta","usage":{"cache_creation_input_tokens":130,"output_tokens":40}}`),
+				anthropicEvent("message_stop", `{"type":"message_stop"}`),
+			),
+			want: llmDetail{Provider: "anthropic", Model: "claude-haiku-5-5", Streamed: true, Calls: []llmCall{{
+				Model: "claude-haiku-5-5", InputTokens: 3, OutputTokens: 40, CacheWrite5mInputTokens: 30, CacheWrite1hInputTokens: 100,
+			}}},
+		},
+		{
+			name: "openai responses json splits cache writes by lifetime", endpoint: llmEndpointOpenAIResponses, ctype: jsonType, complete: true,
+			body: `{"model":"gpt-5.6-sol","usage":{"input_tokens":12000,"input_tokens_details":{"cached_tokens":4000,"cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}},"output_tokens":50}}`,
+			want: llmDetail{Provider: "openai", Model: "gpt-5.6-sol", Calls: []llmCall{{
+				Model: "gpt-5.6-sol", InputTokens: 1000, OutputTokens: 50, CacheReadInputTokens: 4000,
+				CacheWrite30mInputTokens: 3000, CacheWrite12hInputTokens: 4000,
+			}}},
+		},
+		{
+			name: "openai chat json counts cache writes without a split as the 30-minute cache", endpoint: llmEndpointOpenAIChat, ctype: jsonType, complete: true,
+			body: `{"model":"gpt-5.6-terra","usage":{"prompt_tokens":900,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":100,"cache_write_tokens":500}}}`,
+			want: llmDetail{Provider: "openai", Model: "gpt-5.6-terra", Calls: []llmCall{{
+				Model: "gpt-5.6-terra", InputTokens: 300, OutputTokens: 10, CacheReadInputTokens: 100, CacheWrite30mInputTokens: 500,
+			}}},
+		},
+		{
+			name: "openai json whose lifetime split exceeds its cache writes is unrecognized", endpoint: llmEndpointOpenAIResponses, ctype: jsonType, complete: true,
+			body: `{"model":"gpt-5.6-sol","usage":{"input_tokens":100,"input_tokens_details":{"cache_write_tokens":5,"cache_write_tokens_details":{"ttl_30m_tokens":3,"ttl_12h_tokens":4}},"output_tokens":1}}`,
+			want: llmDetail{Provider: "openai", Model: "gpt-5.6-sol", UnknownReason: llmUnknownUnrecognized},
 		},
 		{
 			name: "anthropic json with a model outside the pattern keeps the usage", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
@@ -383,7 +436,8 @@ func TestAChunkSumsItsLLMUsageByModelAndPromptBand(t *testing.T) {
 			{Provider: "anthropic", Model: "claude-haiku-5-5", Speed: "standard", PromptBand: llmBandUpTo200k, Requests: 2, InputTokens: 260_000, CacheReadInputTokens: 30_000, CacheWrite5mInputTokens: 10_000, CacheWrite1hInputTokens: 1},
 			{Provider: "openai", Model: "gpt-5.1", ServiceTier: "default", PromptBand: llmBandUpTo272k, Requests: 1, InputTokens: 272_000},
 			{Provider: "openai", Model: "gpt-5.1", ServiceTier: "default", PromptBand: llmBandOver272k, Requests: 1, InputTokens: 272_001},
-			{Provider: "anthropic", Model: "claude-fable-5-2", PromptBand: llmBandUpTo100k, Requests: 1, InputTokens: 7, OutputTokens: 2},
+			// A request counts once, under the model that answered it.
+			{Provider: "anthropic", Model: "claude-fable-5-2", PromptBand: llmBandUpTo100k, Requests: 0, InputTokens: 7, OutputTokens: 2},
 			{Provider: "anthropic", Model: "claude-opus-4-8", PromptBand: llmBandUpTo100k, Requests: 1, InputTokens: 7, OutputTokens: 9, WebSearchRequests: 1},
 		},
 		Unknown: []api.AgentVaultSessionLogLLMUnknown{
@@ -451,7 +505,8 @@ func TestASealedChunkCarriesItsLLMUsage(t *testing.T) {
 	wantCall := map[string]any{
 		"provider": "anthropic", "model": "claude-sonnet-5-5", "speed": "standard", "serviceTier": "standard",
 		"inferenceGeo": "global", "promptBand": "up_to_100k", "requests": 1.0, "inputTokens": 10.0, "outputTokens": 20.0,
-		"cacheReadInputTokens": 0.0, "cacheWrite5mInputTokens": 0.0, "cacheWrite1hInputTokens": 0.0, "webSearchRequests": 0.0,
+		"cacheReadInputTokens": 0.0, "cacheWrite5mInputTokens": 0.0, "cacheWrite1hInputTokens": 0.0,
+		"cacheWrite30mInputTokens": 0.0, "cacheWrite12hInputTokens": 0.0, "webSearchRequests": 0.0,
 	}
 	if calls := llm["calls"].([]any); len(calls) != 1 || !reflect.DeepEqual(calls[0], wantCall) {
 		t.Fatalf("calls %v", llm["calls"])
@@ -469,7 +524,7 @@ func TestTheRecordCarriesTheLLMShapeTheBrowserReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"provider":"openai","model":"gpt-5.1","streamed":true,"calls":[{"model":"gpt-5.1","inputTokens":1,"outputTokens":2,"cacheReadInputTokens":0,"cacheWrite5mInputTokens":0,"cacheWrite1hInputTokens":0,"webSearchRequests":0}]}`
+	want := `{"provider":"openai","model":"gpt-5.1","streamed":true,"calls":[{"model":"gpt-5.1","inputTokens":1,"outputTokens":2,"cacheReadInputTokens":0,"cacheWrite5mInputTokens":0,"cacheWrite1hInputTokens":0,"cacheWrite30mInputTokens":0,"cacheWrite12hInputTokens":0,"webSearchRequests":0}]}`
 	if string(encoded) != want {
 		t.Fatalf("encoded %s", encoded)
 	}

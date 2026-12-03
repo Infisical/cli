@@ -319,19 +319,21 @@ type AgentVaultSessionLogLLMUsage struct {
 }
 
 type AgentVaultSessionLogLLMCall struct {
-	Provider                string `json:"provider"`
-	Model                   string `json:"model,omitempty"`
-	Speed                   string `json:"speed,omitempty"`
-	ServiceTier             string `json:"serviceTier,omitempty"`
-	InferenceGeo            string `json:"inferenceGeo,omitempty"`
-	PromptBand              string `json:"promptBand"`
-	Requests                int64  `json:"requests"`
-	InputTokens             int64  `json:"inputTokens"`
-	OutputTokens            int64  `json:"outputTokens"`
-	CacheReadInputTokens    int64  `json:"cacheReadInputTokens"`
-	CacheWrite5mInputTokens int64  `json:"cacheWrite5mInputTokens"`
-	CacheWrite1hInputTokens int64  `json:"cacheWrite1hInputTokens"`
-	WebSearchRequests       int64  `json:"webSearchRequests"`
+	Provider                 string `json:"provider"`
+	Model                    string `json:"model,omitempty"`
+	Speed                    string `json:"speed,omitempty"`
+	ServiceTier              string `json:"serviceTier,omitempty"`
+	InferenceGeo             string `json:"inferenceGeo,omitempty"`
+	PromptBand               string `json:"promptBand"`
+	Requests                 int64  `json:"requests"`
+	InputTokens              int64  `json:"inputTokens"`
+	OutputTokens             int64  `json:"outputTokens"`
+	CacheReadInputTokens     int64  `json:"cacheReadInputTokens"`
+	CacheWrite5mInputTokens  int64  `json:"cacheWrite5mInputTokens"`
+	CacheWrite1hInputTokens  int64  `json:"cacheWrite1hInputTokens"`
+	CacheWrite30mInputTokens int64  `json:"cacheWrite30mInputTokens"`
+	CacheWrite12hInputTokens int64  `json:"cacheWrite12hInputTokens"`
+	WebSearchRequests        int64  `json:"webSearchRequests"`
 }
 
 type AgentVaultSessionLogLLMUnknown struct {
