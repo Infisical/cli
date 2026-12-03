@@ -683,6 +683,11 @@ func mergeLLMCallsByPrice(calls []llmCall) ([]llmCall, bool) {
 		index[key] = len(merged)
 		merged = append(merged, call)
 	}
+	// The last call is the one that answered, which counts the request and takes the top-level web searches, so its
+	// group stays last whatever order the groups first appeared in.
+	last := calls[len(calls)-1]
+	answered := index[priceKey{last.Model, last.Speed, last.ServiceTier, last.InferenceGeo, last.promptBand()}]
+	merged = append(append(merged[:answered:answered], merged[answered+1:]...), merged[answered])
 	return merged, true
 }
 
@@ -822,6 +827,7 @@ func aggregateLLMUsage(records []sessionLogRecord) *api.AgentVaultSessionLogLLMU
 			if n == len(detail.Calls)-1 {
 				agg.Requests++
 			}
+			agg.Calls++
 			agg.InputTokens += call.InputTokens
 			agg.OutputTokens += call.OutputTokens
 			agg.CacheReadInputTokens += call.CacheReadInputTokens

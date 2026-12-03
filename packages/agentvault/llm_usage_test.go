@@ -106,6 +106,14 @@ func TestLLMUsageFormats(t *testing.T) {
 			}},
 		},
 		{
+			name: "anthropic json past the cap keeps the answering model's group last", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
+			body: `{"model":"a","usage":{"input_tokens":1,"output_tokens":1,"iterations":[{"model":"a","input_tokens":1,"output_tokens":1},{"model":"b","input_tokens":2,"output_tokens":2},` + strings.TrimSuffix(strings.Repeat(`{"model":"a","input_tokens":1,"output_tokens":1},`, maxLLMCallsPerRecord-1), ",") + `]}}`,
+			want: llmDetail{Provider: "anthropic", Model: "a", Calls: []llmCall{
+				{Model: "b", InputTokens: 2, OutputTokens: 2, PromptBand: llmBandUpTo100k},
+				{Model: "a", InputTokens: maxLLMCallsPerRecord, OutputTokens: maxLLMCallsPerRecord, PromptBand: llmBandUpTo100k},
+			}},
+		},
+		{
 			name: "anthropic json past the cap keeps each iteration's prompt band", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
 			body: `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"iterations":[` + strings.TrimSuffix(strings.Repeat(`{"input_tokens":60000,"output_tokens":1},`, maxLLMCallsPerRecord+1), ",") + `]}}`,
 			want: llmDetail{Provider: "anthropic", Model: "m", Calls: []llmCall{
@@ -440,14 +448,14 @@ func TestAChunkSumsItsLLMUsageByModelAndPromptBand(t *testing.T) {
 	got := aggregateLLMUsage(records)
 	want := &api.AgentVaultSessionLogLLMUsage{
 		Calls: []api.AgentVaultSessionLogLLMCall{
-			{Provider: "anthropic", Model: "claude-haiku-5-5", Speed: "standard", PromptBand: llmBandUpTo100k, Requests: 2, InputTokens: 3000, OutputTokens: 30, CacheReadInputTokens: 5},
+			{Provider: "anthropic", Model: "claude-haiku-5-5", Speed: "standard", PromptBand: llmBandUpTo100k, Requests: 2, Calls: 2, InputTokens: 3000, OutputTokens: 30, CacheReadInputTokens: 5},
 			// 100,001 and exactly 200,000 prompt tokens share the up_to_200k band.
-			{Provider: "anthropic", Model: "claude-haiku-5-5", Speed: "standard", PromptBand: llmBandUpTo200k, Requests: 2, InputTokens: 260_000, CacheReadInputTokens: 30_000, CacheWrite5mInputTokens: 10_000, CacheWrite1hInputTokens: 1},
-			{Provider: "openai", Model: "gpt-5.1", ServiceTier: "default", PromptBand: llmBandUpTo272k, Requests: 1, InputTokens: 272_000},
-			{Provider: "openai", Model: "gpt-5.1", ServiceTier: "default", PromptBand: llmBandOver272k, Requests: 1, InputTokens: 272_001},
+			{Provider: "anthropic", Model: "claude-haiku-5-5", Speed: "standard", PromptBand: llmBandUpTo200k, Requests: 2, Calls: 2, InputTokens: 260_000, CacheReadInputTokens: 30_000, CacheWrite5mInputTokens: 10_000, CacheWrite1hInputTokens: 1},
+			{Provider: "openai", Model: "gpt-5.1", ServiceTier: "default", PromptBand: llmBandUpTo272k, Requests: 1, Calls: 1, InputTokens: 272_000},
+			{Provider: "openai", Model: "gpt-5.1", ServiceTier: "default", PromptBand: llmBandOver272k, Requests: 1, Calls: 1, InputTokens: 272_001},
 			// A request counts once, under the model that answered it.
-			{Provider: "anthropic", Model: "claude-fable-5-2", PromptBand: llmBandUpTo100k, Requests: 0, InputTokens: 7, OutputTokens: 2},
-			{Provider: "anthropic", Model: "claude-opus-4-8", PromptBand: llmBandUpTo100k, Requests: 1, InputTokens: 7, OutputTokens: 9, WebSearchRequests: 1},
+			{Provider: "anthropic", Model: "claude-fable-5-2", PromptBand: llmBandUpTo100k, Requests: 0, Calls: 1, InputTokens: 7, OutputTokens: 2},
+			{Provider: "anthropic", Model: "claude-opus-4-8", PromptBand: llmBandUpTo100k, Requests: 1, Calls: 1, InputTokens: 7, OutputTokens: 9, WebSearchRequests: 1},
 		},
 		Unknown: []api.AgentVaultSessionLogLLMUnknown{
 			{Provider: "openai", Reason: llmUnknownStreamWithoutUsage, Requests: 2},
@@ -513,7 +521,7 @@ func TestASealedChunkCarriesItsLLMUsage(t *testing.T) {
 	}
 	wantCall := map[string]any{
 		"provider": "anthropic", "model": "claude-sonnet-5-5", "speed": "standard", "serviceTier": "standard",
-		"inferenceGeo": "global", "promptBand": "up_to_100k", "requests": 1.0, "inputTokens": 10.0, "outputTokens": 20.0,
+		"inferenceGeo": "global", "promptBand": "up_to_100k", "requests": 1.0, "calls": 1.0, "inputTokens": 10.0, "outputTokens": 20.0,
 		"cacheReadInputTokens": 0.0, "cacheWrite5mInputTokens": 0.0, "cacheWrite1hInputTokens": 0.0,
 		"cacheWrite30mInputTokens": 0.0, "cacheWrite12hInputTokens": 0.0, "webSearchRequests": 0.0,
 	}
