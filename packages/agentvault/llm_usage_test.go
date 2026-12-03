@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -99,20 +98,30 @@ func TestLLMUsageFormats(t *testing.T) {
 			want: llmDetail{Provider: "anthropic", Model: "claude-opus-4-8", UnknownReason: llmUnknownUnrecognized},
 		},
 		{
-			name: "anthropic json folds iterations past the cap into a kept call of the same model", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
-			body: `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"iterations":[` + strings.TrimSuffix(strings.Repeat(`{"input_tokens":1,"output_tokens":1},`, maxLLMCallsPerRecord+5), ",") + `]}}`,
-			want: llmDetail{Provider: "anthropic", Model: "m", Calls: append(
-				[]llmCall{{Model: "m", InputTokens: 6, OutputTokens: 6}},
-				slices.Repeat([]llmCall{{Model: "m", InputTokens: 1, OutputTokens: 1}}, maxLLMCallsPerRecord-1)...,
-			)},
+			name: "anthropic json past the cap sums iterations priced alike", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
+			body: `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"iterations":[` + strings.Repeat(`{"input_tokens":1,"output_tokens":1},`, maxLLMCallsPerRecord+4) + `{"model":"b","input_tokens":4,"output_tokens":5}]}}`,
+			want: llmDetail{Provider: "anthropic", Model: "m", Calls: []llmCall{
+				{Model: "m", InputTokens: maxLLMCallsPerRecord + 4, OutputTokens: maxLLMCallsPerRecord + 4, PromptBand: llmBandUpTo100k},
+				{Model: "b", InputTokens: 4, OutputTokens: 5, PromptBand: llmBandUpTo100k},
+			}},
 		},
 		{
-			name: "anthropic json folds iterations past the cap into the last call when no kept call shares the model", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
-			body: `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"iterations":[` + strings.Repeat(`{"model":"a","input_tokens":1,"output_tokens":1},`, maxLLMCallsPerRecord) + `{"model":"b","input_tokens":4,"output_tokens":5}]}}`,
-			want: llmDetail{Provider: "anthropic", Model: "m", Calls: append(
-				slices.Repeat([]llmCall{{Model: "a", InputTokens: 1, OutputTokens: 1}}, maxLLMCallsPerRecord-1),
-				llmCall{Model: "a", InputTokens: 5, OutputTokens: 6},
-			)},
+			name: "anthropic json past the cap keeps each iteration's prompt band", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
+			body: `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"iterations":[` + strings.TrimSuffix(strings.Repeat(`{"input_tokens":60000,"output_tokens":1},`, maxLLMCallsPerRecord+1), ",") + `]}}`,
+			want: llmDetail{Provider: "anthropic", Model: "m", Calls: []llmCall{
+				{Model: "m", InputTokens: 60000 * (maxLLMCallsPerRecord + 1), OutputTokens: maxLLMCallsPerRecord + 1, PromptBand: llmBandUpTo100k},
+			}},
+		},
+		{
+			name: "anthropic json with more distinct prices than the cap is unrecognized", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
+			body: `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"iterations":[` + func() string {
+				parts := make([]string, maxLLMCallsPerRecord+1)
+				for i := range parts {
+					parts[i] = fmt.Sprintf(`{"model":"m%d","input_tokens":1,"output_tokens":1}`, i)
+				}
+				return strings.Join(parts, ",")
+			}() + `]}}`,
+			want: llmDetail{Provider: "anthropic", Model: "m", UnknownReason: llmUnknownUnrecognized},
 		},
 		{
 			name: "anthropic stream keeps the one-hour split when message_delta repeats only the total", endpoint: llmEndpointAnthropicMessages, ctype: sseType, complete: true,

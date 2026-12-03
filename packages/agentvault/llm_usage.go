@@ -94,6 +94,9 @@ type llmCall struct {
 	Speed                    string `json:"speed,omitempty"`
 	ServiceTier              string `json:"serviceTier,omitempty"`
 	InferenceGeo             string `json:"inferenceGeo,omitempty"`
+	// Set when the call sums several iterations, each of whose prompt fell in this band; the band of the summed counts
+	// would price them as one larger prompt.
+	PromptBand string `json:"promptBand,omitempty"`
 }
 
 type llmDetail struct {
@@ -116,6 +119,9 @@ func (d *llmDetail) estimateSize() int {
 }
 
 func (c llmCall) promptBand() string {
+	if c.PromptBand != "" {
+		return c.PromptBand
+	}
 	prompt := c.InputTokens + c.CacheReadInputTokens + c.CacheWrite5mInputTokens + c.CacheWrite1hInputTokens +
 		c.CacheWrite30mInputTokens + c.CacheWrite12hInputTokens
 	switch {
@@ -623,7 +629,7 @@ func (u *anthropicUsage) calls(topModel string) ([]llmCall, bool) {
 		call.Model = topModel
 		return []llmCall{call}, true
 	}
-	calls := make([]llmCall, 0, min(len(u.iterations), maxLLMCallsPerRecord))
+	calls := make([]llmCall, 0, len(u.iterations))
 	anySearch := false
 	for _, it := range u.iterations {
 		if !it.hasInput || !it.hasOutput {
@@ -643,25 +649,41 @@ func (u *anthropicUsage) calls(topModel string) ([]llmCall, bool) {
 		if call.InferenceGeo == "" {
 			call.InferenceGeo = u.call.InferenceGeo
 		}
-		if len(calls) < maxLLMCallsPerRecord {
-			calls = append(calls, call)
-			continue
+		calls = append(calls, call)
+	}
+	if len(calls) > maxLLMCallsPerRecord {
+		var ok bool
+		if calls, ok = mergeLLMCallsByPrice(calls); !ok {
+			return nil, false
 		}
-		// Past the cap, an iteration's tokens join a kept call of the same model, or the last one, so the totals
-		// stay whole even though the split between iterations doesn't.
-		target := len(calls) - 1
-		for i := range calls {
-			if calls[i].Model == call.Model {
-				target = i
-				break
-			}
-		}
-		calls[target].add(call)
 	}
 	if !anySearch && u.call.WebSearchRequests > 0 {
 		calls[len(calls)-1].WebSearchRequests = u.call.WebSearchRequests
 	}
 	return calls, true
+}
+
+// Sums iterations that would be priced the same way, keeping each one's prompt band, so a long tool loop fits the
+// per-record cap without changing what it costs. More distinct prices than the cap can't be kept faithfully, so the
+// request reads as unrecognized rather than mispriced.
+func mergeLLMCallsByPrice(calls []llmCall) ([]llmCall, bool) {
+	type priceKey struct{ model, speed, serviceTier, inferenceGeo, band string }
+	merged := make([]llmCall, 0, maxLLMCallsPerRecord)
+	index := map[priceKey]int{}
+	for _, call := range calls {
+		key := priceKey{call.Model, call.Speed, call.ServiceTier, call.InferenceGeo, call.promptBand()}
+		if i, ok := index[key]; ok {
+			merged[i].add(call)
+			continue
+		}
+		if len(merged) == maxLLMCallsPerRecord {
+			return nil, false
+		}
+		call.PromptBand = key.band
+		index[key] = len(merged)
+		merged = append(merged, call)
+	}
+	return merged, true
 }
 
 func (c *llmCall) add(o llmCall) {
