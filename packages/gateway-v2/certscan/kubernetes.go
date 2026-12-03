@@ -159,7 +159,9 @@ func parseCertificateBlocks(data []byte) []*x509.Certificate {
 }
 
 // buildKubernetesChains starts one chain at every bottom certificate: one in tls.crt that no other certificate in
-// tls.crt names as its issuer. The ca.crt certificates only complete chains and never start one.
+// tls.crt names as its issuer. A tls.crt certificate that no chain passes through, such as a second copy of an
+// intermediate cross-signed by another root, then starts a chain of its own, so every certificate in tls.crt is
+// returned, as buildChains does for files. The ca.crt certificates only complete chains and never start one.
 func buildKubernetesChains(bundle, issuers []*x509.Certificate) []kubernetesChain {
 	bundle = dedupeCertificates(bundle)
 	// The bundle comes first, so it keeps its indexes and wins over a ca.crt copy of the same certificate.
@@ -182,15 +184,18 @@ func buildKubernetesChains(bundle, issuers []*x509.Certificate) []kubernetesChai
 		}
 	}
 
+	used := make(map[int]bool, len(pool))
 	var chains []kubernetesChain
 	for i := range bundle {
 		if !isIssuer[i] && len(chains) < maxKubernetesChainsPerSecret {
-			chains = append(chains, kubernetesChainFrom(i, pool))
+			chains = append(chains, kubernetesChainFrom(i, pool, used))
 		}
 	}
-	// Certificates that only issue one another leave no bottom, and the secret still holds certificates.
-	if len(chains) == 0 && len(bundle) > 0 {
-		chains = append(chains, kubernetesChainFrom(0, pool))
+	// Also covers certificates that only issue one another, which leave no bottom.
+	for i := range bundle {
+		if !used[i] && len(chains) < maxKubernetesChainsPerSecret {
+			chains = append(chains, kubernetesChainFrom(i, pool, used))
+		}
 	}
 	return chains
 }
@@ -200,12 +205,14 @@ func keyIDsAllowIssuer(cert, issuer *x509.Certificate) bool {
 	return len(cert.AuthorityKeyId) == 0 || len(issuer.SubjectKeyId) == 0 || bytes.Equal(cert.AuthorityKeyId, issuer.SubjectKeyId)
 }
 
-func kubernetesChainFrom(start int, pool []*x509.Certificate) kubernetesChain {
+// Marks every certificate the chain includes in used.
+func kubernetesChainFrom(start int, pool []*x509.Certificate, used map[int]bool) kubernetesChain {
 	current := pool[start]
 	chain := kubernetesChain{kind: ChainKindLeaf, certs: []*x509.Certificate{current}}
 	if isCACert(current) {
 		chain.kind = ChainKindCA
 	}
+	used[start] = true
 	visited := map[int]bool{start: true}
 	for !isSelfIssued(current) && len(chain.certs) < maxChainLength {
 		next := findIssuer(current, pool, visited)
@@ -213,6 +220,7 @@ func kubernetesChainFrom(start int, pool []*x509.Certificate) kubernetesChain {
 			break
 		}
 		visited[next] = true
+		used[next] = true
 		current = pool[next]
 		chain.certs = append(chain.certs, current)
 	}

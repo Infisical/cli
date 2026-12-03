@@ -70,12 +70,13 @@ func (req *kubernetesCertScanRequest) normalize() error {
 		return fmt.Errorf("at most %d namespaces can be scanned at once", maxKubernetesCertScanNamespaces)
 	}
 	seen := make(map[string]bool, len(req.Namespaces))
-	for _, namespace := range req.Namespaces {
+	for i, namespace := range req.Namespaces {
 		if len(namespace) > maxKubernetesNamespaceLength {
 			return fmt.Errorf("namespace names can be at most %d characters long", maxKubernetesNamespaceLength)
 		}
 		if !kubernetesNamespacePattern.MatchString(namespace) {
-			return fmt.Errorf("invalid namespace name %q", namespace)
+			// Names the position only: a value that failed validation can be anything, including a pasted credential.
+			return fmt.Errorf("namespaces[%d] is not a valid namespace name", i)
 		}
 		if seen[namespace] {
 			return fmt.Errorf("namespace %q is listed more than once", namespace)

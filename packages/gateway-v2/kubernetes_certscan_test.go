@@ -610,6 +610,22 @@ func TestKubernetesScanRPCRejectsInvalidRequests(t *testing.T) {
 	}
 }
 
+func TestKubernetesScanRPCLeavesARejectedNamespaceOutOfTheError(t *testing.T) {
+	pasted := "sk_live_" + strings.Repeat("x", 24)
+	body := map[string]any{"authMethod": "token", "token": fakeKubernetesToken, "maxSecrets": 100, "namespaces": []string{"prod", pasted}}
+
+	got := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: "127.0.0.1", port: 1})
+	if got.status != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", got.status, got.raw)
+	}
+	if bytes.Contains(got.raw, []byte(pasted)) {
+		t.Fatalf("the error repeats the rejected namespace: %s", got.raw)
+	}
+	if !bytes.Contains(got.raw, []byte("namespaces[1]")) {
+		t.Fatalf("the error should name the position of the rejected namespace: %s", got.raw)
+	}
+}
+
 func TestKubernetesScanRPCTokenMethodUsesTheCertBoundTarget(t *testing.T) {
 	certs := newTestCertificates(t)
 	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "web-tls"))

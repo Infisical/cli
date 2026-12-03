@@ -99,6 +99,23 @@ func TestKubernetesSecretChainsUsesCACrtOnlyToCompleteAChain(t *testing.T) {
 	assertChain(t, chains[0], ChainKindLeaf, p.leaf)
 }
 
+func TestKubernetesSecretChainsKeepsACrossSignedCopyOfAnIntermediate(t *testing.T) {
+	p := newTestPKI(t)
+	otherRootKey := mustKey(t)
+	otherRootTmpl := caTemplate(10, "Other Root CA", 9, time.Now().Add(24*time.Hour))
+	otherRoot := mustCert(t, otherRootTmpl, otherRootTmpl, &otherRootKey.PublicKey, otherRootKey)
+	// The same intermediate, with the same subject and key, cross-signed by another root.
+	crossTmpl := caTemplate(11, p.inter.Subject.CommonName, p.inter.SubjectKeyId[0], time.Now().Add(24*time.Hour))
+	crossSigned := mustCert(t, crossTmpl, otherRoot, &p.interKey.PublicKey, otherRootKey)
+
+	status, chains := kubernetesSecretChains(pemBundle(p.leaf, p.inter, crossSigned), pemBundle(p.root, otherRoot))
+	if status != StatusOK || len(chains) != 2 {
+		t.Fatalf("expected two chains and status ok, got %d chains and %s", len(chains), status)
+	}
+	assertChain(t, chains[0], ChainKindLeaf, p.leaf, p.inter, p.root)
+	assertChain(t, chains[1], ChainKindCA, crossSigned, otherRoot)
+}
+
 func TestKubernetesSecretChainsDedupesRepeatedCertificates(t *testing.T) {
 	p := newTestPKI(t)
 	_, chains := kubernetesSecretChains(pemBundle(p.leaf, p.leaf, p.inter, p.inter), pemBundle(p.inter))
