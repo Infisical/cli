@@ -97,6 +97,12 @@ type llmCall struct {
 	// Set when the call sums several iterations, each of whose prompt fell in this band; the band of the summed counts
 	// would price them as one larger prompt.
 	PromptBand string `json:"promptBand,omitempty"`
+	// How many iterations the call sums, when more than one.
+	Steps int64 `json:"steps,omitempty"`
+}
+
+func (c llmCall) steps() int64 {
+	return max(c.Steps, 1)
 }
 
 type llmDetail struct {
@@ -673,6 +679,7 @@ func mergeLLMCallsByPrice(calls []llmCall) ([]llmCall, bool) {
 	for _, call := range calls {
 		key := priceKey{call.Model, call.Speed, call.ServiceTier, call.InferenceGeo, call.promptBand()}
 		if i, ok := index[key]; ok {
+			merged[i].Steps = merged[i].steps() + call.steps()
 			merged[i].add(call)
 			continue
 		}
@@ -827,7 +834,7 @@ func aggregateLLMUsage(records []sessionLogRecord) *api.AgentVaultSessionLogLLMU
 			if n == len(detail.Calls)-1 {
 				agg.Requests++
 			}
-			agg.Calls++
+			agg.Calls += call.steps()
 			agg.InputTokens += call.InputTokens
 			agg.OutputTokens += call.OutputTokens
 			agg.CacheReadInputTokens += call.CacheReadInputTokens

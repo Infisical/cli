@@ -101,7 +101,7 @@ func TestLLMUsageFormats(t *testing.T) {
 			name: "anthropic json past the cap sums iterations priced alike", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
 			body: `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"iterations":[` + strings.Repeat(`{"input_tokens":1,"output_tokens":1},`, maxLLMCallsPerRecord+4) + `{"model":"b","input_tokens":4,"output_tokens":5}]}}`,
 			want: llmDetail{Provider: "anthropic", Model: "m", Calls: []llmCall{
-				{Model: "m", InputTokens: maxLLMCallsPerRecord + 4, OutputTokens: maxLLMCallsPerRecord + 4, PromptBand: llmBandUpTo100k},
+				{Model: "m", InputTokens: maxLLMCallsPerRecord + 4, OutputTokens: maxLLMCallsPerRecord + 4, PromptBand: llmBandUpTo100k, Steps: maxLLMCallsPerRecord + 4},
 				{Model: "b", InputTokens: 4, OutputTokens: 5, PromptBand: llmBandUpTo100k},
 			}},
 		},
@@ -110,14 +110,14 @@ func TestLLMUsageFormats(t *testing.T) {
 			body: `{"model":"a","usage":{"input_tokens":1,"output_tokens":1,"iterations":[{"model":"a","input_tokens":1,"output_tokens":1},{"model":"b","input_tokens":2,"output_tokens":2},` + strings.TrimSuffix(strings.Repeat(`{"model":"a","input_tokens":1,"output_tokens":1},`, maxLLMCallsPerRecord-1), ",") + `]}}`,
 			want: llmDetail{Provider: "anthropic", Model: "a", Calls: []llmCall{
 				{Model: "b", InputTokens: 2, OutputTokens: 2, PromptBand: llmBandUpTo100k},
-				{Model: "a", InputTokens: maxLLMCallsPerRecord, OutputTokens: maxLLMCallsPerRecord, PromptBand: llmBandUpTo100k},
+				{Model: "a", InputTokens: maxLLMCallsPerRecord, OutputTokens: maxLLMCallsPerRecord, PromptBand: llmBandUpTo100k, Steps: maxLLMCallsPerRecord},
 			}},
 		},
 		{
 			name: "anthropic json past the cap keeps each iteration's prompt band", endpoint: llmEndpointAnthropicMessages, ctype: jsonType, complete: true,
 			body: `{"model":"m","usage":{"input_tokens":1,"output_tokens":1,"iterations":[` + strings.TrimSuffix(strings.Repeat(`{"input_tokens":60000,"output_tokens":1},`, maxLLMCallsPerRecord+1), ",") + `]}}`,
 			want: llmDetail{Provider: "anthropic", Model: "m", Calls: []llmCall{
-				{Model: "m", InputTokens: 60000 * (maxLLMCallsPerRecord + 1), OutputTokens: maxLLMCallsPerRecord + 1, PromptBand: llmBandUpTo100k},
+				{Model: "m", InputTokens: 60000 * (maxLLMCallsPerRecord + 1), OutputTokens: maxLLMCallsPerRecord + 1, PromptBand: llmBandUpTo100k, Steps: maxLLMCallsPerRecord + 1},
 			}},
 		},
 		{
@@ -492,6 +492,15 @@ func TestAChunkCapsItsLLMUsageEntries(t *testing.T) {
 	got := aggregateLLMUsage(records)
 	if len(got.Calls) != maxLLMCallsPerChunk || len(got.Unknown) != maxLLMUnknownPerChunk {
 		t.Fatalf("%d calls and %d unknown entries", len(got.Calls), len(got.Unknown))
+	}
+}
+
+func TestAChunkCountsEveryStepOfAMergedCall(t *testing.T) {
+	got := aggregateLLMUsage([]sessionLogRecord{
+		llmRecord("anthropic", llmCall{Model: "m", InputTokens: 9, OutputTokens: 9, PromptBand: llmBandUpTo100k, Steps: 9}),
+	})
+	if len(got.Calls) != 1 || got.Calls[0].Calls != 9 || got.Calls[0].Requests != 1 {
+		t.Fatalf("calls %+v", got.Calls)
 	}
 }
 
