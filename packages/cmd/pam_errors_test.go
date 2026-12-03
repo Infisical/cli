@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Infisical/infisical-merge/packages/api"
+	pam "github.com/Infisical/infisical-merge/packages/pam/local"
 	"github.com/Infisical/infisical-merge/packages/util"
 )
 
@@ -14,6 +16,8 @@ func pamConstructedErrors() []*util.CLIError {
 	invocation := pamAccessInvocation{Path: "prod/orders-db", HasCommand: true}
 	return []*util.CLIError{
 		errPAMAuthRequired(cause),
+		devicePostureFailure(nil, cause),
+		errPAMDeviceCheckExpired(cause),
 		errPAMAccountNotFound("prod/orders-db", cause),
 		errPAMAccountOrFolderNotFound("prod"),
 		errPAMInvalidPath("prod"),
@@ -42,6 +46,13 @@ func pamConstructedErrors() []*util.CLIError {
 		errPAMApprovedRerun(invocation),
 		errPAMMFARequiredAfterApproval(invocation, "https://app.infisical.com/mfa-session/abc123", "abc123"),
 		errPAMNotMember(cause, true),
+		errPAMDeviceCheckFailed(nil),
+		errPAMDeviceInfoUnavailable(cause),
+		errPAMInvalidVerificationCode("abc; rm -rf /"),
+		errPAMVerificationCode(404, cause),
+		errPAMVerificationCode(400, cause),
+		errPAMVerificationCode(409, cause),
+		errPAMVerificationCode(403, cause),
 	}
 }
 
@@ -104,5 +115,25 @@ func TestPAMApprovalPendingAgentSentenceOnlyWithoutTerminal(t *testing.T) {
 	person := errPAMApprovalPending(pamAccessInvocation{Path: "prod/db", Interactive: true}, "", false).Message
 	if !strings.Contains(agent, "Don't look for another way") || strings.Contains(person, "Don't look for another way") {
 		t.Errorf("agent: %q\nperson: %q", agent, person)
+	}
+}
+
+func TestDevicePostureFailureUsesTheServerMessage(t *testing.T) {
+	cause := errors.New("cause")
+	wrongDevice := &api.PAMDeviceVerification{Message: "This access was approved for another device. Use that device, or request access again from this one."}
+	if got := devicePostureFailure(wrongDevice, cause).Message; !strings.Contains(got, "approved for another device") {
+		t.Errorf("wrong device: got %q", got)
+	}
+	if got := devicePostureFailure(nil, cause).Message; !strings.Contains(got, "Contact your IT team") {
+		t.Errorf("no verification: got %q", got)
+	}
+}
+
+func TestVerificationCodeStatusOnlyClaimsTheOtherUserCase(t *testing.T) {
+	if status, ok := pamVerificationCodeStatus(&api.APIError{StatusCode: 403, Name: pam.DeviceVerificationOtherUserName}); !ok || status != 403 {
+		t.Errorf("other user: got %d, %v", status, ok)
+	}
+	if _, ok := pamVerificationCodeStatus(&api.APIError{StatusCode: 403, Name: "PermissionDenied"}); ok {
+		t.Error("a missing permission isn't a code that belongs to another user")
 	}
 }
