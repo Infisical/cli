@@ -1055,6 +1055,7 @@ func (g *Gateway) createSSHConfig() (*ssh.ClientConfig, error) {
 			KeyExchanges: []string{
 				"mlkem768x25519-sha256",
 				"curve25519-sha256",
+				"ecdh-sha2-nistp256",
 				"diffie-hellman-group14-sha256",
 			},
 			Ciphers: []string{
