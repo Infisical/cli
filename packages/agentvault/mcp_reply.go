@@ -1,0 +1,237 @@
+package agentvault
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"time"
+)
+
+const maxTraceparentLen = 128
+
+func connectText(svc *resolvedService) string {
+	return fmt.Sprintf("%s isn't connected for you. Connect it under Services in Infisical Agent Vault, then try again.", svc.name)
+}
+
+func connectedNowText(svc *resolvedService) string {
+	return fmt.Sprintf("%s is connected now. List the tools again to see its tools.", svc.name)
+}
+
+func reconnectText(svc *resolvedService) string {
+	return fmt.Sprintf("Reconnect your account for the %s service under Services in Infisical Agent Vault, then try again.", svc.name)
+}
+
+func adminSetupText(svc *resolvedService) string {
+	if svc.credentialRemoved {
+		return fmt.Sprintf("The sign-in the %s service used was removed in Infisical Agent Vault. An admin has to connect it again.", svc.name)
+	}
+	return fmt.Sprintf("The sign-in the %s service uses isn't connected in Infisical Agent Vault. An admin has to connect it.", svc.name)
+}
+
+func unreachableText(svc *resolvedService) string {
+	return fmt.Sprintf("Couldn't reach the %s MCP server. Try again in a moment.", svc.name)
+}
+
+const inputRequiredText = "This tool needs more input from you, which Agent Vault can't pass on yet."
+
+func (rc *mcpRequestCtx) writeToolError(w http.ResponseWriter, text string) {
+	rc.log.status = http.StatusOK
+	writeMCPJSON(w, http.StatusOK, jsonrpcResultBody(rc.msg.id, toolErrorResult(text)))
+}
+
+// endSession answers a request whose session Infisical ended part way: 401 so the app signs in again, or 404 when
+// the endpoint itself was turned off.
+func (rc *mcpRequestCtx) endSession(w http.ResponseWriter, outcome mcpListOutcome) {
+	rc.log.decision = decisionBlocked
+	if outcome == listEndpointDisabled {
+		rc.log.status = http.StatusNotFound
+		http.Error(w, "404 page not found", http.StatusNotFound)
+		return
+	}
+	rc.log.status = http.StatusUnauthorized
+	writeBearerChallenge(w, rc.cfg, http.StatusUnauthorized, "invalid_token", "The access token isn't valid any more. Sign in again.")
+}
+
+// callTool sends one tools/call upstream and relays the answer. Progress notifications are passed on, with the
+// client's own token, once the client accepts an event stream; so are keep-alives while a call runs long, which an
+// idle tunnel would otherwise cut.
+func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRequestCtx, svc *resolvedService, up *mcpServerConn, tool *mcpTool, toolName string, arguments json.RawMessage) {
+	params := map[string]any{"name": toolName}
+	if arguments != nil && string(bytes.TrimSpace(arguments)) != "null" {
+		params["arguments"] = arguments
+	}
+	meta := map[string]any{}
+	clientProgress := rc.msg.meta["progressToken"]
+	ourProgress := ""
+	if clientProgress != nil {
+		ourProgress = "avp-" + up.newID()
+		meta["progressToken"] = ourProgress
+	}
+	if traceparent, ok := jsonString(rc.msg.meta["traceparent"]); ok && len(traceparent) <= maxTraceparentLen && upstreamHeaderSafe(traceparent) {
+		meta["traceparent"] = traceparent
+	}
+	if len(meta) > 0 {
+		params["_meta"] = meta
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), mcpCallMaxDuration)
+	defer cancel()
+	idle := time.AfterFunc(mcpCallIdleTimeout, cancel)
+	defer idle.Stop()
+
+	progress := make(chan json.RawMessage, 64)
+	done := make(chan mcpExchange, 1)
+	go func() {
+		onProgress := func(p json.RawMessage) {
+			idle.Reset(mcpCallIdleTimeout)
+			select {
+			case progress <- p:
+			default:
+			}
+		}
+		msg := mcpOutbound{httpMethod: http.MethodPost, id: up.newID(), method: mcpMethodToolsCall, params: params, name: toolName, paramHdrs: tool.paramHeaders(arguments)}
+		x := rc.request(ctx, svc, up, msg, mcpMaxCallReply, onProgress)
+		// A server that wants headers the cached schema didn't name has changed the tool: list again, then retry once.
+		if code, _, ok := x.replyError(); ok && code == mcpHeaderMismatch && x.reachedServer() {
+			if era, _, _ := up.state(); era == mcpEraModern {
+				fresh, outcome, _ := rc.listService(ctx, svc, true)
+				if outcome == listOK {
+					msg.id = up.newID()
+					msg.paramHdrs = fresh.byNameOrNil(toolName).paramHeaders(arguments)
+					x = rc.request(ctx, svc, up, msg, mcpMaxCallReply, onProgress)
+				}
+			}
+		}
+		done <- x
+	}()
+
+	stream := newMCPEventStream(w)
+	keepAlive := time.NewTicker(mcpKeepAliveEvery)
+	defer keepAlive.Stop()
+	for {
+		select {
+		case p := <-progress:
+			if rc.acceptsSSE && clientProgress != nil {
+				if note := clientProgressNotification(p, ourProgress, clientProgress); note != nil {
+					stream.send(note)
+				}
+			}
+		case <-keepAlive.C:
+			if rc.acceptsSSE {
+				stream.comment()
+			}
+		case x := <-done:
+			if r.Context().Err() != nil {
+				rc.log.decision, rc.log.reason = decisionError, "the client left before the reply"
+				return
+			}
+			body, ended := rc.callReply(svc, x)
+			if ended != listOK {
+				if stream.started {
+					stream.send(jsonrpcResultBody(rc.msg.id, toolErrorResult("Your sign-in to Agent Vault ended. Sign in again, then retry.")))
+					return
+				}
+				rc.endSession(w, ended)
+				return
+			}
+			if stream.started {
+				stream.send(body)
+				return
+			}
+			writeMCPJSON(w, http.StatusOK, body)
+			return
+		}
+	}
+}
+
+// The server's progress notification, if it is for this call, with the client's token put back.
+func clientProgressNotification(raw json.RawMessage, ours string, theirs json.RawMessage) []byte {
+	params, err := strictObject(raw)
+	if err != nil {
+		return nil
+	}
+	if token, ok := jsonString(params["progressToken"]); !ok || token != ours {
+		return nil
+	}
+	params["progressToken"] = theirs
+	return marshalJSONRPC(map[string]any{"jsonrpc": "2.0", "method": "notifications/progress", "params": params})
+}
+
+// callReply maps one upstream exchange to the client's answer, with the client's id. ended is listOK unless the
+// session ended, which the caller answers at the HTTP level.
+func (rc *mcpRequestCtx) callReply(svc *resolvedService, x mcpExchange) ([]byte, mcpListOutcome) {
+	id := rc.msg.id
+	toolError := func(decision, text string) ([]byte, mcpListOutcome) {
+		rc.log.decision = decision
+		return jsonrpcResultBody(id, toolErrorResult(text)), listOK
+	}
+	outcome, message := classifyExchange(x, svc)
+	switch outcome {
+	case listSessionEnded, listEndpointDisabled:
+		return nil, outcome
+	case listFreeLimit:
+		return toolError(decisionBlocked, message)
+	case listReconnect:
+		rc.e.lists.markReconnect(rc.upstreamKey(svc))
+		return toolError(decisionBlocked, firstNonEmpty(message, reconnectText(svc)))
+	case listAdminBroken:
+		return toolError(decisionBlocked, firstNonEmpty(message, adminSetupText(svc)))
+	case listLoginMissing:
+		return toolError(decisionBlocked, connectText(svc))
+	}
+
+	if refusal := x.verdict.refusal; refusal != nil {
+		rc.log.decision = x.verdict.decision
+		if body := withClientID(refusal.body, id); body != nil {
+			return body, listOK
+		}
+		return toolError(x.verdict.decision, refusal.reason)
+	}
+	switch x.verdict.code {
+	case errorCodePolicyBlocked, errorCodeHostNotAllowed, errorCodeHookDenied:
+		return toolError(decisionBlocked, firstNonEmpty(x.verdict.body, unreachableText(svc)))
+	case errorCodeHookFailed:
+		return toolError(decisionError, hookFailedRequestMessage)
+	}
+	if x.err != nil || x.reply == nil || x.status < 200 || x.status >= 300 {
+		if x.reply == nil || x.status >= 500 || x.err != nil {
+			return toolError(decisionError, unreachableText(svc))
+		}
+	}
+	rc.log.decision = decisionBrokered
+	if code, message, ok := x.replyError(); ok {
+		return jsonrpcErrorBody(id, code, message, nil), listOK
+	}
+	result := x.reply["result"]
+	var shape struct {
+		ResultType string `json:"resultType"`
+	}
+	if json.Unmarshal(result, &shape) == nil && shape.ResultType == "input_required" {
+		return toolError(decisionBlocked, inputRequiredText)
+	}
+	return marshalJSONRPC(map[string]any{"jsonrpc": "2.0", "id": id, "result": result}), listOK
+}
+
+// withClientID puts the client's id on a single JSON-RPC message the proxy wrote with its own.
+func withClientID(body []byte, id json.RawMessage) []byte {
+	if len(body) == 0 {
+		return nil
+	}
+	msg, err := strictObject(body)
+	if err != nil {
+		return nil
+	}
+	msg["id"] = id
+	return marshalJSONRPC(msg)
+}
+
+func upstreamHeaderSafe(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}

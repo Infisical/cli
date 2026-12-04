@@ -30,6 +30,10 @@ var agentVaultProxyEnv = []string{
 	"INFISICAL_AGENT_VAULT_SOCKS5_TLS_CERT",
 	"INFISICAL_AGENT_VAULT_SOCKS5_TLS_KEY",
 	"INFISICAL_AGENT_VAULT_SOCKS5_ALLOW_PRIVATE_DESTINATIONS",
+	"INFISICAL_AGENT_VAULT_MCP_PORT",
+	"INFISICAL_AGENT_VAULT_MCP_LISTEN_HOST",
+	"INFISICAL_AGENT_VAULT_MCP_TLS_CERT",
+	"INFISICAL_AGENT_VAULT_MCP_TLS_KEY",
 }
 
 func readProxyInputs(t *testing.T, env map[string]string, args ...string) (agentVaultProxyInputs, error) {
@@ -334,6 +338,76 @@ func TestAgentVaultProxySocks5OwnCertificate(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(in.warnings) != 1 || !strings.Contains(in.warnings[0], "--socks5-tls-key is visible in the process list") {
+		t.Fatalf("a key on the command line should warn: %v", in.warnings)
+	}
+}
+
+func TestAgentVaultProxyMCPEndpointIsOffByDefault(t *testing.T) {
+	in, err := readProxyInputs(t, nil)
+	if err != nil || in.mcp != nil {
+		t.Fatalf("got %+v, %v", in.mcp, err)
+	}
+}
+
+func TestAgentVaultProxyMCPEndpointFlags(t *testing.T) {
+	in, err := readProxyInputs(t, nil, "--mcp-port", "8443", "--mcp-listen-host", "[::1]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.mcp == nil || in.mcp.Port != 8443 || in.mcp.ListenHost != "::1" || in.mcp.Cert != nil {
+		t.Fatalf("got %+v", in.mcp)
+	}
+
+	in, err = readProxyInputs(t, map[string]string{"INFISICAL_AGENT_VAULT_MCP_PORT": "9443", "INFISICAL_AGENT_VAULT_MCP_LISTEN_HOST": "127.0.0.1"}, "--listen-host", "10.0.0.1")
+	if err != nil || in.mcp == nil || in.mcp.Port != 9443 || in.mcp.ListenHost != "127.0.0.1" {
+		t.Fatalf("from env: got %+v, %v", in.mcp, err)
+	}
+
+	in, err = readProxyInputs(t, nil, "--mcp-port", "8443", "--listen-host", "127.0.0.1")
+	if err != nil || in.mcp.ListenHost != "" {
+		t.Fatalf("the MCP endpoint must not inherit --listen-host: got %+v, %v", in.mcp, err)
+	}
+}
+
+func TestAgentVaultProxyMCPEndpointValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		args []string
+		want string
+	}{
+		{"port 0", nil, []string{"--mcp-port", "0"}, "--mcp-port must be between 1 and 65535, got 0"},
+		{"port 0 from env", map[string]string{"INFISICAL_AGENT_VAULT_MCP_PORT": "0"}, nil, "INFISICAL_AGENT_VAULT_MCP_PORT must be between 1 and 65535, got 0"},
+		{"too high", nil, []string{"--mcp-port", "70000"}, "--mcp-port must be between 1 and 65535, got 70000"},
+		{"clash with --port", nil, []string{"--mcp-port", "17323"}, "--mcp-port and --port can't be the same port (17323)"},
+		{"clash with socks5", nil, []string{"--mcp-port", "1080", "--socks5-port", "1080", "--socks5-tls-name", "p.example.com"}, "--mcp-port and --socks5-port can't be the same port (1080)"},
+		{"host without port", nil, []string{"--mcp-listen-host", "127.0.0.1"}, "--mcp-listen-host only applies with --mcp-port"},
+		{"cert without port", map[string]string{"INFISICAL_AGENT_VAULT_MCP_TLS_CERT": "x"}, nil, "INFISICAL_AGENT_VAULT_MCP_TLS_CERT only applies with --mcp-port"},
+		{"empty host", nil, []string{"--mcp-port", "8443", "--mcp-listen-host", ""}, "--mcp-listen-host is empty; pass an address such as 127.0.0.1, or leave it out to listen on all interfaces"},
+		{"host with port", nil, []string{"--mcp-port", "8443", "--mcp-listen-host", "127.0.0.1:1"}, `--mcp-listen-host takes a host only, got "127.0.0.1:1". Set the port with its own flag`},
+		{"cert without key", nil, []string{"--mcp-port", "8443", "--mcp-tls-cert", "x"}, "--mcp-tls-cert and --mcp-tls-key go together"},
+	} {
+		_, err := readProxyInputs(t, tc.env, tc.args...)
+		if err == nil || err.Error() != tc.want {
+			t.Errorf("%s: got %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestAgentVaultProxyMCPEndpointOwnCertificate(t *testing.T) {
+	certPEM, keyPEM := caPair(t)
+	in, err := readProxyInputs(t, map[string]string{"INFISICAL_AGENT_VAULT_MCP_TLS_KEY": keyPEM}, "--mcp-port", "8443", "--mcp-tls-cert", certPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.mcp == nil || in.mcp.Cert == nil || len(in.warnings) != 0 {
+		t.Fatalf("got %+v, warnings %v", in.mcp, in.warnings)
+	}
+	in, err = readProxyInputs(t, nil, "--mcp-port", "8443", "--mcp-tls-cert", certPEM, "--mcp-tls-key", keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(in.warnings) != 1 || !strings.Contains(in.warnings[0], "--mcp-tls-key is visible in the process list") {
 		t.Fatalf("a key on the command line should warn: %v", in.warnings)
 	}
 }

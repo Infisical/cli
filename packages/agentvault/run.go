@@ -313,11 +313,7 @@ func loadFromProxyToken(proxyToken string, own *OwnCa) (persistedState, *caManag
 		return persistedState{}, nil, err
 	}
 
-	config := ProxyConfig{
-		TrafficPolicy: res.Config.TrafficPolicy,
-		AllowedHosts:  res.Config.AllowedHosts,
-		PollInterval:  res.Config.PollInterval,
-	}
+	config := proxyConfigFrom(res.Config)
 	if !usableProxyConfig(config) {
 		return persistedState{}, nil, fmt.Errorf(
 			"Infisical's answer carried no usable proxy settings (trafficPolicy %q, pollInterval %d). Check that --domain points at Infisical and not at something answering in its place",
@@ -363,6 +359,8 @@ func serve(opts Options, s startup) error {
 	if config.PollInterval <= 0 {
 		config.PollInterval = 60
 	}
+	// Saved settings are checked like ones that arrive, so a file edited by hand can't point the endpoint elsewhere.
+	config.MCP = checkedMCPConfig(config.MCP)
 
 	ps := &proxyServer{
 		opts:      opts,
@@ -387,6 +385,13 @@ func serve(opts Options, s startup) error {
 		return err
 	}
 	ps.cache = newSessionCache(resolver, ps.pollInterval)
+	mcpResolver, err := newMCPResolver(opts.ProxyToken)
+	if err != nil {
+		return err
+	}
+	ps.mcpCache = newSessionCache(mcpResolver, ps.pollInterval)
+	ps.mcpCache.sessionGone = isMCPSessionGone
+	ps.mcp = newMCPEndpoint(ps)
 
 	shipper, err := newSessionLogShipper(opts.ProxyToken)
 	if err != nil {
@@ -433,6 +438,17 @@ func serve(opts Options, s startup) error {
 		}
 	}
 
+	var mcpServer *http.Server
+	var mcpListener net.Listener
+	if opts.MCP != nil {
+		if mcpListener, err = listenMCP(opts.MCP); err != nil {
+			_ = listener.Close()
+			closeSocks()
+			return err
+		}
+		mcpServer = newMCPServer(ps.mcp)
+	}
+
 	front := &http.Server{
 		Handler:           http.HandlerFunc(ps.dispatch),
 		ReadHeaderTimeout: frontReadHeaderTimeout,
@@ -466,6 +482,13 @@ func serve(opts Options, s startup) error {
 	if socks != nil {
 		socksErr = make(chan error, 1)
 		go func() { socksErr <- socks.serve(socksListener) }()
+	}
+
+	var mcpErr chan error
+	if mcpServer != nil {
+		mcpErr = make(chan error, 1)
+		go func() { mcpErr <- mcpServer.Serve(mcpListener) }()
+		go ps.mcp.evictLoop(stop)
 	}
 
 	// The bound port, not the requested one: they differ whenever port 0 was asked for.
@@ -508,6 +531,10 @@ func serve(opts Options, s startup) error {
 		}
 	}
 
+	if opts.MCP != nil {
+		logMCPListening(opts.MCP, mcpListener, stop)
+	}
+
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 
@@ -519,13 +546,25 @@ func serve(opts Options, s startup) error {
 		ps.sessionLogs.close(ctx)
 	}
 
-	select {
-	case err := <-serveErr:
+	shutdown := func() {
 		close(stop)
 		closeSocks()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		ps.mcp.close()
+		if mcpServer != nil {
+			_ = mcpServer.Shutdown(ctx)
+		}
+		_ = front.Shutdown(ctx)
 		ps.cache.closeNative(nativeShutdownWait)
 		ps.closeReporting(closeSessionLogs)
 		ps.cache.close()
+		ps.mcpCache.close()
+	}
+
+	select {
+	case err := <-serveErr:
+		shutdown()
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -535,36 +574,36 @@ func serve(opts Options, s startup) error {
 		if err == nil {
 			err = net.ErrClosed
 		}
-		close(stop)
-		closeSocks()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = front.Shutdown(ctx)
-		ps.cache.closeNative(nativeShutdownWait)
-		ps.closeReporting(closeSessionLogs)
-		ps.cache.close()
+		shutdown()
 		return fmt.Errorf("the SOCKS5 listener stopped: %w", err)
+	case err := <-mcpErr:
+		shutdown()
+		return fmt.Errorf("the MCP endpoint's listener stopped: %w", err)
 	case <-signals:
 		log.Info().Msg("agent-vault: shutting down")
-		close(stop)
-		closeSocks()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = front.Shutdown(ctx)
-		ps.cache.closeNative(nativeShutdownWait)
-		ps.closeReporting(closeSessionLogs)
-		ps.cache.close()
+		shutdown()
 		return nil
 	case err := <-fatal:
-		close(stop)
-		closeSocks()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = front.Shutdown(ctx)
-		ps.cache.closeNative(nativeShutdownWait)
-		ps.closeReporting(closeSessionLogs)
-		ps.cache.close()
+		shutdown()
 		return err
+	}
+}
+
+func logMCPListening(opts *MCPEndpointOptions, listener net.Listener, stop <-chan struct{}) {
+	event := log.Info().Str("door", "mcp").Int("port", listener.Addr().(*net.TCPAddr).Port)
+	if opts.ListenHost != "" {
+		event = event.Str("host", opts.ListenHost)
+	}
+	if opts.Cert != nil {
+		event = event.Str("certificate", "own").
+			Str("certificateFingerprint", opts.Cert.Fingerprint()).
+			Time("certificateExpiresAt", opts.Cert.NotAfter())
+		go opts.Cert.watch(stop)
+	}
+	event.Msg("agent-vault: MCP endpoint listening; it answers once the endpoint is turned on for this proxy in Infisical")
+	if opts.Cert == nil && !isLoopbackHost(opts.ListenHost) {
+		log.Warn().Str("door", "mcp").
+			Msg("agent-vault: the MCP endpoint serves plain HTTP on a non-loopback address. Put TLS in front of it, such as a reverse proxy or a tunnel, or pass --mcp-tls-cert and --mcp-tls-key: AI apps send sign-in tokens to it")
 	}
 }
 
@@ -643,11 +682,7 @@ func (ps *proxyServer) tick(st stateSaver) (tokenRejected bool) {
 			tokenRejected = isTokenRejected(hbErr)
 			log.Warn().Err(hbErr).Msg("agent-vault: heartbeat failed")
 		} else {
-			next := ProxyConfig{
-				TrafficPolicy: res.Config.TrafficPolicy,
-				AllowedHosts:  res.Config.AllowedHosts,
-				PollInterval:  res.Config.PollInterval,
-			}
+			next := proxyConfigFrom(res.Config)
 			if !usableProxyConfig(next) {
 				log.Warn().
 					Str("trafficPolicy", next.TrafficPolicy).
@@ -658,6 +693,8 @@ func (ps *proxyServer) tick(st stateSaver) (tokenRejected bool) {
 					Str("trafficPolicy", next.TrafficPolicy).
 					Str("allowedHosts", next.AllowedHosts).
 					Int("pollInterval", next.PollInterval).
+					Bool("mcpEndpoint", next.MCP.Enabled).
+					Str("mcpPublicUrl", next.MCP.PublicURL).
 					Msg("agent-vault: settings changed")
 
 				// Persisted so a restart during an Infisical outage keeps the operator's policy rather than coming back up allowing.
@@ -672,6 +709,9 @@ func (ps *proxyServer) tick(st stateSaver) (tokenRejected bool) {
 	}
 
 	ps.cache.refreshInBackground()
+	if ps.mcpCache != nil {
+		ps.mcpCache.refreshInBackground()
+	}
 	return tokenRejected
 }
 

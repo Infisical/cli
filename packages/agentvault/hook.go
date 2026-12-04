@@ -31,6 +31,9 @@ import (
 const (
 	hookPayloadVersion = "1"
 
+	sessionSourceToken = "token"
+	sessionSourceOAuth = "oauth"
+
 	// Starts once the agent's body prefix is read, and covers the hook's whole answer, headers and body.
 	hookTimeout             = 3 * time.Second
 	hookTLSHandshakeTimeout = 2 * time.Second
@@ -284,6 +287,10 @@ type hookPayloadSession struct {
 	Actor      *api.AgentVaultSessionActor      `json:"actor"`
 	OnBehalfOf *api.AgentVaultSessionOnBehalfOf `json:"onBehalfOf"`
 	Metadata   map[string]string                `json:"metadata"`
+	// "token" or "oauth", the same words resolve and the audit log use.
+	Source string `json:"source"`
+	// The app an oauth session signed in from, never what an MCP client says about itself. Null for token sessions.
+	Client *api.AgentVaultSessionClient `json:"client"`
 }
 
 type hookPayloadService struct {
@@ -364,7 +371,7 @@ func (ps *proxyServer) newHookPayload(svc *resolvedService, found cacheLookup) h
 		Version: hookPayloadVersion,
 		Proxy:   hookPayloadProxy{ID: ps.opts.ProxyID, Version: util.CLI_VERSION},
 		// Always an object, so a hook server can read a key without first checking for null.
-		Session: hookPayloadSession{ID: found.sessionID, Metadata: map[string]string{}},
+		Session: hookPayloadSession{ID: found.sessionID, Metadata: map[string]string{}, Source: sessionSourceToken},
 		Service: hookPayloadService{ID: svc.id, Name: svc.name, Type: toServiceKind(svc.kind)},
 	}
 	if hook := svc.hook; hook != nil {
@@ -376,6 +383,10 @@ func (ps *proxyServer) newHookPayload(svc *resolvedService, found cacheLookup) h
 		if session.Metadata != nil {
 			payload.Session.Metadata = session.Metadata
 		}
+		if session.Source != "" {
+			payload.Session.Source = session.Source
+		}
+		payload.Session.Client = session.Client
 	}
 	if svc.accessBundleID != "" || svc.accessBundleName != "" {
 		payload.Service.AccessBundle = &hookPayloadBundle{ID: svc.accessBundleID, Name: svc.accessBundleName}

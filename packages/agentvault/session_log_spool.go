@@ -39,10 +39,21 @@ type sessionLogRecord struct {
 	// Set when the service's hook refused the request or failed to answer. Never the payload sent to it.
 	Hook *hookOutcome `json:"hook,omitempty"`
 	LLM  *llmDetail   `json:"llm,omitempty"`
+	// How the request reached the proxy, when not through the forward proxy: "mcp-endpoint".
+	Via string `json:"via,omitempty"`
+	// The app the session signed in from. Never the client's self-reported clientInfo.
+	Client *sessionLogClient `json:"client,omitempty"`
 
 	at time.Time
 	// An estimate of the record's size, so the spool can budget memory as well as rows.
 	size int
+}
+
+type sessionLogClient struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Host     string `json:"host"`
+	Verified bool   `json:"verified"`
 }
 
 // Close enough to the JSON size to budget memory by, without encoding under the recorder's lock.
@@ -65,6 +76,10 @@ func (rec *sessionLogRecord) estimateSize() int {
 		size += 64 + len(h.Decision) + len(h.Reason) + len(h.Cause) + len(h.DeliveryID)
 	}
 	size += rec.LLM.estimateSize()
+	size += len(rec.Via)
+	if c := rec.Client; c != nil {
+		size += 64 + len(c.ID) + len(c.Name) + len(c.Host)
+	}
 	return size
 }
 

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"golang.org/x/sync/singleflight"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -89,6 +90,13 @@ type resolvedService struct {
 	credentialNotConnected bool
 	// Asked before the credential is attached. Nil when the service has none.
 	hook *serviceHook
+	// Where an MCP service's server is, for the MCP endpoint. Nil for other services and from older servers.
+	mcp *mcpServer
+}
+
+type mcpServer struct {
+	url       *url.URL
+	transport string
 }
 
 // lastSeen and fetchedAt are wall-clock (Round(0)) so time asleep counts toward the grace and idle windows.
@@ -135,6 +143,8 @@ type credentialRefresher interface {
 type sessionCache struct {
 	resolver     sessionResolver
 	pollInterval func() time.Duration
+	// Whether a resolve error says the session is over, which drops its entry at once. Nil is isSessionGone.
+	sessionGone func(error) bool
 
 	// Concurrent misses for one session share a single resolve rather than each posting to Infisical.
 	inflight singleflight.Group
@@ -193,6 +203,51 @@ func newSessionCache(resolver sessionResolver, pollInterval func() time.Duration
 	}
 }
 
+func (c *sessionCache) gone(err error) bool {
+	if c.sessionGone != nil {
+		return c.sessionGone(err)
+	}
+	return isSessionGone(err)
+}
+
+// The refusals that drop the session's credentials when a credential refresh meets them.
+func (c *sessionCache) endsSession(err error) bool {
+	if refreshEndedSession(err) {
+		return true
+	}
+	return c.sessionGone != nil && c.sessionGone(err) && !isAPINotFound(err)
+}
+
+func isAPINotFound(err error) bool {
+	var apiErr *api.APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
+}
+
+// Whether the cache holds a live entry for the session Infisical calls id.
+func (c *sessionCache) hasSession(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, entry := range c.entries {
+		if entry.sessionID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// A token whose live entry resolves to the session Infisical calls id, for work done on that session's behalf
+// after the request that started it has gone.
+func (c *sessionCache) tokenForSession(id string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, entry := range c.entries {
+		if entry.sessionID == id && c.tokens[key] != "" {
+			return c.tokens[key], true
+		}
+	}
+	return "", false
+}
+
 func (c *sessionCache) rememberRefusalLocked(key string, err error) {
 	c.refused = rememberLocked(c.refused, key, err)
 }
@@ -233,6 +288,20 @@ func isProxyTokenRejected(err error) bool {
 // verdict on the session or the proxy: the proxy keeps running and brokers again once the org adds a payment method or the
 // month resets.
 const freeLimitReachedName = "AgentVaultFreeLimitReached"
+
+// The name the server puts on a refusal because the proxy's MCP endpoint is turned off in Infisical. It ends
+// every session asking through the endpoint, which then answers as if it weren't there.
+const mcpEndpointDisabledName = "AgentVaultMcpEndpointDisabled"
+
+func isMCPEndpointDisabled(err error) bool {
+	var apiErr *api.APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && apiErr.Name == mcpEndpointDisabledName
+}
+
+// The MCP endpoint's sessions also end when the endpoint is turned off in Infisical.
+func isMCPSessionGone(err error) bool {
+	return isSessionGone(err) || isMCPEndpointDisabled(err)
+}
 
 func isFreeLimitReached(err error) bool {
 	var apiErr *api.APIError
@@ -291,6 +360,15 @@ type cacheLookup struct {
 	session    *api.AgentVaultResolvedSession
 }
 
+// The app the session signed in from, as the session log records it. Nil for sessions started with a token.
+func (l cacheLookup) sessionLogClient() *sessionLogClient {
+	if l.session == nil || l.session.Client == nil {
+		return nil
+	}
+	c := l.session.Client
+	return &sessionLogClient{ID: c.ID, Name: c.Name, Host: c.Host, Verified: c.Verified}
+}
+
 func (c *sessionCache) lookup(sessionToken string, admit func() bool) (cacheLookup, error) {
 	key := sessionKey(sessionToken)
 
@@ -330,7 +408,7 @@ func (c *sessionCache) lookup(sessionToken string, admit func() bool) (cacheLook
 		if err != nil {
 			// A rejected proxy token is remembered too: the poll loop exits after two such heartbeats, but
 			// until then every agent request would otherwise cost a resolve.
-			if isSessionGone(err) || isProxyTokenRejected(err) || isFreeLimitReached(err) {
+			if c.gone(err) || isProxyTokenRejected(err) || isFreeLimitReached(err) {
 				c.mu.Lock()
 				c.rememberRefusalLocked(key, err)
 				c.forgetLocked(key, true)
@@ -531,7 +609,7 @@ func (c *sessionCache) handleRefreshFailure(key string, err error) {
 	entry, ok := c.entries[key]
 	if !ok {
 		// A pinned session whose entry is gone is still polled, and a verdict on it still ends its connections.
-		if c.pinnedLocked(key) && (isProxyTokenRejected(err) || isSessionGone(err) || isFreeLimitReached(err)) {
+		if c.pinnedLocked(key) && (isProxyTokenRejected(err) || c.gone(err) || isFreeLimitReached(err)) {
 			c.forgetLocked(key, true)
 		}
 		return
@@ -544,7 +622,7 @@ func (c *sessionCache) handleRefreshFailure(key string, err error) {
 		c.forgetLocked(key, true)
 		return
 	}
-	if isSessionGone(err) {
+	if c.gone(err) {
 		log.Debug().Err(err).Str("sessionId", entry.sessionID).Msg("agent-vault: session no longer valid, dropping")
 		c.forgetLocked(key, true)
 		return
@@ -660,7 +738,7 @@ func (c *sessionCache) refreshCredential(sessionToken, serviceID, hostPattern st
 			c.rememberRefreshFailure(flightKey, err)
 			// Dropped and refused the way lookup would, so the agent's next request is turned away at once
 			// rather than served from the entry until the next poll.
-			if refreshEndedSession(err) {
+			if c.endsSession(err) {
 				c.dropSession(key, err)
 			}
 			return nil, err

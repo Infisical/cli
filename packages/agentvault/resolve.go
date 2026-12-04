@@ -2,6 +2,7 @@ package agentvault
 
 import (
 	"encoding/base64"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -31,6 +32,8 @@ const sessionLogKeyBytes = 32
 // A seam so the cache can be tested without a server, not because a second implementation is expected.
 type infisicalResolver struct {
 	client *resty.Client
+	// The header the token goes in, which tells Infisical what kind of token it is. Empty is a session token.
+	selectorHeader string
 }
 
 // One client for the life of the proxy, so resolves share a connection pool instead of paying a TLS
@@ -42,11 +45,28 @@ func newInfisicalResolver(proxyToken func() string) (*infisicalResolver, error) 
 		return nil, err
 	}
 	client.SetAuthToken(proxyToken()).SetTimeout(controlPlaneTimeout)
-	return &infisicalResolver{client: client}, nil
+	return &infisicalResolver{client: client, selectorHeader: api.AgentVaultSessionHeader}, nil
+}
+
+// The MCP endpoint's resolver: the token is the access token an AI app signed in for.
+func newMCPResolver(proxyToken func() string) (*infisicalResolver, error) {
+	r, err := newInfisicalResolver(proxyToken)
+	if err != nil {
+		return nil, err
+	}
+	r.selectorHeader = api.AgentVaultAccessTokenHeader
+	return r, nil
+}
+
+func (r *infisicalResolver) selector() string {
+	if r.selectorHeader == "" {
+		return api.AgentVaultSessionHeader
+	}
+	return r.selectorHeader
 }
 
 func (r *infisicalResolver) resolve(sessionToken string, held *sessionLogGrant) (*resolveResult, error) {
-	res, err := api.CallResolveAgentVaultSession(r.client, sessionToken, api.ResolveAgentVaultSessionRequest{
+	res, err := api.CallResolveAgentVaultSessionBy(r.client, r.selector(), sessionToken, api.ResolveAgentVaultSessionRequest{
 		HasSessionLogKey: held != nil,
 	})
 	if err != nil {
@@ -90,6 +110,7 @@ func (r *infisicalResolver) resolve(sessionToken string, held *sessionLogGrant) 
 			credentialRemoved:      wire.CredentialRemoved,
 			credentialNotConnected: wire.CredentialNotConnected,
 			hook:                   toServiceHook(wire.Hook),
+			mcp:                    toMCPServer(kind, wire.MCP),
 		})
 	}
 
@@ -105,7 +126,7 @@ func (r *infisicalResolver) resolve(sessionToken string, held *sessionLogGrant) 
 // Bounded by the resolver client's timeout, so a stalled control plane fails the refresh rather than
 // holding the agent's request open.
 func (r *infisicalResolver) refreshCredential(sessionToken, serviceID, hostPattern, rejectedHash string) (credential, string, error) {
-	res, err := api.CallRefreshAgentVaultServiceCredential(r.client, sessionToken, serviceID, api.RefreshAgentVaultServiceCredentialRequest{
+	res, err := api.CallRefreshAgentVaultServiceCredentialBy(r.client, r.selector(), sessionToken, serviceID, api.RefreshAgentVaultServiceCredentialRequest{
 		HostPattern:       hostPattern,
 		RejectedTokenHash: rejectedHash,
 	})
@@ -116,7 +137,7 @@ func (r *infisicalResolver) refreshCredential(sessionToken, serviceID, hostPatte
 }
 
 func (r *infisicalResolver) reportMissingScopes(sessionToken, serviceID, hostPattern, rejectedHash string, requiredScopes []string) error {
-	return api.CallReportAgentVaultServiceMissingScopes(r.client, sessionToken, serviceID, api.ReportAgentVaultServiceMissingScopesRequest{
+	return api.CallReportAgentVaultServiceMissingScopesBy(r.client, r.selector(), sessionToken, serviceID, api.ReportAgentVaultServiceMissingScopesRequest{
 		HostPattern:       hostPattern,
 		RejectedTokenHash: rejectedHash,
 		RequiredScopes:    requiredScopes,
@@ -296,4 +317,21 @@ func toSubstitutions(wire []api.AgentVaultSubstitution) []substitution {
 		return len(subs[i].placeholder) > len(subs[j].placeholder)
 	})
 	return subs
+}
+
+const (
+	mcpTransportStreamableHTTP = "streamable-http"
+	mcpTransportSSE            = "sse"
+)
+
+// Nil unless the service is an MCP service whose server URL is https, the only scheme Infisical accepts for one.
+func toMCPServer(kind string, wire *api.AgentVaultServiceMCP) *mcpServer {
+	if kind != serviceKindMCP || wire == nil {
+		return nil
+	}
+	parsed, err := url.Parse(wire.ServerURL)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" || parsed.Opaque != "" {
+		return nil
+	}
+	return &mcpServer{url: parsed, transport: wire.Transport}
 }

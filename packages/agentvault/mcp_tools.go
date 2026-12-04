@@ -220,7 +220,12 @@ func routingHeadersMatch(header http.Header, messages []jsonrpcMessage, batch bo
 	if len(methods) == 1 && methods[0] != message.Method {
 		return false
 	}
-	return len(names) == 0 || message.Method != mcpMethodToolsCall || names[0] == message.Tool
+	if len(names) == 0 || message.Method != mcpMethodToolsCall {
+		return true
+	}
+	// A server decodes a base64 sentinel before comparing, so the proxy compares what the server will.
+	name, ok := decodeMCPHeaderValue(names[0])
+	return ok && name == message.Tool
 }
 
 // Whether a parser could read the body as a JSON object or array, the only shapes a JSON-RPC message takes:

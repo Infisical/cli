@@ -16,11 +16,13 @@ const (
 	listenerCertExpiredEvery = time.Hour
 )
 
-// ListenerCert is the operator's own certificate for the SOCKS5 listener, read once at start. A renewed
-// certificate takes a restart, so the proxy warns before this one expires.
+// ListenerCert is the operator's own certificate for the SOCKS5 port or the MCP endpoint, read once at start. A
+// renewed certificate takes a restart, so the proxy warns before this one expires.
 type ListenerCert struct {
 	certificate tls.Certificate
 	leaf        *x509.Certificate
+	// The door's name in log lines, and how warnings name it.
+	door, port string
 
 	// Only the watch goroutine touches these after LoadListenerCert returns.
 	lastWarn, lastExpired time.Time
@@ -32,6 +34,14 @@ func (c *ListenerCert) NotAfter() time.Time { return c.leaf.NotAfter }
 
 // Any key type and the full chain, unlike a CA, which has to be an ECDSA P-256 key the proxy can sign with.
 func LoadListenerCert(in OwnCaInput) (*ListenerCert, error) {
+	return loadListenerCert(in, "socks5", "SOCKS5 port")
+}
+
+func LoadMCPListenerCert(in OwnCaInput) (*ListenerCert, error) {
+	return loadListenerCert(in, "mcp", "MCP endpoint")
+}
+
+func loadListenerCert(in OwnCaInput, door, port string) (*ListenerCert, error) {
 	certPEM, ok := loadCaValue(in.Cert)
 	if !ok {
 		return nil, fmt.Errorf("%s is not a PEM, base64 PEM or readable file: %s", in.CertSource, shortenValue(in.Cert))
@@ -53,7 +63,7 @@ func LoadListenerCert(in OwnCaInput) (*ListenerCert, error) {
 			in.CertSource, leaf.NotBefore.UTC().Format(time.RFC3339), leaf.NotAfter.UTC().Format(time.RFC3339))
 	}
 	pair.Leaf = leaf
-	return &ListenerCert{certificate: pair, leaf: leaf}, nil
+	return &ListenerCert{certificate: pair, leaf: leaf, door: door, port: port}, nil
 }
 
 // watch checks right away, so a certificate close to expiry is reported at start, then once an hour.
@@ -77,14 +87,14 @@ func (c *ListenerCert) check(now time.Time) {
 	case left <= 0:
 		if now.Sub(c.lastExpired) >= listenerCertExpiredEvery {
 			c.lastExpired = now
-			log.Error().Str("door", "socks5").Time("certificateExpiresAt", notAfter).
-				Msg("agent-vault: the SOCKS5 port's certificate has expired, so clients refuse to connect; renew it and restart the proxy")
+			log.Error().Str("door", c.door).Time("certificateExpiresAt", notAfter).
+				Msgf("agent-vault: the %s's certificate has expired, so clients refuse to connect; renew it and restart the proxy", c.port)
 		}
 	case left < listenerCertWarnWithin:
 		if now.Sub(c.lastWarn) >= listenerCertWarnEvery {
 			c.lastWarn = now
-			log.Warn().Str("door", "socks5").Time("certificateExpiresAt", notAfter).
-				Msgf("agent-vault: the SOCKS5 port's certificate expires in %d days; renew it and restart the proxy", int(left.Hours()/24))
+			log.Warn().Str("door", c.door).Time("certificateExpiresAt", notAfter).
+				Msgf("agent-vault: the %s's certificate expires in %d days; renew it and restart the proxy", c.port, int(left.Hours()/24))
 		}
 	}
 }

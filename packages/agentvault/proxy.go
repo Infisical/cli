@@ -85,14 +85,19 @@ type Options struct {
 	OwnCa      *OwnCa
 	// Nil leaves the SOCKS5 listener off.
 	Socks5 *Socks5Options
+	// Nil leaves the MCP endpoint's listener off.
+	MCP *MCPEndpointOptions
 
 	OnReady func()
 }
 
 type proxyServer struct {
-	opts        Options
-	ca          *caManager
-	cache       *sessionCache
+	opts  Options
+	ca    *caManager
+	cache *sessionCache
+	// The MCP endpoint's sessions, keyed by the access tokens AI apps send, apart from the forward proxy's.
+	mcpCache    *sessionCache
+	mcp         *mcpEndpoint
 	sessionLogs *sessionLogRecorder
 	usage       *usageReporter
 	transport   http.RoundTripper
@@ -374,6 +379,19 @@ type tunnel struct {
 	port         string
 	sessionToken string
 	viaSocks5    bool
+	// The cache the session token is looked up in. Nil is the forward proxy's own.
+	sessions *sessionCache
+	// The only service the request may use, for a caller that already chose it. The host must still match it.
+	pinnedServiceID string
+	// What the session log records as the way the request reached the proxy. Empty for the forward proxy.
+	via string
+}
+
+func (ps *proxyServer) sessionsFor(t tunnel) *sessionCache {
+	if t.sessions != nil {
+		return t.sessions
+	}
+	return ps.cache
 }
 
 // serveIntercepted takes over a connection the agent has been told is open to the target, from either door.
@@ -726,51 +744,8 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 
 	resp, matched, outcome, err := ps.forward(r, t)
 
-	// The body is fixed text per outcome, never err.Error(): an APIError carries the control-plane URL and
-	// request id, and a dial error names the upstream address. The detail goes on the log line below.
-	// A gone session is 403 with the same words the CONNECT gate uses, so SDKs stop rather than retry.
-	decision := decisionPassthrough
-	status := 0
-	body := ""
-	code := ""
-	var refusal *mcpToolRefusal
-	switch {
-	case errors.Is(err, errHookDenied):
-		decision, status, code, body = decisionBlocked, http.StatusForbidden, errorCodeHookDenied, outcome.hook.message
-	case errors.Is(err, errHookFailed):
-		decision, status, code, body = decisionError, http.StatusServiceUnavailable, errorCodeHookFailed, hookFailedRequestMessage
-	case errors.As(err, &refusal):
-		decision, status = decisionBlocked, refusal.status
-		if refusal.decision != "" {
-			decision = refusal.decision
-		}
-	case errors.Is(err, errHostBlocked):
-		decision, status, code, body = decisionBlocked, http.StatusForbidden, errorCodeHostNotAllowed, err.Error()
-	case errors.Is(err, errPolicyBlocked):
-		decision, status, code, body = decisionBlocked, http.StatusForbidden, errorCodePolicyBlocked, err.Error()
-	case errors.Is(err, errBodyUnreadable):
-		// The agent's upload broke, so this is its request to retry rather than an upstream or policy failure.
-		decision, status, code, body = decisionBlocked, http.StatusBadRequest, errorCodeBadRequest, err.Error()
-	case errors.Is(err, errOpaqueTarget):
-		decision, status, code, body = decisionBlocked, http.StatusBadRequest, errorCodeBadRequest, errOpaqueTarget.Error()
-	case errors.Is(err, errPrivateDestination):
-		// The dial error names the address it refused, which would tell the agent about the internal network.
-		decision, status, code, body = decisionBlocked, http.StatusForbidden, errorCodePrivateDestination, errPrivateDestination.Error()
-	case isProxyTokenRejected(err):
-		decision, status, code, body = decisionError, http.StatusServiceUnavailable, errorCodeProxyRevoked, proxyRevokedBody
-	case isFreeLimitReached(err):
-		decision, status, code, body = decisionBlocked, http.StatusForbidden, errorCodeFreeLimitReached, freeLimitReachedBody(err)
-	case isSessionGone(err):
-		decision, status, code, body = decisionBlocked, http.StatusForbidden, errorCodeSessionInvalid, sessionInvalidRefusal
-	case errors.Is(err, errSessionResolve):
-		decision, status, code, body = decisionError, http.StatusBadGateway, errorCodeSessionUnresolvable, "failed to resolve the session"
-	case err != nil:
-		decision, status, code, body = decisionError, http.StatusBadGateway, errorCodeUpstreamUnreachable, "failed to reach the upstream"
-	case outcome.brokered:
-		decision, status = decisionBrokered, resp.StatusCode
-	default:
-		status = resp.StatusCode
-	}
+	verdict := classifyForward(resp, outcome, err)
+	decision, status, code, body, refusal := verdict.decision, verdict.status, verdict.code, verdict.body, verdict.refusal
 	if decision == decisionBrokered {
 		ps.usage.add(1)
 	}
@@ -826,35 +801,9 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 	}
 
 	// reqPath was taken before forward, so a credential substituted into the path never reaches the record.
-	var held *heldSessionLogRecord
-	if outcome.sessionLog != nil {
-		var service, bundle, serviceType *string
-		if matched != nil {
-			kind := toServiceKind(matched.kind)
-			service, bundle, serviceType = &matched.name, &matched.accessBundleName, &kind
-		}
-		rec := sessionLogRecord{
-			Method:       reqMethod,
-			Host:         hostname,
-			Port:         port,
-			Path:         reqPath,
-			Status:       status,
-			Decision:     decision,
-			Service:      service,
-			AccessBundle: bundle,
-			ServiceType:  serviceType,
-			MCP:          outcome.mcp,
-			Hook:         outcome.hook.sessionLogHook(),
-		}
-		if meter != nil {
-			// The usage arrives at the end of the body, so this row is written once the body is through, dated
-			// when the request started like a database or SSH row.
-			rec.at = startedAt
-			held = ps.sessionLogs.holdForBody(outcome.sessionLog, rec, meter.cutShort())
-		} else {
-			ps.sessionLogs.record(outcome.sessionLog, rec)
-		}
-	}
+	held := ps.recordForward(t, matched, outcome, verdict, forwardRecord{
+		method: reqMethod, host: hostname, port: port, path: reqPath, startedAt: startedAt,
+	}, meter)
 
 	if matched != nil {
 		w.Header().Set(HeaderService, matched.name)
@@ -920,6 +869,104 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 	}
 }
 
+// forwardVerdict is how a forwarded request is answered and recorded. The body is fixed text per outcome, never
+// err.Error(): an APIError carries the control-plane URL and request id, and a dial error names the upstream
+// address. A gone session is 403 with the same words the CONNECT gate uses, so SDKs stop rather than retry.
+type forwardVerdict struct {
+	decision string
+	status   int
+	code     string
+	body     string
+	refusal  *mcpToolRefusal
+}
+
+func classifyForward(resp *http.Response, outcome forwardOutcome, err error) forwardVerdict {
+	var refusal *mcpToolRefusal
+	switch {
+	case errors.Is(err, errHookDenied):
+		return forwardVerdict{decisionBlocked, http.StatusForbidden, errorCodeHookDenied, outcome.hook.message, nil}
+	case errors.Is(err, errHookFailed):
+		return forwardVerdict{decisionError, http.StatusServiceUnavailable, errorCodeHookFailed, hookFailedRequestMessage, nil}
+	case errors.As(err, &refusal):
+		decision := decisionBlocked
+		if refusal.decision != "" {
+			decision = refusal.decision
+		}
+		return forwardVerdict{decision: decision, status: refusal.status, refusal: refusal}
+	case errors.Is(err, errHostBlocked):
+		return forwardVerdict{decisionBlocked, http.StatusForbidden, errorCodeHostNotAllowed, err.Error(), nil}
+	case errors.Is(err, errPolicyBlocked):
+		return forwardVerdict{decisionBlocked, http.StatusForbidden, errorCodePolicyBlocked, err.Error(), nil}
+	case errors.Is(err, errBodyUnreadable):
+		// The agent's upload broke, so this is its request to retry rather than an upstream or policy failure.
+		return forwardVerdict{decisionBlocked, http.StatusBadRequest, errorCodeBadRequest, err.Error(), nil}
+	case errors.Is(err, errOpaqueTarget):
+		return forwardVerdict{decisionBlocked, http.StatusBadRequest, errorCodeBadRequest, errOpaqueTarget.Error(), nil}
+	case errors.Is(err, errPrivateDestination):
+		// The dial error names the address it refused, which would tell the agent about the internal network.
+		return forwardVerdict{decisionBlocked, http.StatusForbidden, errorCodePrivateDestination, errPrivateDestination.Error(), nil}
+	case isProxyTokenRejected(err):
+		return forwardVerdict{decisionError, http.StatusServiceUnavailable, errorCodeProxyRevoked, proxyRevokedBody, nil}
+	case isFreeLimitReached(err):
+		return forwardVerdict{decisionBlocked, http.StatusForbidden, errorCodeFreeLimitReached, freeLimitReachedBody(err), nil}
+	case isSessionGone(err), isMCPEndpointDisabled(err):
+		return forwardVerdict{decisionBlocked, http.StatusForbidden, errorCodeSessionInvalid, sessionInvalidRefusal, nil}
+	case errors.Is(err, errSessionResolve):
+		return forwardVerdict{decisionError, http.StatusBadGateway, errorCodeSessionUnresolvable, "failed to resolve the session", nil}
+	case err != nil:
+		return forwardVerdict{decisionError, http.StatusBadGateway, errorCodeUpstreamUnreachable, "failed to reach the upstream", nil}
+	case outcome.brokered:
+		return forwardVerdict{decision: decisionBrokered, status: resp.StatusCode}
+	}
+	return forwardVerdict{decision: decisionPassthrough, status: resp.StatusCode}
+}
+
+// What the session log records about a forwarded request, taken before forward so nothing it substitutes or
+// injects can reach the record.
+type forwardRecord struct {
+	method    string
+	host      string
+	port      string
+	path      string
+	startedAt time.Time
+}
+
+// recordForward writes the request's session log row. A row whose LLM usage arrives at the end of the body is
+// held instead, and returned so the caller can release it once the body is through.
+func (ps *proxyServer) recordForward(t tunnel, matched *resolvedService, outcome forwardOutcome, verdict forwardVerdict, req forwardRecord, meter *llmMeter) *heldSessionLogRecord {
+	if outcome.sessionLog == nil {
+		return nil
+	}
+	var service, bundle, serviceType *string
+	if matched != nil {
+		kind := toServiceKind(matched.kind)
+		service, bundle, serviceType = &matched.name, &matched.accessBundleName, &kind
+	}
+	rec := sessionLogRecord{
+		Method:       req.method,
+		Host:         req.host,
+		Port:         req.port,
+		Path:         req.path,
+		Status:       verdict.status,
+		Decision:     verdict.decision,
+		Service:      service,
+		AccessBundle: bundle,
+		ServiceType:  serviceType,
+		MCP:          outcome.mcp,
+		Hook:         outcome.hook.sessionLogHook(),
+		Via:          t.via,
+		Client:       outcome.client,
+	}
+	if meter != nil {
+		// The usage arrives at the end of the body, so this row is written once the body is through, dated
+		// when the request started like a database or SSH row.
+		rec.at = req.startedAt
+		return ps.sessionLogs.holdForBody(outcome.sessionLog, rec, meter.cutShort())
+	}
+	ps.sessionLogs.record(outcome.sessionLog, rec)
+	return nil
+}
+
 // The one place the block decision lives, so the test that covers exceptions runs what forward runs.
 func (cfg ProxyConfig) blocksOffBundle(matched *resolvedService, hostname, port string) bool {
 	return matched == nil && cfg.TrafficPolicy == TrafficPolicyBundleHosts && !cfg.isAllowedHost(hostname, port)
@@ -931,6 +978,10 @@ type forwardOutcome struct {
 	sessionLog  *sessionLogGrant
 	mcp         *mcpDetail
 	hook        *hookOutcome
+	// The app a session signed in from, for the session log. Nil for sessions started with a token.
+	client *sessionLogClient
+	// Set when the response is the proxy's own answer to the upstream refusing the service's credential.
+	upstreamAuth *upstreamAuthReply
 	// Set only while the session records logs, the one place the usage is reported.
 	llm llmEndpoint
 }
@@ -939,12 +990,14 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 	scheme, hostname, port, sessionToken := t.scheme, t.hostname, t.port, t.sessionToken
 	var outcome forwardOutcome
 
-	found, err := ps.cache.lookup(sessionToken, nil)
+	sessions := ps.sessionsFor(t)
+	found, err := sessions.lookup(sessionToken, nil)
 	if err != nil {
 		return nil, nil, outcome, fmt.Errorf("%w: %w", errSessionResolve, err)
 	}
 	services, grant := found.services, found.sessionLog
 	outcome.sessionLog = grant
+	outcome.client = found.sessionLogClient()
 
 	// TRACE and TRACK make the upstream reflect the injected credential back in the response body. Upper
 	// -cased like allowsMethod already was, or a lowercase "trace" walks past. Refused here rather than in
@@ -964,6 +1017,16 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 	}
 
 	matched := bestMatch(services, hostname, port)
+	if t.pinnedServiceID != "" {
+		pinned := pinnedService(services, t.pinnedServiceID)
+		if pinned == nil {
+			return nil, nil, outcome, fmt.Errorf("the service is no longer in this session: %w", errPolicyBlocked)
+		}
+		if ok, _ := pinned.matchesHost(hostname, port); !ok {
+			return nil, pinned, outcome, fmt.Errorf("service %q no longer covers host %q: %w", pinned.name, hostname, errPolicyBlocked)
+		}
+		matched = pinned
+	}
 	// One copy for every decision this request makes. A poll can swap the settings at any moment, and a
 	// request judged by two different policies could pass the gate under one and skip the private-address
 	// check under the other.
@@ -1116,10 +1179,12 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 		_ = resp.Body.Close()
 		log.Warn().Str("service", matched.name).Str("serviceId", matched.id).
 			Msg("agent-vault: the MCP server rejected the service's credential")
-		return upstreamAuthFailed(req, http.StatusBadGateway, staticCredentialRejectedBody(matched), nil), matched, outcome, nil
+		resp = upstreamAuthFailed(req, http.StatusBadGateway, upstreamAuthRejected, staticCredentialRejectedBody(matched), nil)
+		outcome.upstreamAuth = upstreamAuthReplyOf(resp)
+		return resp, matched, outcome, nil
 	}
 	if sent != nil {
-		resp, err = ps.handleUpstreamAuth(upstream, req, resp, matched, sessionToken, sent, replay, replayable)
+		resp, err = ps.handleUpstreamAuth(sessions, upstream, req, resp, matched, sessionToken, sent, replay, replayable)
 		if err != nil {
 			return nil, matched, outcome, err
 		}
@@ -1129,6 +1194,7 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 			ps.sseStreams.watch(stream, sessionToken, matched.id, *req.URL)
 		}
 	}
+	outcome.upstreamAuth = upstreamAuthReplyOf(resp)
 	return resp, matched, outcome, nil
 }
 

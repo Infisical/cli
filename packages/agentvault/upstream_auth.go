@@ -74,11 +74,11 @@ func reauthorizationNeeded(req *http.Request, svc *resolvedService, status strin
 			extra = http.Header{"Www-Authenticate": {agentVaultChallenge}}
 		}
 	}
-	return upstreamAuthFailed(req, code, reauthorizationNeededBody(svc, status), extra)
+	return upstreamAuthFailed(req, code, upstreamAuthReconnect, reauthorizationNeededBody(svc, status), extra)
 }
 
 func credentialUnavailable(req *http.Request, svc *resolvedService) *http.Response {
-	return upstreamAuthFailed(req, http.StatusBadGateway, credentialUnavailableBody(svc), nil)
+	return upstreamAuthFailed(req, http.StatusBadGateway, upstreamAuthUnavailable, credentialUnavailableBody(svc), nil)
 }
 
 // On a 401 the variable's needs-additional-scopes is not about this request: it is shared by every service on the
@@ -114,14 +114,14 @@ func replayableBody(req *http.Request) ([]byte, bool) {
 
 // handleUpstreamAuth runs only for a refreshable credential the proxy injected, so every other credential
 // sees the upstream's response untouched.
-func (ps *proxyServer) handleUpstreamAuth(upstream http.RoundTripper, req *http.Request, resp *http.Response, svc *resolvedService, sessionToken string, sent *credential, body []byte, replayable bool) (*http.Response, error) {
+func (ps *proxyServer) handleUpstreamAuth(sessions *sessionCache, upstream http.RoundTripper, req *http.Request, resp *http.Response, svc *resolvedService, sessionToken string, sent *credential, body []byte, replayable bool) (*http.Response, error) {
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
 		// An auth-error body can stay open indefinitely; draining it would stall the refresh.
 		_ = resp.Body.Close()
-		fresh, status, err := ps.cache.refreshCredential(sessionToken, svc.id, svc.hostPattern, sent)
+		fresh, status, err := sessions.refreshCredential(sessionToken, svc.id, svc.hostPattern, sent)
 		// forwardHTTP answers these as it does for any request on a revoked session or proxy.
-		if refreshEndedSession(err) {
+		if sessions.endsSession(err) {
 			return nil, err
 		}
 		var notRecovered *refreshNotRecoveredError
@@ -155,11 +155,11 @@ func (ps *proxyServer) handleUpstreamAuth(upstream http.RoundTripper, req *http.
 		// Only a 401 or an insufficient_scope challenge is about the token. Any other 403 is the upstream's
 		// answer to the request, which the refreshed token may only now have reached.
 		if retryResp.StatusCode != http.StatusUnauthorized {
-			if !ps.reportInsufficientScope(retryResp, sessionToken, svc, &fresh) {
+			if !ps.reportInsufficientScope(sessions, retryResp, sessionToken, svc, &fresh) {
 				return retryResp, nil
 			}
 			_ = retryResp.Body.Close()
-			ps.cache.rememberRejectedRefresh(sessionToken, svc.id, svc.hostPattern, &fresh, oauthStatusNeedsAdditionalScopes, true)
+			sessions.rememberRejectedRefresh(sessionToken, svc.id, svc.hostPattern, &fresh, oauthStatusNeedsAdditionalScopes, true)
 			log.Warn().Str("service", svc.name).Str("serviceId", svc.id).
 				Msg("agent-vault: the upstream needs OAuth scopes the refreshed token was not granted")
 			return reauthorizationNeeded(req, svc, oauthStatusNeedsAdditionalScopes), nil
@@ -170,13 +170,13 @@ func (ps *proxyServer) handleUpstreamAuth(upstream http.RoundTripper, req *http.
 		if credentialHash(&fresh) != credentialHash(sent) {
 			status = ""
 		}
-		ps.cache.rememberRejectedRefresh(sessionToken, svc.id, svc.hostPattern, &fresh, status, false)
+		sessions.rememberRejectedRefresh(sessionToken, svc.id, svc.hostPattern, &fresh, status, false)
 		log.Warn().Str("service", svc.name).Str("serviceId", svc.id).Int("retryStatus", retryResp.StatusCode).
 			Msg("agent-vault: the upstream rejected the refreshed OAuth token too")
 		return refreshedTokenFailed(req, svc, sent, &fresh, status), nil
 
 	case http.StatusForbidden:
-		if !ps.reportInsufficientScope(resp, sessionToken, svc, sent) {
+		if !ps.reportInsufficientScope(sessions, resp, sessionToken, svc, sent) {
 			return resp, nil
 		}
 		_ = resp.Body.Close()
@@ -189,7 +189,7 @@ func (ps *proxyServer) handleUpstreamAuth(upstream http.RoundTripper, req *http.
 
 // Reports whether the response was an insufficient_scope challenge. The scopes go to Infisical so the
 // service shows what reauthorizing has to request; a challenge naming none has nothing to record.
-func (ps *proxyServer) reportInsufficientScope(resp *http.Response, sessionToken string, svc *resolvedService, sent *credential) bool {
+func (ps *proxyServer) reportInsufficientScope(sessions *sessionCache, resp *http.Response, sessionToken string, svc *resolvedService, sent *credential) bool {
 	params, ok := insufficientScopeChallenge(resp)
 	if !ok {
 		return false
@@ -200,7 +200,7 @@ func (ps *proxyServer) reportInsufficientScope(resp *http.Response, sessionToken
 	}
 	// In the background: the agent's answer does not depend on the report, so it need not wait for Infisical.
 	go func() {
-		if err := ps.cache.reportMissingScopes(sessionToken, svc.id, svc.hostPattern, sent, scopes); err != nil {
+		if err := sessions.reportMissingScopes(sessionToken, svc.id, svc.hostPattern, sent, scopes); err != nil {
 			log.Warn().Err(err).Str("service", svc.name).Str("serviceId", svc.id).
 				Msg("agent-vault: could not report the upstream's required scopes to Infisical")
 		}
@@ -231,7 +231,33 @@ func challengedScopes(raw string) []string {
 	return scopes
 }
 
-func upstreamAuthFailed(req *http.Request, code int, body string, extra http.Header) *http.Response {
+// The kinds of answer the proxy puts in place of an upstream's auth failure, so the MCP endpoint can tell a sign-in
+// that has to be connected again from one that may recover on its own.
+const (
+	upstreamAuthReconnect   = "reconnect"
+	upstreamAuthUnavailable = "unavailable"
+	upstreamAuthRejected    = "rejected"
+)
+
+// The body of a response the proxy built in place of the upstream's auth failure. Its type marks the response as
+// the proxy's own, so nothing on the wire has to.
+type upstreamAuthReply struct {
+	io.Reader
+	kind    string
+	message string
+}
+
+func (*upstreamAuthReply) Close() error { return nil }
+
+func upstreamAuthReplyOf(resp *http.Response) *upstreamAuthReply {
+	if resp == nil {
+		return nil
+	}
+	reply, _ := resp.Body.(*upstreamAuthReply)
+	return reply
+}
+
+func upstreamAuthFailed(req *http.Request, code int, kind, body string, extra http.Header) *http.Response {
 	header := extra.Clone()
 	if header == nil {
 		header = make(http.Header)
@@ -245,7 +271,7 @@ func upstreamAuthFailed(req *http.Request, code int, body string, extra http.Hea
 		ProtoMajor:    1,
 		ProtoMinor:    1,
 		Header:        header,
-		Body:          io.NopCloser(strings.NewReader(body)),
+		Body:          &upstreamAuthReply{Reader: strings.NewReader(body), kind: kind, message: upstreamAuthMessageOf(body)},
 		ContentLength: int64(len(body)),
 		Request:       req,
 	}
@@ -317,4 +343,12 @@ func isTokenChar(c byte) bool {
 		return true
 	}
 	return strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
+}
+
+func upstreamAuthMessageOf(body string) string {
+	var parsed struct {
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal([]byte(body), &parsed)
+	return parsed.Message
 }
