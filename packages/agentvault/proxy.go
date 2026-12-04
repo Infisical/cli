@@ -95,7 +95,7 @@ type proxyServer struct {
 	opts  Options
 	ca    *caManager
 	cache *sessionCache
-	// The MCP endpoint's sessions, keyed by the access tokens AI apps send, apart from the forward proxy's.
+	// The MCP endpoint's sessions, keyed by the access tokens apps send, apart from the forward proxy's.
 	mcpCache    *sessionCache
 	mcp         *mcpEndpoint
 	sessionLogs *sessionLogRecorder
@@ -298,10 +298,17 @@ func infisicalHostDefersGate(hostname, port, sessionToken string) bool {
 	return isProxyInfisicalHost(hostname, port) && plausibleSessionToken(sessionToken)
 }
 
+// The shape Infisical's session header accepts. Anything else, such as an app's MCP access token pasted as the
+// proxy password, fails that validation, which would read as an outage (502) rather than a wrong credential, so it
+// gets the challenge without asking Infisical.
+func sessionTokenShaped(token string) bool {
+	return strings.HasPrefix(token, sessionTokenPrefix) && len(token) <= maxSessionHeaderLen
+}
+
 func (ps *proxyServer) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Everything that can produce an HTTP status happens before Hijack: once hijacked, no status can be sent.
 	sessionToken, ok := requestSessionToken(r)
-	if !ok {
+	if !ok || !sessionTokenShaped(sessionToken) {
 		writeProxyAuthChallenge(w)
 		return
 	}
@@ -706,7 +713,7 @@ func (ps *proxyServer) handlePlainForward(w http.ResponseWriter, r *http.Request
 	}
 
 	sessionToken, ok := requestSessionToken(r)
-	if !ok {
+	if !ok || !sessionTokenShaped(sessionToken) {
 		writeProxyAuthChallenge(w)
 		return
 	}
@@ -1189,12 +1196,13 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 			return nil, matched, outcome, err
 		}
 	}
-	if matched != nil && matched.kind == serviceKindMCP && (matched.allowedTools != nil || watchHookStream) {
+	// Read before the filter, which replaces the body and with it the marker, so a reconnect reply would be lost.
+	outcome.upstreamAuth = upstreamAuthReplyOf(resp)
+	if outcome.upstreamAuth == nil && matched != nil && matched.kind == serviceKindMCP && (matched.allowedTools != nil || watchHookStream) {
 		if stream := hideUnlistedTools(resp, matched.allowedTools); stream != nil {
 			ps.sseStreams.watch(stream, sessionToken, matched.id, *req.URL)
 		}
 	}
-	outcome.upstreamAuth = upstreamAuthReplyOf(resp)
 	return resp, matched, outcome, nil
 }
 

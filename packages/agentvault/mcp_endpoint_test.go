@@ -38,6 +38,8 @@ type fakeMCPServer struct {
 	status         int
 	// The legacy session the server still knows; empty accepts any.
 	liveSession string
+	// Set for a server that takes no credential.
+	noAuth bool
 }
 
 type fakeMCPRequest struct {
@@ -91,7 +93,7 @@ func (f *fakeMCPServer) serve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		return
 	}
-	if r.Header.Get("Authorization") != "Bearer "+mcpTestRealToken {
+	if !f.noAuth && r.Header.Get("Authorization") != "Bearer "+mcpTestRealToken {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
@@ -176,6 +178,7 @@ type mcpTestResolver struct {
 	expiresAt *time.Time
 	calls     int
 	grant     *sessionLogGrant
+	client    *api.AgentVaultSessionClient
 }
 
 func (r *mcpTestResolver) resolve(string, *sessionLogGrant) (*resolveResult, error) {
@@ -185,6 +188,10 @@ func (r *mcpTestResolver) resolve(string, *sessionLogGrant) (*resolveResult, err
 	if r.err != nil {
 		return nil, r.err
 	}
+	client := r.client
+	if client == nil {
+		client = &api.AgentVaultSessionClient{ID: "https://claude.ai/oauth/mcp-oauth-client-metadata", Name: "Claude", Host: ptr("claude.ai"), Verified: true}
+	}
 	return &resolveResult{
 		SessionID:  mcpTestSession,
 		ExpiresAt:  r.expiresAt,
@@ -192,8 +199,8 @@ func (r *mcpTestResolver) resolve(string, *sessionLogGrant) (*resolveResult, err
 		SessionLog: r.grant,
 		Session: &api.AgentVaultResolvedSession{
 			Actor:  api.AgentVaultSessionActor{Type: "user", ID: "u1", Name: "Ada"},
-			Source: sessionSourceOAuth,
-			Client: &api.AgentVaultSessionClient{ID: "https://claude.ai/oauth/mcp-oauth-client-metadata", Name: "Claude", Host: "claude.ai", Verified: true},
+			Source: sessionSourceApp,
+			Client: client,
 		},
 	}, nil
 }

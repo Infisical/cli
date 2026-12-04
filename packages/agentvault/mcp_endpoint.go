@@ -128,7 +128,7 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// mcpEndpoint is the proxy's MCP server for AI apps it doesn't run. Toward clients it keeps no state: every request
+// mcpEndpoint is the proxy's MCP server for apps it doesn't run. Toward clients it keeps no state: every request
 // is authenticated and resolved on its own, and the only per-user state is upstream, keyed by the Agent Vault
 // session Infisical resolved the token to.
 type mcpEndpoint struct {
@@ -507,18 +507,23 @@ func (e *mcpEndpoint) writeMethodNotFound(w http.ResponseWriter, rc *mcpRequestC
 
 func (e *mcpEndpoint) logRequest(entry *mcpRequestLog, rc *mcpRequestCtx, r *http.Request, start time.Time) {
 	var event *zerolog.Event
-	switch entry.decision {
-	case decisionBrokered:
+	switch {
+	// Streamable HTTP clients open a GET for a server stream and send DELETE when they close, so every app connection
+	// gets one by design.
+	case entry.status == http.StatusMethodNotAllowed:
+		event = log.Debug()
+	case entry.decision == decisionBrokered:
 		event = log.Info()
-	case decisionError:
+	case entry.decision == decisionError:
 		event = log.Error()
-	case decisionBlocked:
+	case entry.decision == decisionBlocked:
 		event = log.Warn()
 	default:
 		event = log.Debug()
 	}
-	// A flood of refused tokens would otherwise write a line per request.
-	if entry.decision == decisionBlocked && entry.status == http.StatusUnauthorized {
+	// A flood of refused requests or tokens would otherwise write a line per request. Refusals before the request
+	// is tied to a session (rc nil) and refused tokens are what a scanner sends.
+	if entry.decision == decisionBlocked && entry.status != http.StatusMethodNotAllowed && (rc == nil || entry.status == http.StatusUnauthorized) {
 		if emit, suppressed := e.ps.refusalLogs.admit("mcp "+entry.reason, time.Now()); !emit {
 			event.Discard()
 			event = log.Debug()

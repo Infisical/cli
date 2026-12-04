@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -552,10 +553,17 @@ func serve(opts Options, s startup) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		ps.mcp.close()
+		// Together, so a tool call the MCP endpoint is still draining can't use up the forward proxy's budget.
+		var drained sync.WaitGroup
 		if mcpServer != nil {
-			_ = mcpServer.Shutdown(ctx)
+			drained.Add(1)
+			go func() {
+				defer drained.Done()
+				_ = mcpServer.Shutdown(ctx)
+			}()
 		}
 		_ = front.Shutdown(ctx)
+		drained.Wait()
 		ps.cache.closeNative(nativeShutdownWait)
 		ps.closeReporting(closeSessionLogs)
 		ps.cache.close()
@@ -603,7 +611,7 @@ func logMCPListening(opts *MCPEndpointOptions, listener net.Listener, stop <-cha
 	event.Msg("agent-vault: MCP endpoint listening; it answers once the endpoint is turned on for this proxy in Infisical")
 	if opts.Cert == nil && !isLoopbackHost(opts.ListenHost) {
 		log.Warn().Str("door", "mcp").
-			Msg("agent-vault: the MCP endpoint serves plain HTTP on a non-loopback address. Put TLS in front of it, such as a reverse proxy or a tunnel, or pass --mcp-tls-cert and --mcp-tls-key: AI apps send sign-in tokens to it")
+			Msg("agent-vault: the MCP endpoint serves plain HTTP on a non-loopback address. Put TLS in front of it, such as a reverse proxy or a tunnel, or pass --mcp-tls-cert and --mcp-tls-key: apps send sign-in tokens to it")
 	}
 }
 

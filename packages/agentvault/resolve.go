@@ -48,7 +48,7 @@ func newInfisicalResolver(proxyToken func() string) (*infisicalResolver, error) 
 	return &infisicalResolver{client: client, selectorHeader: api.AgentVaultSessionHeader}, nil
 }
 
-// The MCP endpoint's resolver: the token is the access token an AI app signed in for.
+// The MCP endpoint's resolver: the token is the access token an app signed in for.
 func newMCPResolver(proxyToken func() string) (*infisicalResolver, error) {
 	r, err := newInfisicalResolver(proxyToken)
 	if err != nil {

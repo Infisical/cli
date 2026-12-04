@@ -199,6 +199,8 @@ func TestMCPEraHintIsLearnedOnlyFromTheServersOwnAnswers(t *testing.T) {
 		modern, back bool
 	}{
 		{"2xx", reached(200, false), true, false},
+		{"2xx JSON-RPC error", mcpExchange{status: 200, verdict: forwardVerdict{decision: decisionBrokered, status: 200},
+			reply: map[string]json.RawMessage{"error": json.RawMessage(`{"code":-32000,"message":"x"}`)}}, false, false},
 		{"modern 400", reached(400, true), true, false},
 		{"plain 400", reached(400, false), false, true},
 		{"plain 404", reached(404, false), false, true},
@@ -587,7 +589,7 @@ func TestMCPEndpointHookAndSessionLogCarryTheApp(t *testing.T) {
 		t.Fatalf("hook asked %d times", len(hits))
 	}
 	payload := hits[0].payload(t)
-	if payload.Session.Source != sessionSourceOAuth || payload.Session.Client == nil || payload.Session.Client.Host != "claude.ai" || !payload.Session.Client.Verified {
+	if payload.Session.Source != sessionSourceApp || payload.Session.Client == nil || payload.Session.Client.Host == nil || *payload.Session.Client.Host != "claude.ai" || !payload.Session.Client.Verified {
 		t.Fatalf("hook session = %+v", payload.Session)
 	}
 	if strings.Contains(string(hits[0].body), "test") && strings.Contains(string(hits[0].body), `"clientInfo"`) {
@@ -615,6 +617,39 @@ func TestMCPEndpointHookAndSessionLogCarryTheApp(t *testing.T) {
 	}
 }
 
+func TestMCPEndpointAppWithoutHostSendsNullHost(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	hook := newFakeHook(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"decision":"allow"}`))
+	})
+	svc := mcpEndpointService(up)
+	svc.hook = toServiceHook(&api.AgentVaultServiceHook{ID: "h1", URL: hook.server.URL, Secret: testHookSecret})
+	te := newMCPTestEndpoint(t, up, svc)
+	te.resolver.client = &api.AgentVaultSessionClient{ID: "my-app", Name: "My App"}
+	recorder := newSessionLogRecorder("proxy-1", &fakeShipper{})
+	te.ps.sessionLogs = recorder
+	te.resolver.grant = &sessionLogGrant{sessionID: mcpTestSession, key: make([]byte, 32)}
+
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue"})
+	te.post(t, te.token(), body, header)
+	hook.mu.Lock()
+	hits := append([]hookHit(nil), hook.hits...)
+	hook.mu.Unlock()
+	if len(hits) == 0 || !strings.Contains(string(hits[0].body), `"host":null`) {
+		t.Fatalf("hook bodies = %d, want client.host null", len(hits))
+	}
+	recorder.mu.Lock()
+	records := recorder.spools[mcpTestSession].ring.drain(100)
+	recorder.mu.Unlock()
+	if len(records) == 0 || records[0].Client == nil || records[0].Client.Host != nil {
+		t.Fatalf("records = %+v", records)
+	}
+	encoded, _ := json.Marshal(records[0].Client)
+	if !strings.Contains(string(encoded), `"host":null`) {
+		t.Fatalf("session log client = %s", encoded)
+	}
+}
+
 func TestMCPEndpointUnknownToolIsRecordedAsBlocked(t *testing.T) {
 	te := newMCPTestEndpoint(t, nil)
 	recorder := newSessionLogRecorder("proxy-1", &fakeShipper{})
@@ -627,6 +662,10 @@ func TestMCPEndpointUnknownToolIsRecordedAsBlocked(t *testing.T) {
 	recorder.mu.Unlock()
 	if len(records) != 1 || records[0].Decision != decisionBlocked || records[0].MCP.Calls[0].Tool != "nothing__here" || records[0].Via != viaMCPEndpoint {
 		t.Fatalf("records = %+v", records)
+	}
+	// The UI shows a row's tool only for an MCP row, so one for a service the session doesn't have is still one.
+	if records[0].ServiceType == nil || *records[0].ServiceType != serviceKindMCP || records[0].Service != nil {
+		t.Fatalf("serviceType = %v, service = %v", records[0].ServiceType, records[0].Service)
 	}
 }
 
@@ -801,5 +840,326 @@ func TestMCPEndpointReopensALegacySessionTheServerForgot(t *testing.T) {
 	methods := up.methods()
 	if got := strings.Join(methods[len(methods)-4:], ","); got != "tools/call,initialize,notifications/initialized,tools/call" {
 		t.Fatalf("upstream saw %s", got)
+	}
+}
+
+func withSessionLog(te *mcpTestEndpoint) func() []sessionLogRecord {
+	recorder := newSessionLogRecorder("proxy-1", &fakeShipper{})
+	te.ps.sessionLogs = recorder
+	te.resolver.grant = &sessionLogGrant{sessionID: mcpTestSession, key: make([]byte, 32)}
+	return func() []sessionLogRecord {
+		recorder.mu.Lock()
+		defer recorder.mu.Unlock()
+		spool := recorder.spools[mcpTestSession]
+		if spool == nil {
+			return nil
+		}
+		return spool.ring.drain(100)
+	}
+}
+
+func blockedCallRows(records []sessionLogRecord) []sessionLogRecord {
+	var out []sessionLogRecord
+	for _, r := range records {
+		if r.Decision == decisionBlocked && r.MCP != nil && (len(r.MCP.Calls) == 0 || r.MCP.Calls[0].Method == mcpMethodToolsCall) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func TestMCPEndpointBillsOnlyTheAppsToolCalls(t *testing.T) {
+	up := newFakeMCPServer(t, false)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	te.ps.usage = newUsageReporter(nil, nil)
+	header := http.Header{mcpProtocolVersionHeader: {mcpLatestLegacyVersion}}
+
+	te.post(t, te.token(), legacyCall(1, "tools/list", nil), header)
+	if got := strings.Join(up.methods(), ","); got != "tools/list,initialize,notifications/initialized,tools/list" {
+		t.Fatalf("upstream saw %s", got)
+	}
+	if n := te.ps.usage.brokered.Load(); n != 0 {
+		t.Fatalf("billed %d for the proxy's own probe, handshake and listing", n)
+	}
+	te.post(t, te.token(), legacyCall(2, "tools/call", map[string]any{"name": "linear__create_issue"}), header)
+	if n := te.ps.usage.brokered.Load(); n != 1 {
+		t.Fatalf("billed %d for one tool call", n)
+	}
+
+	// The server forgot the session: a re-initialize and a resend, still one call for the app.
+	up.mu.Lock()
+	up.liveSession = "restarted"
+	up.mu.Unlock()
+	reply := te.post(t, te.token(), legacyCall(3, "tools/call", map[string]any{"name": "linear__create_issue"}), header)
+	if !strings.Contains(reply.body, "done") {
+		t.Fatalf("call = %s", reply.body)
+	}
+	if n := te.ps.usage.brokered.Load(); n != 2 {
+		t.Fatalf("billed %d after a second call that reopened the session", n)
+	}
+}
+
+func TestMCPEndpointBillsAModernToolCallOnceAfterItsListing(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	te.ps.usage = newUsageReporter(nil, nil)
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue"})
+	te.post(t, te.token(), body, header)
+	if got := strings.Join(up.methods(), ","); got != "tools/list,tools/call" {
+		t.Fatalf("upstream saw %s", got)
+	}
+	if n := te.ps.usage.brokered.Load(); n != 1 {
+		t.Fatalf("billed %d, want only the call", n)
+	}
+}
+
+func TestMCPEraModernServerIsNotMovedToLegacyByOnePlain400(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	svc := mcpEndpointService(up)
+	te := newMCPTestEndpoint(t, up, svc)
+	listBody, listHeader := modernCall(1, "tools/list", nil)
+	te.post(t, te.token(), listBody, listHeader)
+	origin := serverOrigin(svc)
+	if hint := te.ps.mcp.upstreams.eraHint(origin); hint != mcpEraModern {
+		t.Fatalf("era after list = %q", hint)
+	}
+
+	up.mu.Lock()
+	up.status = http.StatusBadRequest
+	up.mu.Unlock()
+	callBody, callHeader := modernCall(2, "tools/call", map[string]any{"name": "linear__create_issue"})
+	te.post(t, te.token(), callBody, callHeader)
+	if hint := te.ps.mcp.upstreams.eraHint(origin); hint != mcpEraModern {
+		t.Fatalf("one plain 400 moved the era hint to %q", hint)
+	}
+	if got := up.methods(); got[len(got)-1] == "initialize" {
+		t.Fatal("a known modern server was sent a legacy initialize")
+	}
+
+	// Another user's first connection, once the server is healthy again.
+	up.mu.Lock()
+	up.status = 0
+	up.mu.Unlock()
+	te.ps.mcp.upstreams.conns = map[mcpUpstreamKey]*mcpServerConn{}
+	te.ps.mcp.lists = newMCPListCache()
+	reply := te.post(t, te.token(), listBody, listHeader)
+	if got := strings.Join(toolNames(t, reply), ","); got != "linear__create_issue,linear__search" {
+		t.Fatalf("tools after the server recovered = %s: %s", got, reply.body)
+	}
+}
+
+func TestMCPEraLegacyIsLearnedOnlyOnceInitializeSucceeds(t *testing.T) {
+	up := newFakeMCPServer(t, false)
+	svc := mcpEndpointService(up)
+	te := newMCPTestEndpoint(t, up, svc)
+	header := http.Header{mcpProtocolVersionHeader: {mcpLatestLegacyVersion}}
+
+	up.mu.Lock()
+	up.status = http.StatusBadRequest
+	up.mu.Unlock()
+	te.post(t, te.token(), legacyCall(1, "tools/list", nil), header)
+	if hint := te.ps.mcp.upstreams.eraHint(serverOrigin(svc)); hint != "" {
+		t.Fatalf("era hint = %q after a failed initialize", hint)
+	}
+
+	up.mu.Lock()
+	up.status = 0
+	up.mu.Unlock()
+	te.ps.mcp.lists = newMCPListCache()
+	reply := te.post(t, te.token(), legacyCall(2, "tools/list", nil), header)
+	if got := strings.Join(toolNames(t, reply), ","); got != "linear__create_issue,linear__search" {
+		t.Fatalf("tools = %s: %s", got, reply.body)
+	}
+	if hint := te.ps.mcp.upstreams.eraHint(serverOrigin(svc)); hint != mcpEraLegacy {
+		t.Fatalf("era hint = %q after initialize succeeded", hint)
+	}
+}
+
+func TestMCPEndpointServesPassThroughServices(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	up.noAuth = true
+	svc := mcpEndpointService(up)
+	svc.credential = credential{kind: credentialPassthrough}
+	te := newMCPTestEndpoint(t, up, svc)
+
+	body, header := modernCall(1, "tools/list", nil)
+	reply := te.post(t, te.token(), body, header)
+	if got := strings.Join(toolNames(t, reply), ","); got != "linear__create_issue,linear__search" {
+		t.Fatalf("tools = %s: %s", got, reply.body)
+	}
+	callBody, callHeader := modernCall(2, "tools/call", map[string]any{"name": "linear__create_issue"})
+	if reply = te.post(t, te.token(), callBody, callHeader); !strings.Contains(reply.body, "done") {
+		t.Fatalf("call = %s", reply.body)
+	}
+	for _, r := range up.seen() {
+		if r.header.Get("Authorization") != "" {
+			t.Fatal("a pass-through service was sent a credential")
+		}
+	}
+
+	// One that does want a caller's credential fails the way any unreachable server does.
+	up.noAuth = false
+	te.ps.mcp.lists = newMCPListCache()
+	if reply = te.post(t, te.token(), callBody, callHeader); !strings.Contains(reply.body, "Couldn't reach the linear MCP server") {
+		t.Fatalf("call needing a credential = %s", reply.body)
+	}
+}
+
+type reauthRefresher struct {
+	*mcpTestResolver
+}
+
+func (reauthRefresher) refreshCredential(_, _, _, _ string) (credential, string, error) {
+	return credential{kind: credentialBearer, headerPrefix: "Bearer", value: []byte("stale-oauth"), refreshable: true}, oauthStatusNeedsReauthorization, nil
+}
+
+func (reauthRefresher) reportMissingScopes(_, _, _, _ string, _ []string) error { return nil }
+
+// A member's OAuth service whose sign-in Infisical says needs reconnecting.
+func newReauthEndpoint(t *testing.T, allowed map[string]bool) (*mcpTestEndpoint, *resolvedService) {
+	up := newFakeMCPServer(t, true)
+	svc := mcpEndpointService(up)
+	svc.memberProvided = true
+	svc.credential = credential{kind: credentialBearer, headerPrefix: "Bearer", value: []byte("stale-oauth"), refreshable: true}
+	svc.allowedTools = allowed
+	te := newMCPTestEndpoint(t, up, svc)
+	te.ps.mcpCache = newSessionCache(reauthRefresher{te.resolver}, te.ps.pollInterval)
+	te.ps.mcpCache.sessionGone = isMCPSessionGone
+	return te, svc
+}
+
+func TestMCPReconnectToolSurvivesAnAllowedToolsList(t *testing.T) {
+	for _, allowed := range []map[string]bool{nil, {"search": true}} {
+		te, _ := newReauthEndpoint(t, allowed)
+		body, header := modernCall(1, "tools/list", nil)
+		reply := te.post(t, te.token(), body, header)
+		if got := strings.Join(toolNames(t, reply), ","); got != "linear__connect" {
+			t.Fatalf("allowed %v: tools = %s: %s", allowed, got, reply.body)
+		}
+	}
+}
+
+func TestMCPEndpointRecordsTheReconnectRefusal(t *testing.T) {
+	te, _ := newReauthEndpoint(t, nil)
+	rows := withSessionLog(te)
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue"})
+	reply := te.post(t, te.token(), body, header)
+	if !strings.Contains(reply.body, "Reconnect") {
+		t.Fatalf("call = %s", reply.body)
+	}
+	if blocked := blockedCallRows(rows()); len(blocked) != 1 || blocked[0].MCP.Calls[0].Tool != "create_issue" {
+		t.Fatalf("blocked rows = %+v", blocked)
+	}
+}
+
+func TestMCPEndpointRecordsRefusedArguments(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	rows := withSessionLog(te)
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue", "arguments": []any{1}})
+	if reply := te.post(t, te.token(), body, header); !strings.Contains(reply.body, "must be an object") {
+		t.Fatalf("call = %s", reply.body)
+	}
+	if blocked := blockedCallRows(rows()); len(blocked) != 1 {
+		t.Fatalf("blocked rows = %+v", blocked)
+	}
+}
+
+func TestMCPRestrictedToolIsExplainedAndRecordedAgainstItsServer(t *testing.T) {
+	restrict := func(svc *resolvedService) *resolvedService {
+		svc.allowedTools = map[string]bool{"search": true}
+		return svc
+	}
+	for _, staleList := range []bool{false, true} {
+		up := newFakeMCPServer(t, true)
+		svc := mcpEndpointService(up)
+		if !staleList {
+			restrict(svc)
+		}
+		te := newMCPTestEndpoint(t, up, svc)
+		rows := withSessionLog(te)
+		body, header := modernCall(1, "tools/list", nil)
+		te.post(t, te.token(), body, header)
+		if staleList {
+			te.resolver.set([]*resolvedService{restrict(mcpEndpointService(up))}, nil)
+			te.ps.mcpCache.refresh()
+		}
+		rows()
+		calls := len(up.seen())
+
+		callBody, callHeader := modernCall(2, "tools/call", map[string]any{"name": "linear__create_issue"})
+		reply := te.post(t, te.token(), callBody, callHeader)
+		if !strings.Contains(reply.body, `"isError":true`) || !strings.Contains(reply.body, `isn't allowed on service \"linear\"`) {
+			t.Fatalf("stale list %v: restricted call = %s", staleList, reply.body)
+		}
+		if len(up.seen()) != calls {
+			t.Fatalf("stale list %v: a restricted call reached the server", staleList)
+		}
+		blocked := blockedCallRows(rows())
+		if len(blocked) != 1 {
+			t.Fatalf("stale list %v: rows = %+v", staleList, blocked)
+		}
+		row := blocked[0]
+		target := svc.mcp.url
+		if row.Host != target.Hostname() || row.Port != target.Port() || row.Path != "/mcp" || row.Status != http.StatusOK ||
+			row.ServiceType == nil || *row.ServiceType != serviceKindMCP || row.Service == nil || *row.Service != "linear" ||
+			row.MCP.Calls[0].Tool != "create_issue" {
+			t.Fatalf("stale list %v: row = %+v tool = %+v", staleList, row, row.MCP)
+		}
+	}
+}
+
+func TestMCPEndpointRecordsOnlyLoggableToolNames(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	rows := withSessionLog(te)
+	for i, name := range []string{"linear__has space", "nothing__sk-live secret"} {
+		body, header := modernCall(i+1, "tools/call", map[string]any{"name": name})
+		te.post(t, te.token(), body, header)
+	}
+	blocked := blockedCallRows(rows())
+	if len(blocked) != 2 {
+		t.Fatalf("rows = %+v", blocked)
+	}
+	for _, row := range blocked {
+		if row.MCP.Parsed || len(row.MCP.Calls) != 0 {
+			t.Fatalf("a name outside mcpNamePattern was recorded: %+v", row.MCP)
+		}
+	}
+}
+
+func TestMCPEndpointPreAuthRefusalLogs(t *testing.T) {
+	logs := captureLogs(t)
+	te := newMCPTestEndpoint(t, nil)
+
+	resp, err := http.Get(te.server.URL + "/mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	body, header := modernCall(1, "tools/list", nil)
+	header.Set("Origin", "https://attacker.example.com")
+	for i := 0; i < 3; i++ {
+		te.post(t, te.token(), body, header)
+	}
+
+	var warns, methodLines int
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) != nil || entry["door"] != "mcp" {
+			continue
+		}
+		if entry["status"] == float64(http.StatusMethodNotAllowed) {
+			methodLines++
+			if entry["level"] != "debug" {
+				t.Fatalf("405 logged at %v", entry["level"])
+			}
+		}
+		if entry["status"] == float64(http.StatusForbidden) && entry["level"] == "warn" {
+			warns++
+		}
+	}
+	if methodLines != 1 || warns != 1 {
+		t.Fatalf("405 lines = %d, origin warnings = %d: %s", methodLines, warns, logs.String())
 	}
 }

@@ -78,14 +78,11 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 
 	ctx, cancel := context.WithTimeout(r.Context(), mcpCallMaxDuration)
 	defer cancel()
-	idle := time.AfterFunc(mcpCallIdleTimeout, cancel)
-	defer idle.Stop()
 
 	progress := make(chan json.RawMessage, 64)
 	done := make(chan mcpExchange, 1)
 	go func() {
 		onProgress := func(p json.RawMessage) {
-			idle.Reset(mcpCallIdleTimeout)
 			select {
 			case progress <- p:
 			default:
@@ -103,6 +100,10 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 					x = rc.request(ctx, svc, up, msg, mcpMaxCallReply, onProgress)
 				}
 			}
+		}
+		// Once per app call, however many exchanges the era probe, a forgotten session or a relist took.
+		if x.verdict.decision == decisionBrokered {
+			rc.e.ps.usage.add(1)
 		}
 		done <- x
 	}()

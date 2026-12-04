@@ -32,7 +32,7 @@ const (
 	hookPayloadVersion = "1"
 
 	sessionSourceToken = "token"
-	sessionSourceOAuth = "oauth"
+	sessionSourceApp   = "app"
 
 	// Starts once the agent's body prefix is read, and covers the hook's whole answer, headers and body.
 	hookTimeout             = 3 * time.Second
@@ -287,9 +287,9 @@ type hookPayloadSession struct {
 	Actor      *api.AgentVaultSessionActor      `json:"actor"`
 	OnBehalfOf *api.AgentVaultSessionOnBehalfOf `json:"onBehalfOf"`
 	Metadata   map[string]string                `json:"metadata"`
-	// "token" or "oauth", the same words resolve and the audit log use.
+	// "token" or "app", the same words resolve and the audit log use.
 	Source string `json:"source"`
-	// The app an oauth session signed in from, never what an MCP client says about itself. Null for token sessions.
+	// The app the session signed in from, never what an MCP client says about itself. Null for token sessions.
 	Client *api.AgentVaultSessionClient `json:"client"`
 }
 

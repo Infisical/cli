@@ -51,7 +51,7 @@ type ProxyConfig struct {
 // nothing.
 type MCPConfig struct {
 	Enabled bool `json:"enabled"`
-	// The origin AI apps reach the endpoint at, exactly as Infisical sent it. The MCP URL is this plus /mcp.
+	// The origin apps reach the endpoint at, exactly as Infisical sent it. The MCP URL is this plus /mcp.
 	PublicURL           string `json:"publicUrl"`
 	AuthorizationServer string `json:"authorizationServer"`
 }

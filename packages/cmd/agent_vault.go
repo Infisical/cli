@@ -53,7 +53,7 @@ traffic to the proxy from outside the sandbox, with the session token as the pas
 and --socks5-tls-name, the name clients reach the proxy by; the proxy makes the port's certificate from its
 certificate authority. To use your own certificate instead, pass --socks5-tls-cert and --socks5-tls-key.
 
-The proxy can also serve an MCP endpoint, for AI apps you don't run, such as Claude or ChatGPT, to use your
+The proxy can also serve an MCP endpoint, for apps you don't run, such as Claude or ChatGPT, to use your
 members' MCP services through the proxy. Turn it on for the proxy in Infisical, then pass --mcp-port. It
 listens on all interfaces; pass --mcp-tls-cert and --mcp-tls-key to serve TLS yourself, or put a TLS
 terminator or tunnel in front of it.
@@ -247,7 +247,7 @@ func readAgentVaultMCPInputs(cmd *cobra.Command, in *agentVaultProxyInputs) (*ag
 		return nil, nil
 	}
 
-	// 0 is not "any free port" here: AI apps reach the endpoint at the public URL set in Infisical, which names a
+	// 0 is not "any free port" here: apps reach the endpoint at the public URL set in Infisical, which names a
 	// port someone has to point at this one.
 	if port < 1 || port > 65535 {
 		return nil, fmt.Errorf("%s must be between 1 and 65535, got %d", portSource, port)
@@ -477,7 +477,7 @@ func addAgentVaultProxyFlags(cmd *cobra.Command) {
 	cmd.Flags().String("socks5-tls-cert", "", "your own certificate for the SOCKS5 port, instead of one the proxy makes: PEM, base64 PEM or file path")
 	cmd.Flags().String("socks5-tls-key", "", "private key for --socks5-tls-cert: PEM, base64 PEM or file path")
 	cmd.Flags().Bool("socks5-allow-private-destinations", false, "let SOCKS5 traffic that no service covers reach private and internal addresses, such as loopback, link-local and the proxy's own network interfaces")
-	cmd.Flags().Int("mcp-port", 0, "port for the MCP endpoint AI apps connect to, which answers once the endpoint is turned on for this proxy in Infisical (default: off)")
+	cmd.Flags().Int("mcp-port", 0, "port for the MCP endpoint apps connect to, which answers once the endpoint is turned on for this proxy in Infisical (default: off)")
 	cmd.Flags().String("mcp-listen-host", "", "host or IP address the MCP endpoint listens on, such as 127.0.0.1 (default: all interfaces)")
 	cmd.Flags().String("mcp-tls-cert", "", "certificate for the MCP endpoint to serve TLS with, instead of plain HTTP behind a TLS terminator: PEM, base64 PEM or file path")
 	cmd.Flags().String("mcp-tls-key", "", "private key for --mcp-tls-cert: PEM, base64 PEM or file path")

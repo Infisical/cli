@@ -156,8 +156,6 @@ func endpointServices(services []*resolvedService) ([]*resolvedService, []string
 			notes = append(notes, svc.name+" (it uses the older HTTP+SSE transport)")
 		case svc.mcp.transport != mcpTransportStreamableHTTP:
 			notes = append(notes, svc.name+" (its transport isn't supported here)")
-		case svc.credential.kind == credentialPassthrough && !credentialPending(svc):
-			notes = append(notes, svc.name+" (it expects the app to send its own credential)")
 		default:
 			seenName[svc.name] = true
 			usable = append(usable, svc)
@@ -634,26 +632,34 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 		return
 	}
 	rc.log.tool = name
+	usable, _ := endpointServices(rc.found.services)
+	serviceName, tool, split := strings.Cut(name, mcpToolSeparator)
+	var svc *resolvedService
+	if split && tool != "" {
+		for _, candidate := range usable {
+			if candidate.name == serviceName {
+				svc = candidate
+			}
+		}
+	}
+	// Every refusal below gets a session log row, which no upstream request writes for it.
+	refuse := func(text string) {
+		rc.log.decision = decisionBlocked
+		rc.recordInbound(svc, name, decisionBlocked)
+		rc.writeToolError(w, text)
+	}
 	arguments := rc.msg.params["arguments"]
 	if arguments != nil && !isJSONObject(arguments) && string(bytes.TrimSpace(arguments)) != "null" {
+		rc.log.decision = decisionBlocked
+		rc.recordInbound(svc, name, decisionBlocked)
 		writeMCPJSON(w, http.StatusOK, jsonrpcErrorBody(rc.msg.id, jsonrpcInvalidParams, "The tool's arguments must be an object.", nil))
 		return
 	}
 	if rc.freeLimit {
-		rc.log.decision = decisionBlocked
-		rc.writeToolError(w, freeLimitReachedBody(rc.freeLimitErr))
+		refuse(freeLimitReachedBody(rc.freeLimitErr))
 		return
 	}
-
-	usable, _ := endpointServices(rc.found.services)
-	serviceName, tool, split := strings.Cut(name, mcpToolSeparator)
-	var svc *resolvedService
-	for _, candidate := range usable {
-		if candidate.name == serviceName {
-			svc = candidate
-		}
-	}
-	if !split || svc == nil || tool == "" {
+	if svc == nil {
 		rc.unknownTool(w, nil, name)
 		return
 	}
@@ -662,14 +668,15 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 
 	switch {
 	case svc.credentialRemoved || svc.credentialNotConnected:
-		rc.log.decision = decisionBlocked
-		rc.recordInbound(svc, name, decisionBlocked)
-		rc.writeToolError(w, adminSetupText(svc))
+		refuse(adminSetupText(svc))
 		return
 	case svc.personalValuesMissing:
-		rc.log.decision = decisionBlocked
-		rc.recordInbound(svc, name, decisionBlocked)
-		rc.writeToolError(w, connectText(svc))
+		refuse(connectText(svc))
+		return
+	// Before the tool list, which already hides the tool: the app may still offer it from a list it read before the
+	// restriction, and should hear why it can't be called rather than that it doesn't exist.
+	case svc.allowedTools != nil && !svc.allowedTools[tool] && tool != mcpConnectTool:
+		refuse(unlistedToolMessage(tool, svc.name))
 		return
 	}
 
@@ -683,16 +690,13 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 			rc.endSession(w, outcome)
 			return
 		case listFreeLimit:
-			rc.log.decision = decisionBlocked
-			rc.writeToolError(w, message)
+			refuse(message)
 			return
 		case listReconnect:
-			rc.log.decision = decisionBlocked
-			rc.writeToolError(w, firstNonEmpty(message, reconnectText(svc)))
+			refuse(firstNonEmpty(message, reconnectText(svc)))
 			return
 		case listAdminBroken:
-			rc.log.decision = decisionBlocked
-			rc.writeToolError(w, firstNonEmpty(message, adminSetupText(svc)))
+			refuse(firstNonEmpty(message, adminSetupText(svc)))
 			return
 		}
 		listed = tools
@@ -701,12 +705,11 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 	}
 
 	if tool == mcpConnectTool && listed != nil && !listed.has(mcpConnectTool) {
-		rc.log.decision = decisionBlocked
 		if e.lists.needsReconnect(key) {
-			rc.writeToolError(w, reconnectText(svc))
+			refuse(reconnectText(svc))
 			return
 		}
-		rc.writeToolError(w, connectedNowText(svc))
+		refuse(connectedNowText(svc))
 		return
 	}
 	if listed != nil && !listed.has(tool) {
@@ -715,8 +718,7 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 	}
 
 	if !e.calls.acquire(rc.found.sessionID) {
-		rc.log.decision = decisionBlocked
-		rc.writeToolError(w, "Too many tool calls are running for this sign-in. Try again when one finishes.")
+		refuse("Too many tool calls are running for this sign-in. Try again when one finishes.")
 		return
 	}
 	defer e.calls.release(rc.found.sessionID)
@@ -737,27 +739,43 @@ func (rc *mcpRequestCtx) unknownTool(w http.ResponseWriter, svc *resolvedService
 }
 
 // recordInbound writes the session log row for a call the endpoint refused itself, which no upstream request
-// records.
-func (rc *mcpRequestCtx) recordInbound(svc *resolvedService, tool string, decision string) {
+// records. With the service known, the row names its server and the tool as the server calls it, the same as a row
+// for a call that went through.
+func (rc *mcpRequestCtx) recordInbound(svc *resolvedService, name string, decision string) {
 	grant := rc.found.sessionLog
 	if grant == nil {
 		return
 	}
 	host, port := endpointHostPort(rc.cfg.PublicURL)
+	path := mcpEndpointPath
+	tool := name
+	kind := serviceKindMCP
 	rec := sessionLogRecord{
-		Method:   http.MethodPost,
-		Host:     host,
-		Port:     port,
-		Path:     mcpEndpointPath,
-		Status:   http.StatusOK,
-		Decision: decision,
-		MCP:      &mcpDetail{Calls: []mcpCall{{Method: mcpMethodToolsCall, Tool: truncateLogged(tool, mcpMaxLoggedTool)}}, Parsed: true},
-		Via:      viaMCPEndpoint,
-		Client:   rc.found.sessionLogClient(),
+		Method:      http.MethodPost,
+		Status:      http.StatusOK,
+		Decision:    decision,
+		ServiceType: &kind,
+		Via:         viaMCPEndpoint,
+		Client:      rc.found.sessionLogClient(),
 	}
 	if svc != nil {
-		kind := toServiceKind(svc.kind)
-		rec.Service, rec.AccessBundle, rec.ServiceType = &svc.name, &svc.accessBundleName, &kind
+		rec.Service, rec.AccessBundle = &svc.name, &svc.accessBundleName
+		tool = strings.TrimPrefix(name, svc.name+mcpToolSeparator)
+		if target := svc.mcp.url; target != nil {
+			host, port, path = normalizeHostname(target.Hostname()), target.Port(), truncatePath(target.EscapedPath())
+			if port == "" {
+				port = "443"
+			}
+			if path == "" {
+				path = "/"
+			}
+		}
+	}
+	rec.Host, rec.Port, rec.Path = host, port, path
+	// The same bound the forward path applies: a name outside it leaves the row unparsed.
+	rec.MCP = unparsedMCP()
+	if mcpNamePattern.MatchString(tool) {
+		rec.MCP = &mcpDetail{Calls: []mcpCall{{Method: mcpMethodToolsCall, Tool: tool}}, Parsed: true}
 	}
 	rc.e.ps.sessionLogs.record(grant, rec)
 }

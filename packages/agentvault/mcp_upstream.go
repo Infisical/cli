@@ -30,7 +30,6 @@ const (
 	mcpProbeTimeout     = 5 * time.Second
 	mcpInitTimeout      = 10 * time.Second
 	mcpCancelTimeout    = 5 * time.Second
-	mcpCallIdleTimeout  = 2 * time.Minute
 	mcpCallMaxDuration  = 10 * time.Minute
 	mcpMaxListPageBytes = 8 << 20
 	mcpMaxCallReply     = 32 << 20
@@ -258,8 +257,13 @@ func (x mcpExchange) eraShapedFailure() bool {
 	return false
 }
 
+// A 2xx JSON-RPC error proves nothing: a legacy server can answer an uninitialized request that way too.
 func (x mcpExchange) learnsModern() bool {
-	return x.reachedServer() && ((x.status >= 200 && x.status < 300 && x.reply != nil) || x.modernError)
+	if !x.reachedServer() {
+		return false
+	}
+	_, hasResult := x.reply["result"]
+	return (x.status >= 200 && x.status < 300 && hasResult) || x.modernError
 }
 
 func (x mcpExchange) replyError() (int, string, bool) {
@@ -289,6 +293,8 @@ func isModernJSONRPCError(status int, code int) bool {
 
 // send puts one message on the wire through forward, the same pipeline every brokered request takes: the session's
 // policy, its hook, the credential and its refresh. onProgress gets each notifications/progress the server streams.
+// It counts no usage: only the tool calls an app asks for are billed (callTool), never the proxy's own handshakes,
+// probes, listings and notifications.
 func (rc *mcpRequestCtx) send(ctx context.Context, svc *resolvedService, msg mcpOutbound, limit int, onProgress func(json.RawMessage)) mcpExchange {
 	e := rc.e
 	target := svc.mcp.url
@@ -344,9 +350,6 @@ func (rc *mcpRequestCtx) send(ctx context.Context, svc *resolvedService, msg mcp
 	}
 	resp, matched, outcome, err := e.ps.forward(req, t)
 	verdict := classifyForward(resp, outcome, err)
-	if verdict.decision == decisionBrokered {
-		e.ps.usage.add(1)
-	}
 	e.ps.recordForward(t, matched, outcome, verdict, record, nil)
 	rc.noteUpstream(verdict)
 
@@ -502,8 +505,9 @@ func handleStreamEvent(data []byte, id string, onProgress func(json.RawMessage))
 }
 
 // request sends a message in whichever era the server speaks, learning it on the first exchange: a modern request
-// first, and a legacy initialize after an answer only a legacy server gives. A legacy session the server has
-// forgotten is opened again once.
+// first, and a legacy initialize after an answer only a legacy server gives. A server already known to be modern is
+// never moved to legacy by one failed request, since a plain 400 or a gateway's 404 says nothing about its era. A
+// legacy session the server has forgotten is opened again once.
 func (rc *mcpRequestCtx) request(ctx context.Context, svc *resolvedService, up *mcpServerConn, msg mcpOutbound, limit int, onProgress func(json.RawMessage)) mcpExchange {
 	era, _, _ := up.state()
 	if era != mcpEraLegacy {
@@ -525,12 +529,10 @@ func (rc *mcpRequestCtx) request(ctx context.Context, svc *resolvedService, up *
 			}
 			return x
 		}
-		if !x.eraShapedFailure() {
+		if era == mcpEraModern || !x.eraShapedFailure() {
 			return x
 		}
 		log.Debug().Str("service", svc.name).Int("status", x.status).Msg("agent-vault: the MCP server answered like a legacy server, falling back to initialize")
-		up.setLegacy("", "")
-		rc.e.upstreams.learnEra(up.origin, mcpEraLegacy)
 	}
 
 	for attempt := 0; ; attempt++ {
@@ -609,6 +611,7 @@ func (rc *mcpRequestCtx) ensureLegacySession(ctx context.Context, svc *resolvedS
 			session = ""
 		}
 		up.setLegacy(session, result.ProtocolVersion)
+		rc.e.upstreams.learnEra(up.origin, mcpEraLegacy)
 		rc.send(initCtx, svc, mcpOutbound{
 			httpMethod: http.MethodPost,
 			method:     "notifications/initialized",

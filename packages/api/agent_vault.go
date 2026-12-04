@@ -14,7 +14,7 @@ import (
 // A selector, not a second credential: the proxy's own bearer token is what authorizes the call.
 const AgentVaultSessionHeader = "X-Infisical-Agent-Session"
 
-// The other selector: the access token an AI app sent the proxy's MCP endpoint, which Infisical checks and maps to
+// The other selector: the access token an app sent the proxy's MCP endpoint, which Infisical checks and maps to
 // the session it signed in to. Sent only to Infisical.
 const AgentVaultAccessTokenHeader = "X-Infisical-Agent-Vault-Access-Token"
 
@@ -174,18 +174,19 @@ type AgentVaultResolvedSession struct {
 	Actor      AgentVaultSessionActor       `json:"actor"`
 	OnBehalfOf *AgentVaultSessionOnBehalfOf `json:"onBehalfOf"`
 	Metadata   map[string]string            `json:"metadata"`
-	// "token" or "oauth": whether the session was started with a session token or by an app signing in. Empty from
+	// "token" or "app": whether the session was started with a session token or by an app signing in. Empty from
 	// older servers, which only have token sessions.
 	Source string `json:"source"`
-	// The app an oauth session signed in from. Nil for token sessions.
+	// The app the session signed in from. Nil for token sessions.
 	Client *AgentVaultSessionClient `json:"client"`
 }
 
 type AgentVaultSessionClient struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Host     string `json:"host"`
-	Verified bool   `json:"verified"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Null when the app's client ID isn't an https URL.
+	Host     *string `json:"host"`
+	Verified bool    `json:"verified"`
 }
 
 type AgentVaultSessionActor struct {
