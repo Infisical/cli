@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/pem"
 	"slices"
 )
 
@@ -129,39 +128,24 @@ func kubernetesSecretChains(tlsCrt, caCrt string) (FileStatus, []kubernetesChain
 	if len(bytes.TrimSpace(bundle)) == 0 {
 		return StatusNoCertificates, nil
 	}
-	certs := parseCertificateBlocks(bundle)
+	certs := readPEMCertificates(bundle).certs
 	if len(certs) == 0 {
 		return StatusParseError, nil
 	}
 
 	var issuers []*x509.Certificate
 	if caBundle, err := base64.StdEncoding.DecodeString(caCrt); err == nil {
-		issuers = parseCertificateBlocks(caBundle)
+		issuers = readPEMCertificates(caBundle).certs
 	}
 	return StatusOK, buildKubernetesChains(certs, issuers)
 }
 
-func parseCertificateBlocks(data []byte) []*x509.Certificate {
-	var certs []*x509.Certificate
-	for {
-		var block *pem.Block
-		block, data = pem.Decode(data)
-		if block == nil {
-			return certs
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
-			certs = append(certs, cert)
-		}
-	}
-}
-
 // buildKubernetesChains starts one chain at every bottom certificate: one in tls.crt that no other certificate in
-// tls.crt names as its issuer. A tls.crt certificate that no chain passes through, such as a second copy of an
-// intermediate cross-signed by another root, then starts a chain of its own, so every certificate in tls.crt is
-// returned, as buildChains does for files. The ca.crt certificates only complete chains and never start one.
+// tls.crt or ca.crt names as its issuer. Looking in ca.crt too keeps a root in tls.crt, whose intermediate is only
+// in ca.crt, inside the leaf's chain instead of starting a second one. A tls.crt certificate that no chain passes
+// through, such as a second copy of an intermediate cross-signed by another root, then starts a chain of its own,
+// so every certificate in tls.crt is returned, as buildChains does for files. The ca.crt certificates only
+// complete chains and never start one.
 func buildKubernetesChains(bundle, issuers []*x509.Certificate) []kubernetesChain {
 	bundle = dedupeCertificates(bundle)
 	// The bundle comes first, so it keeps its indexes and wins over a ca.crt copy of the same certificate.
@@ -172,7 +156,7 @@ func buildKubernetesChains(bundle, issuers []*x509.Certificate) []kubernetesChai
 		bySubject[string(c.RawSubject)] = append(bySubject[string(c.RawSubject)], i)
 	}
 	isIssuer := make([]bool, len(bundle))
-	for _, c := range bundle {
+	for _, c := range pool {
 		// A chain ends at a self-issued certificate, so one never has an issuer among the others.
 		if isSelfIssued(c) {
 			continue

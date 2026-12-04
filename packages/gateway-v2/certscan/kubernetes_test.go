@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"math/big"
+	"slices"
 	"testing"
 	"time"
 )
@@ -114,6 +115,39 @@ func TestKubernetesSecretChainsKeepsACrossSignedCopyOfAnIntermediate(t *testing.
 	}
 	assertChain(t, chains[0], ChainKindLeaf, p.leaf, p.inter, p.root)
 	assertChain(t, chains[1], ChainKindCA, crossSigned, otherRoot)
+}
+
+func TestKubernetesSecretChainsKeepsARootInTheLeafsChainWhenTheIntermediateIsInCACrt(t *testing.T) {
+	p := newTestPKI(t)
+	orders := map[string][]*x509.Certificate{
+		"leaf first": {p.leaf, p.root},
+		"root first": {p.root, p.leaf},
+	}
+	for name, bundle := range orders {
+		t.Run(name, func(t *testing.T) {
+			status, chains := kubernetesSecretChains(pemBundle(bundle...), pemBundle(p.inter))
+			if status != StatusOK || len(chains) != 1 {
+				t.Fatalf("the root must not start a chain of its own, got %d chains and status %s", len(chains), status)
+			}
+			assertChain(t, chains[0], ChainKindLeaf, p.leaf, p.inter, p.root)
+		})
+	}
+}
+
+func TestKubernetesSecretChainsReadsTheSameBlockTypesAsFiles(t *testing.T) {
+	p := newTestPKI(t)
+	// OpenSSL's trusted form is the certificate followed by its trust settings.
+	trusted := append(slices.Clone(p.leaf.Raw), 0x30, 0x00)
+	tlsCrt := base64.StdEncoding.EncodeToString(slices.Concat(
+		pem.EncodeToMemory(&pem.Block{Type: "TRUSTED CERTIFICATE", Bytes: trusted}),
+		pem.EncodeToMemory(&pem.Block{Type: "X509 CERTIFICATE", Bytes: p.inter.Raw}),
+	))
+
+	status, chains := kubernetesSecretChains(tlsCrt, "")
+	if status != StatusOK || len(chains) != 1 {
+		t.Fatalf("expected one chain and status ok, got %d chains and %s", len(chains), status)
+	}
+	assertChain(t, chains[0], ChainKindLeaf, p.leaf, p.inter)
 }
 
 func TestKubernetesSecretChainsDedupesRepeatedCertificates(t *testing.T) {

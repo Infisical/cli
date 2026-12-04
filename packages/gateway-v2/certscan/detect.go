@@ -35,42 +35,49 @@ func parseTrustedCertificate(der []byte) (*x509.Certificate, error) {
 	return x509.ParseCertificate(raw.FullBytes)
 }
 
-func parsePEM(data []byte) ParseResult {
-	result := ParseResult{Format: FormatPEM}
-	var certs []*x509.Certificate
-	sawCertificateBlock := false
-	onlyPKCS7 := true
+type pemCertificates struct {
+	certs               []*x509.Certificate
+	sawCertificateBlock bool
+	onlyPKCS7           bool
+}
 
+func readPEMCertificates(data []byte) pemCertificates {
+	read := pemCertificates{onlyPKCS7: true}
 	rest := data
 	for {
 		var block *pem.Block
 		block, rest = pem.Decode(rest)
 		if block == nil {
-			break
+			return read
 		}
 		switch block.Type {
 		case "CERTIFICATE", "X509 CERTIFICATE":
-			sawCertificateBlock = true
-			onlyPKCS7 = false
+			read.sawCertificateBlock = true
+			read.onlyPKCS7 = false
 			if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
-				certs = append(certs, cert)
+				read.certs = append(read.certs, cert)
 			}
 		case "TRUSTED CERTIFICATE":
-			sawCertificateBlock = true
-			onlyPKCS7 = false
+			read.sawCertificateBlock = true
+			read.onlyPKCS7 = false
 			if cert, err := parseTrustedCertificate(block.Bytes); err == nil {
-				certs = append(certs, cert)
+				read.certs = append(read.certs, cert)
 			}
 		case "PKCS7":
-			sawCertificateBlock = true
+			read.sawCertificateBlock = true
 			if p7, err := parsePKCS7(block.Bytes); err == nil {
-				certs = append(certs, p7.Certificates...)
+				read.certs = append(read.certs, p7.Certificates...)
 			}
 		}
 	}
+}
 
-	if len(certs) == 0 {
-		if sawCertificateBlock {
+func parsePEM(data []byte) ParseResult {
+	result := ParseResult{Format: FormatPEM}
+	read := readPEMCertificates(data)
+
+	if len(read.certs) == 0 {
+		if read.sawCertificateBlock {
 			result.Status = StatusParseError
 			result.Err = "certificate blocks could not be parsed"
 			return result
@@ -78,11 +85,11 @@ func parsePEM(data []byte) ParseResult {
 		result.Status = StatusNoCertificates
 		return result
 	}
-	if onlyPKCS7 {
+	if read.onlyPKCS7 {
 		result.Format = FormatPKCS7
 	}
 	result.Status = StatusOK
-	result.Chains = buildChains(certs)
+	result.Chains = buildChains(read.certs)
 	return result
 }
 
