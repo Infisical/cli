@@ -39,7 +39,8 @@ import (
 
 // MongoProxyGetter returns a session-level MongoDBProxy, creating it on first call.
 // This allows the topology to be shared across multiple client connections in the same session.
-type MongoProxyGetter func(ctx context.Context, sessionID string, config mongodb.MongoDBProxyConfig) (*mongodb.MongoDBProxy, error)
+// The caller must call release when its connection ends, so the topology closes once no connection uses it.
+type MongoProxyGetter func(ctx context.Context, sessionID string, config mongodb.MongoDBProxyConfig) (proxy *mongodb.MongoDBProxy, release func(), err error)
 
 type GatewayPAMConfig struct {
 	SessionId          string
@@ -566,10 +567,11 @@ func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMCo
 		// Get or create session-level proxy (shared across connections).
 		// The topology is created once on the first connection and reused
 		// for subsequent connections, avoiding per-connection SRV/TLS/SCRAM overhead.
-		proxy, err := pamConfig.GetMongoProxy(ctx, pamConfig.SessionId, mongoConfig)
+		proxy, release, err := pamConfig.GetMongoProxy(ctx, pamConfig.SessionId, mongoConfig)
 		if err != nil {
 			return fmt.Errorf("MongoDB proxy init: %w", err)
 		}
+		defer release()
 
 		return proxy.HandleConnection(ctx, handlerConn, sessionLogger)
 	case session.ResourceTypeWindows:
