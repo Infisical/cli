@@ -20,7 +20,9 @@ import (
 )
 
 // Checks that a PAM session's MongoDB topology closes after the session ends.
-// Needs a real MongoDB, so it skips unless MONGO_LEAK_HOSTS is set.
+// Needs a real MongoDB, so it skips unless MONGO_LEAK_HOSTS is set. Gateway connections are
+// compared with what each node already had at the start, so other Go clients on a shared
+// cluster don't count, as long as their connections stay put during the run.
 //
 //	MONGO_LEAK_HOSTS=h:27017,h:27018,h:27019 MONGO_LEAK_RS=rs0 MONGO_LEAK_USER=pam MONGO_LEAK_PASS=... \
 //	MONGO_LEAK_SESSIONS=10 go test ./packages/gateway-v2 -run TestMongoLeakRepro -v -count=1
@@ -126,7 +128,10 @@ func countGatewayConns(t *testing.T, hosts []string, user, pass string) map[stri
 			t.Fatalf("currentOp %s: %v", h, err)
 		}
 		var docs []bson.M
-		_ = cur.All(ctx, &docs)
+		// All only fills docs on success, so an ignored error would read as zero connections.
+		if err := cur.All(ctx, &docs); err != nil {
+			t.Fatalf("read currentOp %s: %v", h, err)
+		}
 		out[h] = len(docs)
 		cancel()
 		_ = c.Disconnect(context.Background())
@@ -160,8 +165,8 @@ func TestMongoLeakRepro(t *testing.T) {
 		cfg.Host = "mongodb://" + hostsEnv + "/?replicaSet=" + rs
 	}
 
-	report := func(label string) (open int, live int) {
-		counts := countGatewayConns(t, hosts, user, pass)
+	report := func(label string) (counts map[string]int, live int) {
+		counts = countGatewayConns(t, hosts, user, pass)
 		g.mongoProxiesMu.Lock()
 		live = len(g.mongoProxies)
 		g.mongoProxiesMu.Unlock()
@@ -169,13 +174,10 @@ func TestMongoLeakRepro(t *testing.T) {
 		sessions := len(g.pamSessions)
 		g.pamSessionsMu.Unlock()
 		t.Logf("%-38s gateway conns per node %v | pamSessions=%d mongoProxies=%d", label, counts, sessions, live)
-		for _, c := range counts {
-			open += c
-		}
-		return open, live
+		return counts, live
 	}
 
-	report("baseline")
+	baseline, _ := report("baseline")
 	for i := 0; i < n; i++ {
 		id := fmt.Sprintf("leak-session-%d", i)
 		runPAMSession(t, g, id, cfg)
@@ -192,7 +194,14 @@ func TestMongoLeakRepro(t *testing.T) {
 		wait, _ = time.ParseDuration(w)
 	}
 	time.Sleep(wait)
-	if open, live := report(fmt.Sprintf("%s later", wait)); open > 0 || live > 0 {
-		t.Fatalf("%d gateway connections and %d topologies still open %s after every session ended", open, live, wait)
+	counts, live := report(fmt.Sprintf("%s later", wait))
+	extra := 0
+	for h, c := range counts {
+		if c > baseline[h] {
+			extra += c - baseline[h]
+		}
+	}
+	if extra > 0 || live > 0 {
+		t.Fatalf("%d gateway connections above baseline and %d topologies still open %s after every session ended", extra, live, wait)
 	}
 }

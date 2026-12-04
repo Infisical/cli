@@ -303,23 +303,17 @@ func (g *Gateway) CancelPAMSession(sessionID string) bool {
 		delete(g.pamSessions, sessionID)
 	}
 	g.pamSessionsMu.Unlock()
-	// Before the early return: the topology outlives the session's last connection by
-	// mongoProxyIdleGrace, so it can still be open when no connection is registered.
-	g.closeMongoProxy(sessionID)
-	if !ok {
-		return false
-	}
 	for _, e := range entries {
 		e.conn.Close()
 		e.cancel()
 		close(e.done)
 	}
-	return true
+	g.closeMongoProxy(sessionID)
+	return ok
 }
 
 // mongoProxyIdleGrace is how long a session's topology stays open after its last client
 // connection ends, so a client that reconnects (e.g. mongosh retries) finds it warm.
-// Without a close here the topology's monitoring connections stay open on every node.
 const mongoProxyIdleGrace = 30 * time.Second
 
 // GetOrCreateMongoProxy returns a session-level MongoDB proxy, creating it on first call.
@@ -381,9 +375,12 @@ func (g *Gateway) mongoProxyReleaser(sessionID string, entry *mongoProxyEntry) f
 			if entry.refs > 0 || g.mongoProxies[sessionID] != entry {
 				return
 			}
-			entry.closeTimer = time.AfterFunc(mongoProxyIdleGrace, func() {
+			var t *time.Timer
+			t = time.AfterFunc(mongoProxyIdleGrace, func() {
 				g.mongoProxiesMu.Lock()
-				if entry.refs > 0 || g.mongoProxies[sessionID] != entry {
+				// Stop does not wait for a callback that already started, so a reconnect
+				// that came and went while this one waited for the lock has armed a newer timer.
+				if entry.closeTimer != t || entry.refs > 0 || g.mongoProxies[sessionID] != entry {
 					g.mongoProxiesMu.Unlock()
 					return
 				}
@@ -392,6 +389,7 @@ func (g *Gateway) mongoProxyReleaser(sessionID string, entry *mongoProxyEntry) f
 				log.Info().Str("sessionId", sessionID).Msg("Closing idle MongoDB topology for PAM session")
 				entry.proxy.Close(context.Background()) //nolint:errcheck
 			})
+			entry.closeTimer = t
 		})
 	}
 }
