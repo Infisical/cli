@@ -53,11 +53,17 @@ traffic to the proxy from outside the sandbox, with the session token as the pas
 and --socks5-tls-name, the name clients reach the proxy by; the proxy makes the port's certificate from its
 certificate authority. To use your own certificate instead, pass --socks5-tls-cert and --socks5-tls-key.
 
+The proxy can also serve an MCP endpoint, for apps you don't run, such as Claude or ChatGPT, to use your
+members' MCP services through the proxy. Turn it on for the proxy in Infisical, then pass --mcp-port. It
+listens on all interfaces; pass --mcp-tls-cert and --mcp-tls-key to serve TLS yourself, or put a TLS
+terminator or tunnel in front of it.
+
 A proxy's settings - its traffic policy, the exceptions to it, and how often it refreshes - are set in
 Infisical and reach the proxy while it runs, so they have no flags here. Every HTTPS host is intercepted either way; an exception is not blocked,
 not un-intercepted.`,
 	Example: `  INFISICAL_AGENT_VAULT_PROXY_TOKEN=eyJhb... infisical agent-vault proxy
-  INFISICAL_AGENT_VAULT_PROXY_TOKEN=eyJhb... infisical agent-vault proxy --listen-host 127.0.0.1 --socks5-port 1080 --socks5-tls-name proxy.example.com`,
+  INFISICAL_AGENT_VAULT_PROXY_TOKEN=eyJhb... infisical agent-vault proxy --listen-host 127.0.0.1 --socks5-port 1080 --socks5-tls-name proxy.example.com
+  INFISICAL_AGENT_VAULT_PROXY_TOKEN=eyJhb... infisical agent-vault proxy --mcp-port 8443 --mcp-tls-cert mcp.pem --mcp-tls-key mcp-key.pem`,
 	DisableFlagsInUseLine: true,
 	Args:                  cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
@@ -91,6 +97,7 @@ not un-intercepted.`,
 			DataDir:    in.dataDir,
 			OwnCa:      in.ownCa,
 			Socks5:     in.socks5,
+			MCP:        in.mcp,
 			OnReady: func() {
 				Telemetry.CaptureEventAsync("cli-command:agent-vault proxy", posthog.NewProperties().
 					Set("version", util.CLI_VERSION).
@@ -102,6 +109,8 @@ not un-intercepted.`,
 					Set("socks5", in.socks5 != nil).
 					Set("socks5OwnCert", in.socks5 != nil && in.socks5.Cert != nil).
 					Set("socks5AllowPrivate", in.socks5 != nil && in.socks5.AllowPrivateDestinations).
+					Set("mcpEndpoint", in.mcp != nil).
+					Set("mcpOwnCert", in.mcp != nil && in.mcp.Cert != nil).
 					Set("logFormat", logFormat))
 			},
 		}
@@ -120,6 +129,7 @@ type agentVaultProxyInputs struct {
 	listenHost string
 	ownCa      *agentvault.OwnCa
 	socks5     *agentvault.Socks5Options
+	mcp        *agentvault.MCPEndpointOptions
 	warnings   []string
 }
 
@@ -196,8 +206,87 @@ func readAgentVaultProxyInputs(cmd *cobra.Command) (agentVaultProxyInputs, error
 	if in.socks5, err = readAgentVaultSocks5Inputs(cmd, &in); err != nil {
 		return in, err
 	}
+	if in.mcp, err = readAgentVaultMCPInputs(cmd, &in); err != nil {
+		return in, err
+	}
 
 	return in, nil
+}
+
+func readAgentVaultMCPInputs(cmd *cobra.Command, in *agentVaultProxyInputs) (*agentvault.MCPEndpointOptions, error) {
+	port, portSource, portSet, err := agentVaultPortFlagOrEnv(cmd, "mcp-port", "INFISICAL_AGENT_VAULT_MCP_PORT")
+	if err != nil {
+		return nil, err
+	}
+	listenHost, listenHostSource, err := agentVaultFlagOrEnv(cmd, "mcp-listen-host", "INFISICAL_AGENT_VAULT_MCP_LISTEN_HOST")
+	if err != nil {
+		return nil, err
+	}
+	tlsCert, tlsCertSource, err := agentVaultFlagOrEnv(cmd, "mcp-tls-cert", "INFISICAL_AGENT_VAULT_MCP_TLS_CERT")
+	if err != nil {
+		return nil, err
+	}
+	tlsKey, tlsKeySource, err := agentVaultFlagOrEnv(cmd, "mcp-tls-key", "INFISICAL_AGENT_VAULT_MCP_TLS_KEY")
+	if err != nil {
+		return nil, err
+	}
+
+	if !portSet {
+		for _, set := range []struct {
+			source string
+			given  bool
+		}{
+			{listenHostSource, listenHost != "" || cmd.Flags().Changed("mcp-listen-host")},
+			{tlsCertSource, tlsCert != ""},
+			{tlsKeySource, tlsKey != ""},
+		} {
+			if set.given {
+				return nil, fmt.Errorf("%s only applies with --mcp-port", set.source)
+			}
+		}
+		return nil, nil
+	}
+
+	// 0 is not "any free port" here: apps reach the endpoint at the public URL set in Infisical, which names a
+	// port someone has to point at this one.
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("%s must be between 1 and 65535, got %d", portSource, port)
+	}
+	if port == in.port {
+		return nil, fmt.Errorf("%s and %s can't be the same port (%d)", portSource, in.portSource, port)
+	}
+	if in.socks5 != nil && port == in.socks5.Port {
+		return nil, fmt.Errorf("%s and --socks5-port can't be the same port (%d)", portSource, port)
+	}
+
+	opts := &agentvault.MCPEndpointOptions{Port: port}
+	if opts.ListenHost, err = hostOnly(listenHost, listenHostSource); err != nil {
+		return nil, err
+	}
+	if opts.ListenHost == "" && (listenHost != "" || cmd.Flags().Changed("mcp-listen-host")) {
+		source := listenHostSource
+		if listenHost == "" {
+			source = "--mcp-listen-host"
+		}
+		return nil, fmt.Errorf("%s is empty; pass an address such as 127.0.0.1, or leave it out to listen on all interfaces", source)
+	}
+
+	if (tlsCert == "") != (tlsKey == "") {
+		return nil, errors.New("--mcp-tls-cert and --mcp-tls-key go together")
+	}
+	if tlsCert != "" {
+		if tlsKeySource == "--mcp-tls-key" && strings.Contains(tlsKey, "-----BEGIN ") {
+			in.warnings = append(in.warnings, "--mcp-tls-key is visible in the process list; prefer the env var INFISICAL_AGENT_VAULT_MCP_TLS_KEY")
+		}
+		opts.Cert, err = agentvault.LoadMCPListenerCert(agentvault.OwnCaInput{
+			Cert: tlsCert, CertSource: tlsCertSource,
+			Key: tlsKey, KeySource: tlsKeySource,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return opts, nil
 }
 
 func readAgentVaultSocks5Inputs(cmd *cobra.Command, in *agentVaultProxyInputs) (*agentvault.Socks5Options, error) {
@@ -388,6 +477,10 @@ func addAgentVaultProxyFlags(cmd *cobra.Command) {
 	cmd.Flags().String("socks5-tls-cert", "", "your own certificate for the SOCKS5 port, instead of one the proxy makes: PEM, base64 PEM or file path")
 	cmd.Flags().String("socks5-tls-key", "", "private key for --socks5-tls-cert: PEM, base64 PEM or file path")
 	cmd.Flags().Bool("socks5-allow-private-destinations", false, "let SOCKS5 traffic that no service covers reach private and internal addresses, such as loopback, link-local and the proxy's own network interfaces")
+	cmd.Flags().Int("mcp-port", 0, "port for the MCP endpoint apps connect to, which answers once the endpoint is turned on for this proxy in Infisical (default: off)")
+	cmd.Flags().String("mcp-listen-host", "", "host or IP address the MCP endpoint listens on, such as 127.0.0.1 (default: all interfaces)")
+	cmd.Flags().String("mcp-tls-cert", "", "certificate for the MCP endpoint to serve TLS with, instead of plain HTTP behind a TLS terminator: PEM, base64 PEM or file path")
+	cmd.Flags().String("mcp-tls-key", "", "private key for --mcp-tls-cert: PEM, base64 PEM or file path")
 	cmd.Flags().String("log-format", "console", "log output format: console | json")
 	cmd.Flags().String("log-file", "", "path to also write logs to")
 	// Units written for enrollment still pass this on every start; failing on an unknown flag would take an
