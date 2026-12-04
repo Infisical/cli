@@ -29,6 +29,10 @@ const (
 	kubernetesIdentityTimeout = 30 * time.Second
 	// Longer than the API server's own 60 second request timeout, so its error is what the scan sees.
 	kubernetesListPageTimeout = 2 * time.Minute
+	// client-go retries up to 10 times and waits as long as it is told; a scan has a time budget to keep, so a page
+	// is retried fewer times, and one the API server asks to wait longer for is given up instead of retried early.
+	maxKubernetesPageRetries = 3
+	maxKubernetesRetryWait   = 10 * time.Second
 
 	// 12 MiB of certificates is 16 MiB of JSON, which with the rest of the response stays under 20 MiB.
 	kubernetesScanPoolBudget = 12 * 1024 * 1024
@@ -119,6 +123,8 @@ type kubernetesScanner struct {
 	builder   *certscan.KubernetesResultBuilder
 	listed    int
 	truncated certscan.TruncatedReason
+	// Set when a scope failed after some of its pages were read. Unlike truncated, it does not stop the next scopes.
+	incomplete bool
 }
 
 func scanKubernetesCertificates(ctx context.Context, target kubernetesAPITarget, namespaces []string, limits kubernetesScanLimits) (certscan.KubernetesScanResponse, error) {
@@ -163,12 +169,16 @@ func scanKubernetesCertificates(ctx context.Context, target kubernetesAPITarget,
 		scopes = append(scopes, certscan.KubernetesScope{Namespace: namespace, Status: status})
 	}
 
+	truncated := s.truncated
+	if truncated == "" && s.incomplete {
+		truncated = certscan.TruncatedIncomplete
+	}
 	return certscan.KubernetesScanResponse{
 		Cluster:         certscan.KubernetesCluster{ID: clusterID},
 		Pool:            s.builder.Pool(),
 		Secrets:         s.builder.Secrets(),
 		Scopes:          scopes,
-		TruncatedReason: s.truncated,
+		TruncatedReason: truncated,
 	}, nil
 }
 
@@ -263,10 +273,11 @@ func (s *kubernetesScanner) listPage(ctx context.Context, namespace, path string
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, kubernetesListPageTimeout)
 	defer cancel()
+	readEarlierPages := query.Get("continue") != ""
 
-	resp, err := s.get(reqCtx, path, query)
+	resp, err := s.getPage(reqCtx, path, query)
 	if err != nil {
-		return "", s.pageFailure(ctx, namespace, kubernetesRequestErrorText(err)), nil
+		return "", s.pageFailure(ctx, namespace, kubernetesRequestErrorText(err), readEarlierPages), nil
 	}
 	defer resp.Body.Close()
 
@@ -278,7 +289,7 @@ func (s *kubernetesScanner) listPage(ctx context.Context, namespace, path string
 		log.Debug().Str("namespace", namespace).Str("reason", s.redact(kubernetesAPIError("HTTP 403", resp.Body).Error())).Msg("certscan: not allowed to list Kubernetes TLS secrets")
 		return "", certscan.KubernetesScopeForbidden, nil
 	default:
-		return "", s.pageFailure(ctx, namespace, kubernetesAPIError(fmt.Sprintf("HTTP %d", resp.StatusCode), resp.Body).Error()), nil
+		return "", s.pageFailure(ctx, namespace, kubernetesAPIError(fmt.Sprintf("HTTP %d", resp.StatusCode), resp.Body).Error(), readEarlierPages), nil
 	}
 
 	next, err = s.readPage(ctx, resp.Body, namespace)
@@ -286,20 +297,69 @@ func (s *kubernetesScanner) listPage(ctx context.Context, namespace, path string
 		return "", certscan.KubernetesScopePartial, nil
 	}
 	if err != nil {
-		return "", s.pageFailure(ctx, namespace, kubernetesPageErrorText(err)), nil
+		return "", s.pageFailure(ctx, namespace, kubernetesPageErrorText(err), readEarlierPages), nil
 	}
 	// Reading to the end of the body is what lets the next page reuse this connection.
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxKubernetesObjectBytes))
 	return next, "", nil
 }
 
-func (s *kubernetesScanner) pageFailure(ctx context.Context, namespace, reason string) certscan.KubernetesScopeStatus {
+// A scope that fails after some of its pages were read is partial, so the platform keeps the secrets already read.
+func (s *kubernetesScanner) pageFailure(ctx context.Context, namespace, reason string, readEarlierPages bool) certscan.KubernetesScopeStatus {
 	if ctx.Err() != nil {
 		s.truncated = certscan.TruncatedTimeLimit
 		return certscan.KubernetesScopePartial
 	}
-	log.Warn().Str("namespace", namespace).Str("reason", s.redact(reason)).Msg("certscan: failed to list Kubernetes TLS secrets")
+	log.Warn().Str("namespace", namespace).Str("reason", s.redact(reason)).Bool("readEarlierPages", readEarlierPages).Msg("certscan: failed to list Kubernetes TLS secrets")
+	if readEarlierPages {
+		s.incomplete = true
+		return certscan.KubernetesScopePartial
+	}
 	return certscan.KubernetesScopeFailed
+}
+
+// getPage retries a page the way client-go does: only for a 429 or 5xx response that carries a Retry-After header
+// in seconds. It never waits past ctx's deadline, which includes the scan's.
+func (s *kubernetesScanner) getPage(ctx context.Context, path string, query url.Values) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		resp, err := s.get(ctx, path, query)
+		if err != nil || attempt == maxKubernetesPageRetries {
+			return resp, err
+		}
+		wait, ok := kubernetesRetryAfter(resp)
+		if !ok {
+			return resp, nil
+		}
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Now().Add(wait).After(deadline) {
+			return resp, nil
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxKubernetesObjectBytes))
+		resp.Body.Close()
+		log.Debug().Int("status", resp.StatusCode).Dur("wait", wait).Msg("certscan: the Kubernetes API server asked to retry a page")
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func kubernetesRetryAfter(resp *http.Response) (time.Duration, bool) {
+	if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < http.StatusInternalServerError {
+		return 0, false
+	}
+	seconds, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After")))
+	if err != nil || seconds < 0 {
+		return 0, false
+	}
+	wait := time.Duration(seconds) * time.Second
+	if wait > maxKubernetesRetryWait {
+		return 0, false
+	}
+	return wait, true
 }
 
 func (s *kubernetesScanner) redact(message string) string {

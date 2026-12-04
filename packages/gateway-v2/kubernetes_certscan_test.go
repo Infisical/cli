@@ -54,6 +54,9 @@ type fakeKubernetesAPI struct {
 	hangFromPage   map[string]int
 	identityStatus int
 	itemsFirst     bool
+	// The next throttled list requests get a 429, with Retry-After set to retryAfter when it is not empty.
+	throttled  int
+	retryAfter string
 }
 
 func newFakeKubernetesAPI(t *testing.T, secrets ...fakeSecret) *fakeKubernetesAPI {
@@ -128,6 +131,19 @@ func (f *fakeKubernetesAPI) serve(w http.ResponseWriter, r *http.Request) {
 		namespace = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/"), "/secrets")
 	default:
 		writeKubernetesStatus(w, http.StatusNotFound, "not found")
+		return
+	}
+	f.mu.Lock()
+	throttle := f.throttled > 0
+	if throttle {
+		f.throttled--
+	}
+	f.mu.Unlock()
+	if throttle {
+		if f.retryAfter != "" {
+			w.Header().Set("Retry-After", f.retryAfter)
+		}
+		writeKubernetesStatus(w, http.StatusTooManyRequests, "the server has received too many requests")
 		return
 	}
 	if status := f.listStatus[namespace]; status != 0 {
@@ -405,15 +421,117 @@ func TestKubernetesScanKeepsGoingPastAScopeItCannotList(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := []string{"web=ok", "restricted=forbidden", "broken=failed", "expired=failed", "flaky=failed", "payments=ok"}
+	want := []string{"web=ok", "restricted=forbidden", "broken=failed", "expired=failed", "flaky=partial", "payments=ok"}
 	if got := scopeStatuses(response); !slices.Equal(got, want) {
 		t.Fatalf("unexpected scope statuses:\n got %v\nwant %v", got, want)
 	}
 	if got := secretNames(response); !slices.Equal(got, []string{"web/web-tls", "flaky/a-tls", "flaky/b-tls", "payments/checkout-tls"}) {
 		t.Fatalf("secrets read before a failure stay in the response, got %v", got)
 	}
+	if response.TruncatedReason != certscan.TruncatedIncomplete {
+		t.Fatalf("a scope that failed after its first page makes the scan incomplete, got %q", response.TruncatedReason)
+	}
+}
+
+func TestKubernetesScanKeepsTheFirstPagesWhenALaterPageFails(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "a-tls"), certs.tlsSecret("web", "b-tls"), certs.tlsSecret("payments", "c-tls"))
+	api.failFromPage[""] = 1
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"=partial"}) {
+		t.Fatalf("expected the listing of every namespace to be partial, got %v", got)
+	}
+	if got := secretNames(response); !slices.Equal(got, []string{"web/a-tls", "web/b-tls"}) {
+		t.Fatalf("expected the secrets from the first page, got %v", got)
+	}
+	if response.TruncatedReason != certscan.TruncatedIncomplete {
+		t.Fatalf("expected the scan to be incomplete, got %q", response.TruncatedReason)
+	}
+}
+
+func TestKubernetesScanFailsAScopeWhoseFirstPageFails(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "a-tls"))
+	api.failFromPage[""] = 0
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"=failed"}) {
+		t.Fatalf("expected the scope to fail, got %v", got)
+	}
 	if response.TruncatedReason != "" {
-		t.Fatalf("a failed scope is not a truncation, got %q", response.TruncatedReason)
+		t.Fatalf("a scope that read nothing is not a truncation, got %q", response.TruncatedReason)
+	}
+}
+
+func TestKubernetesScanRetriesAPageTheAPIServerAsksToRetry(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "a-tls"), certs.tlsSecret("web", "b-tls"), certs.tlsSecret("web", "c-tls"))
+	api.throttled = 2
+	api.retryAfter = "0"
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"=ok"}) {
+		t.Fatalf("expected the retried scope to complete, got %v", got)
+	}
+	if got := secretNames(response); !slices.Equal(got, []string{"web/a-tls", "web/b-tls", "web/c-tls"}) {
+		t.Fatalf("expected every secret, got %v", got)
+	}
+	if got := len(api.seen()); got != 5 {
+		t.Fatalf("expected the identity request, two throttled requests and two pages, got %d requests", got)
+	}
+}
+
+func TestKubernetesScanRetriesOnlyWhenToldWhen(t *testing.T) {
+	cases := map[string]struct {
+		throttled  int
+		retryAfter string
+		deadline   time.Duration
+		requests   int
+	}{
+		"no Retry-After":              {throttled: 1, retryAfter: "", requests: 2},
+		"a Retry-After in a date":     {throttled: 1, retryAfter: "Wed, 21 Oct 2026 07:28:00 GMT", requests: 2},
+		"still throttled after three": {throttled: 10, retryAfter: "0", requests: 5},
+		"a wait past the deadline":    {throttled: 1, retryAfter: "5", deadline: 2 * time.Second, requests: 2},
+		"a wait longer than the cap":  {throttled: 1, retryAfter: "11", requests: 2},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			certs := newTestCertificates(t)
+			api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "a-tls"))
+			api.throttled = tc.throttled
+			api.retryAfter = tc.retryAfter
+
+			ctx := context.Background()
+			if tc.deadline > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+				defer cancel()
+			}
+			start := time.Now()
+			response, err := scanKubernetesCertificates(ctx, api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if time.Since(start) > time.Second {
+				t.Fatalf("the scan waited %s instead of giving up on the page", time.Since(start))
+			}
+			if got := scopeStatuses(response); !slices.Equal(got, []string{"=failed"}) {
+				t.Fatalf("expected the scope to fail, got %v", got)
+			}
+			if got := len(api.seen()); got != tc.requests {
+				t.Fatalf("expected %d requests, got %d", tc.requests, got)
+			}
+		})
 	}
 }
 
