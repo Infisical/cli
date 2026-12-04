@@ -268,12 +268,16 @@ func (cu *ChunkUploader) EncryptAndQueueChunk(
 
 const uploadTokenMismatchError = "PamUploadTokenHashMismatch"
 
-// Matched on the platform's error name rather than the status, because a 404 or a
+// A 400 is matched on the platform's error name rather than the status, because a 404 or a
 // missing-token 400 can just be a read replica that has not caught up with a new session.
+// A 413 is always permanent: a queued chunk's bytes never change, so every retry is rejected too.
 func isPermanentUploadFailure(err error) bool {
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) {
 		return false
+	}
+	if apiErr.StatusCode == http.StatusRequestEntityTooLarge {
+		return true
 	}
 	return apiErr.StatusCode == http.StatusBadRequest && apiErr.Name == uploadTokenMismatchError
 }
