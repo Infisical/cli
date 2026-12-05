@@ -287,3 +287,21 @@ func TestFilterCountsACursorAcrossConnections(t *testing.T) {
 func TestNoFilterWithoutPolicies(t *testing.T) {
 	require.Nil(t, testFilter(MongoDBProxyConfig{}))
 }
+
+func TestFilterCapsCollectionlessAggregates(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 1})
+	agg := marshal(t, bson.D{{Key: "aggregate", Value: int32(1)}})
+	reply := marshal(t, bson.D{
+		{Key: "ok", Value: 1.0},
+		{Key: "cursor", Value: bson.D{
+			{Key: "id", Value: int64(0)},
+			{Key: "ns", Value: "crm.$cmd.aggregate"},
+			{Key: "firstBatch", Value: bson.A{customer(1), customer(2)}},
+		}},
+	})
+
+	filtered, _, err := f.filterReply("aggregate", "crm", agg, reply)
+
+	require.NoError(t, err)
+	require.Len(t, batchOf(t, filtered), 1)
+}

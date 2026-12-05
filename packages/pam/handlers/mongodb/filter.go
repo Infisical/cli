@@ -159,8 +159,7 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*curs
 	}
 
 	database, collection, _ := strings.Cut(ns, ".")
-	// listCollections and listIndexes describe the database rather than return its data.
-	isMetadata := strings.HasPrefix(collection, "$cmd")
+	isMetadata := isMetadataNamespace(collection)
 	applyRules := f.appliesRules(collection)
 
 	var kill *cursorKill
@@ -218,7 +217,13 @@ func (f *responseFilter) filterError(doc bson.D) bson.D {
 }
 
 func (f *responseFilter) appliesRules(collection string) bool {
-	return f.rules != nil && !strings.HasPrefix(collection, "$cmd")
+	return f.rules != nil && !isMetadataNamespace(collection)
+}
+
+// listCollections and listIndexes describe the database rather than return its data. A collectionless
+// aggregate ($cmd.aggregate) can $lookup collection data, so it's filtered like any other cursor.
+func isMetadataNamespace(collection string) bool {
+	return strings.HasPrefix(collection, "$cmd.list")
 }
 
 func (f *responseFilter) walkDoc(doc bson.D, database, collection string, prefix []string, applyRules bool) bson.D {
