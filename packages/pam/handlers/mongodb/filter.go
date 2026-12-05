@@ -104,25 +104,22 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 			for j, value := range values {
 				values[j] = f.walkValue(value, dbName, collection, path, visibility, applyRules)
 			}
-		case "errmsg":
-			if message, ok := elem.Value.(string); ok && f.masker != nil {
-				body[i].Value = f.masker.MaskString(message)
-			}
 		case "writeErrors":
 			// A duplicate key error quotes the value that collided.
-			if errs, ok := elem.Value.(bson.A); ok && f.masker != nil {
-				for _, writeErr := range errs {
+			if errs, ok := elem.Value.(bson.A); ok {
+				for j, writeErr := range errs {
 					if doc, ok := writeErr.(bson.D); ok {
-						for k, field := range doc {
-							if message, ok := field.Value.(string); ok && field.Key == "errmsg" {
-								doc[k].Value = f.masker.MaskString(message)
-							}
-						}
+						errs[j] = f.filterError(doc)
 					}
 				}
 			}
+		case "writeConcernError":
+			if doc, ok := elem.Value.(bson.D); ok {
+				body[i].Value = f.filterError(doc)
+			}
 		}
 	}
+	body = f.filterError(body)
 
 	filtered, err := bson.Marshal(body)
 	if err != nil {
@@ -199,6 +196,54 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*curs
 	}
 	cursor[batchIndex].Value = batch
 	return kill, nil
+}
+
+// Error codes whose messages name commands, namespaces and limits but never quote a stored value.
+var valueFreeErrorCodes = map[int64]bool{
+	9: true, 13: true, 18: true, 26: true, 43: true, 50: true, 59: true, 112: true, 262: true,
+	11600: true, 11602: true, 40324: true,
+}
+
+const hiddenErrorText = "MongoDB's message is hidden because this account masks fields"
+
+// filterError masks the parts of an error document that can quote a value: the message, and the colliding
+// key and validation details a write error carries. Column rules can't trace a value into them, so under
+// rules they're hidden unless the code is known not to quote values. The code itself always stays.
+func (f *responseFilter) filterError(doc bson.D) bson.D {
+	var code int64
+	for _, elem := range doc {
+		if elem.Key == "code" {
+			switch v := elem.Value.(type) {
+			case int32:
+				code = int64(v)
+			case int64:
+				code = v
+			case float64:
+				code = int64(v)
+			}
+		}
+	}
+
+	out := doc[:0]
+	for _, elem := range doc {
+		switch elem.Key {
+		case "errmsg":
+			if message, ok := elem.Value.(string); ok {
+				if f.rules != nil && !valueFreeErrorCodes[code] {
+					elem.Value = hiddenErrorText
+				} else if f.masker != nil {
+					elem.Value = f.masker.MaskString(message)
+				}
+			}
+		case "keyValue", "errInfo":
+			if f.rules != nil {
+				continue
+			}
+			elem.Value = f.walkValue(elem.Value, "", "", nil, masking.FieldVisible, false)
+		}
+		out = append(out, elem)
+	}
+	return out
 }
 
 func (f *responseFilter) appliesRules(collection string) bool {

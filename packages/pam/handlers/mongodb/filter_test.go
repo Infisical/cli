@@ -207,13 +207,47 @@ func TestFilterMasksErrorMessages(t *testing.T) {
 	})
 	reply := marshal(t, bson.D{
 		{Key: "ok", Value: 1.0},
-		{Key: "writeErrors", Value: bson.A{bson.D{{Key: "code", Value: int32(11000)}, {Key: "errmsg", Value: `dup key: { ssn: "123-45-6789" }`}}}},
+		{Key: "writeErrors", Value: bson.A{bson.D{
+			{Key: "code", Value: int32(11000)},
+			{Key: "errmsg", Value: `dup key: { ssn: "123-45-6789" }`},
+			{Key: "keyValue", Value: bson.D{{Key: "ssn", Value: "123-45-6789"}}},
+		}}},
 	})
 
 	filtered, _, err := f.filterReply("insert", "crm", nil, reply)
 
 	require.NoError(t, err)
 	require.Equal(t, `dup key: { ssn: "[MASKED]" }`, bson.Raw(filtered).Lookup("writeErrors", "0", "errmsg").StringValue())
+	require.Equal(t, "[MASKED]", bson.Raw(filtered).Lookup("writeErrors", "0", "keyValue", "ssn").StringValue())
+}
+
+func TestFilterHidesErrorTextUnderFieldRules(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn")})
+	reply := marshal(t, bson.D{
+		{Key: "ok", Value: 0.0},
+		{Key: "code", Value: int32(241)},
+		{Key: "errmsg", Value: "Failed to parse number '123-45-6789' in $convert"},
+		{Key: "writeErrors", Value: bson.A{bson.D{
+			{Key: "code", Value: int32(11000)},
+			{Key: "errmsg", Value: `dup key: { ssn: "123-45-6789" }`},
+			{Key: "keyValue", Value: bson.D{{Key: "ssn", Value: "123-45-6789"}}},
+		}}},
+	})
+
+	filtered, _, err := f.filterReply("insert", "crm", nil, reply)
+
+	require.NoError(t, err)
+	raw := bson.Raw(filtered)
+	require.Equal(t, hiddenErrorText, raw.Lookup("errmsg").StringValue())
+	require.EqualValues(t, 241, raw.Lookup("code").Int32())
+	require.Equal(t, hiddenErrorText, raw.Lookup("writeErrors", "0", "errmsg").StringValue())
+	_, err = raw.LookupErr("writeErrors", "0", "keyValue")
+	require.Error(t, err)
+
+	missing := marshal(t, bson.D{{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(26)}, {Key: "errmsg", Value: "ns does not exist"}})
+	filtered, _, err = f.filterReply("find", "crm", nil, missing)
+	require.NoError(t, err)
+	require.Equal(t, "ns does not exist", bson.Raw(filtered).Lookup("errmsg").StringValue())
 }
 
 func TestFilterCapsRowsAcrossBatches(t *testing.T) {
