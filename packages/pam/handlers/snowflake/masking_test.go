@@ -196,19 +196,7 @@ func TestPatternMaskingCoversErrors(t *testing.T) {
 	proxy, _ := newTestProxy(t)
 	proxy.config.OutputMasker = masking.NewMatcherMasker([]masking.Matcher{regexp.MustCompile(`\d{3}-\d{2}-\d{4}`)})
 
-	err := proxy.maskError("SELECT 1", &snowflakeError{code: "100038", message: "Numeric value '123-45-6789' is not recognized"})
+	err := proxy.maskError(&snowflakeError{code: "100038", message: "Numeric value '123-45-6789' is not recognized"})
 
 	require.Equal(t, "Numeric value '[MASKED]' is not recognized", err.Error())
-}
-
-func TestColumnRulesHideErrorsThatCanQuoteValues(t *testing.T) {
-	proxy, _ := newTestProxy(t)
-	proxy.config.ColumnRules = columnRules(t, masking.ColumnModeMaskListed, "app.public.users.ssn")
-
-	cast := proxy.maskError("SELECT ssn::int FROM users", &snowflakeError{code: "100038", message: "Numeric value '123-45-6789' is not recognized"})
-	require.Equal(t, hiddenErrorText, cast.Error())
-	dynamic := proxy.maskError("EXECUTE IMMEDIATE (SELECT ssn FROM users)", &snowflakeError{code: "001003", message: "syntax error line 1 at position 0 unexpected '123'"})
-	require.Equal(t, hiddenErrorText, dynamic.Error())
-	missing := proxy.maskError("SELECT * FROM nope", &snowflakeError{code: "002003", message: "Object 'NOPE' does not exist"})
-	require.Equal(t, "Object 'NOPE' does not exist", missing.Error())
 }

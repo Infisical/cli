@@ -199,32 +199,14 @@ func quoteIdent(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
-const hiddenErrorText = "Snowflake's message is hidden because this account masks columns"
-
-// Statements that run SQL built at run time, whose compilation errors can quote values.
-var dynamicSQLPattern = regexp.MustCompile(`(?i)\bEXECUTE\s+IMMEDIATE\b|^\s*(CALL|BEGIN|DECLARE)\b|\bIDENTIFIER\s*\(`)
-
-// Snowflake quotes the offending value in some errors, such as a failed cast. Column rules can't trace a
-// value into that text, so under them only compilation and session errors (codes 00xxxx and 39xxxx) on a
-// statement that builds no SQL at run time keep their message. The code stays either way.
-func (p *SnowflakeProxy) maskError(statement string, err error) error {
-	var sfErr *snowflakeError
-	isSnowflakeErr := errors.As(err, &sfErr)
-	// Errors that aren't Snowflake's come from the gateway itself and hold no values.
-	if p.config.ColumnRules != nil && isSnowflakeErr {
-		valueFree := strings.HasPrefix(sfErr.code, "00") || strings.HasPrefix(sfErr.code, "39")
-		if !valueFree || dynamicSQLPattern.MatchString(statement) {
-			hidden := *sfErr
-			hidden.message = hiddenErrorText
-			return &hidden
-		}
-	}
-
+// Snowflake quotes the offending value in some errors, such as a failed cast.
+func (p *SnowflakeProxy) maskError(err error) error {
 	masker := p.config.OutputMasker
 	if masker == nil {
 		return err
 	}
-	if isSnowflakeErr {
+	var sfErr *snowflakeError
+	if errors.As(err, &sfErr) {
 		masked := *sfErr
 		masked.message = masker.MaskString(sfErr.message)
 		return &masked
