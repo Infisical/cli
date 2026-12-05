@@ -542,3 +542,25 @@ func TestMaxRowsKeepsCountingAPortalResumedAfterSync(t *testing.T) {
 	assertTypes(t, batch([]pgproto3.FrontendMessage{bind, &pgproto3.Execute{Portal: "c", MaxRows: 2}, &pgproto3.Sync{}}, "1"),
 		"DataRow", "PortalSuspended", "ReadyForQuery")
 }
+
+func TestColumnMaskingHidesErrorTextThatCanHoldValues(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeMaskListed, 0, "public.users.ssn")
+	_, forwarded := relay(p, nil, []pgproto3.BackendMessage{
+		&pgproto3.ErrorResponse{Severity: "ERROR", Code: "22P02", Message: `invalid input syntax for type integer: "123-45-6789"`},
+		&pgproto3.ErrorResponse{Severity: "ERROR", Code: "23505", Message: "duplicate key", Detail: "Key (ssn)=(123-45-6789) already exists."},
+		&pgproto3.NoticeResponse{Severity: "NOTICE", Code: "00000", Message: "123-45-6789"},
+		&pgproto3.ErrorResponse{Severity: "ERROR", Code: "42P01", Message: `relation "nope" does not exist`},
+	})
+	for i, want := range []string{pgHiddenErrorText, pgHiddenErrorText, pgHiddenErrorText, `relation "nope" does not exist`} {
+		var e *pgproto3.ErrorResponse
+		switch m := forwarded[i].(type) {
+		case *pgproto3.ErrorResponse:
+			e = m
+		case *pgproto3.NoticeResponse:
+			e = (*pgproto3.ErrorResponse)(m)
+		}
+		if e.Message != want || e.Detail != "" {
+			t.Fatalf("message %d: %q / %q", i, e.Message, e.Detail)
+		}
+	}
+}
