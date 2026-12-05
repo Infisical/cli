@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
@@ -13,7 +14,7 @@ func (p *SnowflakeProxy) masksOutput() bool {
 	return p.config.OutputMasker != nil || p.config.ColumnRules != nil
 }
 
-func (p *SnowflakeProxy) filterResult(ctx context.Context, result *queryResult) {
+func (p *SnowflakeProxy) filterResult(ctx context.Context, statement string, result *queryResult) {
 	if !p.masksOutput() {
 		return
 	}
@@ -22,8 +23,9 @@ func (p *SnowflakeProxy) filterResult(ctx context.Context, result *queryResult) 
 	if p.config.ColumnRules != nil {
 		// Failures aren't cached across statements, but one statement asks about a table only once.
 		failed := make(map[string]bool)
+		referenced := statementIdentifiers(statement)
 		for i, col := range result.columns {
-			hidden[i] = p.hidesColumn(ctx, col, failed)
+			hidden[i] = p.hidesColumn(ctx, col, referenced, failed)
 		}
 	}
 
@@ -71,8 +73,10 @@ func (p *SnowflakeProxy) filterResult(ctx context.Context, result *queryResult) 
 }
 
 // Snowflake reports the table a column came from but not the column, so a renamed column is told apart
-// from a real one by checking the name against the table's own columns.
-func (p *SnowflakeProxy) hidesColumn(ctx context.Context, col column, failed map[string]bool) bool {
+// from a real one by checking the name against the table's own columns. A name that matches a real column
+// can still be another column renamed to it, as in SELECT ssn AS email, so a visible name is trusted only
+// when the statement names none of the table's hidden columns.
+func (p *SnowflakeProxy) hidesColumn(ctx context.Context, col column, referenced, failed map[string]bool) bool {
 	rules := p.config.ColumnRules
 	if col.Table == "" || col.Database == "" || col.Schema == "" {
 		return rules.Hides(nil)
@@ -88,8 +92,17 @@ func (p *SnowflakeProxy) hidesColumn(ctx context.Context, col column, failed map
 		failed[key] = true
 		return true
 	}
-	if columns[strings.ToLower(col.Name)] {
-		return rules.Hides(append(relation, col.Name))
+	name := strings.ToLower(col.Name)
+	if columns[name] {
+		if rules.Hides(append(relation, col.Name)) {
+			return true
+		}
+		for other := range columns {
+			if other != name && referenced[other] && rules.Hides(append(relation, other)) {
+				return true
+			}
+		}
+		return false
 	}
 	return rules.ShowOnly() || rules.TargetsRelation(relation)
 }
@@ -162,6 +175,20 @@ func (p *SnowflakeProxy) metadataSession(ctx context.Context) (*upstream, error)
 	}
 	p.metadata = client
 	return client, nil
+}
+
+var identifierPattern = regexp.MustCompile(`"(?:[^"]|"")*"|[A-Za-z0-9_$]+`)
+
+// statementIdentifiers returns every word and quoted identifier in the statement, lower cased.
+func statementIdentifiers(statement string) map[string]bool {
+	words := make(map[string]bool)
+	for _, token := range identifierPattern.FindAllString(statement, -1) {
+		if strings.HasPrefix(token, `"`) {
+			token = strings.ReplaceAll(token[1:len(token)-1], `""`, `"`)
+		}
+		words[strings.ToLower(token)] = true
+	}
+	return words
 }
 
 func relationKey(database, schema, table string) string {
