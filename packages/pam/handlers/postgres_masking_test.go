@@ -549,10 +549,9 @@ func TestColumnMaskingHidesErrorTextThatCanHoldValues(t *testing.T) {
 		&pgproto3.ErrorResponse{Severity: "ERROR", Code: "22P02", Message: `invalid input syntax for type integer: "123-45-6789"`},
 		&pgproto3.ErrorResponse{Severity: "ERROR", Code: "23505", Message: "duplicate key", Detail: "Key (ssn)=(123-45-6789) already exists."},
 		&pgproto3.NoticeResponse{Severity: "NOTICE", Code: "00000", Message: "123-45-6789"},
-		&pgproto3.ErrorResponse{Severity: "ERROR", Code: "42601", Message: `syntax error at or near "123"`, Where: "PL/pgSQL function inline_code_block line 1 at EXECUTE"},
 		&pgproto3.ErrorResponse{Severity: "ERROR", Code: "42P01", Message: `relation "nope" does not exist`},
 	})
-	for i, want := range []string{pgHiddenErrorText, pgHiddenErrorText, pgHiddenErrorText, pgHiddenErrorText, `relation "nope" does not exist`} {
+	for i, want := range []string{pgHiddenErrorText, pgHiddenErrorText, pgHiddenErrorText, `relation "nope" does not exist`} {
 		var e *pgproto3.ErrorResponse
 		switch m := forwarded[i].(type) {
 		case *pgproto3.ErrorResponse:

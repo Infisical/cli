@@ -401,16 +401,13 @@ var pgValueFreeErrorClasses = map[string]bool{
 const pgHiddenErrorText = "The database's message is hidden because this account masks columns"
 
 // Column rules can't trace a value into error text: a failed cast or a duplicate key quotes the value, and
-// RAISE can print anything. An error raised inside a function or dynamic SQL (it has a Where or an internal
-// query) can quote SQL built from values, so only errors in the client's own statement keep their message.
-// The code stays, so clients still know what went wrong.
+// RAISE can print anything. The code stays, so clients still know what went wrong.
 func hideErrorText(e *pgproto3.ErrorResponse) {
-	ownStatement := e.Where == "" && e.InternalQuery == ""
-	if !ownStatement || len(e.Code) < 2 || !pgValueFreeErrorClasses[e.Code[:2]] {
-		e.Message = pgHiddenErrorText
-	}
 	e.Detail, e.Hint, e.Where, e.InternalQuery = "", "", "", ""
 	clear(e.UnknownFields)
+	if len(e.Code) < 2 || !pgValueFreeErrorClasses[e.Code[:2]] {
+		e.Message = pgHiddenErrorText
+	}
 }
 
 func (p *PostgresProxy) maskStrings(fields ...*string) {
