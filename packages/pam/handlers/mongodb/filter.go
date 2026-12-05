@@ -52,8 +52,15 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 			if !ok {
 				return nil, nil, errors.New("the reply has a malformed cursor")
 			}
+			// A final getMore reply carries id 0, so the cursor it continues is named by the request.
+			requestCursor := int64(-1)
+			if cmd == "getmore" {
+				if id, ok := command.Lookup("getMore").AsInt64OK(); ok {
+					requestCursor = id
+				}
+			}
 			var err error
-			if kill, err = f.filterCursor(cursor); err != nil {
+			if kill, err = f.filterCursor(cursor, requestCursor); err != nil {
 				return nil, nil, err
 			}
 		case "value":
@@ -110,7 +117,8 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 	return filtered, kill, nil
 }
 
-func (f *responseFilter) filterCursor(cursor bson.D) (*cursorKill, error) {
+// requestCursor is the cursor a getMore continues, or -1 for a command that opens one.
+func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*cursorKill, error) {
 	var ns string
 	var id int64
 	batchIndex := -1
@@ -146,7 +154,11 @@ func (f *responseFilter) filterCursor(cursor bson.D) (*cursorKill, error) {
 
 	var kill *cursorKill
 	if f.maxRows > 0 && !isMetadata {
-		key := fmt.Sprintf("%s\x00%d", ns, id)
+		countedID := id
+		if requestCursor >= 0 {
+			countedID = requestCursor
+		}
+		key := fmt.Sprintf("%s\x00%d", ns, countedID)
 		seen := f.returned[key]
 		if remaining := max(f.maxRows-seen, 0); len(batch) > remaining {
 			batch = batch[:remaining]

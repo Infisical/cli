@@ -222,7 +222,8 @@ func TestFilterCapsRowsAcrossBatches(t *testing.T) {
 	require.Len(t, batchOf(t, first), 2)
 	require.EqualValues(t, 42, cursorID(t, first))
 
-	next, kill, err := f.filterReply("getMore", "crm", nil, cursorReply(t, "nextBatch", 42, customer(3), customer(4)))
+	getMore := marshal(t, bson.D{{Key: "getMore", Value: int64(42)}, {Key: "collection", Value: "customers"}})
+	next, kill, err := f.filterReply("getMore", "crm", getMore, cursorReply(t, "nextBatch", 42, customer(3), customer(4)))
 	require.NoError(t, err)
 	require.Len(t, batchOf(t, next), 1)
 	require.Zero(t, cursorID(t, next), "the client is told the cursor is done")
@@ -233,6 +234,20 @@ func TestFilterCapsRowsAcrossBatches(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "customers", bson.Raw(command).Lookup("killCursors").StringValue())
 	require.Equal(t, "s", bson.Raw(command).Lookup("lsid", "id").StringValue())
+}
+
+func TestFilterCapsAFinalGetMoreBatch(t *testing.T) {
+	f := newResponseFilter(MongoDBProxyConfig{MaxRows: 3})
+
+	_, _, err := f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 42, customer(1), customer(2)))
+	require.NoError(t, err)
+
+	getMore := marshal(t, bson.D{{Key: "getMore", Value: int64(42)}, {Key: "collection", Value: "customers"}})
+	final, kill, err := f.filterReply("getMore", "crm", getMore, cursorReply(t, "nextBatch", 0, customer(3), customer(4)))
+	require.NoError(t, err)
+	require.Nil(t, kill)
+	require.Len(t, batchOf(t, final), 1)
+	require.Empty(t, f.returned)
 }
 
 func TestFilterCapsAFinishedFirstBatch(t *testing.T) {
