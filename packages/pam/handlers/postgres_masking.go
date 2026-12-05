@@ -37,6 +37,21 @@ const (
 	syncPoint
 )
 
+type describeEntry struct {
+	source describeSource
+	// For describeForMasking, the portal the following Execute reads and whether it was bound since its last
+	// Execute, which makes it a new query rather than a resumed one.
+	portal string
+	fresh  bool
+}
+
+// A portal read in batches keeps its count across Syncs inside a transaction, so a client can't reset it by
+// resuming the same portal.
+type portalRowCount struct {
+	rows    int
+	noticed bool
+}
+
 func (p *PostgresProxy) filtering() bool {
 	return p.config.OutputMasker != nil || p.config.ColumnRules != nil || p.config.MaxRows > 0
 }
@@ -61,13 +76,20 @@ func (p *PostgresProxy) trackDescribe(msg pgproto3.FrontendMessage) *pgproto3.De
 	defer p.mutex.Unlock()
 
 	switch m := msg.(type) {
+	case *pgproto3.Bind:
+		if p.boundPortals == nil {
+			p.boundPortals = map[string]bool{}
+		}
+		p.boundPortals[m.DestinationPortal] = true
 	case *pgproto3.Describe:
-		p.describes = append(p.describes, describeForClient)
+		p.describes = append(p.describes, describeEntry{source: describeForClient})
 	case *pgproto3.Execute:
-		p.describes = append(p.describes, describeForMasking)
+		fresh := p.boundPortals[m.Portal]
+		delete(p.boundPortals, m.Portal)
+		p.describes = append(p.describes, describeEntry{source: describeForMasking, portal: m.Portal, fresh: fresh})
 		return &pgproto3.Describe{ObjectType: 'P', Name: m.Portal}
 	case *pgproto3.Sync, *pgproto3.Query, *pgproto3.FunctionCall:
-		p.describes = append(p.describes, syncPoint)
+		p.describes = append(p.describes, describeEntry{source: syncPoint})
 	}
 	return nil
 }
@@ -91,15 +113,55 @@ func (p *PostgresProxy) resetRowCount() {
 	p.capNoticeSent = false
 }
 
+// startRowCount begins counting the rows that follow a RowDescription, picking up a resumed portal's count.
+func (p *PostgresProxy) startRowCount(entry describeEntry, ok bool) {
+	p.resetRowCount()
+	p.countedPortal = nil
+	if !ok || entry.source != describeForMasking {
+		return
+	}
+	portal := entry.portal
+	p.countedPortal = &portal
+	if entry.fresh {
+		delete(p.portalRows, portal)
+		return
+	}
+	count := p.portalRows[portal]
+	p.rowsSeen, p.capNoticeSent = count.rows, count.noticed
+}
+
+func (p *PostgresProxy) saveRowCount() {
+	if p.countedPortal == nil {
+		return
+	}
+	if p.portalRows == nil {
+		p.portalRows = map[string]portalRowCount{}
+	}
+	p.portalRows[*p.countedPortal] = portalRowCount{rows: p.rowsSeen, noticed: p.capNoticeSent}
+}
+
+func (p *PostgresProxy) endRowCount() {
+	if p.countedPortal != nil {
+		delete(p.portalRows, *p.countedPortal)
+		p.countedPortal = nil
+	}
+	p.resetRowCount()
+}
+
 func (p *PostgresProxy) rowCapNotice(message string) *pgproto3.NoticeResponse {
 	p.capNoticeSent = true
 	return &pgproto3.NoticeResponse{Severity: "NOTICE", Code: "01000", Message: message}
 }
 
 func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.BackendMessage {
-	if _, ok := msg.(*pgproto3.ReadyForQuery); ok {
+	if ready, ok := msg.(*pgproto3.ReadyForQuery); ok {
 		p.discarding = false
 		p.resetRowCount()
+		p.countedPortal = nil
+		// Portals end with their transaction.
+		if ready.TxStatus == 'I' {
+			clear(p.portalRows)
+		}
 		p.forgetCatalog()
 		p.popThroughSync()
 		return msg
@@ -120,10 +182,14 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 			// Dynamic SQL behind a cursor can name a column after a value.
 			m.Fields[i].Name = p.maskBytes(field.Name)
 		}
-		return p.answerDescribe(msg)
+		entry, ok := p.popDescribe()
+		p.startRowCount(entry, ok)
+		return answerFor(entry, ok, msg)
 	case *pgproto3.NoData:
 		p.rowColumns = p.rowColumns[:0]
-		return p.answerDescribe(msg)
+		entry, ok := p.popDescribe()
+		p.startRowCount(entry, ok)
+		return answerFor(entry, ok, msg)
 	case *pgproto3.DataRow:
 		if p.config.MaxRows > 0 {
 			p.rowsSeen++
@@ -170,6 +236,7 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 			p.pendingNotice = p.rowCapNotice(fmt.Sprintf(
 				"Infisical: returned %d rows and held back the rest (Max Rows Returned)", p.config.MaxRows))
 		}
+		p.saveRowCount()
 	case *pgproto3.CommandComplete:
 		if p.config.MaxRows > 0 && p.rowsSeen > p.config.MaxRows {
 			m.CommandTag = rewriteRowCount(m.CommandTag, p.config.MaxRows)
@@ -178,7 +245,7 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 					"Infisical: returned %d of %d rows (Max Rows Returned)", p.config.MaxRows, p.rowsSeen))
 			}
 		}
-		p.resetRowCount()
+		p.endRowCount()
 	case *pgproto3.CopyOutResponse:
 		// COPY escapes its fields, so patterns can miss values in it, and its rows skip the row limit.
 		p.discarding = true
@@ -210,7 +277,10 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 			m.Value = p.maskString(m.Value)
 		}
 	case *pgproto3.ErrorResponse:
+		// An error aborts the transaction, and its portals with it.
 		p.resetRowCount()
+		p.countedPortal = nil
+		clear(p.portalRows)
 		p.maskErrorFields(m)
 	case *pgproto3.NoticeResponse:
 		p.maskErrorFields((*pgproto3.ErrorResponse)(m))
@@ -319,17 +389,22 @@ func (p *PostgresProxy) maskStrings(fields ...*string) {
 	}
 }
 
-// Outside an extended batch a RowDescription answers a simple query, so it goes to the client.
-func (p *PostgresProxy) answerDescribe(msg pgproto3.BackendMessage) pgproto3.BackendMessage {
+// Outside an extended batch a RowDescription answers a simple query, so there is no entry and it goes to
+// the client.
+func (p *PostgresProxy) popDescribe() (describeEntry, bool) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 
-	if len(p.describes) == 0 || p.describes[0] == syncPoint {
-		return msg
+	if len(p.describes) == 0 || p.describes[0].source == syncPoint {
+		return describeEntry{}, false
 	}
-	source := p.describes[0]
+	entry := p.describes[0]
 	p.describes = p.describes[1:]
-	if source == describeForMasking {
+	return entry, true
+}
+
+func answerFor(entry describeEntry, ok bool, msg pgproto3.BackendMessage) pgproto3.BackendMessage {
+	if ok && entry.source == describeForMasking {
 		return nil
 	}
 	return msg
@@ -341,7 +416,7 @@ func (p *PostgresProxy) popThroughSync() {
 	defer p.mutex.Unlock()
 
 	for len(p.describes) > 0 {
-		source := p.describes[0]
+		source := p.describes[0].source
 		p.describes = p.describes[1:]
 		if source == syncPoint {
 			return

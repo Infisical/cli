@@ -46,7 +46,10 @@ type PostgresProxy struct {
 	preparedStatements map[string]string
 	activePortal       string
 
-	describes       []describeSource
+	describes       []describeEntry
+	boundPortals    map[string]bool
+	portalRows      map[string]portalRowCount
+	countedPortal   *string
 	rowColumns      []pgColumnFormat
 	typeMap         *pgtype.Map
 	discarding      bool

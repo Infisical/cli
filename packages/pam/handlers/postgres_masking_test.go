@@ -520,3 +520,25 @@ func TestColumnMaskingForgetsCatalogNamesAfterEachStatement(t *testing.T) {
 		t.Fatalf("catalog forgotten %d times, want once", forgets)
 	}
 }
+
+func TestMaxRowsKeepsCountingAPortalResumedAfterSync(t *testing.T) {
+	p := NewPostgresProxy(PostgresProxyConfig{MaxRows: 2})
+	batch := func(client []pgproto3.FrontendMessage, rows ...string) []pgproto3.BackendMessage {
+		server := []pgproto3.BackendMessage{rowDescription(0, pgtype.TextOID)}
+		for _, row := range rows {
+			server = append(server, dataRow([]byte(row)))
+		}
+		server = append(server, &pgproto3.PortalSuspended{}, &pgproto3.ReadyForQuery{TxStatus: 'T'})
+		_, forwarded := relay(p, client, server)
+		return forwarded
+	}
+
+	bind := &pgproto3.Bind{DestinationPortal: "c"}
+	assertTypes(t, batch([]pgproto3.FrontendMessage{bind, &pgproto3.Execute{Portal: "c", MaxRows: 2}, &pgproto3.Sync{}}, "1", "2"),
+		"DataRow", "DataRow", "PortalSuspended", "ReadyForQuery")
+	assertTypes(t, batch([]pgproto3.FrontendMessage{&pgproto3.Execute{Portal: "c", MaxRows: 2}, &pgproto3.Sync{}}, "3", "4"),
+		"NoticeResponse", "PortalSuspended", "ReadyForQuery")
+	// Binding the name again starts a new query.
+	assertTypes(t, batch([]pgproto3.FrontendMessage{bind, &pgproto3.Execute{Portal: "c", MaxRows: 2}, &pgproto3.Sync{}}, "1"),
+		"DataRow", "PortalSuspended", "ReadyForQuery")
+}
