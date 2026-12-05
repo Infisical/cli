@@ -42,7 +42,9 @@ func snowflakeStub(t *testing.T, describeFails bool, describes *int) *httptest.S
 		}
 		if strings.HasPrefix(request.SqlText, "DESCRIBE TABLE") {
 			*describes++
-			require.Equal(t, `Snowflake Token="metadata-token"`, r.Header.Get("Authorization"))
+			if !describeFails {
+				require.Equal(t, `Snowflake Token="metadata-token"`, r.Header.Get("Authorization"))
+			}
 			require.Equal(t, `DESCRIBE TABLE "APP"."PUBLIC"."USERS"`, request.SqlText)
 			if describeFails {
 				fmt.Fprint(w, `{"success":false,"code":"002003","message":"Object does not exist"}`)
@@ -123,8 +125,9 @@ func TestFailedDescribeMasksTheTable(t *testing.T) {
 	rows := rowSet(data)
 	// The numeric id can't hold a placeholder, so it comes back null.
 	require.Equal(t, []any{nil, "[MASKED]", "[MASKED]", "123-45-6789", "[MASKED]"}, rows[0])
-	// A failure isn't cached, so the next statement asks again.
-	require.Equal(t, 2, describes)
+	// Each statement tries the metadata session, then the user's. A failure isn't cached, so the next
+	// statement asks again.
+	require.Equal(t, 4, describes)
 }
 
 func TestPatternMaskingCoversTextAndOtherTypes(t *testing.T) {
