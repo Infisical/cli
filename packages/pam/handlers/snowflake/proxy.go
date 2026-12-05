@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session"
+	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
 	"github.com/rs/zerolog/log"
 )
 
@@ -35,6 +36,10 @@ type SnowflakeProxyConfig struct {
 	SessionExpiry   time.Time
 	SessionLogger   session.SessionLogger
 	BlockedCommands []*regexp.Regexp
+
+	OutputMasker masking.Masker
+	ColumnRules  *masking.ColumnRules
+	MaxRows      int
 }
 
 const (
@@ -53,6 +58,9 @@ type SnowflakeProxy struct {
 	token      string
 	sessionCtx map[string]string
 	parameters json.RawMessage
+
+	relationMu sync.Mutex
+	relations  map[string]map[string]bool
 }
 
 func NewSnowflakeProxy(config SnowflakeProxyConfig) *SnowflakeProxy {
@@ -216,11 +224,13 @@ func (p *SnowflakeProxy) handleQuery(l zeroLogger) http.HandlerFunc {
 			if queryCtx.Err() != nil {
 				abortUpstream(r.Context(), p.upstream, l)
 			}
+			err = p.maskError(err)
 			p.logStatement(statement, fmt.Sprintf("ERROR: %s", err))
 			writeUpstreamFailure(w, err)
 			return
 		}
 
+		p.filterResult(queryCtx, result)
 		p.logStatement(statement, result.summary())
 		writeEnvelope(w, envelope{Success: true, Data: result.data()})
 	}

@@ -1,0 +1,209 @@
+package handlers
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/rs/zerolog/log"
+)
+
+const pgCatalogTimeout = 5 * time.Second
+
+type pgTable struct {
+	schema  string
+	name    string
+	columns map[int16]string
+}
+
+// pgCatalog resolves a table OID from a RowDescription. A nil table with no error means no such table is
+// visible, for example one created in the client's uncommitted transaction. attnum lets a cached table
+// that predates an added column be read again.
+type pgCatalog interface {
+	lookupTable(oid uint32, attnum int16) (*pgTable, error)
+	close()
+}
+
+// Column provenance survives aliases (SELECT ssn AS x still reports the users.ssn OID), which is why
+// rules match it rather than the column name.
+func (p *PostgresProxy) columnMasked(field pgproto3.FieldDescription) bool {
+	rules := p.config.ColumnRules
+	if rules == nil {
+		return false
+	}
+	if field.TableOID == 0 {
+		return rules.Hides(nil)
+	}
+
+	// The protocol sends attnum unsigned, but system columns such as ctid have negative ones.
+	attnum := int16(field.TableAttributeNumber)
+	table, err := p.resolveTable(field.TableOID, attnum)
+	if err != nil {
+		log.Warn().Err(err).Str("sessionID", p.config.SessionID).Uint32("tableOID", field.TableOID).
+			Msg("Could not resolve a result column's source table, masking it")
+		return true
+	}
+	if table == nil {
+		return rules.Hides(nil)
+	}
+	column, ok := table.columns[attnum]
+	if !ok {
+		// A system column such as ctid, which no rule can name.
+		return rules.Hides(nil)
+	}
+	if rules.ShowOnly() && isReadableCatalog(table) {
+		return false
+	}
+	return rules.Hides([]string{table.schema, table.name, column})
+}
+
+// Clients read the system catalogs to describe tables, but these views hold sample values of user columns.
+var pgStatisticsRelations = map[string]bool{
+	"pg_stats":              true,
+	"pg_stats_ext":          true,
+	"pg_stats_ext_exprs":    true,
+	"pg_statistic":          true,
+	"pg_statistic_ext_data": true,
+}
+
+func isReadableCatalog(table *pgTable) bool {
+	switch table.schema {
+	case "pg_catalog":
+		return !pgStatisticsRelations[table.name]
+	case "information_schema":
+		return true
+	}
+	return false
+}
+
+func (p *PostgresProxy) resolveTable(oid uint32, attnum int16) (*pgTable, error) {
+	if p.catalog == nil {
+		p.catalog = &pgSideCatalog{proxy: p, tables: map[uint32]*pgTable{}}
+	}
+	return p.catalog.lookupTable(oid, attnum)
+}
+
+func (p *PostgresProxy) closeCatalog() {
+	if p.catalog != nil {
+		p.catalog.close()
+	}
+}
+
+// pgSideCatalog asks the server on a second connection, since a query on the client's connection would
+// interleave with its protocol stream and fail inside its aborted transactions.
+type pgSideCatalog struct {
+	proxy  *PostgresProxy
+	mu     sync.Mutex
+	conn   *pgx.Conn
+	tables map[uint32]*pgTable
+}
+
+const pgTableColumnsQuery = `SELECT n.nspname, c.relname, a.attnum, a.attname
+FROM pg_catalog.pg_attribute a
+JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE a.attrelid = $1 AND a.attnum > 0`
+
+func (c *pgSideCatalog) lookupTable(oid uint32, attnum int16) (*pgTable, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if table, ok := c.tables[oid]; ok {
+		if _, known := table.columns[attnum]; known || attnum <= 0 {
+			return table, nil
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), pgCatalogTimeout)
+	defer cancel()
+
+	if c.conn == nil {
+		conn, err := c.connect(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("catalog connection: %w", err)
+		}
+		c.conn = conn
+	}
+
+	rows, err := c.conn.Query(ctx, pgTableColumnsQuery, oid)
+	if err != nil {
+		c.dropConn()
+		return nil, fmt.Errorf("catalog query: %w", err)
+	}
+	defer rows.Close()
+
+	var table *pgTable
+	for rows.Next() {
+		var schema, relname, attname string
+		var attnum int16
+		if err := rows.Scan(&schema, &relname, &attnum, &attname); err != nil {
+			return nil, fmt.Errorf("catalog row: %w", err)
+		}
+		if table == nil {
+			table = &pgTable{schema: schema, name: relname, columns: map[int16]string{}}
+		}
+		table.columns[attnum] = attname
+	}
+	if err := rows.Err(); err != nil {
+		c.dropConn()
+		return nil, fmt.Errorf("catalog rows: %w", err)
+	}
+	if table != nil {
+		c.tables[oid] = table
+	}
+	return table, nil
+}
+
+func (c *pgSideCatalog) connect(ctx context.Context) (*pgx.Conn, error) {
+	host, portText, err := net.SplitHostPort(c.proxy.config.TargetAddr)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil {
+		return nil, err
+	}
+
+	config, err := pgx.ParseConfig("")
+	if err != nil {
+		return nil, err
+	}
+	config.Host = host
+	config.Port = uint16(port)
+	config.User = c.proxy.config.InjectUsername
+	config.Password = c.proxy.config.InjectPassword
+	config.Database = c.proxy.config.InjectDatabase
+	config.ConnectTimeout = pgCatalogTimeout
+	// connectToServer has already negotiated TLS, so pgconn must not send its own SSLRequest.
+	config.TLSConfig = nil
+	config.Fallbacks = nil
+	config.RuntimeParams = map[string]string{"application_name": "infisical-pam-catalog"}
+	config.LookupFunc = func(context.Context, string) ([]string, error) { return []string{host}, nil }
+	config.DialFunc = func(context.Context, string, string) (net.Conn, error) {
+		return c.proxy.connectToServer()
+	}
+
+	return pgx.ConnectConfig(ctx, config)
+}
+
+// A broken connection would fail every later lookup, so the next one dials again.
+func (c *pgSideCatalog) dropConn() {
+	if c.conn == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = c.conn.Close(ctx)
+	c.conn = nil
+}
+
+func (c *pgSideCatalog) close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dropConn()
+}

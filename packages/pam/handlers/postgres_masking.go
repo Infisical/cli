@@ -3,6 +3,8 @@ package handlers
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -23,6 +25,7 @@ var pgTextTypes = map[uint32]bool{
 type pgColumnFormat struct {
 	typeOID uint32
 	binary  bool
+	masked  bool
 }
 
 // The server answers Describes in request order, so a queue of these says whose answer each one is.
@@ -34,8 +37,22 @@ const (
 	syncPoint
 )
 
-func (p *PostgresProxy) masking() bool {
-	return p.config.OutputMasker != nil
+func (p *PostgresProxy) filtering() bool {
+	return p.config.OutputMasker != nil || p.config.ColumnRules != nil || p.config.MaxRows > 0
+}
+
+func (p *PostgresProxy) maskBytes(b []byte) []byte {
+	if p.config.OutputMasker == nil {
+		return b
+	}
+	return p.config.OutputMasker.Mask(b)
+}
+
+func (p *PostgresProxy) maskString(s string) string {
+	if p.config.OutputMasker == nil {
+		return s
+	}
+	return p.config.OutputMasker.MaskString(s)
 }
 
 // Each Execute gets a portal Describe sent ahead of it, so its rows always follow a RowDescription.
@@ -55,9 +72,34 @@ func (p *PostgresProxy) trackDescribe(msg pgproto3.FrontendMessage) *pgproto3.De
 	return nil
 }
 
+// filterServerMessage returns what to forward for one server message, which can be nothing, the message, or
+// a notice followed by it.
+func (p *PostgresProxy) filterServerMessage(msg pgproto3.BackendMessage) []pgproto3.BackendMessage {
+	out := p.maskServerMessage(msg)
+	if out == nil {
+		return nil
+	}
+	if notice := p.pendingNotice; notice != nil {
+		p.pendingNotice = nil
+		return []pgproto3.BackendMessage{notice, out}
+	}
+	return []pgproto3.BackendMessage{out}
+}
+
+func (p *PostgresProxy) resetRowCount() {
+	p.rowsSeen = 0
+	p.capNoticeSent = false
+}
+
+func (p *PostgresProxy) rowCapNotice(message string) *pgproto3.NoticeResponse {
+	p.capNoticeSent = true
+	return &pgproto3.NoticeResponse{Severity: "NOTICE", Code: "01000", Message: message}
+}
+
 func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.BackendMessage {
 	if _, ok := msg.(*pgproto3.ReadyForQuery); ok {
 		p.discarding = false
+		p.resetRowCount()
 		p.popThroughSync()
 		return msg
 	}
@@ -65,20 +107,29 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		return nil
 	}
 
-	masker := p.config.OutputMasker
 	switch m := msg.(type) {
 	case *pgproto3.RowDescription:
 		p.rowColumns = p.rowColumns[:0]
 		for i, field := range m.Fields {
-			p.rowColumns = append(p.rowColumns, pgColumnFormat{field.DataTypeOID, field.Format == pgtype.BinaryFormatCode})
+			p.rowColumns = append(p.rowColumns, pgColumnFormat{
+				typeOID: field.DataTypeOID,
+				binary:  field.Format == pgtype.BinaryFormatCode,
+				masked:  p.columnMasked(field),
+			})
 			// Dynamic SQL behind a cursor can name a column after a value.
-			m.Fields[i].Name = masker.Mask(field.Name)
+			m.Fields[i].Name = p.maskBytes(field.Name)
 		}
 		return p.answerDescribe(msg)
 	case *pgproto3.NoData:
 		p.rowColumns = p.rowColumns[:0]
 		return p.answerDescribe(msg)
 	case *pgproto3.DataRow:
+		if p.config.MaxRows > 0 {
+			p.rowsSeen++
+			if p.rowsSeen > p.config.MaxRows {
+				return nil
+			}
+		}
 		for i, value := range m.Values {
 			if value == nil {
 				continue
@@ -88,8 +139,19 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 				column = p.rowColumns[i]
 			}
 			isText := pgTextTypes[column.typeOID]
+			if column.masked {
+				if isText && keepsValidJSON(column, []byte(masking.Placeholder)) {
+					m.Values[i] = []byte(masking.Placeholder)
+				} else {
+					m.Values[i] = nil
+				}
+				continue
+			}
+			if p.config.OutputMasker == nil {
+				continue
+			}
 			text := p.matchText(column, value)
-			masked := masker.Mask(text)
+			masked := p.config.OutputMasker.Mask(text)
 			if bytes.Equal(masked, text) {
 				continue
 			}
@@ -100,13 +162,29 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 				m.Values[i] = nil
 			}
 		}
+	case *pgproto3.PortalSuspended:
+		// A client reading through a cursor, like the Data Explorer, can close the portal before the statement
+		// completes, so it would never see the notice sent with CommandComplete.
+		if p.config.MaxRows > 0 && p.rowsSeen > p.config.MaxRows && !p.capNoticeSent {
+			p.pendingNotice = p.rowCapNotice(fmt.Sprintf(
+				"Infisical: returned %d rows and held back the rest (Max Rows Returned)", p.config.MaxRows))
+		}
+	case *pgproto3.CommandComplete:
+		if p.config.MaxRows > 0 && p.rowsSeen > p.config.MaxRows {
+			m.CommandTag = rewriteRowCount(m.CommandTag, p.config.MaxRows)
+			if !p.capNoticeSent {
+				p.pendingNotice = p.rowCapNotice(fmt.Sprintf(
+					"Infisical: returned %d of %d rows (Max Rows Returned)", p.config.MaxRows, p.rowsSeen))
+			}
+		}
+		p.resetRowCount()
 	case *pgproto3.CopyOutResponse:
-		// COPY escapes its fields, so patterns can miss values in it.
+		// COPY escapes its fields, so patterns can miss values in it, and its rows skip the row limit.
 		p.discarding = true
 		return &pgproto3.ErrorResponse{
 			Severity: "ERROR",
 			Code:     "42501",
-			Message:  "COPY TO STDOUT is blocked because this account masks output, use SELECT instead",
+			Message:  "COPY TO STDOUT is blocked because this account masks or limits query output, use SELECT instead",
 		}
 	case *pgproto3.CopyBothResponse:
 		// A replication stream never reaches ReadyForQuery, so only ending the connection stops it.
@@ -114,25 +192,38 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		return &pgproto3.ErrorResponse{
 			Severity: "FATAL",
 			Code:     "42501",
-			Message:  "Replication is blocked because this account masks output",
+			Message:  "Replication is blocked because this account masks or limits query output",
 		}
 	case *pgproto3.FunctionCallResponse:
-		if masked := masker.Mask(m.Result); !bytes.Equal(masked, m.Result) {
+		// A fastpath call, such as a large object read, has no source column.
+		if p.config.ColumnRules.ShowOnly() {
+			m.Result = nil
+		} else if masked := p.maskBytes(m.Result); !bytes.Equal(masked, m.Result) {
 			m.Result = nil
 		}
 	case *pgproto3.NotificationResponse:
-		maskStrings(masker, &m.Channel, &m.Payload)
+		p.maskStrings(&m.Channel, &m.Payload)
 	case *pgproto3.ParameterStatus:
 		// The one reported parameter a query can set to arbitrary text, through set_config.
 		if m.Name == "application_name" {
-			m.Value = masker.MaskString(m.Value)
+			m.Value = p.maskString(m.Value)
 		}
 	case *pgproto3.ErrorResponse:
-		maskErrorFields(masker, m)
+		p.resetRowCount()
+		p.maskErrorFields(m)
 	case *pgproto3.NoticeResponse:
-		maskErrorFields(masker, (*pgproto3.ErrorResponse)(m))
+		p.maskErrorFields((*pgproto3.ErrorResponse)(m))
 	}
 	return msg
+}
+
+// Only SELECT and FETCH tags count the rows sent; INSERT ... RETURNING counts rows written, which stays true.
+func rewriteRowCount(tag []byte, sent int) []byte {
+	fields := strings.Fields(string(tag))
+	if len(fields) != 2 || (fields[0] != "SELECT" && fields[0] != "FETCH") {
+		return tag
+	}
+	return []byte(fmt.Sprintf("%s %d", fields[0], sent))
 }
 
 // Matches the content a client reads out of a value, so binary encoding or bytea's hex can't hide a match.
@@ -210,17 +301,20 @@ func keepsValidJSON(column pgColumnFormat, masked []byte) bool {
 }
 
 // Severity, code and source location come from the server, and clients act on them.
-func maskErrorFields(masker masking.Masker, e *pgproto3.ErrorResponse) {
-	maskStrings(masker, &e.Message, &e.Detail, &e.Hint, &e.Where, &e.InternalQuery, &e.SchemaName, &e.TableName,
+func (p *PostgresProxy) maskErrorFields(e *pgproto3.ErrorResponse) {
+	if p.config.OutputMasker == nil {
+		return
+	}
+	p.maskStrings(&e.Message, &e.Detail, &e.Hint, &e.Where, &e.InternalQuery, &e.SchemaName, &e.TableName,
 		&e.ColumnName, &e.DataTypeName, &e.ConstraintName)
 	for key, value := range e.UnknownFields {
-		e.UnknownFields[key] = masker.MaskString(value)
+		e.UnknownFields[key] = p.maskString(value)
 	}
 }
 
-func maskStrings(masker masking.Masker, fields ...*string) {
+func (p *PostgresProxy) maskStrings(fields ...*string) {
 	for _, field := range fields {
-		*field = masker.MaskString(*field)
+		*field = p.maskString(*field)
 	}
 }
 

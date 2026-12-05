@@ -473,6 +473,8 @@ func (g *Gateway) registerHeartBeat(ctx context.Context, errCh chan error) {
 		capabilities[CapabilityClickhouseNativeProtocol] = true
 		capabilities[CapabilityAzureBlobRecording] = true
 		capabilities[CapabilityOutputMasking] = true
+		capabilities[CapabilityColumnMasking] = true
+		capabilities[CapabilityMaxRowsReturned] = true
 		capabilities[CapabilityCertificateScan] = true
 		capabilities[CapabilityWindowsCertificateScan] = true
 		capabilities[CapabilityAdcsKerberos] = true

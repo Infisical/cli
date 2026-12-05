@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session"
+	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
 	"github.com/rs/zerolog/log"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/description"
@@ -24,6 +25,10 @@ type MongoDBProxyConfig struct {
 	EnableTLS      bool
 	TLSConfig      *tls.Config
 	SessionID      string
+
+	OutputMasker masking.Masker
+	ColumnRules  *masking.ColumnRules
+	MaxRows      int
 }
 
 type MongoDBProxy struct {
@@ -212,7 +217,7 @@ func (p *MongoDBProxy) HandleConnection(ctx context.Context, clientConn net.Conn
 		conn.Close()
 	}()
 
-	b := newBridge(conn, clientConn, sessionLogger, p.config.InjectDatabase)
+	b := newBridge(conn, clientConn, sessionLogger, p.config.InjectDatabase, newResponseFilter(p.config))
 	return b.run(ctx)
 }
 

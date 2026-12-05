@@ -35,17 +35,21 @@ type bridge struct {
 	logger     session.SessionLogger
 	database   string
 	maxMsgSize uint32 // From server hello, default 48MB
+	filter     *responseFilter
 }
 
-func newBridge(serverConn *mnet.Connection, clientConn net.Conn, logger session.SessionLogger, defaultDB string) *bridge {
+func newBridge(serverConn *mnet.Connection, clientConn net.Conn, logger session.SessionLogger, defaultDB string, filter *responseFilter) *bridge {
 	return &bridge{
 		serverConn: serverConn,
 		clientConn: clientConn,
 		logger:     logger,
 		database:   defaultDB,
 		maxMsgSize: 48 * 1024 * 1024, // 48MB default
+		filter:     filter,
 	}
 }
+
+const unfilterableMessage = "this account masks or limits query results, and the gateway can't apply that to this kind of message"
 
 func (b *bridge) run(ctx context.Context) error {
 	for {
@@ -92,6 +96,13 @@ func (b *bridge) run(ctx context.Context) error {
 				return err
 			}
 		default:
+			// Their replies (OP_COMPRESSED among them) can't be read to filter.
+			if b.filter != nil {
+				if err := replyError(b.clientConn, hdr.RequestID, unfilterableMessage); err != nil {
+					return fmt.Errorf("failed to send error: %w", err)
+				}
+				continue
+			}
 			// Forward unknown opcodes transparently
 			if err := b.forwardRaw(ctx, raw); err != nil {
 				return err
@@ -196,6 +207,16 @@ func (b *bridge) handleOpMsg(ctx context.Context, hdr *wireHeader, raw []byte) e
 		}
 	}
 
+	if b.filter != nil && !isHelloCommand(cmdName) {
+		filtered, err := b.filterServerReply(ctx, cmdName, dbName, msg.Body, respHdr, serverBytes)
+		if err != nil {
+			log.Warn().Err(err).Str("cmd", cmdName).Msg("[WIRE] refusing a MongoDB reply that could not be filtered")
+			return replyError(b.clientConn, msg.Header.RequestID, unfilterableMessage)
+		}
+		serverBytes = filtered
+		respHdr = parseHeaderFromBytes(serverBytes)
+	}
+
 	// Log user commands for session recording
 	if !isInternalCommand(cmdName) {
 		var respBody bson.Raw
@@ -261,6 +282,12 @@ func (b *bridge) handleOpQuery(ctx context.Context, hdr *wireHeader, raw []byte)
 		}
 
 		return writeWireMessage(b.clientConn, reply)
+	}
+
+	// An OP_QUERY reply is an OP_REPLY, which the filter doesn't read.
+	if b.filter != nil {
+		errDoc, _ := bson.Marshal(bson.D{{Key: "ok", Value: int32(0)}, {Key: "errmsg", Value: unfilterableMessage}})
+		return writeWireMessage(b.clientConn, buildOpReply(q.Header.RequestID, errDoc))
 	}
 
 	// Non-hello OP_QUERY: forward as-is
@@ -660,4 +687,43 @@ func isConnectionClosed(err error) bool {
 		return true
 	}
 	return false
+}
+
+func (b *bridge) filterServerReply(ctx context.Context, cmdName, dbName string, command bson.Raw, respHdr *wireHeader, serverBytes []byte) ([]byte, error) {
+	if respHdr.OpCode != opMsgOpCode {
+		return nil, fmt.Errorf("unexpected reply opcode %d", respHdr.OpCode)
+	}
+	respMsg, err := parseOpMsg(respHdr, serverBytes)
+	if err != nil {
+		return nil, err
+	}
+	if len(respMsg.DocumentSequences) > 0 {
+		return nil, errors.New("the reply carries document sequences")
+	}
+
+	filtered, kill, err := b.filter.filterReply(cmdName, dbName, command, respMsg.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	if kill != nil {
+		b.killServerCursor(ctx, kill, command)
+	}
+	return packOpMsg(respHdr.RequestID, respHdr.ResponseTo, filtered), nil
+}
+
+// The client is told the cursor is exhausted, so it never closes it; the server would hold it until it times out.
+func (b *bridge) killServerCursor(ctx context.Context, kill *cursorKill, command bson.Raw) {
+	body, err := killCursorsCommand(kill, command)
+	if err != nil {
+		log.Warn().Err(err).Msg("[WIRE] could not build killCursors")
+		return
+	}
+	if err := b.serverConn.Write(ctx, packOpMsg(nextRequestID(), 0, body)); err != nil {
+		log.Warn().Err(err).Msg("[WIRE] could not send killCursors")
+		return
+	}
+	if _, err := b.serverConn.Read(ctx); err != nil {
+		log.Warn().Err(err).Msg("[WIRE] could not read the killCursors reply")
+	}
 }

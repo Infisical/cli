@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/binary"
+	"errors"
 	"regexp"
 	"testing"
 
@@ -25,9 +26,7 @@ func relay(p *PostgresProxy, client []pgproto3.FrontendMessage, server []pgproto
 	}
 	var forwarded []pgproto3.BackendMessage
 	for _, msg := range server {
-		if out := p.maskServerMessage(msg); out != nil {
-			forwarded = append(forwarded, out)
-		}
+		forwarded = append(forwarded, p.filterServerMessage(msg)...)
 	}
 	return injected, forwarded
 }
@@ -62,6 +61,8 @@ func messageTypes(msgs []pgproto3.BackendMessage) []string {
 			types = append(types, "ErrorResponse")
 		case *pgproto3.ReadyForQuery:
 			types = append(types, "ReadyForQuery")
+		case *pgproto3.NoticeResponse:
+			types = append(types, "NoticeResponse")
 		default:
 			types = append(types, "other")
 		}
@@ -305,4 +306,205 @@ func TestMaskingSurvivesAMalformedBinaryArray(t *testing.T) {
 	if len(forwarded) != 1 {
 		t.Fatalf("forwarded %d messages, want the row", len(forwarded))
 	}
+}
+
+type stubCatalog struct {
+	tables map[uint32]*pgTable
+	err    error
+}
+
+func (c *stubCatalog) lookupTable(oid uint32, _ int16) (*pgTable, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	return c.tables[oid], nil
+}
+
+func (c *stubCatalog) close() {}
+
+const (
+	usersOID   = 16400
+	pgStatsOID = 12000
+	pgClassOID = 1259
+)
+
+func newColumnProxy(t *testing.T, mode string, maxRows int, rules ...string) *PostgresProxy {
+	t.Helper()
+	columnRules, err := masking.NewColumnRules(mode, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewPostgresProxy(PostgresProxyConfig{ColumnRules: columnRules, MaxRows: maxRows})
+	p.catalog = &stubCatalog{tables: map[uint32]*pgTable{
+		usersOID:   {schema: "public", name: "users", columns: map[int16]string{1: "id", 2: "ssn", 3: "email"}},
+		pgStatsOID: {schema: "pg_catalog", name: "pg_stats", columns: map[int16]string{1: "most_common_vals"}},
+		pgClassOID: {schema: "pg_catalog", name: "pg_class", columns: map[int16]string{1: "relname"}},
+	}}
+	return p
+}
+
+func sourcedField(name string, tableOID uint32, attnum uint16, typeOID uint32) pgproto3.FieldDescription {
+	return pgproto3.FieldDescription{Name: []byte(name), TableOID: tableOID, TableAttributeNumber: attnum, DataTypeOID: typeOID}
+}
+
+func simpleQuery(p *PostgresProxy, desc *pgproto3.RowDescription, rows ...*pgproto3.DataRow) []pgproto3.BackendMessage {
+	server := []pgproto3.BackendMessage{desc}
+	for _, row := range rows {
+		server = append(server, row)
+	}
+	_, forwarded := relay(p, []pgproto3.FrontendMessage{&pgproto3.Query{String: "SELECT"}}, server)
+	return forwarded
+}
+
+func TestColumnMaskingFollowsTheSourceThroughAnAlias(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeMaskListed, 0, "public.users.ssn")
+	forwarded := simpleQuery(p,
+		&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
+			sourcedField("id", usersOID, 1, pgtype.Int4OID),
+			sourcedField("tax_id", usersOID, 2, pgtype.TextOID),
+			sourcedField("shout", 0, 0, pgtype.TextOID),
+		}},
+		dataRow([]byte("1"), []byte("123-45-6789"), []byte("123-45-6789")))
+	row := forwarded[1].(*pgproto3.DataRow)
+	if string(row.Values[0]) != "1" || string(row.Values[1]) != masking.Placeholder || string(row.Values[2]) != "123-45-6789" {
+		t.Fatalf("row %q", row.Values)
+	}
+}
+
+func TestColumnMaskingNullsMaskedNonTextValues(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeMaskListed, 0, "public.users.id")
+	forwarded := simpleQuery(p,
+		&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{sourcedField("id", usersOID, 1, pgtype.Int4OID)}},
+		dataRow([]byte("1")))
+	if value := forwarded[1].(*pgproto3.DataRow).Values[0]; value != nil {
+		t.Fatalf("masked integer forwarded as %q, want NULL", value)
+	}
+}
+
+func TestColumnMaskingShowOnlyMasksComputedValues(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
+	forwarded := simpleQuery(p,
+		&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
+			sourcedField("id", usersOID, 1, pgtype.Int4OID),
+			sourcedField("email", usersOID, 3, pgtype.TextOID),
+			sourcedField("upper", 0, 0, pgtype.TextOID),
+		}},
+		dataRow([]byte("1"), []byte("a@b.c"), []byte("123-45-6789")))
+	row := forwarded[1].(*pgproto3.DataRow)
+	if string(row.Values[0]) != "1" || string(row.Values[1]) != masking.Placeholder || string(row.Values[2]) != masking.Placeholder {
+		t.Fatalf("row %q", row.Values)
+	}
+
+	_, forwarded = relay(p, nil, []pgproto3.BackendMessage{&pgproto3.FunctionCallResponse{Result: []byte("large object")}})
+	if got := forwarded[0].(*pgproto3.FunctionCallResponse).Result; got != nil {
+		t.Fatalf("fastpath result %q, want NULL", got)
+	}
+}
+
+func TestColumnMaskingShowOnlyKeepsCatalogsButNotStatistics(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
+	forwarded := simpleQuery(p,
+		&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
+			sourcedField("relname", pgClassOID, 1, pgtype.NameOID),
+			sourcedField("most_common_vals", pgStatsOID, 1, pgtype.TextOID),
+		}},
+		dataRow([]byte("users"), []byte("{123-45-6789}")))
+	row := forwarded[1].(*pgproto3.DataRow)
+	if string(row.Values[0]) != "users" || string(row.Values[1]) != masking.Placeholder {
+		t.Fatalf("row %q", row.Values)
+	}
+}
+
+func TestColumnMaskingFailsClosedWhenTheCatalogErrors(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeMaskListed, 0, "public.users.ssn")
+	p.catalog = &stubCatalog{err: errors.New("connection refused")}
+	forwarded := simpleQuery(p,
+		&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{sourcedField("email", usersOID, 3, pgtype.TextOID)}},
+		dataRow([]byte("a@b.c")))
+	if got := string(forwarded[1].(*pgproto3.DataRow).Values[0]); got != masking.Placeholder {
+		t.Fatalf("value %q, want it masked", got)
+	}
+}
+
+func TestColumnMaskingUnknownTableFollowsTheMode(t *testing.T) {
+	desc := func() *pgproto3.RowDescription {
+		return &pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{sourcedField("x", 99999, 1, pgtype.TextOID)}}
+	}
+	deny := newColumnProxy(t, masking.ColumnModeMaskListed, 0, "public.users.ssn")
+	if got := string(simpleQuery(deny, desc(), dataRow([]byte("v")))[1].(*pgproto3.DataRow).Values[0]); got != "v" {
+		t.Fatalf("mask-listed hid an untraceable value: %q", got)
+	}
+	allow := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.ssn")
+	if got := string(simpleQuery(allow, desc(), dataRow([]byte("v")))[1].(*pgproto3.DataRow).Values[0]); got != masking.Placeholder {
+		t.Fatalf("show-only passed an untraceable value: %q", got)
+	}
+}
+
+func TestMaxRowsDropsTheRestAndSaysSo(t *testing.T) {
+	p := NewPostgresProxy(PostgresProxyConfig{MaxRows: 2})
+	_, forwarded := relay(p,
+		[]pgproto3.FrontendMessage{&pgproto3.Query{String: "SELECT n FROM t"}},
+		[]pgproto3.BackendMessage{
+			rowDescription(0, pgtype.TextOID),
+			dataRow([]byte("1")), dataRow([]byte("2")), dataRow([]byte("3")), dataRow([]byte("4")),
+			&pgproto3.CommandComplete{CommandTag: []byte("SELECT 4")},
+			&pgproto3.ReadyForQuery{TxStatus: 'I'},
+		})
+	assertTypes(t, forwarded, "RowDescription", "DataRow", "DataRow", "NoticeResponse", "CommandComplete", "ReadyForQuery")
+	if notice := forwarded[3].(*pgproto3.NoticeResponse); notice.Message != "Infisical: returned 2 of 4 rows (Max Rows Returned)" {
+		t.Fatalf("notice %q", notice.Message)
+	}
+	if tag := string(forwarded[4].(*pgproto3.CommandComplete).CommandTag); tag != "SELECT 2" {
+		t.Fatalf("tag %q", tag)
+	}
+
+	_, forwarded = relay(p,
+		[]pgproto3.FrontendMessage{&pgproto3.Query{String: "SELECT n FROM t LIMIT 2"}},
+		[]pgproto3.BackendMessage{
+			rowDescription(0, pgtype.TextOID),
+			dataRow([]byte("1")), dataRow([]byte("2")),
+			&pgproto3.CommandComplete{CommandTag: []byte("SELECT 2")},
+			&pgproto3.ReadyForQuery{TxStatus: 'I'},
+		})
+	assertTypes(t, forwarded, "RowDescription", "DataRow", "DataRow", "CommandComplete", "ReadyForQuery")
+}
+
+func TestMaxRowsCountsAcrossASuspendedPortal(t *testing.T) {
+	p := NewPostgresProxy(PostgresProxyConfig{MaxRows: 2})
+	_, forwarded := relay(p,
+		[]pgproto3.FrontendMessage{&pgproto3.Execute{MaxRows: 2}, &pgproto3.Execute{MaxRows: 2}, &pgproto3.Sync{}},
+		[]pgproto3.BackendMessage{
+			rowDescription(0, pgtype.TextOID),
+			dataRow([]byte("1")), dataRow([]byte("2")),
+			&pgproto3.PortalSuspended{},
+			rowDescription(0, pgtype.TextOID),
+			dataRow([]byte("3")),
+			&pgproto3.CommandComplete{CommandTag: []byte("SELECT 3")},
+			&pgproto3.ReadyForQuery{TxStatus: 'I'},
+		})
+	assertTypes(t, forwarded, "DataRow", "DataRow", "PortalSuspended", "NoticeResponse", "CommandComplete", "ReadyForQuery")
+}
+
+func TestMaxRowsNoticesOnceWhenACursorStopsEarly(t *testing.T) {
+	p := NewPostgresProxy(PostgresProxyConfig{MaxRows: 1})
+	_, forwarded := relay(p,
+		[]pgproto3.FrontendMessage{&pgproto3.Execute{MaxRows: 2}, &pgproto3.Execute{MaxRows: 2}, &pgproto3.Sync{}},
+		[]pgproto3.BackendMessage{
+			rowDescription(0, pgtype.TextOID),
+			dataRow([]byte("1")), dataRow([]byte("2")),
+			&pgproto3.PortalSuspended{},
+			rowDescription(0, pgtype.TextOID),
+			dataRow([]byte("3")),
+			&pgproto3.CommandComplete{CommandTag: []byte("SELECT 3")},
+			&pgproto3.ReadyForQuery{TxStatus: 'I'},
+		})
+	assertTypes(t, forwarded, "DataRow", "NoticeResponse", "PortalSuspended", "CommandComplete", "ReadyForQuery")
+}
+
+func TestMaxRowsAloneBlocksCopy(t *testing.T) {
+	p := NewPostgresProxy(PostgresProxyConfig{MaxRows: 10})
+	_, forwarded := relay(p,
+		[]pgproto3.FrontendMessage{&pgproto3.Query{String: "COPY t TO STDOUT"}},
+		[]pgproto3.BackendMessage{&pgproto3.CopyOutResponse{}, &pgproto3.CopyData{Data: []byte("1\n")}, &pgproto3.ReadyForQuery{TxStatus: 'I'}})
+	assertTypes(t, forwarded, "ErrorResponse", "ReadyForQuery")
 }

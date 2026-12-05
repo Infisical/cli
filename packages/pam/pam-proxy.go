@@ -300,6 +300,7 @@ func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMCo
 
 	var outputMatchers []masking.Matcher
 	var outputMasker masking.Masker
+	var columnRules *masking.ColumnRules
 	if credentials.PolicyRules != nil && credentials.PolicyRules.OutputMasking != nil {
 		rule := credentials.PolicyRules.OutputMasking
 		for i, pattern := range rule.Patterns {
@@ -320,6 +321,18 @@ func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMCo
 		}
 		if len(outputMatchers) > 0 {
 			outputMasker = masking.NewMatcherMasker(outputMatchers)
+		}
+		if rule.Columns != nil {
+			if columnRules, err = masking.NewColumnRules(rule.Columns.Mode, rule.Columns.Rules); err != nil {
+				return fmt.Errorf("output masking column rules: %w", err)
+			}
+		}
+	}
+
+	maxRows := 0
+	if credentials.PolicyRules != nil && credentials.PolicyRules.MaxRowsReturned != nil {
+		if maxRows = credentials.PolicyRules.MaxRowsReturned.MaxRows; maxRows <= 0 {
+			return fmt.Errorf("max rows returned must be positive, got %d", maxRows)
 		}
 	}
 
@@ -387,6 +400,8 @@ func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMCo
 			SessionID:      pamConfig.SessionId,
 			SessionLogger:  sessionLogger,
 			OutputMasker:   outputMasker,
+			ColumnRules:    columnRules,
+			MaxRows:        maxRows,
 		}
 		proxy := handlers.NewPostgresProxy(proxyConfig)
 		log.Info().
@@ -556,6 +571,9 @@ func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMCo
 			EnableTLS:      credentials.SSLEnabled,
 			TLSConfig:      tlsConfig,
 			SessionID:      pamConfig.SessionId,
+			OutputMasker:   outputMasker,
+			ColumnRules:    columnRules,
+			MaxRows:        maxRows,
 		}
 		log.Info().
 			Str("sessionId", pamConfig.SessionId).
@@ -631,6 +649,9 @@ func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMCo
 			SessionExpiry:   pamConfig.ExpiryTime,
 			SessionLogger:   sessionLogger,
 			BlockedCommands: blockedCommands,
+			OutputMasker:    outputMasker,
+			ColumnRules:     columnRules,
+			MaxRows:         maxRows,
 		})
 		if err := proxy.Connect(ctx); err != nil {
 			return err

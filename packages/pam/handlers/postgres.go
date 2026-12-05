@@ -35,6 +35,8 @@ type PostgresProxyConfig struct {
 	SessionID      string
 	SessionLogger  session.SessionLogger
 	OutputMasker   masking.Masker
+	ColumnRules    *masking.ColumnRules
+	MaxRows        int
 }
 
 type PostgresProxy struct {
@@ -49,6 +51,10 @@ type PostgresProxy struct {
 	typeMap         *pgtype.Map
 	discarding      bool
 	closeAfterReply bool
+	rowsSeen        int
+	capNoticeSent   bool
+	pendingNotice   *pgproto3.NoticeResponse
+	catalog         pgCatalog
 }
 
 type PendingRequest struct {
@@ -142,6 +148,7 @@ func (p *PostgresProxy) HandleConnection(ctx context.Context, clientConn net.Con
 
 	// Clean up any pending requests and write them to file
 	p.cleanupPendingRequests()
+	p.closeCatalog()
 
 	return err
 }
@@ -689,7 +696,7 @@ func (p *PostgresProxy) proxyClientToServer(clientBackend *pgproto3.Backend, ser
 
 		p.trackClientMessage(msg)
 
-		if p.masking() {
+		if p.filtering() {
 			if describe := p.trackDescribe(msg); describe != nil {
 				serverFrontend.Send(describe)
 			}
@@ -711,15 +718,17 @@ func (p *PostgresProxy) proxyServerToClient(serverFrontend *pgproto3.Frontend, c
 			return
 		}
 
-		if p.masking() {
-			if msg = p.maskServerMessage(msg); msg == nil {
+		outgoing := []pgproto3.BackendMessage{msg}
+		if p.filtering() {
+			if outgoing = p.filterServerMessage(msg); len(outgoing) == 0 {
 				continue
 			}
 		}
 
-		p.trackServerMessage(msg)
-
-		clientBackend.Send(msg)
+		for _, out := range outgoing {
+			p.trackServerMessage(out)
+			clientBackend.Send(out)
+		}
 		err = clientBackend.Flush()
 		if err != nil {
 			errChan <- err
