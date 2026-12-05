@@ -26,6 +26,8 @@ type pgTable struct {
 // that predates an added column be read again.
 type pgCatalog interface {
 	lookupTable(oid uint32, attnum int16) (*pgTable, error)
+	// forget drops cached names at the end of a statement, since a rename keeps a column's OID and attnum.
+	forget()
 	close()
 }
 
@@ -86,6 +88,12 @@ func (p *PostgresProxy) resolveTable(oid uint32, attnum int16) (*pgTable, error)
 		p.catalog = &pgSideCatalog{proxy: p, tables: map[uint32]*pgTable{}}
 	}
 	return p.catalog.lookupTable(oid, attnum)
+}
+
+func (p *PostgresProxy) forgetCatalog() {
+	if p.catalog != nil {
+		p.catalog.forget()
+	}
 }
 
 func (p *PostgresProxy) closeCatalog() {
@@ -189,6 +197,12 @@ func (c *pgSideCatalog) connect(ctx context.Context) (*pgx.Conn, error) {
 	}
 
 	return pgx.ConnectConfig(ctx, config)
+}
+
+func (c *pgSideCatalog) forget() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.tables)
 }
 
 // A broken connection would fail every later lookup, so the next one dials again.

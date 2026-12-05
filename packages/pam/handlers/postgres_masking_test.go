@@ -309,8 +309,9 @@ func TestMaskingSurvivesAMalformedBinaryArray(t *testing.T) {
 }
 
 type stubCatalog struct {
-	tables map[uint32]*pgTable
-	err    error
+	tables  map[uint32]*pgTable
+	err     error
+	forgets int
 }
 
 func (c *stubCatalog) lookupTable(oid uint32, _ int16) (*pgTable, error) {
@@ -319,6 +320,8 @@ func (c *stubCatalog) lookupTable(oid uint32, _ int16) (*pgTable, error) {
 	}
 	return c.tables[oid], nil
 }
+
+func (c *stubCatalog) forget() { c.forgets++ }
 
 func (c *stubCatalog) close() {}
 
@@ -507,4 +510,13 @@ func TestMaxRowsAloneBlocksCopy(t *testing.T) {
 		[]pgproto3.FrontendMessage{&pgproto3.Query{String: "COPY t TO STDOUT"}},
 		[]pgproto3.BackendMessage{&pgproto3.CopyOutResponse{}, &pgproto3.CopyData{Data: []byte("1\n")}, &pgproto3.ReadyForQuery{TxStatus: 'I'}})
 	assertTypes(t, forwarded, "ErrorResponse", "ReadyForQuery")
+}
+
+func TestColumnMaskingForgetsCatalogNamesAfterEachStatement(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.email")
+	relay(p, []pgproto3.FrontendMessage{&pgproto3.Query{String: "SELECT 1"}},
+		[]pgproto3.BackendMessage{&pgproto3.ReadyForQuery{TxStatus: 'I'}})
+	if forgets := p.catalog.(*stubCatalog).forgets; forgets != 1 {
+		t.Fatalf("catalog forgotten %d times, want once", forgets)
+	}
 }

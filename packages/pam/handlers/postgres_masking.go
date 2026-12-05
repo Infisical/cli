@@ -100,6 +100,7 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 	if _, ok := msg.(*pgproto3.ReadyForQuery); ok {
 		p.discarding = false
 		p.resetRowCount()
+		p.forgetCatalog()
 		p.popThroughSync()
 		return msg
 	}
