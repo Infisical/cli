@@ -248,7 +248,11 @@ func (u *upstream) run(ctx context.Context, statement string, bindings json.RawM
 		return nil, fmt.Errorf("Snowflake returned an unsupported result format (%s)", format)
 	}
 
-	rowCap := u.rowCap()
+	// The gateway's own metadata queries need every row, whatever cap the user's results get.
+	rowCap := maxRows
+	if !internal {
+		rowCap = u.rowCap()
+	}
 	result := &queryResult{columns: parsed.RowType, rows: parsed.RowSet, queryID: parsed.QueryID, rowCap: rowCap,
 		cappedByPolicy: rowCap < maxRows}
 	if result.rows == nil {
