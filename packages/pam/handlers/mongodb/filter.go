@@ -1,0 +1,364 @@
+package mongodb
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+// responseFilter applies an account's output masking and row cap to the replies of one client connection.
+type responseFilter struct {
+	masker   masking.Masker
+	rules    *masking.ColumnRules
+	maxRows  int
+	returned *cursorCounts
+}
+
+// cursorCounts holds the documents already returned per open cursor, keyed by namespace and cursor id. A
+// driver can continue a cursor on any of its connections, so every connection in a session shares one.
+type cursorCounts struct {
+	mu   sync.Mutex
+	seen map[string]int
+}
+
+func newCursorCounts() *cursorCounts {
+	return &cursorCounts{seen: make(map[string]int)}
+}
+
+type cursorKill struct {
+	database   string
+	collection string
+	id         int64
+}
+
+func newResponseFilter(config MongoDBProxyConfig, counts *cursorCounts) *responseFilter {
+	if config.OutputMasker == nil && config.ColumnRules == nil && config.MaxRows <= 0 {
+		return nil
+	}
+	if counts == nil {
+		counts = newCursorCounts()
+	}
+	return &responseFilter{
+		masker:   config.OutputMasker,
+		rules:    config.ColumnRules,
+		maxRows:  config.MaxRows,
+		returned: counts,
+	}
+}
+
+// filterReply rewrites a reply body, returning the server cursor to close when the row cap cut it short.
+func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson.Raw) (bson.Raw, *cursorKill, error) {
+	var body bson.D
+	if err := bson.Unmarshal(reply, &body); err != nil {
+		return nil, nil, fmt.Errorf("could not read the reply: %w", err)
+	}
+
+	var kill *cursorKill
+	cmd := strings.ToLower(cmdName)
+	f.forgetClosedCursors(cmd, dbName, command, body)
+	for i, elem := range body {
+		switch elem.Key {
+		case "cursor":
+			cursor, ok := elem.Value.(bson.D)
+			if !ok {
+				return nil, nil, errors.New("the reply has a malformed cursor")
+			}
+			// A final getMore reply carries id 0, so the cursor it continues is named by the request.
+			requestCursor := int64(-1)
+			if cmd == "getmore" {
+				if id, ok := command.Lookup("getMore").AsInt64OK(); ok {
+					requestCursor = id
+				}
+			}
+			var err error
+			if kill, err = f.filterCursor(cursor, requestCursor); err != nil {
+				return nil, nil, err
+			}
+		case "value":
+			if cmd != "findandmodify" {
+				continue
+			}
+			if doc, ok := elem.Value.(bson.D); ok {
+				collection := commandCollection(command)
+				body[i].Value = f.walkDoc(doc, dbName, collection, nil, f.appliesRules(collection))
+			}
+		case "values":
+			if cmd != "distinct" {
+				continue
+			}
+			values, ok := elem.Value.(bson.A)
+			if !ok {
+				continue
+			}
+			collection := commandCollection(command)
+			key, _ := command.Lookup("key").StringValueOK()
+			path := strings.Split(key, ".")
+			applyRules := f.appliesRules(collection)
+			visibility := masking.FieldVisible
+			if applyRules {
+				visibility = f.rules.Field(dbName, collection, path)
+			}
+			if f.maxRows > 0 && len(values) > f.maxRows {
+				values = values[:f.maxRows]
+			}
+			for j, value := range values {
+				values[j] = f.walkValue(value, dbName, collection, path, visibility, applyRules)
+			}
+			body[i].Value = values
+		case "writeErrors":
+			// A duplicate key error quotes the value that collided.
+			if errs, ok := elem.Value.(bson.A); ok {
+				for j, writeErr := range errs {
+					if doc, ok := writeErr.(bson.D); ok {
+						errs[j] = f.filterError(doc)
+					}
+				}
+			}
+		case "writeConcernError":
+			if doc, ok := elem.Value.(bson.D); ok {
+				body[i].Value = f.filterError(doc)
+			}
+		}
+	}
+	body = f.filterError(body)
+
+	filtered, err := bson.Marshal(body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("could not rebuild the reply: %w", err)
+	}
+	return filtered, kill, nil
+}
+
+// requestCursor is the cursor a getMore continues, or -1 for a command that opens one.
+func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*cursorKill, error) {
+	var ns string
+	var id int64
+	batchIndex := -1
+	idIndex := -1
+	for i, elem := range cursor {
+		switch elem.Key {
+		case "ns":
+			ns, _ = elem.Value.(string)
+		case "id":
+			idIndex = i
+			switch v := elem.Value.(type) {
+			case int64:
+				id = v
+			case int32:
+				id = int64(v)
+			}
+		case "firstBatch", "nextBatch":
+			batchIndex = i
+		}
+	}
+	if batchIndex < 0 {
+		return nil, nil
+	}
+	batch, ok := cursor[batchIndex].Value.(bson.A)
+	if !ok {
+		return nil, errors.New("the reply has a malformed cursor batch")
+	}
+
+	database, collection, _ := strings.Cut(ns, ".")
+	isMetadata := isMetadataNamespace(collection)
+	applyRules := f.appliesRules(collection)
+
+	var kill *cursorKill
+	if f.maxRows > 0 && !isMetadata {
+		countedID := id
+		if requestCursor >= 0 {
+			countedID = requestCursor
+		}
+		key := fmt.Sprintf("%s\x00%d", ns, countedID)
+		f.returned.mu.Lock()
+		seen := f.returned.seen[key]
+		if remaining := max(f.maxRows-seen, 0); len(batch) > remaining {
+			batch = batch[:remaining]
+		}
+		seen += len(batch)
+		switch {
+		case id == 0:
+			delete(f.returned.seen, key)
+		case seen >= f.maxRows:
+			delete(f.returned.seen, key)
+			kill = &cursorKill{database: database, collection: collection, id: id}
+			if idIndex >= 0 {
+				cursor[idIndex].Value = int64(0)
+			}
+		default:
+			f.returned.seen[key] = seen
+		}
+		f.returned.mu.Unlock()
+	}
+
+	for i, doc := range batch {
+		batch[i] = f.walkValue(doc, database, collection, nil, masking.FieldDescend, applyRules)
+	}
+	cursor[batchIndex].Value = batch
+	return kill, nil
+}
+
+// filterError applies the pattern masker to the parts of an error document that can quote a value: the
+// message, and the colliding key and validation details a write error carries.
+func (f *responseFilter) filterError(doc bson.D) bson.D {
+	if f.masker == nil {
+		return doc
+	}
+	for i, elem := range doc {
+		switch elem.Key {
+		case "errmsg":
+			if message, ok := elem.Value.(string); ok {
+				doc[i].Value = f.masker.MaskString(message)
+			}
+		case "keyValue", "errInfo":
+			doc[i].Value = f.walkValue(elem.Value, "", "", nil, masking.FieldVisible, false)
+		}
+	}
+	return doc
+}
+
+// forgetClosedCursors drops the counts of cursors the client closed or the server no longer has, so a
+// session that opens and closes many cursors doesn't keep growing the map.
+func (f *responseFilter) forgetClosedCursors(cmd, dbName string, command bson.Raw, body bson.D) {
+	var ids []int64
+	var collection string
+	switch cmd {
+	case "killcursors":
+		collection, _ = command.Lookup("killCursors").StringValueOK()
+		cursors, ok := command.Lookup("cursors").ArrayOK()
+		if !ok {
+			return
+		}
+		values, _ := cursors.Values()
+		for _, value := range values {
+			if id, ok := value.AsInt64OK(); ok {
+				ids = append(ids, id)
+			}
+		}
+	case "getmore":
+		if replyOK(body) {
+			return
+		}
+		collection, _ = command.Lookup("collection").StringValueOK()
+		if id, ok := command.Lookup("getMore").AsInt64OK(); ok {
+			ids = append(ids, id)
+		}
+	default:
+		return
+	}
+	f.returned.mu.Lock()
+	defer f.returned.mu.Unlock()
+	for _, id := range ids {
+		delete(f.returned.seen, fmt.Sprintf("%s.%s\x00%d", dbName, collection, id))
+	}
+}
+
+func replyOK(body bson.D) bool {
+	for _, elem := range body {
+		if elem.Key == "ok" {
+			switch v := elem.Value.(type) {
+			case float64:
+				return v == 1
+			case int32:
+				return v == 1
+			case int64:
+				return v == 1
+			case bool:
+				return v
+			}
+		}
+	}
+	return false
+}
+
+func (f *responseFilter) appliesRules(collection string) bool {
+	return f.rules != nil && !isMetadataNamespace(collection)
+}
+
+// listCollections and listIndexes describe the database rather than return its data. A collectionless
+// aggregate ($cmd.aggregate) can $lookup collection data, so it's filtered like any other cursor.
+func isMetadataNamespace(collection string) bool {
+	return strings.HasPrefix(collection, "$cmd.list")
+}
+
+func (f *responseFilter) walkDoc(doc bson.D, database, collection string, prefix []string, applyRules bool) bson.D {
+	for i, elem := range doc {
+		path := append(prefix[:len(prefix):len(prefix)], elem.Key)
+		visibility := masking.FieldVisible
+		if applyRules {
+			visibility = f.rules.Field(database, collection, path)
+		}
+		doc[i].Value = f.walkValue(elem.Value, database, collection, path, visibility, applyRules)
+		if f.masker != nil {
+			// $arrayToObject and $group can name a field after a value.
+			doc[i].Key = f.masker.MaskString(elem.Key)
+		}
+	}
+	return doc
+}
+
+// Array elements share their array's path, so a rule on a field covers it in every element.
+func (f *responseFilter) walkValue(value any, database, collection string, path []string, visibility masking.FieldVisibility, applyRules bool) any {
+	if visibility == masking.FieldHidden {
+		return nil
+	}
+	descend := applyRules && visibility == masking.FieldDescend
+
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case bson.D:
+		return f.walkDoc(v, database, collection, path, descend)
+	case bson.A:
+		for i, element := range v {
+			v[i] = f.walkValue(element, database, collection, path, visibility, applyRules)
+		}
+		return v
+	}
+
+	// A rule names a subfield, so a scalar here holds nothing listed.
+	if descend && f.rules.ShowOnly() {
+		return nil
+	}
+	if f.masker == nil {
+		return value
+	}
+	if s, ok := value.(string); ok {
+		return f.masker.MaskString(s)
+	}
+	if _, ok := value.(bson.Binary); ok {
+		return value
+	}
+	text := fmt.Sprint(value)
+	if f.masker.MaskString(text) != text {
+		// A placeholder would change the field's type.
+		return nil
+	}
+	return value
+}
+
+func commandCollection(command bson.Raw) string {
+	elem, err := command.IndexErr(0)
+	if err != nil {
+		return ""
+	}
+	collection, _ := elem.Value().StringValueOK()
+	return collection
+}
+
+func killCursorsCommand(kill *cursorKill, command bson.Raw) ([]byte, error) {
+	doc := bson.D{
+		{Key: "killCursors", Value: kill.collection},
+		{Key: "cursors", Value: bson.A{kill.id}},
+		{Key: "$db", Value: kill.database},
+	}
+	// A cursor opened in a session can only be killed from that session.
+	if lsid, err := command.LookupErr("lsid"); err == nil {
+		doc = append(doc, bson.E{Key: "lsid", Value: lsid})
+	}
+	return bson.Marshal(doc)
+}

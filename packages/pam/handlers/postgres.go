@@ -35,6 +35,8 @@ type PostgresProxyConfig struct {
 	SessionID      string
 	SessionLogger  session.SessionLogger
 	OutputMasker   masking.Masker
+	ColumnRules    *masking.ColumnRules
+	MaxRows        int
 }
 
 type PostgresProxy struct {
@@ -44,11 +46,18 @@ type PostgresProxy struct {
 	preparedStatements map[string]string
 	activePortal       string
 
-	describes       []describeSource
+	describes       []describeEntry
+	boundPortals    map[string]bool
+	portalRows      map[string]portalRowCount
+	countedPortal   *string
 	rowColumns      []pgColumnFormat
 	typeMap         *pgtype.Map
 	discarding      bool
 	closeAfterReply bool
+	rowsSeen        int
+	capNoticeSent   bool
+	pendingNotice   *pgproto3.NoticeResponse
+	catalog         pgCatalog
 }
 
 type PendingRequest struct {
@@ -142,14 +151,24 @@ func (p *PostgresProxy) HandleConnection(ctx context.Context, clientConn net.Con
 
 	// Clean up any pending requests and write them to file
 	p.cleanupPendingRequests()
+	p.closeCatalog()
 
 	return err
 }
 
 func (p *PostgresProxy) connectToServer() (net.Conn, error) {
-	serverConn, err := net.Dial("tcp", p.config.TargetAddr)
+	return p.connectToServerContext(context.Background())
+}
+
+// connectToServerContext bounds the dial, the SSL response and the TLS handshake by ctx.
+func (p *PostgresProxy) connectToServerContext(ctx context.Context) (net.Conn, error) {
+	var dialer net.Dialer
+	serverConn, err := dialer.DialContext(ctx, "tcp", p.config.TargetAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial server: %w", err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = serverConn.SetDeadline(deadline)
 	}
 
 	sslRequest := &pgproto3.SSLRequest{}
@@ -171,12 +190,13 @@ func (p *PostgresProxy) connectToServer() (net.Conn, error) {
 
 	if response[0] == 'S' {
 		tlsConn := tls.Client(serverConn, p.config.TLSConfig)
-		err = tlsConn.Handshake()
+		err = tlsConn.HandshakeContext(ctx)
 		if err != nil {
 			serverConn.Close()
 			return nil, fmt.Errorf("TLS handshake failed: %w", err)
 		}
 
+		_ = serverConn.SetDeadline(time.Time{})
 		log.Info().
 			Str("sessionID", p.config.SessionID).
 			Msg("Successfully established TLS connection to PostgreSQL server")
@@ -184,8 +204,10 @@ func (p *PostgresProxy) connectToServer() (net.Conn, error) {
 
 	} else if response[0] == 'N' {
 		if p.config.EnableTLS {
+			serverConn.Close()
 			return nil, fmt.Errorf("PostgreSQL server does not support SSL, but TLS was requested")
 		}
+		_ = serverConn.SetDeadline(time.Time{})
 
 		log.Info().
 			Str("sessionID", p.config.SessionID).
@@ -689,7 +711,7 @@ func (p *PostgresProxy) proxyClientToServer(clientBackend *pgproto3.Backend, ser
 
 		p.trackClientMessage(msg)
 
-		if p.masking() {
+		if p.filtering() {
 			if describe := p.trackDescribe(msg); describe != nil {
 				serverFrontend.Send(describe)
 			}
@@ -711,15 +733,17 @@ func (p *PostgresProxy) proxyServerToClient(serverFrontend *pgproto3.Frontend, c
 			return
 		}
 
-		if p.masking() {
-			if msg = p.maskServerMessage(msg); msg == nil {
+		outgoing := []pgproto3.BackendMessage{msg}
+		if p.filtering() {
+			if outgoing = p.filterServerMessage(msg); len(outgoing) == 0 {
 				continue
 			}
 		}
 
-		p.trackServerMessage(msg)
-
-		clientBackend.Send(msg)
+		for _, out := range outgoing {
+			p.trackServerMessage(out)
+			clientBackend.Send(out)
+		}
 		err = clientBackend.Flush()
 		if err != nil {
 			errChan <- err

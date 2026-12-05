@@ -201,12 +201,22 @@ type queryResult struct {
 	queryID   string
 	truncated bool
 	elapsed   time.Duration
+	rowCap    int
+	// The account's Max Rows Returned policy set the cap, rather than the gateway's own ceiling.
+	cappedByPolicy bool
 }
 
 func (r *queryResult) summary() string {
 	summary := fmt.Sprintf("%d row(s), %dms", len(r.rows), r.elapsed.Milliseconds())
 	if r.truncated {
-		summary = fmt.Sprintf("%s, truncated at %d", summary, maxRows)
+		rowCap := r.rowCap
+		if rowCap == 0 {
+			rowCap = maxRows
+		}
+		summary = fmt.Sprintf("%s, truncated at %d", summary, rowCap)
+		if r.cappedByPolicy {
+			summary += " by Max Rows Returned"
+		}
 	}
 	return summary
 }

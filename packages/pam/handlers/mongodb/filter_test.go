@@ -1,0 +1,333 @@
+package mongodb
+
+import (
+	"regexp"
+	"testing"
+
+	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
+	"github.com/stretchr/testify/require"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+func testFilter(config MongoDBProxyConfig) *responseFilter {
+	return newResponseFilter(config, nil)
+}
+
+func rules(t *testing.T, mode string, list ...string) *masking.ColumnRules {
+	t.Helper()
+	c, err := masking.NewColumnRules(mode, list)
+	require.NoError(t, err)
+	return c
+}
+
+func marshal(t *testing.T, doc bson.D) bson.Raw {
+	t.Helper()
+	raw, err := bson.Marshal(doc)
+	require.NoError(t, err)
+	return raw
+}
+
+func cursorReply(t *testing.T, batchKey string, id int64, docs ...bson.D) bson.Raw {
+	t.Helper()
+	batch := bson.A{}
+	for _, doc := range docs {
+		batch = append(batch, doc)
+	}
+	return marshal(t, bson.D{
+		{Key: "cursor", Value: bson.D{{Key: batchKey, Value: batch}, {Key: "id", Value: id}, {Key: "ns", Value: "crm.customers"}}},
+		{Key: "ok", Value: 1.0},
+	})
+}
+
+func customer(id int32) bson.D {
+	return bson.D{
+		{Key: "_id", Value: id},
+		{Key: "name", Value: "Ana"},
+		{Key: "ssn", Value: "123-45-6789"},
+		{Key: "address", Value: bson.D{{Key: "street", Value: "1 Main St"}, {Key: "country", Value: "PT"}}},
+		{Key: "contacts", Value: bson.A{
+			bson.D{{Key: "email", Value: "ana@acme.com"}, {Key: "kind", Value: "work"}},
+			bson.D{{Key: "email", Value: "ana@home.com"}, {Key: "kind", Value: "home"}},
+		}},
+	}
+}
+
+func batchOf(t *testing.T, reply bson.Raw) []bson.Raw {
+	t.Helper()
+	cursor := reply.Lookup("cursor").Document()
+	batch, err := cursor.LookupErr("firstBatch")
+	if err != nil {
+		batch = cursor.Lookup("nextBatch")
+	}
+	values, err := batch.Array().Values()
+	require.NoError(t, err)
+	docs := make([]bson.Raw, 0, len(values))
+	for _, value := range values {
+		docs = append(docs, value.Document())
+	}
+	return docs
+}
+
+func isNull(t *testing.T, doc bson.Raw, path ...string) bool {
+	t.Helper()
+	value, err := doc.LookupErr(path...)
+	require.NoError(t, err, "field %v should be present", path)
+	return value.Type == bson.TypeNull
+}
+
+func str(doc bson.Raw, path ...string) string {
+	return doc.Lookup(path...).StringValue()
+}
+
+func cursorID(t *testing.T, reply bson.Raw) int64 {
+	t.Helper()
+	id, ok := reply.Lookup("cursor", "id").Int64OK()
+	require.True(t, ok)
+	return id
+}
+
+func TestFilterMaskListedFields(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn", "crm.customers.address.street", "crm.customers.contacts.email"),
+	})
+	find := marshal(t, bson.D{{Key: "find", Value: "customers"}, {Key: "$db", Value: "crm"}})
+
+	reply, kill, err := f.filterReply("find", "crm", find, cursorReply(t, "firstBatch", 0, customer(1)))
+
+	require.NoError(t, err)
+	require.Nil(t, kill)
+	doc := batchOf(t, reply)[0]
+	require.True(t, isNull(t, doc, "ssn"), "a masked field stays, as null")
+	require.Equal(t, "Ana", str(doc, "name"))
+	require.True(t, isNull(t, doc, "address", "street"))
+	require.Equal(t, "PT", str(doc, "address", "country"))
+	// Array elements share the array's path.
+	for _, i := range []string{"0", "1"} {
+		require.True(t, isNull(t, doc, "contacts", i, "email"))
+		require.NotEmpty(t, str(doc, "contacts", i, "kind"))
+	}
+}
+
+func TestFilterShowOnlyListedFields(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers._id", "crm.customers.address.country", "crm.customers.contacts.kind"),
+	})
+
+	reply, _, err := f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 0, customer(1)))
+
+	require.NoError(t, err)
+	doc := batchOf(t, reply)[0]
+	require.EqualValues(t, 1, doc.Lookup("_id").Int32())
+	require.True(t, isNull(t, doc, "name"))
+	require.True(t, isNull(t, doc, "ssn"))
+	require.True(t, isNull(t, doc, "address", "street"))
+	require.Equal(t, "PT", str(doc, "address", "country"))
+	require.True(t, isNull(t, doc, "contacts", "0", "email"))
+	require.Equal(t, "work", str(doc, "contacts", "0", "kind"))
+}
+
+func TestFilterLeavesMetadataCursorsToPatterns(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers._id"),
+		MaxRows:     1,
+	})
+	reply := marshal(t, bson.D{
+		{Key: "cursor", Value: bson.D{
+			{Key: "firstBatch", Value: bson.A{bson.D{{Key: "name", Value: "customers"}}, bson.D{{Key: "name", Value: "orders"}}}},
+			{Key: "id", Value: int64(0)},
+			{Key: "ns", Value: "crm.$cmd.listCollections"},
+		}},
+		{Key: "ok", Value: 1.0},
+	})
+
+	filtered, _, err := f.filterReply("listCollections", "crm", nil, reply)
+
+	require.NoError(t, err)
+	batch := batchOf(t, filtered)
+	require.Len(t, batch, 2)
+	require.Equal(t, "customers", str(batch[0], "name"))
+}
+
+func TestFilterPatternsCoverStringsAndOtherValues(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		OutputMasker: masking.NewMatcherMasker([]masking.Matcher{
+			regexp.MustCompile(`\d{3}-\d{2}-\d{4}`),
+			regexp.MustCompile(`^5550100$`),
+			regexp.MustCompile(`secret_key`),
+		}),
+	})
+	doc := bson.D{
+		{Key: "ssn", Value: "SSN 123-45-6789"},
+		{Key: "phone", Value: int64(5550100)},
+		{Key: "count", Value: int32(7)},
+		{Key: "secret_key", Value: "x"},
+	}
+
+	reply, _, err := f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 0, doc))
+
+	require.NoError(t, err)
+	out := batchOf(t, reply)[0]
+	require.Equal(t, "SSN [MASKED]", str(out, "ssn"))
+	require.True(t, isNull(t, out, "phone"))
+	require.EqualValues(t, 7, out.Lookup("count").Int32())
+	require.Equal(t, "x", str(out, "[MASKED]"), "a field named after a value is masked too")
+}
+
+func TestFilterDistinct(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn")})
+	reply := marshal(t, bson.D{{Key: "values", Value: bson.A{"123-45-6789", "987-65-4321"}}, {Key: "ok", Value: 1.0}})
+
+	hidden, _, err := f.filterReply("distinct", "crm",
+		marshal(t, bson.D{{Key: "distinct", Value: "customers"}, {Key: "key", Value: "ssn"}}), reply)
+	require.NoError(t, err)
+	require.True(t, isNull(t, hidden, "values", "0"))
+	require.True(t, isNull(t, hidden, "values", "1"))
+
+	visible, _, err := f.filterReply("distinct", "crm",
+		marshal(t, bson.D{{Key: "distinct", Value: "customers"}, {Key: "key", Value: "name"}}), reply)
+	require.NoError(t, err)
+	require.Equal(t, "123-45-6789", str(visible, "values", "0"))
+}
+
+func TestFilterFindAndModifyValue(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn")})
+	reply := marshal(t, bson.D{{Key: "value", Value: customer(1)}, {Key: "ok", Value: 1.0}})
+
+	filtered, _, err := f.filterReply("findAndModify", "crm",
+		marshal(t, bson.D{{Key: "findAndModify", Value: "customers"}}), reply)
+
+	require.NoError(t, err)
+	require.True(t, isNull(t, filtered, "value", "ssn"))
+	require.Equal(t, "Ana", str(filtered, "value", "name"))
+}
+
+func TestFilterMasksErrorMessages(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		OutputMasker: masking.NewMatcherMasker([]masking.Matcher{regexp.MustCompile(`\d{3}-\d{2}-\d{4}`)}),
+	})
+	reply := marshal(t, bson.D{
+		{Key: "ok", Value: 1.0},
+		{Key: "writeErrors", Value: bson.A{bson.D{
+			{Key: "code", Value: int32(11000)},
+			{Key: "errmsg", Value: `dup key: { ssn: "123-45-6789" }`},
+			{Key: "keyValue", Value: bson.D{{Key: "ssn", Value: "123-45-6789"}}},
+		}}},
+	})
+
+	filtered, _, err := f.filterReply("insert", "crm", nil, reply)
+
+	require.NoError(t, err)
+	require.Equal(t, `dup key: { ssn: "[MASKED]" }`, bson.Raw(filtered).Lookup("writeErrors", "0", "errmsg").StringValue())
+	require.Equal(t, "[MASKED]", bson.Raw(filtered).Lookup("writeErrors", "0", "keyValue", "ssn").StringValue())
+}
+
+func TestFilterCapsRowsAcrossBatches(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 3})
+	find := marshal(t, bson.D{{Key: "find", Value: "customers"}, {Key: "lsid", Value: bson.D{{Key: "id", Value: "s"}}}})
+
+	first, kill, err := f.filterReply("find", "crm", find, cursorReply(t, "firstBatch", 42, customer(1), customer(2)))
+	require.NoError(t, err)
+	require.Nil(t, kill)
+	require.Len(t, batchOf(t, first), 2)
+	require.EqualValues(t, 42, cursorID(t, first))
+
+	getMore := marshal(t, bson.D{{Key: "getMore", Value: int64(42)}, {Key: "collection", Value: "customers"}})
+	next, kill, err := f.filterReply("getMore", "crm", getMore, cursorReply(t, "nextBatch", 42, customer(3), customer(4)))
+	require.NoError(t, err)
+	require.Len(t, batchOf(t, next), 1)
+	require.Zero(t, cursorID(t, next), "the client is told the cursor is done")
+	require.Equal(t, &cursorKill{database: "crm", collection: "customers", id: 42}, kill)
+	require.Empty(t, f.returned.seen)
+
+	command, err := killCursorsCommand(kill, find)
+	require.NoError(t, err)
+	require.Equal(t, "customers", bson.Raw(command).Lookup("killCursors").StringValue())
+	require.Equal(t, "s", bson.Raw(command).Lookup("lsid", "id").StringValue())
+}
+
+func TestFilterCapsAFinalGetMoreBatch(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 3})
+
+	_, _, err := f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 42, customer(1), customer(2)))
+	require.NoError(t, err)
+
+	getMore := marshal(t, bson.D{{Key: "getMore", Value: int64(42)}, {Key: "collection", Value: "customers"}})
+	final, kill, err := f.filterReply("getMore", "crm", getMore, cursorReply(t, "nextBatch", 0, customer(3), customer(4)))
+	require.NoError(t, err)
+	require.Nil(t, kill)
+	require.Len(t, batchOf(t, final), 1)
+	require.Empty(t, f.returned.seen)
+}
+
+func TestFilterCapsAFinishedFirstBatch(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 1})
+
+	reply, kill, err := f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 0, customer(1), customer(2)))
+
+	require.NoError(t, err)
+	require.Nil(t, kill, "a cursor the server already closed needs no kill")
+	require.Len(t, batchOf(t, reply), 1)
+}
+
+func TestFilterCountsACursorAcrossConnections(t *testing.T) {
+	counts := newCursorCounts()
+	config := MongoDBProxyConfig{MaxRows: 3}
+	first, second := newResponseFilter(config, counts), newResponseFilter(config, counts)
+
+	_, _, err := first.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 42, customer(1), customer(2)))
+	require.NoError(t, err)
+
+	getMore := marshal(t, bson.D{{Key: "getMore", Value: int64(42)}, {Key: "collection", Value: "customers"}})
+	next, kill, err := second.filterReply("getMore", "crm", getMore, cursorReply(t, "nextBatch", 42, customer(3), customer(4)))
+	require.NoError(t, err)
+	require.NotNil(t, kill)
+	require.Len(t, batchOf(t, next), 1)
+}
+
+func TestNoFilterWithoutPolicies(t *testing.T) {
+	require.Nil(t, testFilter(MongoDBProxyConfig{}))
+}
+
+func TestFilterCapsCollectionlessAggregates(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 1})
+	agg := marshal(t, bson.D{{Key: "aggregate", Value: int32(1)}})
+	reply := marshal(t, bson.D{
+		{Key: "ok", Value: 1.0},
+		{Key: "cursor", Value: bson.D{
+			{Key: "id", Value: int64(0)},
+			{Key: "ns", Value: "crm.$cmd.aggregate"},
+			{Key: "firstBatch", Value: bson.A{customer(1), customer(2)}},
+		}},
+	})
+
+	filtered, _, err := f.filterReply("aggregate", "crm", agg, reply)
+
+	require.NoError(t, err)
+	require.Len(t, batchOf(t, filtered), 1)
+}
+
+func TestFilterCapsDistinctValues(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 2})
+	distinct := marshal(t, bson.D{{Key: "distinct", Value: "customers"}, {Key: "key", Value: "name"}})
+	reply := marshal(t, bson.D{{Key: "ok", Value: 1.0}, {Key: "values", Value: bson.A{"a", "b", "c"}}})
+
+	filtered, _, err := f.filterReply("distinct", "crm", distinct, reply)
+
+	require.NoError(t, err)
+	values, err := bson.Raw(filtered).Lookup("values").Array().Values()
+	require.NoError(t, err)
+	require.Len(t, values, 2)
+}
+
+func TestFilterForgetsKilledCursors(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 5})
+	find := marshal(t, bson.D{{Key: "find", Value: "customers"}})
+	_, _, err := f.filterReply("find", "crm", find, cursorReply(t, "firstBatch", 42, customer(1)))
+	require.NoError(t, err)
+	require.Len(t, f.returned.seen, 1)
+
+	kill := marshal(t, bson.D{{Key: "killCursors", Value: "customers"}, {Key: "cursors", Value: bson.A{int64(42)}}})
+	_, _, err = f.filterReply("killCursors", "crm", kill, marshal(t, bson.D{{Key: "ok", Value: 1.0}}))
+	require.NoError(t, err)
+	require.Empty(t, f.returned.seen)
+}
