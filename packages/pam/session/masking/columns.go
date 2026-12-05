@@ -26,7 +26,7 @@ func NewColumnRules(mode string, rules []string) (*ColumnRules, error) {
 	case ColumnModeShowOnlyListed:
 		showOnly = true
 	default:
-		return nil, fmt.Errorf("unknown column masking mode %q", mode)
+		return nil, fmt.Errorf("column masking mode must be %s or %s", ColumnModeMaskListed, ColumnModeShowOnlyListed)
 	}
 
 	parsed := make([][]string, 0, len(rules))
