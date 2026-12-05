@@ -137,6 +137,12 @@ func (b *bridge) handleOpMsg(ctx context.Context, hdr *wireHeader, raw []byte) e
 			"authentication is handled by the proxy")
 	}
 
+	// An inline mapReduce returns its results outside a cursor, where the filter can't mask or count them.
+	if b.filter != nil && strings.EqualFold(cmdName, "mapReduce") {
+		return replyError(b.clientConn, msg.Header.RequestID,
+			"mapReduce isn't available on accounts with output masking or a row limit. Use aggregate instead")
+	}
+
 	// Strip fields from hello requests that are incompatible with proxied
 	// (reused) connections — see stripHelloFields for the full list.
 	if isHelloCommand(cmdName) {
