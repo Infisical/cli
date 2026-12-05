@@ -332,7 +332,7 @@ func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMCo
 	maxRows := 0
 	if credentials.PolicyRules != nil && credentials.PolicyRules.MaxRowsReturned != nil {
 		if maxRows = credentials.PolicyRules.MaxRowsReturned.MaxRows; maxRows <= 0 {
-			return fmt.Errorf("max rows returned must be positive, got %d", maxRows)
+			return fmt.Errorf("max rows returned must be positive")
 		}
 	}
 
