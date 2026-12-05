@@ -154,9 +154,18 @@ func (p *PostgresProxy) HandleConnection(ctx context.Context, clientConn net.Con
 }
 
 func (p *PostgresProxy) connectToServer() (net.Conn, error) {
-	serverConn, err := net.Dial("tcp", p.config.TargetAddr)
+	return p.connectToServerContext(context.Background())
+}
+
+// connectToServerContext bounds the dial, the SSL response and the TLS handshake by ctx.
+func (p *PostgresProxy) connectToServerContext(ctx context.Context) (net.Conn, error) {
+	var dialer net.Dialer
+	serverConn, err := dialer.DialContext(ctx, "tcp", p.config.TargetAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial server: %w", err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = serverConn.SetDeadline(deadline)
 	}
 
 	sslRequest := &pgproto3.SSLRequest{}
@@ -178,12 +187,13 @@ func (p *PostgresProxy) connectToServer() (net.Conn, error) {
 
 	if response[0] == 'S' {
 		tlsConn := tls.Client(serverConn, p.config.TLSConfig)
-		err = tlsConn.Handshake()
+		err = tlsConn.HandshakeContext(ctx)
 		if err != nil {
 			serverConn.Close()
 			return nil, fmt.Errorf("TLS handshake failed: %w", err)
 		}
 
+		_ = serverConn.SetDeadline(time.Time{})
 		log.Info().
 			Str("sessionID", p.config.SessionID).
 			Msg("Successfully established TLS connection to PostgreSQL server")
@@ -191,8 +201,10 @@ func (p *PostgresProxy) connectToServer() (net.Conn, error) {
 
 	} else if response[0] == 'N' {
 		if p.config.EnableTLS {
+			serverConn.Close()
 			return nil, fmt.Errorf("PostgreSQL server does not support SSL, but TLS was requested")
 		}
+		_ = serverConn.SetDeadline(time.Time{})
 
 		log.Info().
 			Str("sessionID", p.config.SessionID).

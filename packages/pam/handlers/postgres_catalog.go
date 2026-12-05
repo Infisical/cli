@@ -192,8 +192,8 @@ func (c *pgSideCatalog) connect(ctx context.Context) (*pgx.Conn, error) {
 	config.Fallbacks = nil
 	config.RuntimeParams = map[string]string{"application_name": "infisical-pam-catalog"}
 	config.LookupFunc = func(context.Context, string) ([]string, error) { return []string{host}, nil }
-	config.DialFunc = func(context.Context, string, string) (net.Conn, error) {
-		return c.proxy.connectToServer()
+	config.DialFunc = func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+		return c.proxy.connectToServerContext(dialCtx)
 	}
 
 	return pgx.ConnectConfig(ctx, config)
