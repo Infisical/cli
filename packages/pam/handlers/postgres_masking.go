@@ -271,16 +271,10 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		}
 	case *pgproto3.NotificationResponse:
 		p.maskStrings(&m.Channel, &m.Payload)
-		if p.config.ColumnRules != nil && m.Payload != "" {
-			m.Payload = masking.Placeholder
-		}
 	case *pgproto3.ParameterStatus:
 		// The one reported parameter a query can set to arbitrary text, through set_config.
 		if m.Name == "application_name" {
 			m.Value = p.maskString(m.Value)
-			if p.config.ColumnRules != nil && m.Value != "" {
-				m.Value = masking.Placeholder
-			}
 		}
 	case *pgproto3.ErrorResponse:
 		// An error aborts the transaction, and its portals with it.
@@ -379,9 +373,6 @@ func keepsValidJSON(column pgColumnFormat, masked []byte) bool {
 
 // Severity, code and source location come from the server, and clients act on them.
 func (p *PostgresProxy) maskErrorFields(e *pgproto3.ErrorResponse) {
-	if p.config.ColumnRules != nil {
-		hideErrorText(e)
-	}
 	if p.config.OutputMasker == nil {
 		return
 	}
@@ -389,24 +380,6 @@ func (p *PostgresProxy) maskErrorFields(e *pgproto3.ErrorResponse) {
 		&e.ColumnName, &e.DataTypeName, &e.ConstraintName)
 	for key, value := range e.UnknownFields {
 		e.UnknownFields[key] = p.maskString(value)
-	}
-}
-
-// SQLSTATE classes whose messages name objects and settings but never quote a stored value.
-var pgValueFreeErrorClasses = map[string]bool{
-	"08": true, "0A": true, "25": true, "26": true, "28": true, "2D": true, "34": true, "3D": true, "3F": true,
-	"40": true, "42": true, "53": true, "54": true, "55": true, "57": true, "58": true,
-}
-
-const pgHiddenErrorText = "The database's message is hidden because this account masks columns"
-
-// Column rules can't trace a value into error text: a failed cast or a duplicate key quotes the value, and
-// RAISE can print anything. The code stays, so clients still know what went wrong.
-func hideErrorText(e *pgproto3.ErrorResponse) {
-	e.Detail, e.Hint, e.Where, e.InternalQuery = "", "", "", ""
-	clear(e.UnknownFields)
-	if len(e.Code) < 2 || !pgValueFreeErrorClasses[e.Code[:2]] {
-		e.Message = pgHiddenErrorText
 	}
 }
 
