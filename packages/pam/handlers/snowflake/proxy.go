@@ -244,7 +244,7 @@ func (p *SnowflakeProxy) handleQuery(l zeroLogger) http.HandlerFunc {
 			return
 		}
 
-		p.filterResult(queryCtx, statement, result)
+		p.filterResult(queryCtx, result)
 		p.logStatement(statement, result.summary())
 		writeEnvelope(w, envelope{Success: true, Data: result.data()})
 	}

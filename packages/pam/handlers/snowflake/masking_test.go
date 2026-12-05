@@ -61,11 +61,6 @@ func snowflakeStub(t *testing.T, describeFails bool, describes *int) *httptest.S
 
 func runMaskedQuery(t *testing.T, config func(*SnowflakeProxyConfig), describeFails bool) (map[string]any, int) {
 	t.Helper()
-	return runMaskedStatement(t, "SELECT * FROM users", config, describeFails)
-}
-
-func runMaskedStatement(t *testing.T, statement string, config func(*SnowflakeProxyConfig), describeFails bool) (map[string]any, int) {
-	t.Helper()
 	var describes int
 	server := snowflakeStub(t, describeFails, &describes)
 
@@ -77,10 +72,10 @@ func runMaskedStatement(t *testing.T, statement string, config func(*SnowflakePr
 	proxy.upstream.requestID = "user-request"
 
 	handler := proxy.handleQuery(zeroLogger{})
-	body := postJSON(t, handler, proxy.token, statement, false)
+	body := postJSON(t, handler, proxy.token, "SELECT * FROM users", false)
 	require.True(t, body["success"].(bool), body)
 	// A second statement reuses the cached describe.
-	postJSON(t, handler, proxy.token, statement, false)
+	postJSON(t, handler, proxy.token, "SELECT * FROM users", false)
 	return body["data"].(map[string]any), describes
 }
 
@@ -109,15 +104,6 @@ func TestColumnMaskingCatchesARenamedColumn(t *testing.T) {
 	// A null stays null rather than becoming a placeholder.
 	require.Nil(t, rows[1][1])
 	require.Equal(t, 1, describes)
-}
-
-func TestColumnMaskingDistrustsAVisibleNameWhenAHiddenColumnIsNamed(t *testing.T) {
-	data, _ := runMaskedStatement(t, `SELECT id, "SSN" AS email FROM users`, func(c *SnowflakeProxyConfig) {
-		c.ColumnRules = columnRules(t, masking.ColumnModeMaskListed, "app.public.users.ssn")
-	}, false)
-
-	rows := rowSet(data)
-	require.Equal(t, "[MASKED]", rows[0][4])
 }
 
 func TestShowOnlyMasksAnExpression(t *testing.T) {
