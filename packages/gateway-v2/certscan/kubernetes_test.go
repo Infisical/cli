@@ -150,6 +150,24 @@ func TestKubernetesSecretChainsReadsTheSameBlockTypesAsFiles(t *testing.T) {
 	assertChain(t, chains[0], ChainKindLeaf, p.leaf, p.inter)
 }
 
+func TestKubernetesResultBuilderKeepsOnlyTheCertificateFromAPaddedBlock(t *testing.T) {
+	p := newTestPKI(t)
+	padded := append(slices.Clone(p.leaf.Raw), make([]byte, 1<<20)...)
+	tlsCrt := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "TRUSTED CERTIFICATE", Bytes: padded}))
+
+	b := NewKubernetesResultBuilder(1 << 20)
+	if !b.AddSecret("prod", "padded-tls", tlsCrt, "") {
+		t.Fatal("expected the secret to fit the budget")
+	}
+	pool := b.Pool()
+	if len(pool) != 1 || !bytes.Equal(pool[0], p.leaf.Raw) {
+		t.Fatalf("expected the pool to hold only the leaf, got %d entries", len(pool))
+	}
+	if cap(pool[0]) > 2*len(p.leaf.Raw) {
+		t.Fatalf("the pool entry keeps %d bytes alive for a %d byte certificate", cap(pool[0]), len(p.leaf.Raw))
+	}
+}
+
 func TestKubernetesSecretChainsDedupesRepeatedCertificates(t *testing.T) {
 	p := newTestPKI(t)
 	_, chains := kubernetesSecretChains(pemBundle(p.leaf, p.leaf, p.inter, p.inter), pemBundle(p.inter))

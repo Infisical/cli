@@ -71,7 +71,9 @@ func (b *storeResultBuilder) add(certs []*x509.Certificate) ([]int, bool) {
 		if !ok {
 			idx = len(b.pool)
 			b.indexOf[key] = idx
-			b.pool = append(b.pool, c.Raw)
+			// c.Raw can share the buffer of a larger block it was parsed from, such as a padded TRUSTED CERTIFICATE
+			// or a PKCS7 bundle, which the budget does not count, so the pool keeps its own exact-sized copy.
+			b.pool = append(b.pool, bytes.Clone(c.Raw))
 			b.size += len(c.Raw)
 		}
 		indexes = append(indexes, idx)
