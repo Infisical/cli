@@ -32,9 +32,10 @@ type MongoDBProxyConfig struct {
 }
 
 type MongoDBProxy struct {
-	config   MongoDBProxyConfig
-	top      *topology.Topology
-	selector description.ServerSelector
+	config     MongoDBProxyConfig
+	top        *topology.Topology
+	selector   description.ServerSelector
+	cursorRows *cursorCounts
 }
 
 // primarySelector selects writable (primary) servers for proxying.
@@ -176,9 +177,10 @@ func NewMongoDBProxy(ctx context.Context, config MongoDBProxyConfig) (*MongoDBPr
 		Msg("MongoDB topology connected for PAM session")
 
 	return &MongoDBProxy{
-		config:   config,
-		top:      top,
-		selector: selector,
+		config:     config,
+		top:        top,
+		selector:   selector,
+		cursorRows: newCursorCounts(),
 	}, nil
 }
 
@@ -217,7 +219,7 @@ func (p *MongoDBProxy) HandleConnection(ctx context.Context, clientConn net.Conn
 		conn.Close()
 	}()
 
-	b := newBridge(conn, clientConn, sessionLogger, p.config.InjectDatabase, newResponseFilter(p.config))
+	b := newBridge(conn, clientConn, sessionLogger, p.config.InjectDatabase, newResponseFilter(p.config, p.cursorRows))
 	return b.run(ctx)
 }
 

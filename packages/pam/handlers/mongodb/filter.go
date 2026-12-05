@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -11,11 +12,21 @@ import (
 
 // responseFilter applies an account's output masking and row cap to the replies of one client connection.
 type responseFilter struct {
-	masker  masking.Masker
-	rules   *masking.ColumnRules
-	maxRows int
-	// Documents already returned per open cursor, keyed by namespace and cursor id.
-	returned map[string]int
+	masker   masking.Masker
+	rules    *masking.ColumnRules
+	maxRows  int
+	returned *cursorCounts
+}
+
+// cursorCounts holds the documents already returned per open cursor, keyed by namespace and cursor id. A
+// driver can continue a cursor on any of its connections, so every connection in a session shares one.
+type cursorCounts struct {
+	mu   sync.Mutex
+	seen map[string]int
+}
+
+func newCursorCounts() *cursorCounts {
+	return &cursorCounts{seen: make(map[string]int)}
 }
 
 type cursorKill struct {
@@ -24,15 +35,18 @@ type cursorKill struct {
 	id         int64
 }
 
-func newResponseFilter(config MongoDBProxyConfig) *responseFilter {
+func newResponseFilter(config MongoDBProxyConfig, counts *cursorCounts) *responseFilter {
 	if config.OutputMasker == nil && config.ColumnRules == nil && config.MaxRows <= 0 {
 		return nil
+	}
+	if counts == nil {
+		counts = newCursorCounts()
 	}
 	return &responseFilter{
 		masker:   config.OutputMasker,
 		rules:    config.ColumnRules,
 		maxRows:  config.MaxRows,
-		returned: make(map[string]int),
+		returned: counts,
 	}
 }
 
@@ -159,23 +173,25 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*curs
 			countedID = requestCursor
 		}
 		key := fmt.Sprintf("%s\x00%d", ns, countedID)
-		seen := f.returned[key]
+		f.returned.mu.Lock()
+		seen := f.returned.seen[key]
 		if remaining := max(f.maxRows-seen, 0); len(batch) > remaining {
 			batch = batch[:remaining]
 		}
 		seen += len(batch)
 		switch {
 		case id == 0:
-			delete(f.returned, key)
+			delete(f.returned.seen, key)
 		case seen >= f.maxRows:
-			delete(f.returned, key)
+			delete(f.returned.seen, key)
 			kill = &cursorKill{database: database, collection: collection, id: id}
 			if idIndex >= 0 {
 				cursor[idIndex].Value = int64(0)
 			}
 		default:
-			f.returned[key] = seen
+			f.returned.seen[key] = seen
 		}
+		f.returned.mu.Unlock()
 	}
 
 	for i, doc := range batch {

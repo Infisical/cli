@@ -9,6 +9,10 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
+func testFilter(config MongoDBProxyConfig) *responseFilter {
+	return newResponseFilter(config, nil)
+}
+
 func rules(t *testing.T, mode string, list ...string) *masking.ColumnRules {
 	t.Helper()
 	c, err := masking.NewColumnRules(mode, list)
@@ -83,7 +87,7 @@ func cursorID(t *testing.T, reply bson.Raw) int64 {
 }
 
 func TestFilterMaskListedFields(t *testing.T) {
-	f := newResponseFilter(MongoDBProxyConfig{
+	f := testFilter(MongoDBProxyConfig{
 		ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn", "crm.customers.address.street", "crm.customers.contacts.email"),
 	})
 	find := marshal(t, bson.D{{Key: "find", Value: "customers"}, {Key: "$db", Value: "crm"}})
@@ -105,7 +109,7 @@ func TestFilterMaskListedFields(t *testing.T) {
 }
 
 func TestFilterShowOnlyListedFields(t *testing.T) {
-	f := newResponseFilter(MongoDBProxyConfig{
+	f := testFilter(MongoDBProxyConfig{
 		ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers._id", "crm.customers.address.country", "crm.customers.contacts.kind"),
 	})
 
@@ -123,7 +127,7 @@ func TestFilterShowOnlyListedFields(t *testing.T) {
 }
 
 func TestFilterLeavesMetadataCursorsToPatterns(t *testing.T) {
-	f := newResponseFilter(MongoDBProxyConfig{
+	f := testFilter(MongoDBProxyConfig{
 		ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers._id"),
 		MaxRows:     1,
 	})
@@ -145,7 +149,7 @@ func TestFilterLeavesMetadataCursorsToPatterns(t *testing.T) {
 }
 
 func TestFilterPatternsCoverStringsAndOtherValues(t *testing.T) {
-	f := newResponseFilter(MongoDBProxyConfig{
+	f := testFilter(MongoDBProxyConfig{
 		OutputMasker: masking.NewMatcherMasker([]masking.Matcher{
 			regexp.MustCompile(`\d{3}-\d{2}-\d{4}`),
 			regexp.MustCompile(`^5550100$`),
@@ -170,7 +174,7 @@ func TestFilterPatternsCoverStringsAndOtherValues(t *testing.T) {
 }
 
 func TestFilterDistinct(t *testing.T) {
-	f := newResponseFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn")})
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn")})
 	reply := marshal(t, bson.D{{Key: "values", Value: bson.A{"123-45-6789", "987-65-4321"}}, {Key: "ok", Value: 1.0}})
 
 	hidden, _, err := f.filterReply("distinct", "crm",
@@ -186,7 +190,7 @@ func TestFilterDistinct(t *testing.T) {
 }
 
 func TestFilterFindAndModifyValue(t *testing.T) {
-	f := newResponseFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn")})
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn")})
 	reply := marshal(t, bson.D{{Key: "value", Value: customer(1)}, {Key: "ok", Value: 1.0}})
 
 	filtered, _, err := f.filterReply("findAndModify", "crm",
@@ -198,7 +202,7 @@ func TestFilterFindAndModifyValue(t *testing.T) {
 }
 
 func TestFilterMasksErrorMessages(t *testing.T) {
-	f := newResponseFilter(MongoDBProxyConfig{
+	f := testFilter(MongoDBProxyConfig{
 		OutputMasker: masking.NewMatcherMasker([]masking.Matcher{regexp.MustCompile(`\d{3}-\d{2}-\d{4}`)}),
 	})
 	reply := marshal(t, bson.D{
@@ -213,7 +217,7 @@ func TestFilterMasksErrorMessages(t *testing.T) {
 }
 
 func TestFilterCapsRowsAcrossBatches(t *testing.T) {
-	f := newResponseFilter(MongoDBProxyConfig{MaxRows: 3})
+	f := testFilter(MongoDBProxyConfig{MaxRows: 3})
 	find := marshal(t, bson.D{{Key: "find", Value: "customers"}, {Key: "lsid", Value: bson.D{{Key: "id", Value: "s"}}}})
 
 	first, kill, err := f.filterReply("find", "crm", find, cursorReply(t, "firstBatch", 42, customer(1), customer(2)))
@@ -228,7 +232,7 @@ func TestFilterCapsRowsAcrossBatches(t *testing.T) {
 	require.Len(t, batchOf(t, next), 1)
 	require.Zero(t, cursorID(t, next), "the client is told the cursor is done")
 	require.Equal(t, &cursorKill{database: "crm", collection: "customers", id: 42}, kill)
-	require.Empty(t, f.returned)
+	require.Empty(t, f.returned.seen)
 
 	command, err := killCursorsCommand(kill, find)
 	require.NoError(t, err)
@@ -237,7 +241,7 @@ func TestFilterCapsRowsAcrossBatches(t *testing.T) {
 }
 
 func TestFilterCapsAFinalGetMoreBatch(t *testing.T) {
-	f := newResponseFilter(MongoDBProxyConfig{MaxRows: 3})
+	f := testFilter(MongoDBProxyConfig{MaxRows: 3})
 
 	_, _, err := f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 42, customer(1), customer(2)))
 	require.NoError(t, err)
@@ -247,11 +251,11 @@ func TestFilterCapsAFinalGetMoreBatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, kill)
 	require.Len(t, batchOf(t, final), 1)
-	require.Empty(t, f.returned)
+	require.Empty(t, f.returned.seen)
 }
 
 func TestFilterCapsAFinishedFirstBatch(t *testing.T) {
-	f := newResponseFilter(MongoDBProxyConfig{MaxRows: 1})
+	f := testFilter(MongoDBProxyConfig{MaxRows: 1})
 
 	reply, kill, err := f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 0, customer(1), customer(2)))
 
@@ -260,6 +264,21 @@ func TestFilterCapsAFinishedFirstBatch(t *testing.T) {
 	require.Len(t, batchOf(t, reply), 1)
 }
 
+func TestFilterCountsACursorAcrossConnections(t *testing.T) {
+	counts := newCursorCounts()
+	config := MongoDBProxyConfig{MaxRows: 3}
+	first, second := newResponseFilter(config, counts), newResponseFilter(config, counts)
+
+	_, _, err := first.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 42, customer(1), customer(2)))
+	require.NoError(t, err)
+
+	getMore := marshal(t, bson.D{{Key: "getMore", Value: int64(42)}, {Key: "collection", Value: "customers"}})
+	next, kill, err := second.filterReply("getMore", "crm", getMore, cursorReply(t, "nextBatch", 42, customer(3), customer(4)))
+	require.NoError(t, err)
+	require.NotNil(t, kill)
+	require.Len(t, batchOf(t, next), 1)
+}
+
 func TestNoFilterWithoutPolicies(t *testing.T) {
-	require.Nil(t, newResponseFilter(MongoDBProxyConfig{}))
+	require.Nil(t, testFilter(MongoDBProxyConfig{}))
 }
