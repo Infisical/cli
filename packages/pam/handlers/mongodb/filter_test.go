@@ -318,3 +318,16 @@ func TestFilterCapsDistinctValues(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, values, 2)
 }
+
+func TestFilterForgetsKilledCursors(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 5})
+	find := marshal(t, bson.D{{Key: "find", Value: "customers"}})
+	_, _, err := f.filterReply("find", "crm", find, cursorReply(t, "firstBatch", 42, customer(1)))
+	require.NoError(t, err)
+	require.Len(t, f.returned.seen, 1)
+
+	kill := marshal(t, bson.D{{Key: "killCursors", Value: "customers"}, {Key: "cursors", Value: bson.A{int64(42)}}})
+	_, _, err = f.filterReply("killCursors", "crm", kill, marshal(t, bson.D{{Key: "ok", Value: 1.0}}))
+	require.NoError(t, err)
+	require.Empty(t, f.returned.seen)
+}

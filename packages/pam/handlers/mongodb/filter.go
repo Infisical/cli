@@ -59,6 +59,7 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 
 	var kill *cursorKill
 	cmd := strings.ToLower(cmdName)
+	f.forgetClosedCursors(cmd, dbName, command, body)
 	for i, elem := range body {
 		switch elem.Key {
 		case "cursor":
@@ -218,6 +219,60 @@ func (f *responseFilter) filterError(doc bson.D) bson.D {
 		}
 	}
 	return doc
+}
+
+// forgetClosedCursors drops the counts of cursors the client closed or the server no longer has, so a
+// session that opens and closes many cursors doesn't keep growing the map.
+func (f *responseFilter) forgetClosedCursors(cmd, dbName string, command bson.Raw, body bson.D) {
+	var ids []int64
+	var collection string
+	switch cmd {
+	case "killcursors":
+		collection, _ = command.Lookup("killCursors").StringValueOK()
+		cursors, ok := command.Lookup("cursors").ArrayOK()
+		if !ok {
+			return
+		}
+		values, _ := cursors.Values()
+		for _, value := range values {
+			if id, ok := value.AsInt64OK(); ok {
+				ids = append(ids, id)
+			}
+		}
+	case "getmore":
+		if replyOK(body) {
+			return
+		}
+		collection, _ = command.Lookup("collection").StringValueOK()
+		if id, ok := command.Lookup("getMore").AsInt64OK(); ok {
+			ids = append(ids, id)
+		}
+	default:
+		return
+	}
+	f.returned.mu.Lock()
+	defer f.returned.mu.Unlock()
+	for _, id := range ids {
+		delete(f.returned.seen, fmt.Sprintf("%s.%s\x00%d", dbName, collection, id))
+	}
+}
+
+func replyOK(body bson.D) bool {
+	for _, elem := range body {
+		if elem.Key == "ok" {
+			switch v := elem.Value.(type) {
+			case float64:
+				return v == 1
+			case int32:
+				return v == 1
+			case int64:
+				return v == 1
+			case bool:
+				return v
+			}
+		}
+	}
+	return false
 }
 
 func (f *responseFilter) appliesRules(collection string) bool {
