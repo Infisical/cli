@@ -104,8 +104,12 @@ func (p *SnowflakeProxy) relationColumns(ctx context.Context, database, schema, 
 		return cached, nil
 	}
 
+	metadata, err := p.metadataSession(ctx)
+	if err != nil {
+		return nil, err
+	}
 	describe := fmt.Sprintf("DESCRIBE TABLE %s.%s.%s", quoteIdent(database), quoteIdent(schema), quoteIdent(table))
-	result, err := p.upstream.internalQuery(ctx, describe)
+	result, err := metadata.internalQuery(ctx, describe)
 	if err != nil {
 		return nil, err
 	}
@@ -137,6 +141,27 @@ func (p *SnowflakeProxy) relationColumns(ctx context.Context, database, schema, 
 	p.relations[key] = columns
 	p.relationMu.Unlock()
 	return columns, nil
+}
+
+// DESCRIBE runs on a session of its own, so it never becomes the user's last query and a following
+// RESULT_SCAN(LAST_QUERY_ID()) still reads the user's own result.
+func (p *SnowflakeProxy) metadataSession(ctx context.Context) (*upstream, error) {
+	p.metadataMu.Lock()
+	defer p.metadataMu.Unlock()
+	if p.metadata != nil {
+		return p.metadata, nil
+	}
+
+	client := newUpstream(p.config)
+	client.baseURL = p.upstream.baseURL
+	loginCtx, cancel := context.WithTimeout(ctx, loginTimeout)
+	defer cancel()
+	if err := client.login(loginCtx); err != nil {
+		client.close()
+		return nil, err
+	}
+	p.metadata = client
+	return client, nil
 }
 
 func relationKey(database, schema, table string) string {

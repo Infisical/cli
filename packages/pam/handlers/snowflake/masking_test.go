@@ -36,8 +36,13 @@ func snowflakeStub(t *testing.T, describeFails bool, describes *int) *httptest.S
 		require.NoError(t, json.Unmarshal(body, &request))
 		w.Header().Set("Content-Type", "application/json")
 
+		if r.URL.Path == "/session/v1/login-request" {
+			fmt.Fprint(w, `{"success":true,"data":{"token":"metadata-token","masterToken":"m"}}`)
+			return
+		}
 		if strings.HasPrefix(request.SqlText, "DESCRIBE TABLE") {
 			*describes++
+			require.Equal(t, `Snowflake Token="metadata-token"`, r.Header.Get("Authorization"))
 			require.Equal(t, `DESCRIBE TABLE "APP"."PUBLIC"."USERS"`, request.SqlText)
 			if describeFails {
 				fmt.Fprint(w, `{"success":false,"code":"002003","message":"Object does not exist"}`)
@@ -60,6 +65,7 @@ func runMaskedQuery(t *testing.T, config func(*SnowflakeProxyConfig), describeFa
 	server := snowflakeStub(t, describeFails, &describes)
 
 	proxy, _ := newTestProxy(t)
+	proxy.config.AuthMethod = AuthMethodPassword
 	config(&proxy.config)
 	proxy.upstream = newUpstream(proxy.config)
 	proxy.upstream.baseURL = server.URL
@@ -142,6 +148,7 @@ func TestInternalQueryKeepsTheUserStatementAbortable(t *testing.T) {
 	server := snowflakeStub(t, false, &describes)
 	client := newUpstream(SnowflakeProxyConfig{Account: "acme-test"})
 	client.baseURL = server.URL
+	client.token = "metadata-token"
 	client.requestID = "user-request"
 
 	_, err := client.internalQuery(t.Context(), `DESCRIBE TABLE "APP"."PUBLIC"."USERS"`)

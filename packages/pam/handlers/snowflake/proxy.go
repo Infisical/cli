@@ -61,6 +61,9 @@ type SnowflakeProxy struct {
 
 	relationMu sync.Mutex
 	relations  map[string]map[string]bool
+
+	metadataMu sync.Mutex
+	metadata   *upstream
 }
 
 func NewSnowflakeProxy(config SnowflakeProxyConfig) *SnowflakeProxy {
@@ -119,6 +122,17 @@ func (p *SnowflakeProxy) Close() {
 	}
 
 	p.upstream.close()
+
+	p.metadataMu.Lock()
+	metadata := p.metadata
+	p.metadata = nil
+	p.metadataMu.Unlock()
+	if metadata != nil {
+		if err := metadata.logout(ctx); err != nil {
+			log.Debug().Err(err).Str("sessionId", p.config.SessionID).Msg("Failed to close the Snowflake metadata session")
+		}
+		metadata.close()
+	}
 }
 
 func (p *SnowflakeProxy) HandleConnection(ctx context.Context, clientConn net.Conn) error {
