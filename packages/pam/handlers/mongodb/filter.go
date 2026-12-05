@@ -101,9 +101,13 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 			if applyRules {
 				visibility = f.rules.Field(dbName, collection, path)
 			}
+			if f.maxRows > 0 && len(values) > f.maxRows {
+				values = values[:f.maxRows]
+			}
 			for j, value := range values {
 				values[j] = f.walkValue(value, dbName, collection, path, visibility, applyRules)
 			}
+			body[i].Value = values
 		case "writeErrors":
 			// A duplicate key error quotes the value that collided.
 			if errs, ok := elem.Value.(bson.A); ok {

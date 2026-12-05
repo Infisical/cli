@@ -305,3 +305,16 @@ func TestFilterCapsCollectionlessAggregates(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, batchOf(t, filtered), 1)
 }
+
+func TestFilterCapsDistinctValues(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 2})
+	distinct := marshal(t, bson.D{{Key: "distinct", Value: "customers"}, {Key: "key", Value: "name"}})
+	reply := marshal(t, bson.D{{Key: "ok", Value: 1.0}, {Key: "values", Value: bson.A{"a", "b", "c"}}})
+
+	filtered, _, err := f.filterReply("distinct", "crm", distinct, reply)
+
+	require.NoError(t, err)
+	values, err := bson.Raw(filtered).Lookup("values").Array().Values()
+	require.NoError(t, err)
+	require.Len(t, values, 2)
+}
