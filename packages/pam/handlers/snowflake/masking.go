@@ -104,14 +104,18 @@ func (p *SnowflakeProxy) relationColumns(ctx context.Context, database, schema, 
 		return cached, nil
 	}
 
-	metadata, err := p.metadataSession(ctx)
-	if err != nil {
-		return nil, err
-	}
 	describe := fmt.Sprintf("DESCRIBE TABLE %s.%s.%s", quoteIdent(database), quoteIdent(schema), quoteIdent(table))
-	result, err := metadata.internalQuery(ctx, describe)
+	var result *queryResult
+	metadata, err := p.metadataSession(ctx)
+	if err == nil {
+		result, err = metadata.internalQuery(ctx, describe)
+	}
 	if err != nil {
-		return nil, err
+		// The separate session can't see the user's temporary tables or follow USE ROLE, so fall back to
+		// the user's session, at the cost of changing its LAST_QUERY_ID.
+		if result, err = p.upstream.internalQuery(ctx, describe); err != nil {
+			return nil, err
+		}
 	}
 
 	nameIndex := -1
