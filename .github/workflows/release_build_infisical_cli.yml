@@ -360,14 +360,17 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.INFISICAL_CLI_REPO_AWS_SECRET_ACCESS_KEY }}
           APK_PRIVATE_KEY_PATH: /tmp/infisical-apk.rsa
       # Waits for completion so verify-published-repos installs from the new
-      # indexes instead of stale ones still cached at the edge.
+      # indexes instead of stale ones still cached at the edge. /deb/pool/* is
+      # included because a re-run rebuilds the packages with different bytes
+      # under the same filename, so a .deb cached from an earlier attempt no
+      # longer matches the new Packages index and apt rejects it.
       - name: Invalidate Cloudfront cache
         id: invalidate
         if: steps.artifacts.outputs.publish == 'true'
         run: |
           set -euo pipefail
           ID=$(aws cloudfront create-invalidation --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
-            --paths '/rpm/*' '/deb/dists/stable/*' '/apk/stable/main/*' \
+            --paths '/rpm/*' '/deb/dists/stable/*' '/deb/pool/*' '/apk/stable/main/*' \
             --query 'Invalidation.Id' --output text)
           echo "Waiting for CloudFront invalidation $ID to complete..."
           aws cloudfront wait invalidation-completed --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" --id "$ID"
