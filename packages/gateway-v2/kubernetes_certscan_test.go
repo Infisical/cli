@@ -1,0 +1,900 @@
+package gatewayv2
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Infisical/infisical-merge/packages/gateway-v2/certscan"
+)
+
+const (
+	fakeKubernetesToken      = "fake-service-account-token"
+	fakeKubernetesClusterUID = "7915c2df-2502-4da7-8e83-30d27dc0b24a"
+	// Stands in for tls.key, so a test can prove the key never reaches the response.
+	fakePrivateKeyMarker = "PRIVATE-KEY-MARKER-b7c1f0"
+	fakeTLSSecretType    = "kubernetes.io/tls"
+)
+
+type fakeSecret struct {
+	namespace, name, secretType string
+	tlsCrt, caCrt               string
+}
+
+type fakeKubernetesAPI struct {
+	server *httptest.Server
+
+	mu       sync.Mutex
+	secrets  []fakeSecret
+	pageSize int
+	requests []string
+	// Keyed by namespace, with "" for the listing of every namespace.
+	listStatus     map[string]int
+	failFromPage   map[string]int
+	hangFromPage   map[string]int
+	identityStatus int
+	itemsFirst     bool
+	// The next throttled list requests get a 429, with Retry-After set to retryAfter when it is not empty.
+	throttled  int
+	retryAfter string
+}
+
+func newFakeKubernetesAPI(t *testing.T, secrets ...fakeSecret) *fakeKubernetesAPI {
+	t.Helper()
+	f := &fakeKubernetesAPI{secrets: secrets, pageSize: 2, listStatus: map[string]int{}, failFromPage: map[string]int{}, hangFromPage: map[string]int{}}
+	f.server = httptest.NewTLSServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+func (f *fakeKubernetesAPI) target(token string) kubernetesAPITarget {
+	return kubernetesAPITarget{
+		address:   f.server.Listener.Addr().String(),
+		token:     token,
+		tlsConfig: f.server.Client().Transport.(*http.Transport).TLSClientConfig,
+	}
+}
+
+func (f *fakeKubernetesAPI) caCertificate() string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.server.Certificate().Raw}))
+}
+
+func (f *fakeKubernetesAPI) hostPort(t *testing.T) (string, int) {
+	t.Helper()
+	host, port, err := net.SplitHostPort(f.server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _ := strconv.Atoi(port)
+	return host, p
+}
+
+func (f *fakeKubernetesAPI) seen() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.requests)
+}
+
+func writeKubernetesStatus(w http.ResponseWriter, code int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Status", "apiVersion": "v1", "status": "Failure", "message": message, "code": code})
+}
+
+func (f *fakeKubernetesAPI) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	request := r.URL.Path
+	if r.URL.RawQuery != "" {
+		request += "?" + r.URL.Query().Encode()
+	}
+	f.requests = append(f.requests, request)
+	f.mu.Unlock()
+
+	if r.Header.Get("Authorization") != "Bearer "+fakeKubernetesToken {
+		writeKubernetesStatus(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+
+	if r.URL.Path == "/api/v1/namespaces/kube-system" {
+		if f.identityStatus != 0 {
+			writeKubernetesStatus(w, f.identityStatus, `namespaces "kube-system" is forbidden`)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Namespace", "metadata": map[string]string{"name": "kube-system", "uid": fakeKubernetesClusterUID}})
+		return
+	}
+
+	namespace := ""
+	switch {
+	case r.URL.Path == "/api/v1/secrets":
+	case strings.HasPrefix(r.URL.Path, "/api/v1/namespaces/") && strings.HasSuffix(r.URL.Path, "/secrets"):
+		namespace = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/namespaces/"), "/secrets")
+	default:
+		writeKubernetesStatus(w, http.StatusNotFound, "not found")
+		return
+	}
+	f.mu.Lock()
+	throttle := f.throttled > 0
+	if throttle {
+		f.throttled--
+	}
+	f.mu.Unlock()
+	if throttle {
+		if f.retryAfter != "" {
+			w.Header().Set("Retry-After", f.retryAfter)
+		}
+		writeKubernetesStatus(w, http.StatusTooManyRequests, "the server has received too many requests")
+		return
+	}
+	if status := f.listStatus[namespace]; status != 0 {
+		writeKubernetesStatus(w, status, fmt.Sprintf("secrets is forbidden in namespace %q", namespace))
+		return
+	}
+
+	var wanted string
+	if selector := r.URL.Query().Get("fieldSelector"); selector != "" {
+		wanted = strings.TrimPrefix(selector, "type=")
+	}
+	var matching []fakeSecret
+	for _, s := range f.secrets {
+		if (namespace == "" || s.namespace == namespace) && (wanted == "" || s.secretType == wanted) {
+			matching = append(matching, s)
+		}
+	}
+	offset, _ := strconv.Atoi(r.URL.Query().Get("continue"))
+	page := offset / f.pageSize
+	if from, ok := f.failFromPage[namespace]; ok && page >= from {
+		writeKubernetesStatus(w, http.StatusInternalServerError, "etcd is unavailable")
+		return
+	}
+	if from, ok := f.hangFromPage[namespace]; ok && page >= from {
+		<-r.Context().Done()
+		return
+	}
+
+	end := min(offset+f.pageSize, len(matching))
+	items := make([]map[string]any, 0, f.pageSize)
+	for _, s := range matching[min(offset, len(matching)):end] {
+		data := map[string]string{"tls.crt": s.tlsCrt, "tls.key": base64.StdEncoding.EncodeToString([]byte(fakePrivateKeyMarker))}
+		if s.caCrt != "" {
+			data["ca.crt"] = s.caCrt
+		}
+		items = append(items, map[string]any{
+			"metadata": map[string]string{"name": s.name, "namespace": s.namespace, "uid": "uid-" + s.name},
+			"type":     s.secretType,
+			"data":     data,
+		})
+	}
+	next := ""
+	if end < len(matching) {
+		next = strconv.Itoa(end)
+	}
+	itemsJSON, _ := json.Marshal(items)
+	metadataJSON, _ := json.Marshal(map[string]string{"resourceVersion": "42", "continue": next})
+	w.Header().Set("Content-Type", "application/json")
+	if f.itemsFirst {
+		_, _ = fmt.Fprintf(w, `{"items":%s,"kind":"SecretList","apiVersion":"v1","metadata":%s}`, itemsJSON, metadataJSON)
+		return
+	}
+	_, _ = fmt.Fprintf(w, `{"kind":"SecretList","apiVersion":"v1","metadata":%s,"items":%s}`, metadataJSON, itemsJSON)
+}
+
+type testCertificates struct {
+	root, inter *x509.Certificate
+	interKey    *ecdsa.PrivateKey
+	t           *testing.T
+	serial      int64
+}
+
+func newTestCertificates(t *testing.T) *testCertificates {
+	t.Helper()
+	c := &testCertificates{t: t, serial: 10}
+	rootKey := c.key()
+	rootTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Scan Test Root"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, SubjectKeyId: []byte{1},
+	}
+	c.root = c.sign(rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+	c.interKey = c.key()
+	interTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "Scan Test Issuing CA"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, SubjectKeyId: []byte{2},
+	}
+	c.inter = c.sign(interTmpl, c.root, &c.interKey.PublicKey, rootKey)
+	return c
+}
+
+func (c *testCertificates) key() *ecdsa.PrivateKey {
+	c.t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return key
+}
+
+func (c *testCertificates) sign(tmpl, parent *x509.Certificate, pub *ecdsa.PublicKey, signer *ecdsa.PrivateKey) *x509.Certificate {
+	c.t.Helper()
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, pub, signer)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return cert
+}
+
+func (c *testCertificates) leaf(commonName string) *x509.Certificate {
+	c.t.Helper()
+	c.serial++
+	key := c.key()
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(c.serial), Subject: pkix.Name{CommonName: commonName}, DNSNames: []string{commonName},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), BasicConstraintsValid: true,
+	}
+	return c.sign(tmpl, c.inter, &key.PublicKey, c.interKey)
+}
+
+func encodeBundle(certs ...*x509.Certificate) string {
+	var buf bytes.Buffer
+	for _, cert := range certs {
+		_ = pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func (c *testCertificates) tlsSecret(namespace, name string) fakeSecret {
+	return fakeSecret{namespace: namespace, name: name, secretType: fakeTLSSecretType, tlsCrt: encodeBundle(c.leaf(name+".example.com"), c.inter)}
+}
+
+var defaultKubernetesScanLimits = kubernetesScanLimits{maxSecrets: maxKubernetesCertScanSecrets, poolBudget: kubernetesScanPoolBudget}
+
+func secretNames(response certscan.KubernetesScanResponse) []string {
+	names := make([]string, 0, len(response.Secrets))
+	for _, s := range response.Secrets {
+		names = append(names, s.Namespace+"/"+s.Name)
+	}
+	return names
+}
+
+func scopeStatuses(response certscan.KubernetesScanResponse) []string {
+	statuses := make([]string, 0, len(response.Scopes))
+	for _, s := range response.Scopes {
+		statuses = append(statuses, s.Namespace+"="+string(s.Status))
+	}
+	return statuses
+}
+
+func TestKubernetesScanListsEveryNamespaceAcrossPages(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t,
+		certs.tlsSecret("web", "web-tls"),
+		certs.tlsSecret("web", "api-tls"),
+		fakeSecret{namespace: "web", name: "opaque-cert", secretType: "Opaque", tlsCrt: encodeBundle(certs.leaf("opaque.example.com"))},
+		certs.tlsSecret("payments", "checkout-tls"),
+		fakeSecret{namespace: "platform", name: "pending-tls", secretType: fakeTLSSecretType},
+		fakeSecret{namespace: "platform", name: "garbage-tls", secretType: fakeTLSSecretType, tlsCrt: base64.StdEncoding.EncodeToString([]byte("not a certificate"))},
+	)
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if response.Cluster.ID != fakeKubernetesClusterUID {
+		t.Fatalf("expected the kube-system UID as the cluster ID, got %q", response.Cluster.ID)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"=ok"}) {
+		t.Fatalf("expected one complete scope for every namespace, got %v", got)
+	}
+	want := []string{"web/web-tls", "web/api-tls", "payments/checkout-tls", "platform/pending-tls", "platform/garbage-tls"}
+	if got := secretNames(response); !slices.Equal(got, want) {
+		t.Fatalf("expected the TLS secrets from every page and no Opaque secret, got %v", got)
+	}
+	if response.Secrets[3].Status != certscan.StatusNoCertificates || response.Secrets[4].Status != certscan.StatusParseError {
+		t.Fatalf("expected an empty and an unreadable secret, got %s and %s", response.Secrets[3].Status, response.Secrets[4].Status)
+	}
+	if len(response.Pool) != 4 {
+		t.Fatalf("three leaves share one intermediate, so the pool holds 4 certificates, got %d", len(response.Pool))
+	}
+	if response.TruncatedReason != "" {
+		t.Fatalf("a complete scan is not truncated, got %q", response.TruncatedReason)
+	}
+
+	selector := "fieldSelector=type%3Dkubernetes.io%2Ftls"
+	wantRequests := []string{
+		"/api/v1/namespaces/kube-system",
+		"/api/v1/secrets?" + selector + "&limit=250",
+		"/api/v1/secrets?continue=2&" + selector + "&limit=250",
+		"/api/v1/secrets?continue=4&" + selector + "&limit=250",
+	}
+	if got := api.seen(); !slices.Equal(got, wantRequests) {
+		t.Fatalf("unexpected requests:\n got %v\nwant %v", got, wantRequests)
+	}
+}
+
+func TestKubernetesScanNeverReturnsPrivateKeys(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "web-tls"), certs.tlsSecret("web", "api-tls"), certs.tlsSecret("web", "admin-tls"))
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(kubernetesCertScanResponse{Result: response})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Secrets) != 3 {
+		t.Fatalf("expected 3 secrets, got %d", len(response.Secrets))
+	}
+	encodedMarker := base64.StdEncoding.EncodeToString([]byte(fakePrivateKeyMarker))
+	if bytes.Contains(body, []byte(fakePrivateKeyMarker)) || bytes.Contains(body, []byte(encodedMarker)) {
+		t.Fatal("the response contains tls.key data")
+	}
+	if bytes.Contains(body, []byte(fakeKubernetesToken)) {
+		t.Fatal("the response contains the service account token")
+	}
+}
+
+func TestKubernetesScanListsOnlyRequestedNamespaces(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "web-tls"), certs.tlsSecret("payments", "checkout-tls"), certs.tlsSecret("platform", "internal-tls"))
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"payments", "web", "empty"}, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"payments=ok", "web=ok", "empty=ok"}) {
+		t.Fatalf("expected one scope per namespace in request order, got %v", got)
+	}
+	if got := secretNames(response); !slices.Equal(got, []string{"payments/checkout-tls", "web/web-tls"}) {
+		t.Fatalf("expected only the listed namespaces, got %v", got)
+	}
+	selector := "?fieldSelector=type%3Dkubernetes.io%2Ftls&limit=250"
+	wantRequests := []string{
+		"/api/v1/namespaces/kube-system",
+		"/api/v1/namespaces/payments/secrets" + selector,
+		"/api/v1/namespaces/web/secrets" + selector,
+		"/api/v1/namespaces/empty/secrets" + selector,
+	}
+	if got := api.seen(); !slices.Equal(got, wantRequests) {
+		t.Fatalf("unexpected requests:\n got %v\nwant %v", got, wantRequests)
+	}
+}
+
+func TestKubernetesScanReadsAListWithItemsBeforeMetadata(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "a-tls"), certs.tlsSecret("web", "b-tls"), certs.tlsSecret("web", "c-tls"))
+	api.itemsFirst = true
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Secrets) != 3 || response.Scopes[0].Status != certscan.KubernetesScopeOK {
+		t.Fatalf("expected both pages whatever the key order, got %v and %v", secretNames(response), scopeStatuses(response))
+	}
+}
+
+func TestKubernetesScanKeepsGoingPastAScopeItCannotList(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t,
+		certs.tlsSecret("web", "web-tls"),
+		certs.tlsSecret("restricted", "secret-tls"),
+		certs.tlsSecret("flaky", "a-tls"), certs.tlsSecret("flaky", "b-tls"), certs.tlsSecret("flaky", "c-tls"),
+		certs.tlsSecret("payments", "checkout-tls"),
+	)
+	api.listStatus["restricted"] = http.StatusForbidden
+	api.listStatus["broken"] = http.StatusInternalServerError
+	api.listStatus["expired"] = http.StatusGone
+	api.failFromPage["flaky"] = 1
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken),
+		[]string{"web", "restricted", "broken", "expired", "flaky", "payments"}, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{"web=ok", "restricted=forbidden", "broken=failed", "expired=failed", "flaky=partial", "payments=ok"}
+	if got := scopeStatuses(response); !slices.Equal(got, want) {
+		t.Fatalf("unexpected scope statuses:\n got %v\nwant %v", got, want)
+	}
+	if got := secretNames(response); !slices.Equal(got, []string{"web/web-tls", "flaky/a-tls", "flaky/b-tls", "payments/checkout-tls"}) {
+		t.Fatalf("secrets read before a failure stay in the response, got %v", got)
+	}
+	if response.TruncatedReason != certscan.TruncatedIncomplete {
+		t.Fatalf("a scope that failed after its first page makes the scan incomplete, got %q", response.TruncatedReason)
+	}
+}
+
+func TestKubernetesScanKeepsTheFirstPagesWhenALaterPageFails(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "a-tls"), certs.tlsSecret("web", "b-tls"), certs.tlsSecret("payments", "c-tls"))
+	api.failFromPage[""] = 1
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"=partial"}) {
+		t.Fatalf("expected the listing of every namespace to be partial, got %v", got)
+	}
+	if got := secretNames(response); !slices.Equal(got, []string{"web/a-tls", "web/b-tls"}) {
+		t.Fatalf("expected the secrets from the first page, got %v", got)
+	}
+	if response.TruncatedReason != certscan.TruncatedIncomplete {
+		t.Fatalf("expected the scan to be incomplete, got %q", response.TruncatedReason)
+	}
+}
+
+func TestKubernetesScanFailsAScopeWhoseFirstPageFails(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "a-tls"))
+	api.failFromPage[""] = 0
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"=failed"}) {
+		t.Fatalf("expected the scope to fail, got %v", got)
+	}
+	if response.TruncatedReason != "" {
+		t.Fatalf("a scope that read nothing is not a truncation, got %q", response.TruncatedReason)
+	}
+}
+
+func TestKubernetesScanRetriesAPageTheAPIServerAsksToRetry(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "a-tls"), certs.tlsSecret("web", "b-tls"), certs.tlsSecret("web", "c-tls"))
+	api.throttled = 2
+	api.retryAfter = "0"
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"=ok"}) {
+		t.Fatalf("expected the retried scope to complete, got %v", got)
+	}
+	if got := secretNames(response); !slices.Equal(got, []string{"web/a-tls", "web/b-tls", "web/c-tls"}) {
+		t.Fatalf("expected every secret, got %v", got)
+	}
+	if got := len(api.seen()); got != 5 {
+		t.Fatalf("expected the identity request, two throttled requests and two pages, got %d requests", got)
+	}
+}
+
+func TestKubernetesScanRetriesOnlyWhenToldWhen(t *testing.T) {
+	cases := map[string]struct {
+		throttled  int
+		retryAfter string
+		deadline   time.Duration
+		requests   int
+	}{
+		"no Retry-After":              {throttled: 1, retryAfter: "", requests: 2},
+		"a Retry-After in a date":     {throttled: 1, retryAfter: "Wed, 21 Oct 2026 07:28:00 GMT", requests: 2},
+		"still throttled after three": {throttled: 10, retryAfter: "0", requests: 5},
+		"a wait past the deadline":    {throttled: 1, retryAfter: "5", deadline: 2 * time.Second, requests: 2},
+		"a wait longer than the cap":  {throttled: 1, retryAfter: "11", requests: 2},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			certs := newTestCertificates(t)
+			api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "a-tls"))
+			api.throttled = tc.throttled
+			api.retryAfter = tc.retryAfter
+
+			ctx := context.Background()
+			if tc.deadline > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+				defer cancel()
+			}
+			start := time.Now()
+			response, err := scanKubernetesCertificates(ctx, api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if time.Since(start) > time.Second {
+				t.Fatalf("the scan waited %s instead of giving up on the page", time.Since(start))
+			}
+			if got := scopeStatuses(response); !slices.Equal(got, []string{"=failed"}) {
+				t.Fatalf("expected the scope to fail, got %v", got)
+			}
+			if got := len(api.seen()); got != tc.requests {
+				t.Fatalf("expected %d requests, got %d", tc.requests, got)
+			}
+		})
+	}
+}
+
+func TestKubernetesScanStopsAtTheSecretLimit(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t,
+		certs.tlsSecret("a", "one"), certs.tlsSecret("a", "two"),
+		certs.tlsSecret("b", "three"), certs.tlsSecret("b", "four"),
+		certs.tlsSecret("c", "five"),
+	)
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"a", "b", "c"},
+		kubernetesScanLimits{maxSecrets: 3, poolBudget: kubernetesScanPoolBudget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"a=ok", "b=partial", "c=skipped"}) {
+		t.Fatalf("unexpected scope statuses: %v", got)
+	}
+	if len(response.Secrets) != 3 || response.TruncatedReason != certscan.TruncatedMaxFiles {
+		t.Fatalf("expected 3 secrets and a maxFiles truncation, got %d and %q", len(response.Secrets), response.TruncatedReason)
+	}
+
+	exact, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"a"},
+		kubernetesScanLimits{maxSecrets: 2, poolBudget: kubernetesScanPoolBudget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(exact); !slices.Equal(got, []string{"a=ok"}) || exact.TruncatedReason != "" {
+		t.Fatalf("a scope that ends exactly at the limit is complete, got %v and %q", got, exact.TruncatedReason)
+	}
+}
+
+func TestKubernetesScanStopsAtTheResponseBudget(t *testing.T) {
+	certs := newTestCertificates(t)
+	first := certs.tlsSecret("a", "one")
+	api := newFakeKubernetesAPI(t, first, certs.tlsSecret("a", "two"), certs.tlsSecret("b", "three"))
+	firstBundle, _ := base64.StdEncoding.DecodeString(first.tlsCrt)
+	block, rest := pem.Decode(firstBundle)
+	interBlock, _ := pem.Decode(rest)
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"a", "b"},
+		kubernetesScanLimits{maxSecrets: 100, poolBudget: len(block.Bytes) + len(interBlock.Bytes)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"a=partial", "b=skipped"}) {
+		t.Fatalf("unexpected scope statuses: %v", got)
+	}
+	if len(response.Secrets) != 1 || response.TruncatedReason != certscan.TruncatedResponseSize {
+		t.Fatalf("expected 1 secret and a responseSize truncation, got %d and %q", len(response.Secrets), response.TruncatedReason)
+	}
+}
+
+func TestKubernetesScanReturnsWhatItHasWhenTimeRunsOut(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("a", "one"), certs.tlsSecret("a", "two"), certs.tlsSecret("a", "three"), certs.tlsSecret("b", "four"))
+	api.hangFromPage["a"] = 1
+
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	response, err := scanKubernetesCertificates(ctx, api.target(fakeKubernetesToken), []string{"a", "b"}, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"a=partial", "b=skipped"}) {
+		t.Fatalf("unexpected scope statuses: %v", got)
+	}
+	if len(response.Secrets) != 2 || response.TruncatedReason != certscan.TruncatedTimeLimit {
+		t.Fatalf("expected the first page and a timeLimit truncation, got %d secrets and %q", len(response.Secrets), response.TruncatedReason)
+	}
+}
+
+func TestKubernetesScanTimesOutWhenNothingWasListed(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("a", "one"))
+	api.hangFromPage[""] = 0
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := scanKubernetesCertificates(ctx, api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+	if !errors.Is(err, errKubernetesScanTimedOut) {
+		t.Fatalf("expected a timeout, got %v", err)
+	}
+}
+
+func TestKubernetesScanFailsWhenTheTokenIsRejected(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "web-tls"))
+
+	_, err := scanKubernetesCertificates(context.Background(), api.target("wrong-token"), nil, defaultKubernetesScanLimits)
+	if classifyTestConnFailure(err) != failureKindAuth {
+		t.Fatalf("expected an auth failure, got %v", err)
+	}
+
+	api.listStatus[""] = http.StatusUnauthorized
+	_, err = scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+	if classifyTestConnFailure(err) != failureKindAuth {
+		t.Fatalf("a 401 while listing fails the whole scan as an auth failure, got %v", err)
+	}
+}
+
+func TestKubernetesScanNeedsTheClusterIdentity(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			api := newFakeKubernetesAPI(t)
+			api.identityStatus = status
+
+			_, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+			if classifyTestConnFailure(err) != failureKindClusterIdentity {
+				t.Fatalf("expected a clusterIdentity failure, got %v", err)
+			}
+			if got := api.seen(); len(got) != 1 {
+				t.Fatalf("no secrets may be listed for a cluster that cannot be identified, got %v", got)
+			}
+		})
+	}
+}
+
+func TestKubernetesScanReportsAnUnreachableServer(t *testing.T) {
+	api := newFakeKubernetesAPI(t)
+	target := api.target(fakeKubernetesToken)
+	api.server.Close()
+
+	_, err := scanKubernetesCertificates(context.Background(), target, nil, defaultKubernetesScanLimits)
+	if classifyTestConnFailure(err) != failureKindTransport {
+		t.Fatalf("expected a transport failure, got %v", err)
+	}
+}
+
+type kubernetesScanRPCResult struct {
+	status int
+	raw    []byte
+	result certscan.KubernetesScanResponse
+	err    rpcErrorBody
+}
+
+func callKubernetesScanRPC(t *testing.T, method string, body map[string]any, target rpcTarget) kubernetesScanRPCResult {
+	t.Helper()
+	payload, _ := json.Marshal(body)
+	req := httptest.NewRequest(method, "/v1/scan-kubernetes-certificates", bytes.NewReader(payload))
+	req = req.WithContext(context.WithValue(req.Context(), rpcTargetContextKey{}, target))
+	rw := newBufferedResponseWriter()
+	dispatchRPC(discoveryMux(), rw, req, "discovery")
+
+	out := kubernetesScanRPCResult{status: rw.status, raw: rw.body.Bytes()}
+	if rw.status == http.StatusOK {
+		var envelope kubernetesCertScanResponse
+		if err := json.Unmarshal(out.raw, &envelope); err != nil {
+			t.Fatalf("unreadable response: %v: %s", err, out.raw)
+		}
+		out.result = envelope.Result
+	} else {
+		_ = json.Unmarshal(out.raw, &out.err)
+	}
+	return out
+}
+
+func TestKubernetesScanRPCRejectsInvalidRequests(t *testing.T) {
+	valid := func(overrides map[string]any) map[string]any {
+		body := map[string]any{"authMethod": "token", "token": fakeKubernetesToken, "maxSecrets": 100}
+		for k, v := range overrides {
+			body[k] = v
+		}
+		return body
+	}
+	cases := map[string]map[string]any{
+		"unknown auth method":   valid(map[string]any{"authMethod": "kubeconfig"}),
+		"token method no token": valid(map[string]any{"token": "  "}),
+		"uppercase namespace":   valid(map[string]any{"namespaces": []string{"Prod"}}),
+		"namespace with a path": valid(map[string]any{"namespaces": []string{"prod/secrets"}}),
+		"namespace too long":    valid(map[string]any{"namespaces": []string{strings.Repeat("a", 64)}}),
+		"duplicate namespaces":  valid(map[string]any{"namespaces": []string{"prod", "prod"}}),
+		"zero secrets":          valid(map[string]any{"maxSecrets": 0}),
+		"too many secrets":      valid(map[string]any{"maxSecrets": maxKubernetesCertScanSecrets + 1}),
+	}
+	tooMany := make([]string, maxKubernetesCertScanNamespaces+1)
+	for i := range tooMany {
+		tooMany[i] = "ns-" + strconv.Itoa(i)
+	}
+	cases["too many namespaces"] = valid(map[string]any{"namespaces": tooMany})
+
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: "127.0.0.1", port: 1})
+			if got.status != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d: %s", got.status, got.raw)
+			}
+		})
+	}
+
+	if got := callKubernetesScanRPC(t, http.MethodGet, valid(nil), rpcTarget{host: "127.0.0.1", port: 1}); got.status != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET, got %d", got.status)
+	}
+}
+
+func TestKubernetesScanRPCLeavesARejectedNamespaceOutOfTheError(t *testing.T) {
+	pasted := "sk_live_" + strings.Repeat("x", 24)
+	body := map[string]any{"authMethod": "token", "token": fakeKubernetesToken, "maxSecrets": 100, "namespaces": []string{"prod", pasted}}
+
+	got := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: "127.0.0.1", port: 1})
+	if got.status != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", got.status, got.raw)
+	}
+	if bytes.Contains(got.raw, []byte(pasted)) {
+		t.Fatalf("the error repeats the rejected namespace: %s", got.raw)
+	}
+	if !bytes.Contains(got.raw, []byte("namespaces[1]")) {
+		t.Fatalf("the error should name the position of the rejected namespace: %s", got.raw)
+	}
+}
+
+func TestKubernetesScanRPCTokenMethodUsesTheCertBoundTarget(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "web-tls"))
+	host, port := api.hostPort(t)
+	body := map[string]any{
+		"authMethod": "token", "token": fakeKubernetesToken, "caCertificate": api.caCertificate(), "maxSecrets": 100,
+		// Not part of the contract: the gateway must not take an address from the body.
+		"host": "203.0.113.1", "port": 6443, "url": "https://203.0.113.1:6443",
+	}
+
+	got := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: host, port: port})
+	if got.status != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", got.status, got.raw)
+	}
+	if got.result.Cluster.ID != fakeKubernetesClusterUID || len(got.result.Secrets) != 1 {
+		t.Fatalf("unexpected result: %s", got.raw)
+	}
+	if bytes.Contains(got.raw, []byte(fakeKubernetesToken)) {
+		t.Fatal("the response contains the token")
+	}
+}
+
+func TestKubernetesScanRPCTokenMethodVerifiesTheAPIServerCertificate(t *testing.T) {
+	api := newFakeKubernetesAPI(t)
+	host, port := api.hostPort(t)
+	body := map[string]any{"authMethod": "token", "token": fakeKubernetesToken, "maxSecrets": 100}
+
+	untrusted := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: host, port: port})
+	if untrusted.status != http.StatusBadGateway || untrusted.err.Error.Kind != string(failureKindTransport) {
+		t.Fatalf("expected a 502 transport failure for an untrusted certificate, got %d: %s", untrusted.status, untrusted.raw)
+	}
+	if got := api.seen(); len(got) != 0 {
+		t.Fatalf("the token must not be sent to a server whose certificate is not trusted, got %v", got)
+	}
+
+	body["insecure"] = true
+	if insecure := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: host, port: port}); insecure.status != http.StatusOK {
+		t.Fatalf("expected 200 with verification off, got %d: %s", insecure.status, insecure.raw)
+	}
+
+	body["insecure"] = false
+	body["caCertificate"] = "not a certificate"
+	if badCA := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: host, port: port}); badCA.status != http.StatusBadRequest {
+		t.Fatalf("expected 400 for an unreadable CA certificate, got %d: %s", badCA.status, badCA.raw)
+	}
+}
+
+func TestKubernetesScanRPCMapsFailuresToKinds(t *testing.T) {
+	api := newFakeKubernetesAPI(t)
+	host, port := api.hostPort(t)
+	body := map[string]any{"authMethod": "token", "token": "wrong-token", "caCertificate": api.caCertificate(), "maxSecrets": 100}
+
+	rejected := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: host, port: port})
+	if rejected.status != http.StatusBadGateway || rejected.err.Error.Kind != string(failureKindAuth) {
+		t.Fatalf("expected a 502 auth failure, got %d: %s", rejected.status, rejected.raw)
+	}
+	if strings.Contains(rejected.err.Error.Message, "wrong-token") {
+		t.Fatalf("the error message repeats the token: %s", rejected.err.Error.Message)
+	}
+
+	body["token"] = fakeKubernetesToken
+	api.identityStatus = http.StatusForbidden
+	unidentified := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: host, port: port})
+	if unidentified.status != http.StatusBadGateway || unidentified.err.Error.Kind != string(failureKindClusterIdentity) {
+		t.Fatalf("expected a 502 clusterIdentity failure, got %d: %s", unidentified.status, unidentified.raw)
+	}
+}
+
+func TestKubernetesScanRPCGatewayMethodNeedsACluster(t *testing.T) {
+	t.Setenv(KUBERNETES_SERVICE_HOST_ENV_NAME, "")
+	t.Setenv(KUBERNETES_SERVICE_PORT_HTTPS_ENV_NAME, "")
+
+	got := callKubernetesScanRPC(t, http.MethodPost, map[string]any{"authMethod": "gateway", "maxSecrets": 100}, rpcTarget{host: "kubernetes.default.svc.cluster.local", port: 443})
+	if got.status != http.StatusBadGateway || got.err.Error.Kind != string(failureKindNotInCluster) {
+		t.Fatalf("expected a 502 notInCluster failure, got %d: %s", got.status, got.raw)
+	}
+}
+
+func TestKubernetesScanRPCGatewayMethodUsesThePodServiceAccount(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "web-tls"))
+	host, port := api.hostPort(t)
+
+	previous := loadKubernetesInClusterConfig
+	loadKubernetesInClusterConfig = func() (kubernetesInClusterConfig, error) {
+		return kubernetesInClusterConfig{host: host, port: strconv.Itoa(port), token: fakeKubernetesToken, caCertificate: api.caCertificate()}, nil
+	}
+	t.Cleanup(func() { loadKubernetesInClusterConfig = previous })
+
+	// A token in the body and the cert-bound target are both ignored for this method.
+	body := map[string]any{"authMethod": "gateway", "token": "ignored-token", "maxSecrets": 100}
+	got := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: "203.0.113.1", port: 6443})
+	if got.status != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", got.status, got.raw)
+	}
+	if len(got.result.Secrets) != 1 || got.result.Secrets[0].Name != "web-tls" {
+		t.Fatalf("unexpected result: %s", got.raw)
+	}
+}
+
+func TestKubernetesScanRPCReturnsEmptyListsNotNull(t *testing.T) {
+	api := newFakeKubernetesAPI(t)
+	host, port := api.hostPort(t)
+	body := map[string]any{"authMethod": "token", "token": fakeKubernetesToken, "caCertificate": api.caCertificate(), "maxSecrets": 100}
+
+	got := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: host, port: port})
+	if got.status != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", got.status, got.raw)
+	}
+	for _, field := range []string{`"pool":[]`, `"secrets":[]`, `"scopes":[{"namespace":"","status":"ok"}]`} {
+		if !bytes.Contains(got.raw, []byte(field)) {
+			t.Fatalf("expected %s in %s", field, got.raw)
+		}
+	}
+	if bytes.Contains(got.raw, []byte("truncatedReason")) {
+		t.Fatalf("a complete scan carries no truncatedReason: %s", got.raw)
+	}
+}
+
+func TestReadKubernetesInClusterConfig(t *testing.T) {
+	dir := t.TempDir()
+	tokenPath, caPath := dir+"/token", dir+"/ca.crt"
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(tokenPath, fakeKubernetesToken+"\n")
+	write(caPath, "ca")
+
+	t.Setenv(KUBERNETES_SERVICE_HOST_ENV_NAME, "10.43.0.1")
+	t.Setenv(KUBERNETES_SERVICE_PORT_HTTPS_ENV_NAME, "443")
+	config, err := readKubernetesInClusterConfig(tokenPath, caPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.host != "10.43.0.1" || config.port != "443" || config.token != fakeKubernetesToken || config.caCertificate != "ca" {
+		t.Fatalf("unexpected config: %+v", config)
+	}
+
+	write(tokenPath, "  \n")
+	if _, err := readKubernetesInClusterConfig(tokenPath, caPath); err == nil {
+		t.Fatal("an empty token file is not a usable service account")
+	}
+	if _, err := readKubernetesInClusterConfig(dir+"/missing", caPath); err == nil {
+		t.Fatal("a missing token file is not a usable service account")
+	}
+
+	t.Setenv(KUBERNETES_SERVICE_HOST_ENV_NAME, "")
+	if _, err := readKubernetesInClusterConfig(tokenPath, caPath); err == nil {
+		t.Fatal("without the service host the gateway is not in a cluster")
+	}
+}

@@ -1,0 +1,525 @@
+package gatewayv2
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Infisical/infisical-merge/packages/gateway-v2/certscan"
+	"github.com/rs/zerolog/log"
+)
+
+const (
+	kubernetesClusterIdentityPath = "/api/v1/namespaces/kube-system"
+	// Fixed here so no caller can widen the listing to other secret types.
+	kubernetesTLSSecretSelector = "type=kubernetes.io/tls"
+	kubernetesSecretPageSize    = 250
+
+	kubernetesDialTimeout     = 10 * time.Second
+	kubernetesIdentityTimeout = 30 * time.Second
+	// Longer than the API server's own 60 second request timeout, so its error is what the scan sees.
+	kubernetesListPageTimeout = 2 * time.Minute
+	// client-go retries up to 10 times and waits as long as it is told; a scan has a time budget to keep, so a page
+	// is retried fewer times, and one the API server asks to wait longer for is given up instead of retried early.
+	maxKubernetesPageRetries = 3
+	maxKubernetesRetryWait   = 10 * time.Second
+
+	// 12 MiB of certificates is 16 MiB of JSON, which with the rest of the response stays under 20 MiB.
+	kubernetesScanPoolBudget = 12 * 1024 * 1024
+
+	maxKubernetesObjectBytes = 1024 * 1024
+	// The API server refuses objects over 3 MiB, so a larger list item is not a secret.
+	maxKubernetesListItemBytes    = 4 * 1024 * 1024
+	maxKubernetesStatusMessage    = 300
+	maxKubernetesUIDLength        = 128
+	maxKubernetesNamespaceLength  = 63
+	maxKubernetesSecretNameLength = 253
+)
+
+const (
+	failureKindNotInCluster    testConnFailureKind = "notInCluster"
+	failureKindClusterIdentity testConnFailureKind = "clusterIdentity"
+)
+
+var (
+	errKubernetesScanTimedOut   = errors.New("the certificate scan did not finish in time")
+	errKubernetesScanStopped    = errors.New("the scan stopped at a limit")
+	errKubernetesNotASecretList = errors.New("the response is not a list of secrets")
+	errKubernetesForeignSecret  = errors.New("the response holds a secret without a name or from outside the listed namespace")
+	errKubernetesItemTooLarge   = fmt.Errorf("the response holds an item over %d bytes", maxKubernetesListItemBytes)
+	errKubernetesTokenRejected  = &probeError{kind: failureKindAuth, err: errors.New("the Kubernetes API server rejected the token (HTTP 401)")}
+)
+
+type kubernetesInClusterConfig struct {
+	host          string
+	port          string
+	token         string
+	caCertificate string
+}
+
+var loadKubernetesInClusterConfig = func() (kubernetesInClusterConfig, error) {
+	return readKubernetesInClusterConfig(KUBERNETES_SERVICE_ACCOUNT_TOKEN_PATH, KUBERNETES_SERVICE_ACCOUNT_CA_CERT_PATH)
+}
+
+func readKubernetesInClusterConfig(tokenPath, caCertificatePath string) (kubernetesInClusterConfig, error) {
+	host, port := os.Getenv(KUBERNETES_SERVICE_HOST_ENV_NAME), os.Getenv(KUBERNETES_SERVICE_PORT_HTTPS_ENV_NAME)
+	if host == "" || port == "" {
+		return kubernetesInClusterConfig{}, fmt.Errorf("the gateway is not running inside a Kubernetes cluster (%s and %s are not set)",
+			KUBERNETES_SERVICE_HOST_ENV_NAME, KUBERNETES_SERVICE_PORT_HTTPS_ENV_NAME)
+	}
+	token, err := os.ReadFile(tokenPath)
+	if err != nil {
+		return kubernetesInClusterConfig{}, fmt.Errorf("the gateway could not read its Kubernetes service account token: %w", err)
+	}
+	if strings.TrimSpace(string(token)) == "" {
+		return kubernetesInClusterConfig{}, fmt.Errorf("the gateway's Kubernetes service account token at %s is empty", tokenPath)
+	}
+	caCertificate, err := os.ReadFile(caCertificatePath)
+	if err != nil {
+		return kubernetesInClusterConfig{}, fmt.Errorf("the gateway could not read its Kubernetes service account CA certificate: %w", err)
+	}
+	return kubernetesInClusterConfig{host: host, port: port, token: strings.TrimSpace(string(token)), caCertificate: string(caCertificate)}, nil
+}
+
+type kubernetesAPITarget struct {
+	address   string
+	token     string
+	tlsConfig *tls.Config
+}
+
+type kubernetesScanLimits struct {
+	maxSecrets int
+	poolBudget int
+}
+
+// Declares only what the scan returns, so decoding never copies tls.key, or any other data key, out of the
+// read buffer.
+type kubernetesTLSSecret struct {
+	Metadata struct {
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
+	} `json:"metadata"`
+	Data struct {
+		TLSCrt string `json:"tls.crt"`
+		CACrt  string `json:"ca.crt"`
+	} `json:"data"`
+}
+
+type kubernetesScanner struct {
+	client    *http.Client
+	baseURL   string
+	token     string
+	limits    kubernetesScanLimits
+	builder   *certscan.KubernetesResultBuilder
+	listed    int
+	truncated certscan.TruncatedReason
+	// Set when a scope failed after some of its pages were read. Unlike truncated, it does not stop the next scopes.
+	incomplete bool
+}
+
+func scanKubernetesCertificates(ctx context.Context, target kubernetesAPITarget, namespaces []string, limits kubernetesScanLimits) (certscan.KubernetesScanResponse, error) {
+	transport := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: kubernetesDialTimeout}).DialContext,
+		TLSClientConfig:     target.tlsConfig,
+		TLSHandshakeTimeout: kubernetesDialTimeout,
+	}
+	defer transport.CloseIdleConnections()
+	s := &kubernetesScanner{
+		client: &http.Client{
+			Transport: transport,
+			// The request is authorised for one address; following a redirect would let that server point the
+			// gateway, and the token, at another.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		baseURL: "https://" + target.address,
+		token:   target.token,
+		limits:  limits,
+		builder: certscan.NewKubernetesResultBuilder(limits.poolBudget),
+	}
+
+	clusterID, err := s.readClusterID(ctx, target.address)
+	if err != nil {
+		return certscan.KubernetesScanResponse{}, err
+	}
+
+	if len(namespaces) == 0 {
+		namespaces = []string{""}
+	}
+	scopes := make([]certscan.KubernetesScope, 0, len(namespaces))
+	for i, namespace := range namespaces {
+		status := certscan.KubernetesScopeSkipped
+		if s.truncated == "" {
+			if status, err = s.scanScope(ctx, namespace); err != nil {
+				return certscan.KubernetesScanResponse{}, err
+			}
+			if s.truncated == certscan.TruncatedTimeLimit && i == 0 && s.listed == 0 {
+				return certscan.KubernetesScanResponse{}, errKubernetesScanTimedOut
+			}
+		}
+		scopes = append(scopes, certscan.KubernetesScope{Namespace: namespace, Status: status})
+	}
+
+	truncated := s.truncated
+	if truncated == "" && s.incomplete {
+		truncated = certscan.TruncatedIncomplete
+	}
+	return certscan.KubernetesScanResponse{
+		Cluster:         certscan.KubernetesCluster{ID: clusterID},
+		Pool:            s.builder.Pool(),
+		Secrets:         s.builder.Secrets(),
+		Scopes:          scopes,
+		TruncatedReason: truncated,
+	}, nil
+}
+
+func (s *kubernetesScanner) get(ctx context.Context, path string, query url.Values) (*http.Response, error) {
+	endpoint := s.baseURL + path
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.token)
+	req.Header.Set("Accept", "application/json")
+	return s.client.Do(req)
+}
+
+// The kube-system namespace UID is the cluster's identity: it outlives gateway redeploys and API address changes.
+func (s *kubernetesScanner) readClusterID(ctx context.Context, address string) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, kubernetesIdentityTimeout)
+	defer cancel()
+
+	resp, err := s.get(reqCtx, kubernetesClusterIdentityPath, nil)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", errKubernetesScanTimedOut
+		}
+		return "", connectFailure(fmt.Errorf("could not reach the Kubernetes API server at %s: %s", address, kubernetesRequestErrorText(err)))
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return "", errKubernetesTokenRejected
+	case http.StatusForbidden:
+		return "", &probeError{kind: failureKindClusterIdentity, err: kubernetesAPIError(
+			"the token is not allowed to read the kube-system namespace, which identifies the cluster (HTTP 403)", resp.Body)}
+	case http.StatusNotFound:
+		return "", &probeError{kind: failureKindClusterIdentity, err: kubernetesAPIError(
+			"the kube-system namespace, which identifies the cluster, was not found (HTTP 404)", resp.Body)}
+	default:
+		return "", kubernetesAPIError(fmt.Sprintf("the Kubernetes API server returned HTTP %d for the kube-system namespace", resp.StatusCode), resp.Body)
+	}
+
+	var namespace struct {
+		Metadata struct {
+			UID string `json:"uid"`
+		} `json:"metadata"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxKubernetesObjectBytes)).Decode(&namespace); err != nil {
+		if ctx.Err() != nil {
+			return "", errKubernetesScanTimedOut
+		}
+		if isNetworkError(err) {
+			return "", connectFailure(fmt.Errorf("lost the connection to the Kubernetes API server at %s: %s", address, kubernetesRequestErrorText(err)))
+		}
+		return "", errors.New("the Kubernetes API server returned a kube-system namespace that could not be read")
+	}
+	if uid := namespace.Metadata.UID; uid == "" || len(uid) > maxKubernetesUIDLength {
+		return "", errors.New("the Kubernetes API server returned a kube-system namespace without a usable UID")
+	}
+	return namespace.Metadata.UID, nil
+}
+
+func (s *kubernetesScanner) scanScope(ctx context.Context, namespace string) (certscan.KubernetesScopeStatus, error) {
+	path := "/api/v1/secrets"
+	if namespace != "" {
+		path = "/api/v1/namespaces/" + url.PathEscape(namespace) + "/secrets"
+	}
+	query := url.Values{
+		"fieldSelector": {kubernetesTLSSecretSelector},
+		"limit":         {strconv.Itoa(kubernetesSecretPageSize)},
+	}
+	for {
+		next, status, err := s.listPage(ctx, namespace, path, query)
+		if err != nil || status != "" {
+			return status, err
+		}
+		if next == "" {
+			return certscan.KubernetesScopeOK, nil
+		}
+		query.Set("continue", next)
+	}
+}
+
+// listPage returns an empty status when the page was read to its end; next is then its continue token.
+func (s *kubernetesScanner) listPage(ctx context.Context, namespace, path string, query url.Values) (next string, status certscan.KubernetesScopeStatus, err error) {
+	if ctx.Err() != nil {
+		s.truncated = certscan.TruncatedTimeLimit
+		return "", certscan.KubernetesScopePartial, nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, kubernetesListPageTimeout)
+	defer cancel()
+	readEarlierPages := query.Get("continue") != ""
+
+	resp, err := s.getPage(reqCtx, path, query)
+	if err != nil {
+		return "", s.pageFailure(ctx, namespace, kubernetesRequestErrorText(err), readEarlierPages), nil
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return "", "", errKubernetesTokenRejected
+	case http.StatusForbidden:
+		log.Debug().Str("namespace", namespace).Str("reason", s.redact(kubernetesAPIError("HTTP 403", resp.Body).Error())).Msg("certscan: not allowed to list Kubernetes TLS secrets")
+		return "", certscan.KubernetesScopeForbidden, nil
+	default:
+		return "", s.pageFailure(ctx, namespace, kubernetesAPIError(fmt.Sprintf("HTTP %d", resp.StatusCode), resp.Body).Error(), readEarlierPages), nil
+	}
+
+	next, err = s.readPage(ctx, resp.Body, namespace)
+	if errors.Is(err, errKubernetesScanStopped) {
+		return "", certscan.KubernetesScopePartial, nil
+	}
+	if err != nil {
+		return "", s.pageFailure(ctx, namespace, kubernetesPageErrorText(err), readEarlierPages), nil
+	}
+	// Reading to the end of the body is what lets the next page reuse this connection.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxKubernetesObjectBytes))
+	return next, "", nil
+}
+
+// A scope that fails after some of its pages were read is partial, so the platform keeps the secrets already read.
+func (s *kubernetesScanner) pageFailure(ctx context.Context, namespace, reason string, readEarlierPages bool) certscan.KubernetesScopeStatus {
+	if ctx.Err() != nil {
+		s.truncated = certscan.TruncatedTimeLimit
+		return certscan.KubernetesScopePartial
+	}
+	log.Warn().Str("namespace", namespace).Str("reason", s.redact(reason)).Bool("readEarlierPages", readEarlierPages).Msg("certscan: failed to list Kubernetes TLS secrets")
+	if readEarlierPages {
+		s.incomplete = true
+		return certscan.KubernetesScopePartial
+	}
+	return certscan.KubernetesScopeFailed
+}
+
+// getPage retries a page the way client-go does: only for a 429 or 5xx response that carries a Retry-After header
+// in seconds. It never waits past ctx's deadline, which includes the scan's.
+func (s *kubernetesScanner) getPage(ctx context.Context, path string, query url.Values) (*http.Response, error) {
+	for attempt := 0; ; attempt++ {
+		resp, err := s.get(ctx, path, query)
+		if err != nil || attempt == maxKubernetesPageRetries {
+			return resp, err
+		}
+		wait, ok := kubernetesRetryAfter(resp)
+		if !ok {
+			return resp, nil
+		}
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Now().Add(wait).After(deadline) {
+			return resp, nil
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxKubernetesObjectBytes))
+		resp.Body.Close()
+		log.Debug().Int("status", resp.StatusCode).Dur("wait", wait).Msg("certscan: the Kubernetes API server asked to retry a page")
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func kubernetesRetryAfter(resp *http.Response) (time.Duration, bool) {
+	if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < http.StatusInternalServerError {
+		return 0, false
+	}
+	seconds, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After")))
+	if err != nil || seconds < 0 {
+		return 0, false
+	}
+	wait := time.Duration(seconds) * time.Second
+	if wait > maxKubernetesRetryWait {
+		return 0, false
+	}
+	return wait, true
+}
+
+func (s *kubernetesScanner) redact(message string) string {
+	return redactProbeSecrets(message, s.token)
+}
+
+// readPage walks one SecretList without holding it in memory: the items are decoded one at a time, wherever
+// the items key sits in the object.
+func (s *kubernetesScanner) readPage(ctx context.Context, body io.Reader, namespace string) (string, error) {
+	window := &readWindow{reader: body, limit: maxKubernetesListItemBytes, remaining: maxKubernetesListItemBytes}
+	dec := json.NewDecoder(window)
+
+	if token, err := dec.Token(); err != nil {
+		return "", err
+	} else if token != json.Delim('{') {
+		return "", errKubernetesNotASecretList
+	}
+	next, sawItems := "", false
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return "", err
+		}
+		switch key {
+		case "metadata":
+			var metadata struct {
+				Continue string `json:"continue"`
+			}
+			if err := dec.Decode(&metadata); err != nil {
+				return "", err
+			}
+			next = metadata.Continue
+		case "items":
+			sawItems = true
+			if err := s.readItems(ctx, dec, window, namespace); err != nil {
+				return "", err
+			}
+		default:
+			if err := dec.Decode(&jsonDiscard{}); err != nil {
+				return "", err
+			}
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return "", err
+	}
+	// A body without items is not an empty list, and reporting it as one would let the scope read as complete.
+	if !sawItems {
+		return "", errKubernetesNotASecretList
+	}
+	return next, nil
+}
+
+func (s *kubernetesScanner) readItems(ctx context.Context, dec *json.Decoder, window *readWindow, namespace string) error {
+	token, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if token == nil {
+		return nil
+	}
+	if token != json.Delim('[') {
+		return errKubernetesNotASecretList
+	}
+	for dec.More() {
+		if ctx.Err() != nil {
+			s.truncated = certscan.TruncatedTimeLimit
+			return errKubernetesScanStopped
+		}
+		// Checked only once another secret is known to exist, so a scope that ends exactly at the limit is complete.
+		if s.listed >= s.limits.maxSecrets {
+			s.truncated = certscan.TruncatedMaxFiles
+			return errKubernetesScanStopped
+		}
+		var secret kubernetesTLSSecret
+		if err := dec.Decode(&secret); err != nil {
+			return err
+		}
+		window.reset()
+
+		name, secretNamespace := secret.Metadata.Name, secret.Metadata.Namespace
+		if name == "" || len(name) > maxKubernetesSecretNameLength || secretNamespace == "" || len(secretNamespace) > maxKubernetesNamespaceLength ||
+			(namespace != "" && secretNamespace != namespace) {
+			return errKubernetesForeignSecret
+		}
+		s.listed++
+		if !s.builder.AddSecret(secretNamespace, name, secret.Data.TLSCrt, secret.Data.CACrt) {
+			s.truncated = certscan.TruncatedResponseSize
+			return errKubernetesScanStopped
+		}
+	}
+	_, err = dec.Token()
+	return err
+}
+
+// jsonDiscard skips a value of any type without copying it out of the decoder's buffer.
+type jsonDiscard struct{}
+
+func (*jsonDiscard) UnmarshalJSON([]byte) error { return nil }
+
+// readWindow fails once more than limit bytes arrive between two resets. json.Decoder buffers a whole value
+// before decoding it, so without this one endless list item would exhaust the gateway's memory.
+type readWindow struct {
+	reader    io.Reader
+	limit     int
+	remaining int
+}
+
+func (w *readWindow) reset() { w.remaining = w.limit }
+
+func (w *readWindow) Read(p []byte) (int, error) {
+	if w.remaining <= 0 {
+		return 0, errKubernetesItemTooLarge
+	}
+	if len(p) > w.remaining {
+		p = p[:w.remaining]
+	}
+	n, err := w.reader.Read(p)
+	w.remaining -= n
+	return n, err
+}
+
+func kubernetesRequestErrorText(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "the request timed out"
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err.Error()
+	}
+	return err.Error()
+}
+
+// A JSON syntax error quotes the character it stopped at, which could come out of a secret, so only its position is kept.
+func kubernetesPageErrorText(err error) string {
+	var syntaxErr *json.SyntaxError
+	if errors.As(err, &syntaxErr) {
+		return fmt.Sprintf("malformed JSON at byte %d", syntaxErr.Offset)
+	}
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		return fmt.Sprintf("unexpected JSON type at byte %d", typeErr.Offset)
+	}
+	return kubernetesRequestErrorText(err)
+}
+
+// kubernetesAPIError appends the message of the Status object an API error response carries.
+func kubernetesAPIError(summary string, body io.Reader) error {
+	var status struct {
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(io.LimitReader(body, maxKubernetesObjectBytes)).Decode(&status); err != nil {
+		return errors.New(summary)
+	}
+	message := strings.TrimSpace(status.Message)
+	if message == "" {
+		return errors.New(summary)
+	}
+	if len(message) > maxKubernetesStatusMessage {
+		message = message[:maxKubernetesStatusMessage] + "..."
+	}
+	return fmt.Errorf("%s: %s", summary, message)
+}
