@@ -23,12 +23,10 @@ type responseFilter struct {
 type cursorCounts struct {
 	mu   sync.Mutex
 	seen map[string]int
-	// How the command that opened each cursor reshaped its documents, for the getMores that follow it.
-	shapes map[string]reshaping
 }
 
 func newCursorCounts() *cursorCounts {
-	return &cursorCounts{seen: make(map[string]int), shapes: make(map[string]reshaping)}
+	return &cursorCounts{seen: make(map[string]int)}
 }
 
 type cursorKill struct {
@@ -76,7 +74,7 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 				}
 			}
 			var err error
-			if kill, err = f.filterCursor(cursor, requestCursor, commandReshaping(cmd, command)); err != nil {
+			if kill, err = f.filterCursor(cursor, requestCursor); err != nil {
 				return nil, nil, err
 			}
 		case "value":
@@ -85,11 +83,7 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 			}
 			if doc, ok := elem.Value.(bson.D); ok {
 				collection := commandCollection(command)
-				if level := commandReshaping(cmd, command); level != notReshaped && f.rules.ShowOnly() {
-					body[i].Value = hideReshaped(doc, level)
-				} else {
-					body[i].Value = f.walkDoc(doc, dbName, collection, nil, f.appliesRules(collection))
-				}
+				body[i].Value = f.walkDoc(doc, dbName, collection, nil, f.appliesRules(collection))
 			}
 		case "values":
 			if cmd != "distinct" {
@@ -134,9 +128,8 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 	return filtered, kill, nil
 }
 
-// requestCursor is the cursor a getMore continues, or -1 for a command that opens one, whose reshaping is
-// opened.
-func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64, opened reshaping) (*cursorKill, error) {
+// requestCursor is the cursor a getMore continues, or -1 for a command that opens one.
+func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*cursorKill, error) {
 	var ns string
 	var id int64
 	batchIndex := -1
@@ -166,53 +159,39 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64, opened
 	}
 
 	database, collection, _ := strings.Cut(ns, ".")
-	// listCollections and listIndexes describe the database rather than return its data. Other $cmd
-	// namespaces, such as an aggregate with no collection, can still return documents.
-	isMetadata := strings.HasPrefix(collection, "$cmd.listCollections") || strings.HasPrefix(collection, "$cmd.listIndexes")
+	// listCollections and listIndexes describe the database rather than return its data.
+	isMetadata := strings.HasPrefix(collection, "$cmd")
 	applyRules := f.appliesRules(collection)
 
-	countedID := id
-	if requestCursor >= 0 {
-		countedID = requestCursor
-	}
-	key := fmt.Sprintf("%s\x00%d", ns, countedID)
-
 	var kill *cursorKill
-	f.returned.mu.Lock()
-	shape := opened
-	if requestCursor >= 0 {
-		shape = f.returned.shapes[key]
-	}
 	if f.maxRows > 0 && !isMetadata {
+		countedID := id
+		if requestCursor >= 0 {
+			countedID = requestCursor
+		}
+		key := fmt.Sprintf("%s\x00%d", ns, countedID)
+		f.returned.mu.Lock()
 		seen := f.returned.seen[key]
 		if remaining := max(f.maxRows-seen, 0); len(batch) > remaining {
 			batch = batch[:remaining]
 		}
 		seen += len(batch)
-		delete(f.returned.seen, key)
 		switch {
 		case id == 0:
+			delete(f.returned.seen, key)
 		case seen >= f.maxRows:
+			delete(f.returned.seen, key)
 			kill = &cursorKill{database: database, collection: collection, id: id}
 			if idIndex >= 0 {
 				cursor[idIndex].Value = int64(0)
 			}
 		default:
-			f.returned.seen[fmt.Sprintf("%s\x00%d", ns, id)] = seen
+			f.returned.seen[key] = seen
 		}
+		f.returned.mu.Unlock()
 	}
-	delete(f.returned.shapes, key)
-	if id != 0 && kill == nil && shape != notReshaped {
-		f.returned.shapes[fmt.Sprintf("%s\x00%d", ns, id)] = shape
-	}
-	f.returned.mu.Unlock()
 
-	hideAll := shape != notReshaped && f.rules.ShowOnly() && !isMetadata
 	for i, doc := range batch {
-		if hideAll {
-			batch[i] = hideReshaped(doc, shape)
-			continue
-		}
 		batch[i] = f.walkValue(doc, database, collection, nil, masking.FieldDescend, applyRules)
 	}
 	cursor[batchIndex].Value = batch

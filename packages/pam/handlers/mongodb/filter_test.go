@@ -313,52 +313,6 @@ func TestFilterCountsACursorAcrossConnections(t *testing.T) {
 	require.Len(t, batchOf(t, next), 1)
 }
 
-func TestFilterShowOnlyHidesReshapedDocuments(t *testing.T) {
-	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name")})
-	aggregate := marshal(t, bson.D{
-		{Key: "aggregate", Value: "customers"},
-		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$project", Value: bson.D{{Key: "name", Value: "$ssn"}}}}}},
-	})
-	renamed := bson.D{{Key: "_id", Value: int32(1)}, {Key: "name", Value: "123-45-6789"}}
-
-	first, _, err := f.filterReply("aggregate", "crm", aggregate, cursorReply(t, "firstBatch", 42, renamed))
-	require.NoError(t, err)
-	require.True(t, isNull(t, batchOf(t, first)[0], "name"))
-
-	getMore := marshal(t, bson.D{{Key: "getMore", Value: int64(42)}, {Key: "collection", Value: "customers"}})
-	next, _, err := f.filterReply("getMore", "crm", getMore, cursorReply(t, "nextBatch", 0, renamed))
-	require.NoError(t, err)
-	require.True(t, isNull(t, batchOf(t, next)[0], "name"), "a getMore keeps the cursor's reshaping")
-	require.Empty(t, f.returned.shapes)
-
-	find := marshal(t, bson.D{{Key: "find", Value: "customers"}, {Key: "projection", Value: bson.D{{Key: "name", Value: int32(1)}}}})
-	plain, _, err := f.filterReply("find", "crm", find, cursorReply(t, "firstBatch", 0, customer(1)))
-	require.NoError(t, err)
-	require.Equal(t, "Ana", str(batchOf(t, plain)[0], "name"))
-
-	computed := marshal(t, bson.D{{Key: "find", Value: "customers"}, {Key: "projection", Value: bson.D{{Key: "name", Value: "$ssn"}}}})
-	hidden, _, err := f.filterReply("find", "crm", computed, cursorReply(t, "firstBatch", 0, renamed))
-	require.NoError(t, err)
-	require.True(t, isNull(t, batchOf(t, hidden)[0], "name"))
-}
-
-func TestFilterCapsACollectionlessAggregate(t *testing.T) {
-	f := testFilter(MongoDBProxyConfig{MaxRows: 1})
-	reply := marshal(t, bson.D{
-		{Key: "cursor", Value: bson.D{
-			{Key: "firstBatch", Value: bson.A{customer(1), customer(2)}},
-			{Key: "id", Value: int64(0)},
-			{Key: "ns", Value: "crm.$cmd.aggregate"},
-		}},
-		{Key: "ok", Value: 1.0},
-	})
-
-	filtered, _, err := f.filterReply("aggregate", "crm", marshal(t, bson.D{{Key: "aggregate", Value: int32(1)}}), reply)
-
-	require.NoError(t, err)
-	require.Len(t, batchOf(t, filtered), 1)
-}
-
 func TestNoFilterWithoutPolicies(t *testing.T) {
 	require.Nil(t, testFilter(MongoDBProxyConfig{}))
 }
