@@ -135,26 +135,30 @@ type mcpEndpoint struct {
 	ps        *proxyServer
 	budget    *mcpMissBudget
 	upstreams *mcpUpstreamPool
-	lists     *mcpListCache
 	buffered  *byteBudget
 	calls     *sessionSlots
 	listens   *sessionSlots
 	listSlots chan struct{}
+	// Open listens across every session, which hold a connection each for up to mcpListenMaxLife.
+	listenSlots chan struct{}
+	// The longest one tool call may run, mcpCallMaxDuration outside tests.
+	callMax   time.Duration
 	closing   chan struct{}
 	closeOnce sync.Once
 }
 
 func newMCPEndpoint(ps *proxyServer) *mcpEndpoint {
 	return &mcpEndpoint{
-		ps:        ps,
-		budget:    newMCPMissBudget(),
-		upstreams: newMCPUpstreamPool(),
-		lists:     newMCPListCache(),
-		buffered:  newByteBudget(mcpBufferedBytes),
-		calls:     newSessionSlots(mcpMaxCallsInFlight),
-		listens:   newSessionSlots(mcpMaxListens),
-		listSlots: make(chan struct{}, mcpGlobalListSlots),
-		closing:   make(chan struct{}),
+		ps:          ps,
+		budget:      newMCPMissBudget(),
+		upstreams:   newMCPUpstreamPool(),
+		buffered:    newByteBudget(mcpBufferedBytes),
+		calls:       newSessionSlots(mcpMaxCallsInFlight),
+		listens:     newSessionSlots(mcpMaxListens),
+		listSlots:   make(chan struct{}, mcpGlobalListSlots),
+		listenSlots: make(chan struct{}, mcpGlobalListens),
+		callMax:     mcpCallMaxDuration,
+		closing:     make(chan struct{}),
 	}
 }
 
@@ -597,6 +601,7 @@ func (s *sessionSlots) release(session string) {
 
 const (
 	mcpMaxListens      = 4
+	mcpGlobalListens   = 64
 	mcpListenMaxLife   = 30 * time.Minute
 	mcpGlobalListSlots = 32
 )
@@ -611,6 +616,15 @@ func (e *mcpEndpoint) serveListen(w http.ResponseWriter, r *http.Request, rc *mc
 		return
 	}
 	defer e.listens.release(session)
+	// Every listen holds a connection, so the cap across sessions leaves room for sign-ins, listings and calls.
+	select {
+	case e.listenSlots <- struct{}{}:
+		defer func() { <-e.listenSlots }()
+	default:
+		rc.log.status = http.StatusTooManyRequests
+		writeMCPJSON(w, http.StatusTooManyRequests, jsonrpcErrorBody(rc.msg.id, jsonrpcInternalError, "Too many subscriptions are open on this proxy. Try again later.", nil))
+		return
+	}
 	meta := map[string]json.RawMessage{mcpMetaSubscriptionID: rc.msg.id}
 	stream := newMCPEventStream(w)
 	stream.send(marshalJSONRPC(map[string]any{

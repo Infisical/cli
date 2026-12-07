@@ -2,15 +2,18 @@ package agentvault
 
 import (
 	"encoding/base64"
+	"net"
 	"net/url"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/Infisical/infisical-merge/packages/util"
 	"github.com/go-resty/resty/v2"
 	"github.com/rs/zerolog/log"
+	"golang.org/x/net/idna"
 )
 
 const (
@@ -333,5 +336,27 @@ func toMCPServer(kind string, wire *api.AgentVaultServiceMCP) *mcpServer {
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" || parsed.Opaque != "" {
 		return nil
 	}
+	// Infisical keeps the URL as typed but matches the service's host in its ASCII form, so an internationalized
+	// host is sent and matched as punycode. ASCII hosts are left alone, since the lookup rules would refuse an
+	// underscore.
+	if host := parsed.Hostname(); !isASCII(host) {
+		ascii, err := idna.Lookup.ToASCII(host)
+		if err != nil {
+			return nil
+		}
+		if port := parsed.Port(); port != "" {
+			ascii = net.JoinHostPort(ascii, port)
+		}
+		parsed.Host = ascii
+	}
 	return &mcpServer{url: parsed, transport: wire.Transport}
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }

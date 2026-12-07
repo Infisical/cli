@@ -26,6 +26,9 @@ const (
 	mcpKnownMissBurst       = 10
 	mcpKnownSignInTTL       = 7 * 24 * time.Hour
 	mcpMaxKnownSignIns      = 4096
+	// One sign-in's misses beyond one in this long fall to the general share, so tokens forged with a single real
+	// sign-in id can't spend the reserved share every other sign-in relies on.
+	mcpKnownMissEvery = 5 * time.Second
 
 	// Allowed between this machine's clock and Infisical's when the token's expiry is checked before asking.
 	mcpTokenClockSkew = 30 * time.Second
@@ -168,30 +171,45 @@ type mcpMissBudget struct {
 	general  *rate.Limiter
 	reserved *rate.Limiter
 
-	mu    sync.Mutex
-	known map[string]time.Time
+	mu sync.Mutex
+	// The one map the endpoint keys on a token claim, tokenVersionId, which a forged token can carry too. It only
+	// decides which share pays for a resolve and never admits a token, so keep it that way: anything that lets a
+	// request in is keyed on what resolve returns.
+	known map[string]*mcpKnownSignIn
+}
+
+type mcpKnownSignIn struct {
+	resolvedAt time.Time
+	reservedAt time.Time
 }
 
 func newMCPMissBudget() *mcpMissBudget {
 	return &mcpMissBudget{
 		general:  rate.NewLimiter(mcpMissesPerSecond, mcpMissBurst),
 		reserved: rate.NewLimiter(mcpKnownMissesPerSecond, mcpKnownMissBurst),
-		known:    make(map[string]time.Time),
+		known:    make(map[string]*mcpKnownSignIn),
 	}
 }
 
 func (b *mcpMissBudget) admit(signIn string) bool {
-	if signIn != "" && b.resolvedBefore(signIn, time.Now()) && b.reserved.Allow() {
+	if signIn != "" && b.admitReserved(signIn, time.Now()) {
 		return true
 	}
 	return b.general.Allow()
 }
 
-func (b *mcpMissBudget) resolvedBefore(signIn string, now time.Time) bool {
+func (b *mcpMissBudget) admitReserved(signIn string, now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	at, ok := b.known[signIn]
-	return ok && now.Sub(at) < mcpKnownSignInTTL
+	known, ok := b.known[signIn]
+	if !ok || now.Sub(known.resolvedAt) >= mcpKnownSignInTTL || now.Sub(known.reservedAt) < mcpKnownMissEvery {
+		return false
+	}
+	if !b.reserved.Allow() {
+		return false
+	}
+	known.reservedAt = now
+	return true
 }
 
 func (b *mcpMissBudget) recordSuccess(signIn string) {
@@ -201,9 +219,13 @@ func (b *mcpMissBudget) recordSuccess(signIn string) {
 	now := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, ok := b.known[signIn]; !ok && len(b.known) >= mcpMaxKnownSignIns {
-		for key, at := range b.known {
-			if now.Sub(at) >= mcpKnownSignInTTL {
+	if known, ok := b.known[signIn]; ok {
+		known.resolvedAt = now
+		return
+	}
+	if len(b.known) >= mcpMaxKnownSignIns {
+		for key, known := range b.known {
+			if now.Sub(known.resolvedAt) >= mcpKnownSignInTTL {
 				delete(b.known, key)
 			}
 		}
@@ -211,5 +233,5 @@ func (b *mcpMissBudget) recordSuccess(signIn string) {
 			return
 		}
 	}
-	b.known[signIn] = now
+	b.known[signIn] = &mcpKnownSignIn{resolvedAt: now}
 }

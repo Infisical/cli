@@ -14,7 +14,6 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -553,17 +552,12 @@ func serve(opts Options, s startup) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		ps.mcp.close()
-		// Together, so a tool call the MCP endpoint is still draining can't use up the forward proxy's budget.
-		var drained sync.WaitGroup
-		if mcpServer != nil {
-			drained.Add(1)
-			go func() {
-				defer drained.Done()
-				_ = mcpServer.Shutdown(ctx)
-			}()
-		}
 		_ = front.Shutdown(ctx)
-		drained.Wait()
+		// After the forward proxy, with what its drain left: an app's tool call can run for minutes, and must not use
+		// up the agents' budget.
+		if mcpServer != nil {
+			_ = mcpServer.Shutdown(ctx)
+		}
 		ps.cache.closeNative(nativeShutdownWait)
 		ps.closeReporting(closeSessionLogs)
 		ps.cache.close()

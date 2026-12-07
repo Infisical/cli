@@ -366,7 +366,7 @@ func (l cacheLookup) sessionLogClient() *sessionLogClient {
 		return nil
 	}
 	c := l.session.Client
-	return &sessionLogClient{ID: c.ID, Name: c.Name, Host: c.Host, Verified: c.Verified}
+	return &sessionLogClient{ID: c.ID, Name: c.Name, Host: c.Host, Key: c.Key}
 }
 
 func (c *sessionCache) lookup(sessionToken string, admit func() bool) (cacheLookup, error) {

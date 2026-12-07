@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -359,6 +360,8 @@ func toolErrorResult(text string) mcpToolResult {
 }
 
 func writeMCPJSON(w http.ResponseWriter, status int, body []byte) {
+	// As on the event stream: a client that stops reading can't hold the reply, and the memory behind it, forever.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(streamIdleTimeout))
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)

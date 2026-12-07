@@ -23,8 +23,6 @@ func (e *mcpEndpoint) servePRM(w http.ResponseWriter, r *http.Request, cfg MCPCo
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
 	h.Set("Cache-Control", "max-age=300")
-	// Public metadata, which browser-based clients read from another origin.
-	h.Set("Access-Control-Allow-Origin", "*")
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodGet {
 		_, _ = w.Write(body)

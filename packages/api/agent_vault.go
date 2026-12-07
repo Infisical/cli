@@ -185,8 +185,9 @@ type AgentVaultSessionClient struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	// Null when the app's client ID isn't an https URL.
-	Host     *string `json:"host"`
-	Verified bool    `json:"verified"`
+	Host *string `json:"host"`
+	// The app Infisical recognised, such as "claude" or "chatgpt". Null for an app it doesn't recognise.
+	Key *string `json:"key"`
 }
 
 type AgentVaultSessionActor struct {

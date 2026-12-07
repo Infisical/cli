@@ -50,10 +50,10 @@ type sessionLogRecord struct {
 }
 
 type sessionLogClient struct {
-	ID       string  `json:"id"`
-	Name     string  `json:"name"`
-	Host     *string `json:"host"`
-	Verified bool    `json:"verified"`
+	ID   string  `json:"id"`
+	Name string  `json:"name"`
+	Host *string `json:"host"`
+	Key  *string `json:"key"`
 }
 
 // Close enough to the JSON size to budget memory by, without encoding under the recorder's lock.
@@ -81,6 +81,9 @@ func (rec *sessionLogRecord) estimateSize() int {
 		size += 64 + len(c.ID) + len(c.Name)
 		if c.Host != nil {
 			size += len(*c.Host)
+		}
+		if c.Key != nil {
+			size += len(*c.Key)
 		}
 	}
 	return size

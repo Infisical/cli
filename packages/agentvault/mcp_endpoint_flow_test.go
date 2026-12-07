@@ -1,12 +1,17 @@
 package agentvault
 
 import (
+	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -134,7 +139,19 @@ func TestMCPEndpointTurnedOffAnswersNotFound(t *testing.T) {
 	}
 }
 
-func TestMCPEndpointCacheMissCallListsTheServiceFirst(t *testing.T) {
+// mcpConnEra is the era the session's connection to the service learned, "" before it learned one.
+func mcpConnEra(te *mcpTestEndpoint, svc *resolvedService) string {
+	te.ps.mcp.upstreams.mu.Lock()
+	up := te.ps.mcp.upstreams.conns[mcpUpstreamKey{session: mcpTestSession, service: svc.id}]
+	te.ps.mcp.upstreams.mu.Unlock()
+	if up == nil {
+		return ""
+	}
+	era, _, _ := up.state()
+	return era
+}
+
+func TestMCPEndpointCallGoesStraightToTheServer(t *testing.T) {
 	up := newFakeMCPServer(t, true)
 	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
 	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue", "arguments": map[string]any{}})
@@ -142,18 +159,54 @@ func TestMCPEndpointCacheMissCallListsTheServiceFirst(t *testing.T) {
 	if reply.status != http.StatusOK || !strings.Contains(reply.body, "done") {
 		t.Fatalf("call answered %d: %s", reply.status, reply.body)
 	}
-	if got := strings.Join(up.methods(), ","); got != "tools/list,tools/call" {
+	if got := strings.Join(up.methods(), ","); got != "tools/call" {
 		t.Fatalf("upstream saw %s", got)
 	}
 
-	body, header = modernCall(2, "tools/call", map[string]any{"name": "linear__nope"})
-	reply = te.post(t, te.token(), body, header)
-	errObj, _ := reply.json["error"].(map[string]any)
-	if errObj == nil || errObj["code"] != float64(jsonrpcInvalidParams) || !strings.Contains(errObj["message"].(string), "Unknown tool") {
-		t.Fatalf("unknown tool answered %s", reply.body)
+	for i, name := range []string{"nothing__here", "linear__has space", "linear__", "linear"} {
+		body, header = modernCall(i+2, "tools/call", map[string]any{"name": name})
+		reply = te.post(t, te.token(), body, header)
+		errObj, _ := reply.json["error"].(map[string]any)
+		if errObj == nil || errObj["code"] != float64(jsonrpcInvalidParams) || !strings.Contains(errObj["message"].(string), "Unknown tool") {
+			t.Fatalf("%q answered %s", name, reply.body)
+		}
 	}
-	if got := strings.Join(up.methods(), ","); got != "tools/list,tools/call" {
-		t.Fatalf("an unknown tool reached the server: %s", got)
+	if got := strings.Join(up.methods(), ","); got != "tools/call" {
+		t.Fatalf("a tool no listing could offer reached the server: %s", got)
+	}
+}
+
+func TestMCPEndpointKeepsNoToolList(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	body, header := modernCall(1, "tools/list", nil)
+	te.post(t, te.token(), body, header)
+
+	up.mu.Lock()
+	up.tools = append(up.tools, map[string]any{"name": "delete_issue", "inputSchema": map[string]any{"type": "object"}})
+	up.mu.Unlock()
+	reply := te.post(t, te.token(), body, header)
+	if got := strings.Join(toolNames(t, reply), ","); got != "linear__create_issue,linear__delete_issue,linear__search" {
+		t.Fatalf("second listing = %s", got)
+	}
+	callBody, callHeader := modernCall(2, "tools/call", map[string]any{"name": "linear__delete_issue"})
+	if reply = te.post(t, te.token(), callBody, callHeader); !strings.Contains(reply.body, "done") {
+		t.Fatalf("call = %s", reply.body)
+	}
+	if got := strings.Join(up.methods(), ","); got != "tools/list,tools/list,tools/call" {
+		t.Fatalf("upstream saw %s, want a listing per tools/list and no listing before the call", got)
+	}
+
+	// A server that fails a listing leaves its tools out of that listing: nothing older is served.
+	up.mu.Lock()
+	up.status = http.StatusBadGateway
+	up.mu.Unlock()
+	reply = te.post(t, te.token(), body, header)
+	if got := toolNames(t, reply); len(got) != 0 {
+		t.Fatalf("tools from a failed listing = %v", got)
+	}
+	if reply.json["result"].(map[string]any)["ttlMs"] != float64(0) {
+		t.Fatalf("a degraded list must say not to cache it: %s", reply.body)
 	}
 }
 
@@ -169,8 +222,8 @@ func TestMCPEndpointFallsBackToALegacyServerAndLearnsItsEra(t *testing.T) {
 	if got := strings.Join(up.methods(), ","); got != "tools/list,initialize,notifications/initialized,tools/list" {
 		t.Fatalf("upstream saw %s", got)
 	}
-	if hint := te.ps.mcp.upstreams.eraHint(serverOrigin(mcpEndpointService(up))); hint != mcpEraLegacy {
-		t.Fatalf("era hint = %q", hint)
+	if era := mcpConnEra(te, mcpEndpointService(up)); era != mcpEraLegacy {
+		t.Fatalf("era = %q", era)
 	}
 	for _, r := range up.seen()[2:] {
 		if r.header.Get(mcpSessionIDHeader) != "upstream-session-1" {
@@ -181,7 +234,6 @@ func TestMCPEndpointFallsBackToALegacyServerAndLearnsItsEra(t *testing.T) {
 		t.Fatal("the upstream session id reached the client")
 	}
 
-	// A legacy server skips the list before a call.
 	reply = te.post(t, te.token(), legacyCall(2, "tools/call", map[string]any{"name": "linear__create_issue"}), header)
 	if !strings.Contains(reply.body, "done") {
 		t.Fatalf("call = %s", reply.body)
@@ -288,24 +340,24 @@ func TestMCPPlaceholderConnectTool(t *testing.T) {
 		t.Fatalf("placeholder call = %s", reply.body)
 	}
 
-	// The server's own connect tool takes the name, so its last known tools are offered instead.
-	te.ps.mcp.lists.put(mcpUpstreamKey{session: mcpTestSession, service: missing.id}, &mcpServiceTools{
-		tools:     []*mcpTool{{name: "connect", object: map[string]json.RawMessage{"name": json.RawMessage(`"connect"`)}}},
-		byName:    map[string]*mcpTool{"connect": {name: "connect"}},
-		fetchedAt: time.Now(),
-	})
-	reply = te.post(t, te.token(), body, header)
-	if got := strings.Join(toolNames(t, reply), ","); got != "linear__connect" || strings.Contains(reply.body, "isn't connected for you yet") {
-		t.Fatalf("with a real connect tool, tools = %s: %s", got, reply.body)
-	}
-
-	// Signed in now, and the real list has no connect tool.
-	te.ps.mcp.lists.put(mcpUpstreamKey{session: mcpTestSession, service: missing.id}, &mcpServiceTools{byName: map[string]*mcpTool{}, fetchedAt: time.Now()})
+	// Signed in now: a listing shows the server has no connect tool, so the app is told to list again.
 	te.resolver.set([]*resolvedService{mcpEndpointService(up)}, nil)
 	te.ps.mcpCache.refresh()
 	reply = te.post(t, te.token(), callBody, callHeader)
 	if !strings.Contains(reply.body, "is connected now") {
 		t.Fatalf("connect after signing in = %s", reply.body)
+	}
+	if got := strings.Join(up.methods(), ","); got != "tools/list" {
+		t.Fatalf("upstream saw %s", got)
+	}
+
+	// The server's own connect tool takes the name, and a call to it goes through.
+	up.mu.Lock()
+	up.tools = append(up.tools, map[string]any{"name": "connect", "inputSchema": map[string]any{"type": "object"}})
+	up.mu.Unlock()
+	reply = te.post(t, te.token(), callBody, callHeader)
+	if !strings.Contains(reply.body, "done") {
+		t.Fatalf("the server's own connect tool = %s", reply.body)
 	}
 }
 
@@ -366,7 +418,8 @@ func TestMCPEndpointNeverDerivesURLsFromTheHostHeader(t *testing.T) {
 		var prm map[string]any
 		_ = json.NewDecoder(resp.Body).Decode(&prm)
 		resp.Body.Close()
-		if prm["resource"] != te.cfg.PublicURL+"/mcp" || resp.Header.Get("Cache-Control") != "max-age=300" {
+		if prm["resource"] != te.cfg.PublicURL+"/mcp" || resp.Header.Get("Cache-Control") != "max-age=300" ||
+			resp.Header.Get("Access-Control-Allow-Origin") != "" {
 			t.Fatalf("%s = %v", path, prm)
 		}
 		servers, _ := prm["authorization_servers"].([]any)
@@ -545,12 +598,12 @@ func TestMCPToolsWithInvalidHeaderAnnotationsAreDropped(t *testing.T) {
 		"inside oneOf": `{"type":"object","oneOf":[{"properties":{"a":{"type":"string","x-mcp-header":"A"}}}]}`,
 	} {
 		raw := json.RawMessage(`{"name":"t","inputSchema":` + schema + `}`)
-		if parseUpstreamTool(svc, raw) != nil {
-			t.Errorf("%s: kept", name)
+		if tool, badName := parseUpstreamTool(svc, raw); tool != nil || badName {
+			t.Errorf("%s: kept, or counted as a bad name", name)
 		}
 	}
 	nested := json.RawMessage(`{"name":"t","inputSchema":{"type":"object","properties":{"o":{"type":"object","properties":{"r":{"type":"integer","x-mcp-header":"R"}}}}}}`)
-	tool := parseUpstreamTool(svc, nested)
+	tool, _ := parseUpstreamTool(svc, nested)
 	if tool == nil || len(tool.headers) != 1 {
 		t.Fatal("a nested properties chain is valid")
 	}
@@ -560,8 +613,8 @@ func TestMCPToolsWithInvalidHeaderAnnotationsAreDropped(t *testing.T) {
 	if got := tool.paramHeaders(json.RawMessage(`{"o":{"r":null}}`)); len(got) != 0 {
 		t.Fatalf("a null value must leave the header out: %v", got)
 	}
-	if parseUpstreamTool(svc, json.RawMessage(`{"name":"has space"}`)) != nil {
-		t.Fatal("a name the client can't call must be dropped")
+	if tool, badName := parseUpstreamTool(svc, json.RawMessage(`{"name":"has space"}`)); tool != nil || !badName {
+		t.Fatal("a name the client can't call must be dropped and counted")
 	}
 }
 
@@ -589,7 +642,7 @@ func TestMCPEndpointHookAndSessionLogCarryTheApp(t *testing.T) {
 		t.Fatalf("hook asked %d times", len(hits))
 	}
 	payload := hits[0].payload(t)
-	if payload.Session.Source != sessionSourceApp || payload.Session.Client == nil || payload.Session.Client.Host == nil || *payload.Session.Client.Host != "claude.ai" || !payload.Session.Client.Verified {
+	if payload.Session.Source != sessionSourceApp || payload.Session.Client == nil || payload.Session.Client.Host == nil || *payload.Session.Client.Host != "claude.ai" || payload.Session.Client.Key == nil || *payload.Session.Client.Key != "claude" {
 		t.Fatalf("hook session = %+v", payload.Session)
 	}
 	if strings.Contains(string(hits[0].body), "test") && strings.Contains(string(hits[0].body), `"clientInfo"`) {
@@ -605,7 +658,8 @@ func TestMCPEndpointHookAndSessionLogCarryTheApp(t *testing.T) {
 	records := spool.ring.drain(100)
 	var hooked *sessionLogRecord
 	for i := range records {
-		if records[i].Via != viaMCPEndpoint || records[i].Client == nil || records[i].Client.ID != "https://claude.ai/oauth/mcp-oauth-client-metadata" {
+		if records[i].Via != viaMCPEndpoint || records[i].Client == nil || records[i].Client.ID != "https://claude.ai/oauth/mcp-oauth-client-metadata" ||
+			records[i].Client.Key == nil || *records[i].Client.Key != "claude" {
 			t.Fatalf("record without via/client: %+v", records[i])
 		}
 		if records[i].Hook != nil {
@@ -635,8 +689,11 @@ func TestMCPEndpointAppWithoutHostSendsNullHost(t *testing.T) {
 	hook.mu.Lock()
 	hits := append([]hookHit(nil), hook.hits...)
 	hook.mu.Unlock()
-	if len(hits) == 0 || !strings.Contains(string(hits[0].body), `"host":null`) {
-		t.Fatalf("hook bodies = %d, want client.host null", len(hits))
+	if len(hits) == 0 || !strings.Contains(string(hits[0].body), `"host":null`) || !strings.Contains(string(hits[0].body), `"key":null`) {
+		t.Fatalf("hook bodies = %d, want client.host and client.key null", len(hits))
+	}
+	if strings.Contains(string(hits[0].body), `"verified"`) || strings.Contains(string(hits[0].body), `"iconKey"`) {
+		t.Fatalf("hook body carries removed client fields: %s", hits[0].body)
 	}
 	recorder.mu.Lock()
 	records := recorder.spools[mcpTestSession].ring.drain(100)
@@ -645,7 +702,7 @@ func TestMCPEndpointAppWithoutHostSendsNullHost(t *testing.T) {
 		t.Fatalf("records = %+v", records)
 	}
 	encoded, _ := json.Marshal(records[0].Client)
-	if !strings.Contains(string(encoded), `"host":null`) {
+	if string(encoded) != `{"id":"my-app","name":"My App","host":null,"key":null}` {
 		t.Fatalf("session log client = %s", encoded)
 	}
 }
@@ -702,20 +759,6 @@ func TestMCPEndpointMapsUpstreamFailures(t *testing.T) {
 	reply := te.post(t, te.token(), callBody, callHeader)
 	if !strings.Contains(reply.body, "Couldn't reach the linear MCP server") {
 		t.Fatalf("unreachable = %s", reply.body)
-	}
-
-	// The last good list is served while the server is down, marked to be asked again soon.
-	te.ps.mcp.lists.mu.Lock()
-	for _, entry := range te.ps.mcp.lists.entries {
-		entry.fetchedAt = time.Now().Add(-2 * time.Minute)
-	}
-	te.ps.mcp.lists.mu.Unlock()
-	reply = te.post(t, te.token(), body, header)
-	if got := strings.Join(toolNames(t, reply), ","); got != "linear__create_issue,linear__search" {
-		t.Fatalf("stale tools = %s", got)
-	}
-	if reply.json["result"].(map[string]any)["ttlMs"] != float64(0) {
-		t.Fatalf("a degraded list must say not to cache it: %s", reply.body)
 	}
 }
 
@@ -899,13 +942,16 @@ func TestMCPEndpointBillsOnlyTheAppsToolCalls(t *testing.T) {
 	}
 }
 
-func TestMCPEndpointBillsAModernToolCallOnceAfterItsListing(t *testing.T) {
+func TestMCPEndpointBillsAModernToolCallOnceAfterAListingForHeaders(t *testing.T) {
 	up := newFakeMCPServer(t, true)
+	up.requireParamHeaders = true
 	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
 	te.ps.usage = newUsageReporter(nil, nil)
-	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue"})
-	te.post(t, te.token(), body, header)
-	if got := strings.Join(up.methods(), ","); got != "tools/list,tools/call" {
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__search", "arguments": map[string]any{"team": "Platform"}})
+	if reply := te.post(t, te.token(), body, header); !strings.Contains(reply.body, "done") {
+		t.Fatalf("call = %s", reply.body)
+	}
+	if got := strings.Join(up.methods(), ","); got != "tools/call,tools/list,tools/call" {
 		t.Fatalf("upstream saw %s", got)
 	}
 	if n := te.ps.usage.brokered.Load(); n != 1 {
@@ -919,9 +965,8 @@ func TestMCPEraModernServerIsNotMovedToLegacyByOnePlain400(t *testing.T) {
 	te := newMCPTestEndpoint(t, up, svc)
 	listBody, listHeader := modernCall(1, "tools/list", nil)
 	te.post(t, te.token(), listBody, listHeader)
-	origin := serverOrigin(svc)
-	if hint := te.ps.mcp.upstreams.eraHint(origin); hint != mcpEraModern {
-		t.Fatalf("era after list = %q", hint)
+	if era := mcpConnEra(te, svc); era != mcpEraModern {
+		t.Fatalf("era after list = %q", era)
 	}
 
 	up.mu.Lock()
@@ -929,19 +974,16 @@ func TestMCPEraModernServerIsNotMovedToLegacyByOnePlain400(t *testing.T) {
 	up.mu.Unlock()
 	callBody, callHeader := modernCall(2, "tools/call", map[string]any{"name": "linear__create_issue"})
 	te.post(t, te.token(), callBody, callHeader)
-	if hint := te.ps.mcp.upstreams.eraHint(origin); hint != mcpEraModern {
-		t.Fatalf("one plain 400 moved the era hint to %q", hint)
+	if era := mcpConnEra(te, svc); era != mcpEraModern {
+		t.Fatalf("one plain 400 moved the era to %q", era)
 	}
 	if got := up.methods(); got[len(got)-1] == "initialize" {
 		t.Fatal("a known modern server was sent a legacy initialize")
 	}
 
-	// Another user's first connection, once the server is healthy again.
 	up.mu.Lock()
 	up.status = 0
 	up.mu.Unlock()
-	te.ps.mcp.upstreams.conns = map[mcpUpstreamKey]*mcpServerConn{}
-	te.ps.mcp.lists = newMCPListCache()
 	reply := te.post(t, te.token(), listBody, listHeader)
 	if got := strings.Join(toolNames(t, reply), ","); got != "linear__create_issue,linear__search" {
 		t.Fatalf("tools after the server recovered = %s: %s", got, reply.body)
@@ -958,20 +1000,19 @@ func TestMCPEraLegacyIsLearnedOnlyOnceInitializeSucceeds(t *testing.T) {
 	up.status = http.StatusBadRequest
 	up.mu.Unlock()
 	te.post(t, te.token(), legacyCall(1, "tools/list", nil), header)
-	if hint := te.ps.mcp.upstreams.eraHint(serverOrigin(svc)); hint != "" {
-		t.Fatalf("era hint = %q after a failed initialize", hint)
+	if era := mcpConnEra(te, svc); era != "" {
+		t.Fatalf("era = %q after a failed initialize", era)
 	}
 
 	up.mu.Lock()
 	up.status = 0
 	up.mu.Unlock()
-	te.ps.mcp.lists = newMCPListCache()
 	reply := te.post(t, te.token(), legacyCall(2, "tools/list", nil), header)
 	if got := strings.Join(toolNames(t, reply), ","); got != "linear__create_issue,linear__search" {
 		t.Fatalf("tools = %s: %s", got, reply.body)
 	}
-	if hint := te.ps.mcp.upstreams.eraHint(serverOrigin(svc)); hint != mcpEraLegacy {
-		t.Fatalf("era hint = %q after initialize succeeded", hint)
+	if era := mcpConnEra(te, svc); era != mcpEraLegacy {
+		t.Fatalf("era = %q after initialize succeeded", era)
 	}
 }
 
@@ -999,7 +1040,6 @@ func TestMCPEndpointServesPassThroughServices(t *testing.T) {
 
 	// One that does want a caller's credential fails the way any unreachable server does.
 	up.noAuth = false
-	te.ps.mcp.lists = newMCPListCache()
 	if reply = te.post(t, te.token(), callBody, callHeader); !strings.Contains(reply.body, "Couldn't reach the linear MCP server") {
 		t.Fatalf("call needing a credential = %s", reply.body)
 	}
@@ -1161,5 +1201,350 @@ func TestMCPEndpointPreAuthRefusalLogs(t *testing.T) {
 	}
 	if methodLines != 1 || warns != 1 {
 		t.Fatalf("405 lines = %d, origin warnings = %d: %s", methodLines, warns, logs.String())
+	}
+}
+
+func TestMCPEndpointToolCallIsCutOnlyAtItsCap(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	te.ps.mcp.callMax = 1500 * time.Millisecond
+
+	// A call that sends nothing for most of the cap is waited for, however long it stays quiet.
+	up.callDelay = time.Second
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue"})
+	if reply := te.post(t, te.token(), body, header); !strings.Contains(reply.body, "done") {
+		t.Fatalf("a quiet call inside the cap = %s", reply.body)
+	}
+
+	up.callDelay = 3 * time.Second
+	start := time.Now()
+	reply := te.post(t, te.token(), body, header)
+	if !strings.Contains(reply.body, "Couldn't reach the linear MCP server") || time.Since(start) > 2500*time.Millisecond {
+		t.Fatalf("a call past the cap answered after %v: %s", time.Since(start), reply.body)
+	}
+}
+
+func TestMCPRestrictedServiceStillAsksToReconnect(t *testing.T) {
+	te, _ := newReauthEndpoint(t, map[string]bool{"search": true})
+	for i, name := range []string{"linear__search", "linear__connect"} {
+		body, header := modernCall(i+1, "tools/call", map[string]any{"name": name})
+		reply := te.post(t, te.token(), body, header)
+		if !strings.Contains(reply.body, `"isError":true`) || !strings.Contains(reply.body, "Reconnect your account for the linear service") {
+			t.Fatalf("%s on a restricted service whose sign-in needs reconnecting = %s", name, reply.body)
+		}
+	}
+}
+
+// legacyHandshakeServer wraps a legacy fake so a test can delay or refuse notifications/initialized, and notes every
+// request that carried a session before its notification was accepted.
+type legacyHandshakeServer struct {
+	*fakeMCPServer
+	mu          sync.Mutex
+	delay       time.Duration
+	refuseNext  bool
+	initialized map[string]bool
+	early       []string
+}
+
+func newLegacyHandshakeServer(t *testing.T) *legacyHandshakeServer {
+	h := &legacyHandshakeServer{fakeMCPServer: newFakeMCPServer(t, false), initialized: map[string]bool{}}
+	h.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		method, _ := body["method"].(string)
+		session := r.Header.Get(mcpSessionIDHeader)
+		switch {
+		case method == "notifications/initialized":
+			h.mu.Lock()
+			delay, refuse := h.delay, h.refuseNext
+			h.refuseNext = false
+			h.mu.Unlock()
+			time.Sleep(delay)
+			if refuse {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			h.mu.Lock()
+			h.initialized[session] = true
+			h.mu.Unlock()
+		case method != "initialize" && session != "":
+			h.mu.Lock()
+			if !h.initialized[session] {
+				h.early = append(h.early, method)
+			}
+			h.mu.Unlock()
+		}
+		h.serve(w, r)
+	})
+	return h
+}
+
+func TestMCPLegacySessionIsReadyOnlyOnceInitializedIsAccepted(t *testing.T) {
+	up := newLegacyHandshakeServer(t)
+	up.delay = 400 * time.Millisecond
+	te := newMCPTestEndpoint(t, up.fakeMCPServer, mcpEndpointService(up.fakeMCPServer))
+	header := http.Header{mcpProtocolVersionHeader: {mcpLatestLegacyVersion}}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		te.post(t, te.token(), legacyCall(1, "tools/list", nil), header)
+	}()
+	time.Sleep(150 * time.Millisecond)
+	var call mcpTestReply
+	go func() {
+		defer wg.Done()
+		call = te.post(t, te.token(), legacyCall(2, "tools/call", map[string]any{"name": "linear__create_issue"}), header)
+	}()
+	wg.Wait()
+	if len(up.early) != 0 {
+		t.Fatalf("sent with a session before notifications/initialized was accepted: %v (order %v)", up.early, up.methods())
+	}
+	if !strings.Contains(call.body, "done") {
+		t.Fatalf("call = %s", call.body)
+	}
+}
+
+func TestMCPLegacyInitializedRefusedFailsTheHandshake(t *testing.T) {
+	up := newLegacyHandshakeServer(t)
+	up.refuseNext = true
+	svc := mcpEndpointService(up.fakeMCPServer)
+	te := newMCPTestEndpoint(t, up.fakeMCPServer, svc)
+	header := http.Header{mcpProtocolVersionHeader: {mcpLatestLegacyVersion}}
+
+	reply := te.post(t, te.token(), legacyCall(1, "tools/list", nil), header)
+	if got := toolNames(t, reply); len(got) != 0 {
+		t.Fatalf("tools after a refused handshake = %v", got)
+	}
+	if era := mcpConnEra(te, svc); era != "" {
+		t.Fatalf("era = %q after a refused handshake", era)
+	}
+
+	reply = te.post(t, te.token(), legacyCall(2, "tools/list", nil), header)
+	if got := strings.Join(toolNames(t, reply), ","); got != "linear__create_issue,linear__search" {
+		t.Fatalf("tools once the handshake succeeds = %s: %s", got, reply.body)
+	}
+	initializes := 0
+	for _, m := range up.methods() {
+		if m == "initialize" {
+			initializes++
+		}
+	}
+	if initializes != 2 || len(up.early) != 0 {
+		t.Fatalf("upstream saw %v, early %v", up.methods(), up.early)
+	}
+}
+
+type chunkedReader struct{ chunks []string }
+
+func (c *chunkedReader) Read(p []byte) (int, error) {
+	if len(c.chunks) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, c.chunks[0])
+	c.chunks[0] = c.chunks[0][n:]
+	if c.chunks[0] == "" {
+		c.chunks = c.chunks[1:]
+	}
+	return n, nil
+}
+
+func TestReadMCPStreamJoinsACRLFSplitAcrossReads(t *testing.T) {
+	for name, chunks := range map[string][]string{
+		"single line, CRLF split":     {"event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"av-1\",\"result\":{}}\r", "\n\r\n"},
+		"two data lines, CRLF whole":  {"data: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":\"av-1\",\"result\":{}}\r\n\r\n"},
+		"two data lines, CRLF split":  {"data: {\"jsonrpc\":\"2.0\",\r", "\ndata: \"id\":\"av-1\",\"result\":{}}\r\n\r\n"},
+		"two data lines, blank split": {"data: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":\"av-1\",\"result\":{}}\r\n\r", "\n"},
+		"two data lines, LF split":    {"data: {\"jsonrpc\":\"2.0\",\n", "data: \"id\":\"av-1\",\"result\":{}}\n\n"},
+		"two data lines, CR only":     {"data: {\"jsonrpc\":\"2.0\",\r", "data: \"id\":\"av-1\",\"result\":{}}\r\r"},
+	} {
+		reply, err := readMCPStream(context.Background(), &chunkedReader{chunks: chunks}, "av-1", 1<<20, newByteBudget(1<<30), nil)
+		if err != nil || reply == nil {
+			t.Errorf("%s: reply %v, err %v", name, reply, err)
+		}
+	}
+}
+
+func TestMCPLegacyCallIsResentOnlyWhenItsSessionIsLost(t *testing.T) {
+	up := newFakeMCPServer(t, false)
+	var mu sync.Mutex
+	refusal := ""
+	serve := up.server.Config.Handler
+	up.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		answer := refusal
+		if body["method"] == "tools/call" && r.Header.Get(mcpSessionIDHeader) != "" {
+			refusal = ""
+		}
+		mu.Unlock()
+		if body["method"] == "tools/call" && r.Header.Get(mcpSessionIDHeader) != "" && answer != "" {
+			up.mu.Lock()
+			up.requests = append(up.requests, fakeMCPRequest{method: "tools/call", header: r.Header.Clone(), body: body})
+			up.mu.Unlock()
+			id := json.RawMessage("null")
+			if answer == "request" {
+				id = json.RawMessage(strconv.Quote(body["id"].(string)))
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write(jsonrpcErrorBody(id, jsonrpcInvalidParams, "Bad Request", nil))
+			return
+		}
+		serve.ServeHTTP(w, r)
+	})
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	header := http.Header{mcpProtocolVersionHeader: {mcpLatestLegacyVersion}}
+	te.post(t, te.token(), legacyCall(1, "tools/list", nil), header)
+
+	tail := func(n int) string {
+		methods := up.methods()
+		return strings.Join(methods[len(methods)-n:], ",")
+	}
+	mu.Lock()
+	refusal = "request"
+	mu.Unlock()
+	reply := te.post(t, te.token(), legacyCall(2, "tools/call", map[string]any{"name": "linear__create_issue"}), header)
+	if strings.Contains(reply.body, "done") || tail(2) != "tools/list,tools/call" {
+		t.Fatalf("a 400 about the request was resent: %s, upstream saw %v", reply.body, up.methods())
+	}
+
+	mu.Lock()
+	refusal = "null"
+	mu.Unlock()
+	reply = te.post(t, te.token(), legacyCall(3, "tools/call", map[string]any{"name": "linear__create_issue"}), header)
+	if !strings.Contains(reply.body, "done") || tail(4) != "tools/call,initialize,notifications/initialized,tools/call" {
+		t.Fatalf("a 400 refusing the session: %s, upstream saw %v", reply.body, up.methods())
+	}
+}
+
+func TestMCPListingWaitsForAHangingServerOnlyItsOwnBudget(t *testing.T) {
+	saved := mcpListPerUpstream
+	mcpListPerUpstream = 300 * time.Millisecond
+	t.Cleanup(func() { mcpListPerUpstream = saved })
+
+	healthy := newFakeMCPServer(t, true)
+	hanging := newFakeMCPServer(t, true)
+	hanging.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	})
+	slow := mcpEndpointService(hanging)
+	slow.id, slow.name = "svc-slow", "slow"
+	te := newMCPTestEndpoint(t, healthy, mcpEndpointService(healthy), slow)
+
+	body, header := modernCall(1, "tools/list", nil)
+	start := time.Now()
+	reply := te.post(t, te.token(), body, header)
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the listing waited %v on a hanging server", took)
+	}
+	if got := strings.Join(toolNames(t, reply), ","); got != "linear__create_issue,linear__search" {
+		t.Fatalf("tools = %s", got)
+	}
+	if reply.json["result"].(map[string]any)["ttlMs"] != float64(0) {
+		t.Fatalf("a listing missing a server must say not to cache it: %s", reply.body)
+	}
+}
+
+func TestMCPMissBudgetGivesEachSignInOneReservedResolveAtATime(t *testing.T) {
+	b := newMCPMissBudget()
+	for b.admit("") {
+	}
+	b.recordSuccess("forged-with-a-real-id")
+	b.recordSuccess("real")
+	if !b.admit("forged-with-a-real-id") {
+		t.Fatal("a known sign-in gets the reserved share")
+	}
+	for i := 0; i < mcpKnownMissBurst; i++ {
+		if b.admit("forged-with-a-real-id") {
+			t.Fatal("one sign-in took the reserved share twice in a row")
+		}
+	}
+	if !b.admit("real") {
+		t.Fatal("another known sign-in must still get the reserved share")
+	}
+	b.mu.Lock()
+	b.known["forged-with-a-real-id"].reservedAt = time.Now().Add(-mcpKnownMissEvery)
+	b.mu.Unlock()
+	if !b.admit("forged-with-a-real-id") {
+		t.Fatal("a sign-in gets the reserved share again once its wait is over")
+	}
+}
+
+func TestMCPEndpointCapsListensAcrossSessions(t *testing.T) {
+	te := newMCPTestEndpoint(t, nil)
+	for i := 0; i < mcpGlobalListens; i++ {
+		te.ps.mcp.listenSlots <- struct{}{}
+	}
+	body, header := modernCall(1, "subscriptions/listen", nil)
+	reply := te.post(t, te.token(), body, header)
+	if reply.status != http.StatusTooManyRequests || !strings.Contains(reply.body, "Too many subscriptions are open on this proxy") {
+		t.Fatalf("listen with every slot taken = %d %s", reply.status, reply.body)
+	}
+	te.ps.mcp.listens.mu.Lock()
+	held := len(te.ps.mcp.listens.used)
+	te.ps.mcp.listens.mu.Unlock()
+	if held != 0 {
+		t.Fatal("a refused listen kept its session's slot")
+	}
+
+	<-te.ps.mcp.listenSlots
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, te.server.URL+"/mcp", strings.NewReader(body))
+	req.Header = header.Clone()
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+te.token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("listen with a free slot = %d", resp.StatusCode)
+	}
+}
+
+func TestMCPServerURLWithAnInternationalHostIsSentAsPunycode(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://bücher.example/mcp":      "xn--bcher-kva.example",
+		"https://bücher.example:8443/mcp": "xn--bcher-kva.example:8443",
+		"https://my_server.internal/mcp":  "my_server.internal",
+		"https://MCP.Example.com/mcp":     "MCP.Example.com",
+	} {
+		server := toMCPServer(serviceKindMCP, &api.AgentVaultServiceMCP{ServerURL: raw, Transport: mcpTransportStreamableHTTP})
+		if server == nil || server.url.Host != want {
+			t.Errorf("%s: host = %+v, want %s", raw, server, want)
+		}
+	}
+}
+
+func TestAgentVaultSessionClientDecodesTheAppKey(t *testing.T) {
+	var known, unknown api.AgentVaultSessionClient
+	if err := json.Unmarshal([]byte(`{"id":"https://claude.ai/oauth/mcp-oauth-client-metadata","name":"Claude","host":"claude.ai","key":"claude"}`), &known); err != nil {
+		t.Fatal(err)
+	}
+	if known.Key == nil || *known.Key != "claude" || known.Host == nil || *known.Host != "claude.ai" {
+		t.Fatalf("known app = %+v", known)
+	}
+	if err := json.Unmarshal([]byte(`{"id":"my-app","name":"My App","host":null,"key":null}`), &unknown); err != nil {
+		t.Fatal(err)
+	}
+	if unknown.Key != nil || unknown.Host != nil {
+		t.Fatalf("unknown app = %+v", unknown)
+	}
+	encoded, _ := json.Marshal(unknown)
+	if string(encoded) != `{"id":"my-app","name":"My App","host":null,"key":null}` {
+		t.Fatalf("hook payload client = %s", encoded)
 	}
 }

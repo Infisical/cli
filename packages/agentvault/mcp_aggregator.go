@@ -3,7 +3,10 @@ package agentvault
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -13,27 +16,25 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-	"golang.org/x/sync/singleflight"
 )
 
 const (
 	mcpToolSeparator             = "__"
 	mcpConnectTool               = "connect"
 	mcpListFanOut                = 8
-	mcpListPerUpstream           = 15 * time.Second
 	mcpListOverall               = 30 * time.Second
 	mcpMaxListPages              = 10
 	mcpMaxToolsPerUpstream       = 2000
-	mcpMaxListCacheEntries       = 4096
-	mcpListFreshMax              = 60 * time.Second
-	mcpListStaleMax              = mcpUpstreamIdleTTL
 	mcpToolsWarnAbove            = 256
-	mcpToolNameWarnAbove         = 64
 	mcpHealthyTTLMillis          = 300000
-	mcpReconnectMemory           = 10 * time.Minute
 	mcpMaxSafeInteger      int64 = 1<<53 - 1
 )
+
+// How long one server's listing may take. Every tools/list waits for the slowest server, since nothing is kept
+// between listings, so one that hangs costs each listing this much. A variable so tests can shorten it.
+var mcpListPerUpstream = 5 * time.Second
 
 var mcpPrefixedToolPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 
@@ -51,82 +52,12 @@ type mcpParamHeader struct {
 }
 
 type mcpServiceTools struct {
-	tools     []*mcpTool
-	byName    map[string]*mcpTool
-	fetchedAt time.Time
+	tools  []*mcpTool
+	byName map[string]*mcpTool
 }
 
 func (t *mcpServiceTools) has(name string) bool {
 	return t != nil && t.byName[name] != nil
-}
-
-// mcpListCache keeps each session's tool lists per service, briefly fresh and longer stale, so a server that
-// fails a list keeps its last good tools. Keyed by Agent Vault session, never shared between users.
-type mcpListCache struct {
-	mu        sync.Mutex
-	entries   map[mcpUpstreamKey]*mcpServiceTools
-	reconnect map[mcpUpstreamKey]time.Time
-	flights   singleflight.Group
-}
-
-func newMCPListCache() *mcpListCache {
-	return &mcpListCache{entries: make(map[mcpUpstreamKey]*mcpServiceTools), reconnect: make(map[mcpUpstreamKey]time.Time)}
-}
-
-func (c *mcpListCache) get(key mcpUpstreamKey) *mcpServiceTools {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry := c.entries[key]
-	if entry != nil && time.Since(entry.fetchedAt) > mcpListStaleMax {
-		delete(c.entries, key)
-		return nil
-	}
-	return entry
-}
-
-func (c *mcpListCache) put(key mcpUpstreamKey, tools *mcpServiceTools) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, ok := c.entries[key]; !ok && len(c.entries) >= mcpMaxListCacheEntries {
-		c.entries = make(map[mcpUpstreamKey]*mcpServiceTools)
-	}
-	c.entries[key] = tools
-	delete(c.reconnect, key)
-}
-
-func (c *mcpListCache) markReconnect(key mcpUpstreamKey) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.reconnect) >= mcpMaxListCacheEntries {
-		c.reconnect = make(map[mcpUpstreamKey]time.Time)
-	}
-	c.reconnect[key] = time.Now()
-}
-
-func (c *mcpListCache) needsReconnect(key mcpUpstreamKey) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	at, ok := c.reconnect[key]
-	return ok && time.Since(at) < mcpReconnectMemory
-}
-
-func (c *mcpListCache) evict(now time.Time, live func(string) bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for key, entry := range c.entries {
-		if now.Sub(entry.fetchedAt) > mcpListStaleMax || !live(key.session) {
-			delete(c.entries, key)
-		}
-	}
-	for key, at := range c.reconnect {
-		if now.Sub(at) > mcpReconnectMemory || !live(key.session) {
-			delete(c.reconnect, key)
-		}
-	}
-}
-
-func (e *mcpEndpoint) listFreshFor() time.Duration {
-	return min(e.ps.pollInterval(), mcpListFreshMax)
 }
 
 // Service names become the prefix of every tool name, split off at the first "__", so a name that holds one, or
@@ -225,6 +156,97 @@ func classifyExchange(x mcpExchange, svc *resolvedService) (mcpListOutcome, stri
 	return listOK, ""
 }
 
+// What a failed upstream exchange was, for the proxy log: enough to tell a server error from a timeout, a TLS
+// failure or a refusal. Never a body or a header.
+type mcpFailure struct {
+	status  int
+	code    string
+	rpcCode int
+	class   string
+}
+
+func failureOf(x mcpExchange) mcpFailure {
+	f := mcpFailure{status: x.status, code: x.verdict.code}
+	if code, _, ok := x.replyError(); ok {
+		f.rpcCode = code
+	}
+	switch {
+	case x.verdict.refusal != nil:
+		f.class = "refused by the proxy"
+	case x.outcome.upstreamAuth != nil:
+		f.class = "credential refused"
+	case x.verdict.code != "" && x.verdict.code != errorCodeUpstreamUnreachable:
+		f.class = "refused"
+	case x.forwardErr != nil:
+		f.class = transportErrorClass(x.forwardErr)
+	case x.err != nil:
+		f.class = replyErrorClass(x.err)
+	case x.status < 200 || x.status >= 300:
+		f.class = "http status"
+	case x.reply == nil:
+		f.class = "no reply"
+	case f.rpcCode != 0:
+		f.class = "json-rpc error"
+	}
+	return f
+}
+
+func transportErrorClass(err error) string {
+	var netErr net.Error
+	var dnsErr *net.DNSError
+	var certErr *tls.CertificateVerificationError
+	var recordErr tls.RecordHeaderError
+	var opErr *net.OpError
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.As(err, &dnsErr):
+		return "dns"
+	case errors.As(err, &certErr), errors.As(err, &recordErr):
+		return "tls"
+	case errors.As(err, &opErr):
+		return "connection"
+	}
+	return "other"
+}
+
+func replyErrorClass(err error) string {
+	var netErr net.Error
+	switch {
+	case errors.Is(err, errMCPUpstreamReply):
+		return "unreadable reply"
+	case errors.Is(err, errMCPUpstreamEra):
+		return "unsupported protocol version"
+	case errors.Is(err, errMCPBodyTooLarge):
+		return "reply too large"
+	case errors.Is(err, errMCPBusy):
+		return "proxy busy"
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	}
+	return "other"
+}
+
+func (f mcpFailure) fields(event *zerolog.Event) *zerolog.Event {
+	if f.status != 0 {
+		event = event.Int("status", f.status)
+	}
+	if f.code != "" {
+		event = event.Str("code", f.code)
+	}
+	if f.rpcCode != 0 {
+		event = event.Int("rpcCode", f.rpcCode)
+	}
+	if f.class != "" {
+		event = event.Str("errorClass", f.class)
+	}
+	return event
+}
+
 func (rc *mcpRequestCtx) upstreamKey(svc *resolvedService) mcpUpstreamKey {
 	return mcpUpstreamKey{session: rc.found.sessionID, service: svc.id}
 }
@@ -233,52 +255,28 @@ func serverOrigin(svc *resolvedService) string {
 	return svc.mcp.url.Scheme + "://" + strings.ToLower(svc.mcp.url.Host)
 }
 
-// listService returns the service's tools, from the cache while fresh. Concurrent misses for one session and
-// service share one listing, which runs to its own deadline so one client leaving doesn't fail the rest.
-func (rc *mcpRequestCtx) listService(ctx context.Context, svc *resolvedService, force bool) (*mcpServiceTools, mcpListOutcome, string) {
-	e := rc.e
-	key := rc.upstreamKey(svc)
+// listService asks the service's server for its tools. Nothing is kept: every listing asks again, and it ends with
+// the request that wanted it.
+func (rc *mcpRequestCtx) listService(ctx context.Context, svc *resolvedService) serviceListing {
 	if credentialPending(svc) {
+		outcome := listAdminBroken
 		if svc.personalValuesMissing && !svc.credentialNotConnected && !svc.credentialRemoved {
-			return e.lists.get(key), listLoginMissing, ""
+			outcome = listLoginMissing
 		}
-		return e.lists.get(key), listAdminBroken, ""
+		return serviceListing{svc: svc, outcome: outcome}
 	}
-	cached := e.lists.get(key)
-	if !force && cached != nil && time.Since(cached.fetchedAt) < e.listFreshFor() {
-		return cached, listOK, ""
-	}
-	type listed struct {
-		tools   *mcpServiceTools
-		outcome mcpListOutcome
-		message string
-	}
-	flightKey := key.session + "\x00" + key.service
-	result, _, _ := e.lists.flights.Do(flightKey, func() (any, error) {
-		listCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mcpListPerUpstream)
-		defer cancel()
-		tools, outcome, message := rc.fetchTools(listCtx, svc)
-		switch outcome {
-		case listOK:
-			e.lists.put(key, tools)
-		case listReconnect:
-			e.lists.markReconnect(key)
-		}
-		return listed{tools, outcome, message}, nil
-	})
-	got := result.(listed)
-	if got.outcome != listOK && got.tools == nil {
-		got.tools = cached
-	}
-	return got.tools, got.outcome, got.message
+	ctx, cancel := context.WithTimeout(ctx, mcpListPerUpstream)
+	defer cancel()
+	return rc.fetchTools(ctx, svc)
 }
 
-func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) (*mcpServiceTools, mcpListOutcome, string) {
+func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) serviceListing {
 	e := rc.e
 	up := e.upstreams.get(rc.upstreamKey(svc), serverOrigin(svc))
 	tools := &mcpServiceTools{byName: map[string]*mcpTool{}}
 	cursors := map[string]bool{}
 	cursor := ""
+	badNames := 0
 	for page := 0; page < mcpMaxListPages; page++ {
 		params := map[string]any{}
 		if cursor != "" {
@@ -286,25 +284,29 @@ func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) (
 		}
 		x := rc.request(ctx, svc, up, mcpOutbound{httpMethod: http.MethodPost, id: up.newID(), method: "tools/list", params: params}, mcpMaxListPageBytes, nil)
 		if outcome, message := classifyExchange(x, svc); outcome != listOK {
-			return nil, outcome, message
+			return serviceListing{svc: svc, outcome: outcome, message: message, failure: failureOf(x)}
 		}
 		if code, message, ok := x.replyError(); ok {
 			log.Warn().Str("service", svc.name).Int("code", code).Str("upstreamMessage", truncateLogged(message, 256)).
 				Msg("agent-vault: the MCP server refused tools/list")
-			return nil, listFailed, ""
+			return serviceListing{svc: svc, outcome: listFailed, failure: failureOf(x)}
 		}
 		var result struct {
 			Tools      []json.RawMessage `json:"tools"`
 			NextCursor string            `json:"nextCursor"`
 		}
 		if json.Unmarshal(x.reply["result"], &result) != nil {
-			return nil, listFailed, ""
+			return serviceListing{svc: svc, outcome: listFailed, failure: mcpFailure{status: x.status, class: "unreadable result"}}
 		}
 		for _, raw := range result.Tools {
 			if len(tools.tools) >= mcpMaxToolsPerUpstream {
 				break
 			}
-			if tool := parseUpstreamTool(svc, raw); tool != nil && tools.byName[tool.name] == nil {
+			tool, badName := parseUpstreamTool(svc, raw)
+			if badName {
+				badNames++
+			}
+			if tool != nil && tools.byName[tool.name] == nil {
 				tools.tools = append(tools.tools, tool)
 				tools.byName[tool.name] = tool
 			}
@@ -315,26 +317,28 @@ func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) (
 		cursors[result.NextCursor] = true
 		cursor = result.NextCursor
 	}
+	if badNames > 0 {
+		// Every listing finds the same names again, so one line per service a minute is enough.
+		if emit, _ := e.ps.refusalLogs.admit("mcp tool names "+svc.id, time.Now()); emit {
+			log.Warn().Str("door", "mcp").Str("service", svc.name).Int("tools", badNames).
+				Msg("agent-vault: left out tools whose prefixed names are longer than 128 characters or use characters MCP clients don't accept")
+		}
+	}
 	sort.Slice(tools.tools, func(i, j int) bool { return tools.tools[i].name < tools.tools[j].name })
-	tools.fetchedAt = time.Now()
-	return tools, listOK, ""
+	return serviceListing{svc: svc, tools: tools, outcome: listOK}
 }
 
 // parseUpstreamTool keeps a tool the client can call by its prefixed name and whose x-mcp-header annotations are
-// valid. The annotations are taken out of what the client sees: the proxy mirrors them itself on the way up.
-func parseUpstreamTool(svc *resolvedService, raw json.RawMessage) *mcpTool {
+// valid. The annotations are taken out of what the client sees: the proxy mirrors them itself on the way up. badName
+// is set when the tool was left out for its name.
+func parseUpstreamTool(svc *resolvedService, raw json.RawMessage) (*mcpTool, bool) {
 	var object map[string]json.RawMessage
 	if json.Unmarshal(raw, &object) != nil {
-		return nil
+		return nil, false
 	}
 	name, ok := jsonString(object["name"])
-	prefixed := svc.name + mcpToolSeparator + name
-	if !ok || name == "" || !mcpPrefixedToolPattern.MatchString(prefixed) {
-		log.Debug().Str("service", svc.name).Msg("agent-vault: left out a tool whose name can't be offered through the MCP endpoint")
-		return nil
-	}
-	if len(prefixed) > mcpToolNameWarnAbove {
-		log.Debug().Str("tool", prefixed).Msg("agent-vault: a tool name is longer than some MCP clients accept")
+	if !ok || name == "" || !mcpPrefixedToolPattern.MatchString(svc.name+mcpToolSeparator+name) {
+		return nil, true
 	}
 	tool := &mcpTool{name: name, object: object}
 	if schemaRaw, ok := object["inputSchema"]; ok {
@@ -342,19 +346,19 @@ func parseUpstreamTool(svc *resolvedService, raw json.RawMessage) *mcpTool {
 		dec.UseNumber()
 		var schema any
 		if dec.Decode(&schema) != nil {
-			return nil
+			return nil, false
 		}
 		headers, valid := collectMCPHeaders(schema, nil, true, map[string]bool{})
 		if !valid {
 			log.Warn().Str("service", svc.name).Str("tool", truncateLogged(name, mcpMaxLoggedTool)).
 				Msg("agent-vault: left out a tool whose x-mcp-header annotations are invalid")
-			return nil
+			return nil, false
 		}
 		tool.headers = headers
 		if len(headers) > 0 {
 			stripped, ok := encodeJSON(stripMCPHeaders(schema))
 			if !ok {
-				return nil
+				return nil, false
 			}
 			copied := make(map[string]json.RawMessage, len(object))
 			for k, v := range object {
@@ -364,7 +368,7 @@ func parseUpstreamTool(svc *resolvedService, raw json.RawMessage) *mcpTool {
 			tool.object = copied
 		}
 	}
-	return tool
+	return tool, false
 }
 
 // collectMCPHeaders finds every x-mcp-header annotation and checks it against the 2026-07-28 rules: reachable from
@@ -503,6 +507,7 @@ type serviceListing struct {
 	tools   *mcpServiceTools
 	outcome mcpListOutcome
 	message string
+	failure mcpFailure
 }
 
 // listAll lists every usable service at once, at most mcpListFanOut per request and mcpGlobalListSlots across the
@@ -518,22 +523,22 @@ func (rc *mcpRequestCtx) listAll(ctx context.Context, services []*resolvedServic
 		wg.Add(1)
 		go func(i int, svc *resolvedService) {
 			defer wg.Done()
+			waited := serviceListing{svc: svc, outcome: listFailed, failure: mcpFailure{class: "no listing slot in time"}}
 			select {
 			case slots <- struct{}{}:
 			case <-ctx.Done():
-				out[i] = serviceListing{svc: svc, tools: e.lists.get(rc.upstreamKey(svc)), outcome: listFailed}
+				out[i] = waited
 				return
 			}
 			defer func() { <-slots }()
 			select {
 			case e.listSlots <- struct{}{}:
 			case <-ctx.Done():
-				out[i] = serviceListing{svc: svc, tools: e.lists.get(rc.upstreamKey(svc)), outcome: listFailed}
+				out[i] = waited
 				return
 			}
 			defer func() { <-e.listSlots }()
-			tools, outcome, message := rc.listService(ctx, svc, false)
-			out[i] = serviceListing{svc: svc, tools: tools, outcome: outcome, message: message}
+			out[i] = rc.listService(ctx, svc)
 		}(i, svc)
 	}
 	wg.Wait()
@@ -569,17 +574,10 @@ func (e *mcpEndpoint) serveToolsList(w http.ResponseWriter, r *http.Request, rc 
 			tools = appendTools(tools, l.svc, l.tools)
 		case listFailed:
 			degraded = true
-			tools = appendTools(tools, l.svc, l.tools)
-			log.Warn().Str("door", "mcp").Str("service", l.svc.name).Bool("stale", l.tools != nil).
-				Msg("agent-vault: couldn't list the MCP server's tools")
+			l.failure.fields(log.Warn().Str("door", "mcp").Str("service", l.svc.name)).
+				Msg("agent-vault: couldn't list the MCP server's tools, so they are left out of this listing")
 		case listLoginMissing, listReconnect:
-			// A server's own connect tool takes the name, so its last known tools are offered instead; calling any of
-			// them says how to connect.
-			if l.tools.has(mcpConnectTool) {
-				tools = appendTools(tools, l.svc, l.tools)
-			} else {
-				tools = append(tools, placeholderTool(l.svc))
-			}
+			tools = append(tools, placeholderTool(l.svc))
 		case listAdminBroken:
 			log.Warn().Str("door", "mcp").Str("service", l.svc.name).
 				Msg("agent-vault: an MCP service's credential needs an admin, so its tools are left out")
@@ -624,6 +622,8 @@ func appendTools(out []any, svc *resolvedService, tools *mcpServiceTools) []any 
 	return out
 }
 
+// serveToolsCall sends the call straight to its server: the proxy keeps no tool list to check it against, so the
+// server answers for a tool it doesn't have. Only what the proxy decides itself is answered here.
 func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc *mcpRequestCtx) {
 	name, ok := jsonString(rc.msg.params["name"])
 	if !ok || name == "" {
@@ -635,7 +635,8 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 	usable, _ := endpointServices(rc.found.services)
 	serviceName, tool, split := strings.Cut(name, mcpToolSeparator)
 	var svc *resolvedService
-	if split && tool != "" {
+	// A name no listing could have offered is unknown without asking the server.
+	if split && tool != "" && mcpPrefixedToolPattern.MatchString(name) {
 		for _, candidate := range usable {
 			if candidate.name == serviceName {
 				svc = candidate
@@ -664,7 +665,6 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 		return
 	}
 	rc.log.service = svc.name
-	key := rc.upstreamKey(svc)
 
 	switch {
 	case svc.credentialRemoved || svc.credentialNotConnected:
@@ -673,48 +673,36 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 	case svc.personalValuesMissing:
 		refuse(connectText(svc))
 		return
-	// Before the tool list, which already hides the tool: the app may still offer it from a list it read before the
-	// restriction, and should hear why it can't be called rather than that it doesn't exist.
+	// The listing already hides the tool, but the app may still offer it from a list it read before the restriction,
+	// and should hear why it can't be called rather than that it doesn't exist.
 	case svc.allowedTools != nil && !svc.allowedTools[tool] && tool != mcpConnectTool:
 		refuse(unlistedToolMessage(tool, svc.name))
 		return
 	}
 
-	up := e.upstreams.get(key, serverOrigin(svc))
-	era, _, _ := up.state()
-	var listed *mcpServiceTools
-	if era != mcpEraLegacy {
-		tools, outcome, message := rc.listService(r.Context(), svc, false)
-		switch outcome {
+	// The placeholder connect tool is the proxy's own, so a call to it takes a listing to tell it from the server's
+	// own connect tool and to say whether the member still has to reconnect.
+	if tool == mcpConnectTool {
+		l := rc.listService(r.Context(), svc)
+		switch l.outcome {
 		case listSessionEnded, listEndpointDisabled:
-			rc.endSession(w, outcome)
+			rc.endSession(w, l.outcome)
 			return
 		case listFreeLimit:
-			refuse(message)
+			refuse(l.message)
 			return
 		case listReconnect:
-			refuse(firstNonEmpty(message, reconnectText(svc)))
+			refuse(firstNonEmpty(l.message, reconnectText(svc)))
 			return
 		case listAdminBroken:
-			refuse(firstNonEmpty(message, adminSetupText(svc)))
+			refuse(firstNonEmpty(l.message, adminSetupText(svc)))
 			return
+		case listOK:
+			if !l.tools.has(mcpConnectTool) {
+				refuse(connectedNowText(svc))
+				return
+			}
 		}
-		listed = tools
-	} else {
-		listed = e.lists.get(key)
-	}
-
-	if tool == mcpConnectTool && listed != nil && !listed.has(mcpConnectTool) {
-		if e.lists.needsReconnect(key) {
-			refuse(reconnectText(svc))
-			return
-		}
-		refuse(connectedNowText(svc))
-		return
-	}
-	if listed != nil && !listed.has(tool) {
-		rc.unknownTool(w, svc, name)
-		return
 	}
 
 	if !e.calls.acquire(rc.found.sessionID) {
@@ -722,7 +710,7 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 		return
 	}
 	defer e.calls.release(rc.found.sessionID)
-	e.callTool(w, r, rc, svc, up, listed.byNameOrNil(tool), tool, arguments)
+	e.callTool(w, r, rc, svc, e.upstreams.get(rc.upstreamKey(svc), serverOrigin(svc)), tool, arguments)
 }
 
 func (t *mcpServiceTools) byNameOrNil(name string) *mcpTool {

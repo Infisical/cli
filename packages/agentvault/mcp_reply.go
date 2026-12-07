@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/rs/zerolog/log"
 )
 
 const maxTraceparentLen = 128
@@ -57,7 +59,7 @@ func (rc *mcpRequestCtx) endSession(w http.ResponseWriter, outcome mcpListOutcom
 // callTool sends one tools/call upstream and relays the answer. Progress notifications are passed on, with the
 // client's own token, once the client accepts an event stream; so are keep-alives while a call runs long, which an
 // idle tunnel would otherwise cut.
-func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRequestCtx, svc *resolvedService, up *mcpServerConn, tool *mcpTool, toolName string, arguments json.RawMessage) {
+func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRequestCtx, svc *resolvedService, up *mcpServerConn, toolName string, arguments json.RawMessage) {
 	params := map[string]any{"name": toolName}
 	if arguments != nil && string(bytes.TrimSpace(arguments)) != "null" {
 		params["arguments"] = arguments
@@ -76,7 +78,7 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 		params["_meta"] = meta
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), mcpCallMaxDuration)
+	ctx, cancel := context.WithTimeout(r.Context(), e.callMax)
 	defer cancel()
 
 	progress := make(chan json.RawMessage, 64)
@@ -88,20 +90,22 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 			default:
 			}
 		}
-		msg := mcpOutbound{httpMethod: http.MethodPost, id: up.newID(), method: mcpMethodToolsCall, params: params, name: toolName, paramHdrs: tool.paramHeaders(arguments)}
+		msg := mcpOutbound{httpMethod: http.MethodPost, id: up.newID(), method: mcpMethodToolsCall, params: params, name: toolName}
 		x := rc.request(ctx, svc, up, msg, mcpMaxCallReply, onProgress)
-		// A server that wants headers the cached schema didn't name has changed the tool: list again, then retry once.
+		// The call goes without Mcp-Param headers, since the proxy keeps no tool schemas. A server that wants them
+		// refuses before it runs the tool, so list the service for them and send the call once more.
 		if code, _, ok := x.replyError(); ok && code == mcpHeaderMismatch && x.reachedServer() {
 			if era, _, _ := up.state(); era == mcpEraModern {
-				fresh, outcome, _ := rc.listService(ctx, svc, true)
-				if outcome == listOK {
-					msg.id = up.newID()
-					msg.paramHdrs = fresh.byNameOrNil(toolName).paramHeaders(arguments)
-					x = rc.request(ctx, svc, up, msg, mcpMaxCallReply, onProgress)
+				if listed := rc.listService(ctx, svc); listed.outcome == listOK {
+					if headers := listed.tools.byNameOrNil(toolName).paramHeaders(arguments); len(headers) > 0 {
+						msg.id = up.newID()
+						msg.paramHdrs = headers
+						x = rc.request(ctx, svc, up, msg, mcpMaxCallReply, onProgress)
+					}
 				}
 			}
 		}
-		// Once per app call, however many exchanges the era probe, a forgotten session or a relist took.
+		// Once per app call, however many exchanges the era probe, a forgotten session or a listing for headers took.
 		if x.verdict.decision == decisionBrokered {
 			rc.e.ps.usage.add(1)
 		}
@@ -169,13 +173,16 @@ func (rc *mcpRequestCtx) callReply(svc *resolvedService, x mcpExchange) ([]byte,
 		return jsonrpcResultBody(id, toolErrorResult(text)), listOK
 	}
 	outcome, message := classifyExchange(x, svc)
+	// The server refused the credential, so the call's own row records it as sent; this one records the refusal.
+	if x.outcome.upstreamAuth != nil && (outcome == listReconnect || outcome == listAdminBroken) {
+		rc.recordInbound(svc, rc.log.tool, decisionBlocked)
+	}
 	switch outcome {
 	case listSessionEnded, listEndpointDisabled:
 		return nil, outcome
 	case listFreeLimit:
 		return toolError(decisionBlocked, message)
 	case listReconnect:
-		rc.e.lists.markReconnect(rc.upstreamKey(svc))
 		return toolError(decisionBlocked, firstNonEmpty(message, reconnectText(svc)))
 	case listAdminBroken:
 		return toolError(decisionBlocked, firstNonEmpty(message, adminSetupText(svc)))
@@ -198,6 +205,8 @@ func (rc *mcpRequestCtx) callReply(svc *resolvedService, x mcpExchange) ([]byte,
 	}
 	if x.err != nil || x.reply == nil || x.status < 200 || x.status >= 300 {
 		if x.reply == nil || x.status >= 500 || x.err != nil {
+			failureOf(x).fields(log.Warn().Str("door", "mcp").Str("service", svc.name)).
+				Msg("agent-vault: an MCP tool call failed upstream")
 			return toolError(decisionError, unreachableText(svc))
 		}
 	}

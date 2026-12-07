@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -40,6 +41,10 @@ type fakeMCPServer struct {
 	liveSession string
 	// Set for a server that takes no credential.
 	noAuth bool
+	// Set for a 2026-07-28 server that refuses a call without the Mcp-Param headers its tool names.
+	requireParamHeaders bool
+	// How long a tools/call runs, silently, before it answers.
+	callDelay time.Duration
 }
 
 type fakeMCPRequest struct {
@@ -139,6 +144,20 @@ func (f *fakeMCPServer) serve(w http.ResponseWriter, r *http.Request) {
 	case "tools/list":
 		writeFakeReply(w, body["id"], map[string]any{"tools": f.tools})
 	case "tools/call":
+		args, _ := params["arguments"].(map[string]any)
+		if f.modern && f.requireParamHeaders && params["name"] == "search" && args["team"] != nil && r.Header.Get("Mcp-Param-Team") == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write(jsonrpcErrorBody(json.RawMessage(strconv.Quote(body["id"].(string))), mcpHeaderMismatch, "Mcp-Param-Team is required", nil))
+			return
+		}
+		if f.callDelay > 0 {
+			select {
+			case <-time.After(f.callDelay):
+			case <-r.Context().Done():
+				return
+			}
+		}
 		result := f.callResult
 		if result == nil {
 			result = map[string]any{"content": []map[string]any{{"type": "text", "text": "done"}}}
@@ -190,7 +209,7 @@ func (r *mcpTestResolver) resolve(string, *sessionLogGrant) (*resolveResult, err
 	}
 	client := r.client
 	if client == nil {
-		client = &api.AgentVaultSessionClient{ID: "https://claude.ai/oauth/mcp-oauth-client-metadata", Name: "Claude", Host: ptr("claude.ai"), Verified: true}
+		client = &api.AgentVaultSessionClient{ID: "https://claude.ai/oauth/mcp-oauth-client-metadata", Name: "Claude", Host: ptr("claude.ai"), Key: ptr("claude")}
 	}
 	return &resolveResult{
 		SessionID:  mcpTestSession,
@@ -349,6 +368,7 @@ func toolNames(t *testing.T, reply mcpTestReply) []string {
 
 func TestMCPEndpointListsAndCallsAModernServer(t *testing.T) {
 	up := newFakeMCPServer(t, true)
+	up.requireParamHeaders = true
 	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
 
 	body, header := modernCall(1, "tools/list", nil)
@@ -376,6 +396,10 @@ func TestMCPEndpointListsAndCallsAModernServer(t *testing.T) {
 		t.Fatalf("result not relayed: %s", reply.body)
 	}
 	calls := up.seen()
+	// The call went without the headers the proxy keeps no schema for, was refused, and went again after a listing.
+	if got := strings.Join(up.methods(), ","); got != "tools/list,tools/call,tools/list,tools/call" {
+		t.Fatalf("upstream saw %s", got)
+	}
 	last := calls[len(calls)-1]
 	if last.method != "tools/call" || last.body["params"].(map[string]any)["name"] != "search" {
 		t.Fatalf("upstream call = %+v", last.body)

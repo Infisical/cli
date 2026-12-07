@@ -25,8 +25,6 @@ const (
 
 	mcpUpstreamIdleTTL  = 10 * time.Minute
 	mcpMaxUpstreams     = 4096
-	mcpEraHintTTL       = 24 * time.Hour
-	mcpMaxEraHints      = 4096
 	mcpProbeTimeout     = 5 * time.Second
 	mcpInitTimeout      = 10 * time.Second
 	mcpCancelTimeout    = 5 * time.Second
@@ -47,7 +45,7 @@ type mcpUpstreamKey struct {
 	service string
 }
 
-// One user's connection state with one MCP server. Only the era hint is shared between users.
+// One user's connection state with one MCP server, era included: nothing is shared between users.
 type mcpServerConn struct {
 	key    mcpUpstreamKey
 	origin string
@@ -93,19 +91,13 @@ func (u *mcpServerConn) dropLegacySession(stale string) {
 	}
 }
 
-type mcpEraHint struct {
-	era string
-	at  time.Time
-}
-
 type mcpUpstreamPool struct {
 	mu    sync.Mutex
 	conns map[mcpUpstreamKey]*mcpServerConn
-	eras  map[string]mcpEraHint
 }
 
 func newMCPUpstreamPool() *mcpUpstreamPool {
-	return &mcpUpstreamPool{conns: make(map[mcpUpstreamKey]*mcpServerConn), eras: make(map[string]mcpEraHint)}
+	return &mcpUpstreamPool{conns: make(map[mcpUpstreamKey]*mcpServerConn)}
 }
 
 func (p *mcpUpstreamPool) get(key mcpUpstreamKey, origin string) *mcpServerConn {
@@ -120,9 +112,6 @@ func (p *mcpUpstreamPool) get(key mcpUpstreamKey, origin string) *mcpServerConn 
 	}
 	if !ok {
 		up = &mcpServerConn{key: key, origin: origin}
-		if hint, ok := p.eras[origin]; ok && now.Sub(hint.at) < mcpEraHintTTL {
-			up.era = hint.era
-		}
 		if len(p.conns) >= mcpMaxUpstreams {
 			p.evictOldestLocked()
 		}
@@ -150,25 +139,6 @@ func (p *mcpUpstreamPool) evictOldestLocked() {
 	if victim != nil {
 		delete(p.conns, victim.key)
 	}
-}
-
-func (p *mcpUpstreamPool) learnEra(origin, era string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if _, ok := p.eras[origin]; !ok && len(p.eras) >= mcpMaxEraHints {
-		p.eras = make(map[string]mcpEraHint)
-	}
-	p.eras[origin] = mcpEraHint{era: era, at: time.Now()}
-}
-
-func (p *mcpUpstreamPool) eraHint(origin string) string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	hint, ok := p.eras[origin]
-	if !ok || time.Since(hint.at) >= mcpEraHintTTL {
-		return ""
-	}
-	return hint.era
 }
 
 // evict drops connections idle past the TTL, and those whose session no cache entry carries any more, which is
@@ -279,6 +249,22 @@ func (x mcpExchange) replyError() (int, string, bool) {
 		return 0, "", false
 	}
 	return e.Code, e.Message, true
+}
+
+// sessionLost is whether a legacy server refused the request's session rather than the request: a 404, or a 400
+// whose JSON-RPC error has a null id, which is how the TypeScript and Python SDKs refuse a session at the transport.
+// A 400 answering the request's own id is about the request, so it is never re-sent.
+func (x mcpExchange) sessionLost() bool {
+	if !x.reachedServer() {
+		return false
+	}
+	switch x.status {
+	case http.StatusNotFound:
+		return true
+	case http.StatusBadRequest:
+		return x.reply != nil && nullIDError(x.reply)
+	}
+	return false
 }
 
 func isModernJSONRPCError(status int, code int) bool {
@@ -431,6 +417,8 @@ func readMCPStream(ctx context.Context, body io.Reader, id string, limit int, bu
 	}
 	var data, line []byte
 	held := 0
+	// A CRLF a read split in two arrives as a line ending in CR and then a lone LF, which is not a blank line.
+	afterCR := false
 	defer func() { budget.give(held) }()
 	take := func(n int) bool {
 		if len(data)+len(line)+n > limit || !budget.take(n) {
@@ -467,15 +455,21 @@ func readMCPStream(ctx context.Context, body io.Reader, id string, limit int, bu
 			continue
 		}
 		if len(line) > 0 {
-			if isBlankSSELine(line) {
+			tailOfCRLF := afterCR && len(line) == 1 && line[0] == '\n'
+			afterCR = err == nil && line[len(line)-1] == '\r'
+			switch {
+			case tailOfCRLF:
+			case isBlankSSELine(line):
 				if reply, done := dispatch(); done {
 					return reply, nil
 				}
-			} else if value, ok := sseDataValue(line); ok {
-				if len(data) > 0 {
-					data = append(data, '\n')
+			default:
+				if value, ok := sseDataValue(line); ok {
+					if len(data) > 0 {
+						data = append(data, '\n')
+					}
+					data = append(data, value...)
 				}
-				data = append(data, value...)
 			}
 			line = line[:0]
 		}
@@ -525,7 +519,6 @@ func (rc *mcpRequestCtx) request(ctx context.Context, svc *resolvedService, up *
 		if x.learnsModern() {
 			if era == "" {
 				up.setModern()
-				rc.e.upstreams.learnEra(up.origin, mcpEraModern)
 			}
 			return x
 		}
@@ -543,7 +536,7 @@ func (rc *mcpRequestCtx) request(ctx context.Context, svc *resolvedService, up *
 		legacy := msg
 		legacy.era, legacy.session, legacy.version = mcpEraLegacy, session, version
 		x := rc.send(ctx, svc, legacy, limit, onProgress)
-		if attempt == 0 && session != "" && x.reachedServer() && (x.status == http.StatusNotFound || x.status == http.StatusBadRequest) {
+		if attempt == 0 && session != "" && x.sessionLost() {
 			up.dropLegacySession(session)
 			continue
 		}
@@ -610,15 +603,19 @@ func (rc *mcpRequestCtx) ensureLegacySession(ctx context.Context, svc *resolvedS
 		if !validMCPSessionID(session) {
 			session = ""
 		}
-		up.setLegacy(session, result.ProtocolVersion)
-		rc.e.upstreams.learnEra(up.origin, mcpEraLegacy)
-		rc.send(initCtx, svc, mcpOutbound{
+		// The session is ready only once the server accepted initialized: until then a concurrent request must wait
+		// here rather than reach a server that may refuse it, and a refused notification fails the handshake.
+		note := rc.send(initCtx, svc, mcpOutbound{
 			httpMethod: http.MethodPost,
 			method:     "notifications/initialized",
 			era:        mcpEraLegacy,
 			version:    result.ProtocolVersion,
 			session:    session,
 		}, 0, nil)
+		if !note.reachedServer() || note.status < 200 || note.status >= 300 {
+			return nil, &mcpExchangeError{note}
+		}
+		up.setLegacy(session, result.ProtocolVersion)
 		return opened{session, result.ProtocolVersion}, nil
 	})
 	if err != nil {
@@ -753,5 +750,4 @@ func (e *mcpEndpoint) evictUpstreams(now time.Time) {
 	for _, up := range e.upstreams.evict(now, e.ps.mcpCache.hasSession) {
 		go e.endLegacySession(up)
 	}
-	e.lists.evict(now, e.ps.mcpCache.hasSession)
 }
