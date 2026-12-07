@@ -114,6 +114,11 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 				values[j] = f.walkValue(value, dbName, collection, path, visibility, applyRules)
 			}
 			body[i].Value = values
+		case "inprog":
+			// currentOp shows other clients' commands, literal values included.
+			if cmd == "currentop" && f.masker != nil {
+				body[i].Value = f.walkValue(elem.Value, "", "", nil, masking.FieldVisible, false)
+			}
 		case "writeErrors":
 			// A duplicate key error quotes the value that collided.
 			if errs, ok := elem.Value.(bson.A); ok {

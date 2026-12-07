@@ -356,3 +356,18 @@ func TestFilterMasksDistinctThroughArrayIndexes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, bson.TypeNull, values[0].Type)
 }
+
+func TestFilterMasksCurrentOpByPattern(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		OutputMasker: masking.NewMatcherMasker([]masking.Matcher{regexp.MustCompile(`\d{3}-\d{2}-\d{4}`)}),
+	})
+	reply := marshal(t, bson.D{
+		{Key: "ok", Value: 1.0},
+		{Key: "inprog", Value: bson.A{bson.D{{Key: "command", Value: bson.D{{Key: "filter", Value: bson.D{{Key: "ssn", Value: "123-45-6789"}}}}}}}},
+	})
+
+	filtered, _, err := f.filterReply("currentOp", "admin", nil, reply)
+
+	require.NoError(t, err)
+	require.Equal(t, "[MASKED]", bson.Raw(filtered).Lookup("inprog", "0", "command", "filter", "ssn").StringValue())
+}
