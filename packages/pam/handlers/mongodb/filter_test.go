@@ -562,3 +562,20 @@ func TestFilterCapsResumableFinds(t *testing.T) {
 	require.NotNil(t, kill)
 	require.Len(t, batchOf(t, filtered), 1)
 }
+
+func TestFilterWithholdsChangeEventFragmentsWithoutACollection(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn")})
+	fragment := bson.D{
+		{Key: "_id", Value: bson.D{{Key: "_data", Value: resumeToken}}},
+		{Key: "splitEvent", Value: bson.D{{Key: "fragment", Value: int32(2)}, {Key: "of", Value: int32(2)}}},
+		{Key: "fullDocumentBeforeChange", Value: bson.D{{Key: "ssn", Value: "123-45-6789"}}},
+	}
+
+	reply, _, err := f.filterReply("getMore", "crm", nil, changeStreamReply(t, "crm.$cmd.aggregate", fragment))
+
+	require.NoError(t, err)
+	out := batchOf(t, reply)[0]
+	require.True(t, isNull(t, out, "fullDocumentBeforeChange"))
+	require.Equal(t, resumeToken, str(out, "_id", "_data"))
+	require.EqualValues(t, 2, out.Lookup("splitEvent", "fragment").Int32())
+}

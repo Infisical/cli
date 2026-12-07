@@ -238,19 +238,25 @@ func allChangeEvents(batch bson.A) bool {
 // filterChangeEvent applies the field rules to the documents a change event carries. The fields that describe
 // the event pass unchanged, since the driver resumes the stream from the token in _id.
 func (f *responseFilter) filterChangeEvent(event bson.D, database, collection string) bson.D {
+	known := true
 	if strings.HasPrefix(collection, "$cmd.") {
-		// A database or cluster-wide stream names each event's collection in ns.
-		if db, coll, ok := changeEventNamespace(event); ok {
+		// A database or cluster-wide stream names each event's collection in ns, which a large event split into
+		// fragments carries in only one of them.
+		var db, coll string
+		if db, coll, known = changeEventNamespace(event); known {
 			database, collection = db, coll
 		}
 	}
 	applyRules := f.appliesRules(collection)
 	for i, elem := range event {
-		switch elem.Key {
-		case "_id", "operationType", "clusterTime", "wallTime", "ns", "to", "lsid", "txnNumber", "collectionUUID", "splitEvent", "nsType":
-		case "fullDocument", "fullDocumentBeforeChange", "documentKey":
+		switch {
+		case changeEventEnvelope[elem.Key]:
+		case !known && f.rules != nil:
+			// Without the collection no rule can be matched, so the event's document parts are withheld.
+			event[i].Value = nil
+		case elem.Key == "fullDocument", elem.Key == "fullDocumentBeforeChange", elem.Key == "documentKey":
 			event[i].Value = f.walkValue(elem.Value, database, collection, nil, masking.FieldDescend, applyRules)
-		case "updateDescription":
+		case elem.Key == "updateDescription":
 			if desc, ok := elem.Value.(bson.D); ok {
 				event[i].Value = f.filterUpdateDescription(desc, database, collection, applyRules)
 			} else {
@@ -262,6 +268,12 @@ func (f *responseFilter) filterChangeEvent(event bson.D, database, collection st
 		}
 	}
 	return event
+}
+
+// changeEventEnvelope lists the change event fields that describe the event rather than hold document data.
+var changeEventEnvelope = map[string]bool{
+	"_id": true, "operationType": true, "clusterTime": true, "wallTime": true, "ns": true, "to": true, "lsid": true,
+	"txnNumber": true, "collectionUUID": true, "splitEvent": true, "nsType": true,
 }
 
 func changeEventNamespace(event bson.D) (string, string, bool) {
