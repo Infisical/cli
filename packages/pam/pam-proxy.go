@@ -312,9 +312,7 @@ func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMCo
 			outputMatchers = append(outputMatchers, re)
 		}
 		if rule.AccountCredentials {
-			for _, secret := range masking.CredentialSecrets(credentialValues(credentials)) {
-				outputMatchers = append(outputMatchers, regexp.MustCompile(regexp.QuoteMeta(secret)))
-			}
+			outputMatchers = append(outputMatchers, masking.CredentialMatchers(credentialValues(credentials))...)
 		}
 		if rule.CreditCards {
 			outputMatchers = append(outputMatchers, masking.CardNumbers())
