@@ -598,3 +598,21 @@ func TestFilterShowsDistinctListedUnderEitherReading(t *testing.T) {
 	require.Equal(t, "ana@acme.com", str(element, "values", "0", "email"))
 	require.True(t, isNull(t, element, "values", "0", "kind"))
 }
+
+func TestFilterMatchesDottedKeysAsPaths(t *testing.T) {
+	doc := bson.D{{Key: "address.street", Value: "1 Main St"}, {Key: "address.country", Value: "PT"}}
+
+	masked, _, err := testFilter(MongoDBProxyConfig{
+		ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.address.street"),
+	}).filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 0, doc))
+	require.NoError(t, err)
+	require.True(t, isNull(t, batchOf(t, masked)[0], "address.street"))
+	require.Equal(t, "PT", str(batchOf(t, masked)[0], "address.country"))
+
+	shown, _, err := testFilter(MongoDBProxyConfig{
+		ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.address.country"),
+	}).filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 0, doc))
+	require.NoError(t, err)
+	require.True(t, isNull(t, batchOf(t, shown)[0], "address.street"))
+	require.Equal(t, "PT", str(batchOf(t, shown)[0], "address.country"))
+}
