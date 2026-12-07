@@ -318,15 +318,23 @@ func (f *responseFilter) filterUpdateDescription(desc bson.D, database, collecti
 }
 
 // walkDotted walks a value named by a dotted path, such as a distinct key or an updated field. A numeric
-// segment is an array index or an object key named like one, so the value is walked under both readings and
-// stays masked wherever either one masks it.
+// segment is an array index or an object key named like one. In mask listed mode the value is walked under both
+// readings and stays masked wherever either one masks it. In show only mode it's shown if listed under either.
 func (f *responseFilter) walkDotted(value any, database, collection, key string, applyRules bool) any {
 	path := strings.Split(key, ".")
 	if !applyRules {
 		return f.walkValue(value, database, collection, path, masking.FieldVisible, false)
 	}
-	value = f.walkValue(value, database, collection, path, f.rules.Field(database, collection, path), true)
-	if stripped := fieldPath(key); len(stripped) != len(path) {
+	stripped := fieldPath(key)
+	visibility := f.rules.Field(database, collection, path)
+	if f.rules.ShowOnly() {
+		if visibility == masking.FieldHidden && len(stripped) != len(path) {
+			path, visibility = stripped, f.rules.Field(database, collection, stripped)
+		}
+		return f.walkValue(value, database, collection, path, visibility, true)
+	}
+	value = f.walkValue(value, database, collection, path, visibility, true)
+	if len(stripped) != len(path) {
 		value = f.walkValue(value, database, collection, stripped, f.rules.Field(database, collection, stripped), true)
 	}
 	return value

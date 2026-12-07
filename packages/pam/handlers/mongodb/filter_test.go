@@ -579,3 +579,22 @@ func TestFilterWithholdsChangeEventFragmentsWithoutACollection(t *testing.T) {
 	require.Equal(t, resumeToken, str(out, "_id", "_data"))
 	require.EqualValues(t, 2, out.Lookup("splitEvent", "fragment").Int32())
 }
+
+func TestFilterShowsDistinctListedUnderEitherReading(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.profile.2024.ssn", "crm.customers.contacts.email"),
+	})
+	distinct := func(key string, values bson.A) bson.Raw {
+		filtered, _, err := f.filterReply("distinct", "crm",
+			marshal(t, bson.D{{Key: "distinct", Value: "customers"}, {Key: "key", Value: key}}),
+			marshal(t, bson.D{{Key: "ok", Value: 1.0}, {Key: "values", Value: values}}))
+		require.NoError(t, err)
+		return filtered
+	}
+
+	require.Equal(t, "123-45-6789", str(distinct("profile.2024.ssn", bson.A{"123-45-6789"}), "values", "0"))
+	require.Equal(t, "ana@acme.com", str(distinct("contacts.0.email", bson.A{"ana@acme.com"}), "values", "0"))
+	element := distinct("contacts.0", bson.A{bson.D{{Key: "email", Value: "ana@acme.com"}, {Key: "kind", Value: "work"}}})
+	require.Equal(t, "ana@acme.com", str(element, "values", "0", "email"))
+	require.True(t, isNull(t, element, "values", "0", "kind"))
+}
