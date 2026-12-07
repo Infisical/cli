@@ -94,19 +94,7 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 			}
 			key, _ := command.Lookup("key").StringValueOK()
 			applyRules := f.appliesRules(collection)
-			path := strings.Split(key, ".")
-			visibility := masking.FieldVisible
-			if applyRules {
-				// A numeric segment is an array index or an object key named like one, so it's masked if
-				// either reading is.
-				visibility = f.rules.Field(dbName, collection, path)
-				if stripped := fieldPath(key); len(stripped) != len(path) {
-					strippedVisibility := f.rules.Field(dbName, collection, stripped)
-					if visibilityRank(strippedVisibility) > visibilityRank(visibility) {
-						visibility, path = strippedVisibility, stripped
-					}
-				}
-			}
+			path, visibility := f.dottedField(dbName, collection, key, applyRules)
 			if f.maxRows > 0 && len(values) > f.maxRows {
 				values = values[:f.maxRows]
 			}
@@ -154,6 +142,7 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*curs
 	var id int64
 	batchIndex := -1
 	idIndex := -1
+	changeStream := false
 	for i, elem := range cursor {
 		switch elem.Key {
 		case "ns":
@@ -168,6 +157,9 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*curs
 			}
 		case "firstBatch", "nextBatch":
 			batchIndex = i
+		case "postBatchResumeToken":
+			// Only a change stream cursor carries one.
+			changeStream = true
 		}
 	}
 	if batchIndex < 0 {
@@ -183,7 +175,8 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*curs
 	applyRules := f.appliesRules(collection)
 
 	var kill *cursorKill
-	if f.maxRows > 0 && !isMetadata {
+	// A change stream runs until the client closes it, so the cap would end the stream rather than limit a result.
+	if f.maxRows > 0 && !isMetadata && !changeStream {
 		countedID := id
 		if requestCursor >= 0 {
 			countedID = requestCursor
@@ -211,10 +204,113 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*curs
 	}
 
 	for i, doc := range batch {
+		if event, ok := doc.(bson.D); ok && changeStream && isChangeEvent(event) {
+			batch[i] = f.filterChangeEvent(event, database, collection)
+			continue
+		}
 		batch[i] = f.walkValue(doc, database, collection, nil, masking.FieldDescend, applyRules)
 	}
 	cursor[batchIndex].Value = batch
 	return kill, nil
+}
+
+// isChangeEvent reports whether a change stream document still has its resume token in _id, which the server
+// doesn't let a pipeline change.
+func isChangeEvent(doc bson.D) bool {
+	for _, elem := range doc {
+		if elem.Key == "_id" {
+			token, ok := elem.Value.(bson.D)
+			return ok && len(token) > 0 && token[0].Key == "_data"
+		}
+	}
+	return false
+}
+
+// filterChangeEvent applies the field rules to the documents a change event carries. The fields that describe
+// the event pass unchanged, since the driver resumes the stream from the token in _id.
+func (f *responseFilter) filterChangeEvent(event bson.D, database, collection string) bson.D {
+	if strings.HasPrefix(collection, "$cmd.") {
+		// A database or cluster-wide stream names each event's collection in ns.
+		if db, coll, ok := changeEventNamespace(event); ok {
+			database, collection = db, coll
+		}
+	}
+	applyRules := f.appliesRules(collection)
+	for i, elem := range event {
+		switch elem.Key {
+		case "_id", "operationType", "clusterTime", "wallTime", "ns", "to", "lsid", "txnNumber", "collectionUUID", "splitEvent", "nsType":
+		case "fullDocument", "fullDocumentBeforeChange", "documentKey":
+			event[i].Value = f.walkValue(elem.Value, database, collection, nil, masking.FieldDescend, applyRules)
+		case "updateDescription":
+			if desc, ok := elem.Value.(bson.D); ok {
+				event[i].Value = f.filterUpdateDescription(desc, database, collection, applyRules)
+			} else {
+				f.walkField(&event[i], database, collection, nil, applyRules)
+			}
+		default:
+			// Anything else, such as a field the client's pipeline added, is decided like a document field.
+			f.walkField(&event[i], database, collection, nil, applyRules)
+		}
+	}
+	return event
+}
+
+func changeEventNamespace(event bson.D) (string, string, bool) {
+	for _, elem := range event {
+		if elem.Key != "ns" {
+			continue
+		}
+		ns, _ := elem.Value.(bson.D)
+		var database, collection string
+		for _, part := range ns {
+			switch part.Key {
+			case "db":
+				database, _ = part.Value.(string)
+			case "coll":
+				collection, _ = part.Value.(string)
+			}
+		}
+		return database, collection, database != "" && collection != ""
+	}
+	return "", "", false
+}
+
+// filterUpdateDescription masks the new values an update event lists in updatedFields, each named by its dotted
+// path. The other parts name fields rather than hold their values, so only the pattern masker reads them.
+func (f *responseFilter) filterUpdateDescription(desc bson.D, database, collection string, applyRules bool) bson.D {
+	for i, elem := range desc {
+		fields, ok := elem.Value.(bson.D)
+		if elem.Key != "updatedFields" || !ok {
+			if f.masker != nil {
+				desc[i].Value = f.maskStrings(elem.Value)
+			}
+			continue
+		}
+		for j, field := range fields {
+			path, visibility := f.dottedField(database, collection, field.Key, applyRules)
+			fields[j].Value = f.walkValue(field.Value, database, collection, path, visibility, applyRules)
+			if f.masker != nil {
+				fields[j].Key = f.masker.MaskString(field.Key)
+			}
+		}
+	}
+	return desc
+}
+
+// dottedField decides a field named by a dotted path, such as a distinct key or an updated field. A numeric
+// segment is an array index or an object key named like one, so the field is masked if either reading is.
+func (f *responseFilter) dottedField(database, collection, key string, applyRules bool) ([]string, masking.FieldVisibility) {
+	path := strings.Split(key, ".")
+	if !applyRules {
+		return path, masking.FieldVisible
+	}
+	visibility := f.rules.Field(database, collection, path)
+	if stripped := fieldPath(key); len(stripped) != len(path) {
+		if strippedVisibility := f.rules.Field(database, collection, stripped); visibilityRank(strippedVisibility) > visibilityRank(visibility) {
+			return stripped, strippedVisibility
+		}
+	}
+	return path, visibility
 }
 
 // replyProtocolFields are the reply fields a driver acts on, which the pattern masker leaves alone.
@@ -355,19 +451,23 @@ func isMetadataNamespace(collection string) bool {
 }
 
 func (f *responseFilter) walkDoc(doc bson.D, database, collection string, prefix []string, applyRules bool) bson.D {
-	for i, elem := range doc {
-		path := append(prefix[:len(prefix):len(prefix)], elem.Key)
-		visibility := masking.FieldVisible
-		if applyRules {
-			visibility = f.rules.Field(database, collection, path)
-		}
-		doc[i].Value = f.walkValue(elem.Value, database, collection, path, visibility, applyRules)
-		if f.masker != nil {
-			// $arrayToObject and $group can name a field after a value.
-			doc[i].Key = f.masker.MaskString(elem.Key)
-		}
+	for i := range doc {
+		f.walkField(&doc[i], database, collection, prefix, applyRules)
 	}
 	return doc
+}
+
+func (f *responseFilter) walkField(elem *bson.E, database, collection string, prefix []string, applyRules bool) {
+	path := append(prefix[:len(prefix):len(prefix)], elem.Key)
+	visibility := masking.FieldVisible
+	if applyRules {
+		visibility = f.rules.Field(database, collection, path)
+	}
+	elem.Value = f.walkValue(elem.Value, database, collection, path, visibility, applyRules)
+	if f.masker != nil {
+		// $arrayToObject and $group can name a field after a value.
+		elem.Key = f.masker.MaskString(elem.Key)
+	}
 }
 
 // Array elements share their array's path, so a rule on a field covers it in every element.

@@ -406,3 +406,122 @@ func TestFilterMasksOtherReplyFieldsByPattern(t *testing.T) {
 	require.EqualValues(t, 1, out.Lookup("totalLinesWritten").Int32())
 	require.Equal(t, "123-45-6789", str(out, "errorLabels", "0"), "drivers act on protocol fields")
 }
+
+const resumeToken = "8264F1A2B3000000012B022C0100296E5A10046C1B5A"
+
+func changeEvent(coll string, fields ...bson.E) bson.D {
+	return append(bson.D{
+		{Key: "_id", Value: bson.D{{Key: "_data", Value: resumeToken}}},
+		{Key: "operationType", Value: "insert"},
+		{Key: "ns", Value: bson.D{{Key: "db", Value: "crm"}, {Key: "coll", Value: coll}}},
+	}, fields...)
+}
+
+func changeStreamReply(t *testing.T, ns string, events ...bson.D) bson.Raw {
+	t.Helper()
+	batch := bson.A{}
+	for _, event := range events {
+		batch = append(batch, event)
+	}
+	return marshal(t, bson.D{
+		{Key: "cursor", Value: bson.D{
+			{Key: "firstBatch", Value: batch},
+			{Key: "postBatchResumeToken", Value: bson.D{{Key: "_data", Value: resumeToken}}},
+			{Key: "id", Value: int64(42)},
+			{Key: "ns", Value: ns},
+		}},
+		{Key: "ok", Value: 1.0},
+	})
+}
+
+func TestFilterMasksChangeEventDocuments(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		ColumnRules:  rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn"),
+		OutputMasker: masking.NewMatcherMasker([]masking.Matcher{regexp.MustCompile(`8264F1[0-9A-F]+`)}),
+	})
+	event := changeEvent("customers",
+		bson.E{Key: "documentKey", Value: bson.D{{Key: "_id", Value: int32(1)}}},
+		bson.E{Key: "fullDocument", Value: customer(1)},
+	)
+
+	reply, kill, err := f.filterReply("aggregate", "crm", nil, changeStreamReply(t, "crm.customers", event))
+
+	require.NoError(t, err)
+	require.Nil(t, kill)
+	out := batchOf(t, reply)[0]
+	require.True(t, isNull(t, out, "fullDocument", "ssn"))
+	require.Equal(t, "Ana", str(out, "fullDocument", "name"))
+	require.Equal(t, resumeToken, str(out, "_id", "_data"), "the driver resumes from this token")
+	require.Equal(t, "insert", str(out, "operationType"))
+}
+
+func TestFilterShowOnlyKeepsChangeEventEnvelope(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers._id", "crm.customers.name"),
+	})
+	event := changeEvent("customers",
+		bson.E{Key: "documentKey", Value: bson.D{{Key: "_id", Value: int32(1)}}},
+		bson.E{Key: "fullDocument", Value: customer(1)},
+	)
+
+	reply, _, err := f.filterReply("aggregate", "crm", nil, changeStreamReply(t, "crm.customers", event))
+
+	require.NoError(t, err)
+	out := batchOf(t, reply)[0]
+	require.Equal(t, resumeToken, str(out, "_id", "_data"))
+	require.Equal(t, "customers", str(out, "ns", "coll"))
+	require.EqualValues(t, 1, out.Lookup("documentKey", "_id").Int32())
+	require.Equal(t, "Ana", str(out, "fullDocument", "name"))
+	require.True(t, isNull(t, out, "fullDocument", "ssn"))
+}
+
+func TestFilterUsesEachChangeEventsCollection(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn")})
+	customers := changeEvent("customers", bson.E{Key: "fullDocument", Value: bson.D{{Key: "ssn", Value: "123-45-6789"}}})
+	orders := changeEvent("orders", bson.E{Key: "fullDocument", Value: bson.D{{Key: "ssn", Value: "not a secret"}}})
+
+	reply, _, err := f.filterReply("aggregate", "crm", nil, changeStreamReply(t, "crm.$cmd.aggregate", customers, orders))
+
+	require.NoError(t, err)
+	events := batchOf(t, reply)
+	require.True(t, isNull(t, events[0], "fullDocument", "ssn"))
+	require.Equal(t, "not a secret", str(events[1], "fullDocument", "ssn"))
+}
+
+func TestFilterMasksUpdatedFields(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn", "crm.customers.contacts.email")})
+	event := changeEvent("customers", bson.E{Key: "updateDescription", Value: bson.D{
+		{Key: "updatedFields", Value: bson.D{
+			{Key: "ssn", Value: "123-45-6789"},
+			{Key: "name", Value: "Ana"},
+			{Key: "contacts.1.email", Value: "ana@home.com"},
+			{Key: "contacts.0", Value: bson.D{{Key: "email", Value: "ana@acme.com"}, {Key: "kind", Value: "work"}}},
+		}},
+		{Key: "removedFields", Value: bson.A{"nickname"}},
+	}})
+
+	reply, _, err := f.filterReply("getMore", "crm", nil, changeStreamReply(t, "crm.customers", event))
+
+	require.NoError(t, err)
+	out := batchOf(t, reply)[0]
+	fields := out.Lookup("updateDescription", "updatedFields").Document()
+	require.Equal(t, bson.TypeNull, fields.Lookup("ssn").Type)
+	require.Equal(t, "Ana", fields.Lookup("name").StringValue())
+	require.Equal(t, bson.TypeNull, fields.Lookup("contacts.1.email").Type)
+	require.Equal(t, bson.TypeNull, fields.Lookup("contacts.0", "email").Type)
+	require.Equal(t, "work", fields.Lookup("contacts.0", "kind").StringValue())
+	require.Equal(t, "nickname", str(out, "updateDescription", "removedFields", "0"))
+}
+
+func TestFilterDoesNotCapChangeStreams(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 1})
+
+	reply, kill, err := f.filterReply("aggregate", "crm", nil,
+		changeStreamReply(t, "crm.customers", changeEvent("customers"), changeEvent("customers"), changeEvent("customers")))
+
+	require.NoError(t, err)
+	require.Nil(t, kill)
+	require.Len(t, batchOf(t, reply), 3)
+	require.EqualValues(t, 42, cursorID(t, reply))
+	require.Empty(t, f.returned.seen)
+}
