@@ -327,7 +327,19 @@ func TestFilterForgetsKilledCursors(t *testing.T) {
 	require.Len(t, f.returned.seen, 1)
 
 	kill := marshal(t, bson.D{{Key: "killCursors", Value: "customers"}, {Key: "cursors", Value: bson.A{int64(42)}}})
-	_, _, err = f.filterReply("killCursors", "crm", kill, marshal(t, bson.D{{Key: "ok", Value: 1.0}}))
+
+	// A rejected killCursors closed nothing, so the count stays.
+	_, _, err = f.filterReply("killCursors", "crm", kill, marshal(t, bson.D{{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(14)}}))
+	require.NoError(t, err)
+	require.Len(t, f.returned.seen, 1)
+
+	// So does a getMore that fails for any reason other than the cursor being gone.
+	getMore := marshal(t, bson.D{{Key: "getMore", Value: int64(42)}, {Key: "collection", Value: "customers"}})
+	_, _, err = f.filterReply("getMore", "crm", getMore, marshal(t, bson.D{{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(2)}}))
+	require.NoError(t, err)
+	require.Len(t, f.returned.seen, 1)
+
+	_, _, err = f.filterReply("killCursors", "crm", kill, marshal(t, bson.D{{Key: "ok", Value: 1.0}, {Key: "cursorsKilled", Value: bson.A{int64(42)}}}))
 	require.NoError(t, err)
 	require.Empty(t, f.returned.seen)
 }

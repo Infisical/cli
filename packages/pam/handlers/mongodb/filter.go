@@ -228,19 +228,28 @@ func (f *responseFilter) forgetClosedCursors(cmd, dbName string, command bson.Ra
 	var collection string
 	switch cmd {
 	case "killcursors":
-		collection, _ = command.Lookup("killCursors").StringValueOK()
-		cursors, ok := command.Lookup("cursors").ArrayOK()
-		if !ok {
+		// Only the ids the server confirms it closed, so a rejected request can't reset a live cursor's count.
+		if !replyOK(body) {
 			return
 		}
-		values, _ := cursors.Values()
-		for _, value := range values {
-			if id, ok := value.AsInt64OK(); ok {
-				ids = append(ids, id)
+		collection, _ = command.Lookup("killCursors").StringValueOK()
+		for _, elem := range body {
+			if elem.Key != "cursorsKilled" && elem.Key != "cursorsNotFound" {
+				continue
+			}
+			killed, _ := elem.Value.(bson.A)
+			for _, value := range killed {
+				switch id := value.(type) {
+				case int64:
+					ids = append(ids, id)
+				case int32:
+					ids = append(ids, int64(id))
+				}
 			}
 		}
 	case "getmore":
-		if replyOK(body) {
+		// Only when the server no longer has the cursor (CursorNotFound), not on any failed getMore.
+		if replyOK(body) || replyCode(body) != cursorNotFoundCode {
 			return
 		}
 		collection, _ = command.Lookup("collection").StringValueOK()
@@ -255,6 +264,24 @@ func (f *responseFilter) forgetClosedCursors(cmd, dbName string, command bson.Ra
 	for _, id := range ids {
 		delete(f.returned.seen, fmt.Sprintf("%s.%s\x00%d", dbName, collection, id))
 	}
+}
+
+const cursorNotFoundCode = 43
+
+func replyCode(body bson.D) int64 {
+	for _, elem := range body {
+		if elem.Key == "code" {
+			switch v := elem.Value.(type) {
+			case int32:
+				return int64(v)
+			case int64:
+				return v
+			case float64:
+				return int64(v)
+			}
+		}
+	}
+	return 0
 }
 
 func replyOK(body bson.D) bool {
