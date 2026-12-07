@@ -46,7 +46,7 @@ func TestKubernetesSecretChainsOrdersABundleFromItsLeaf(t *testing.T) {
 	}
 	for name, bundle := range orders {
 		t.Run(name, func(t *testing.T) {
-			status, chains := kubernetesSecretChains(pemBundle(bundle...), "")
+			status, chains := kubernetesSecretChains(pemBundle(bundle...), "", newSignatureChecker(maxSignatureChecks))
 			if status != StatusOK || len(chains) != 1 {
 				t.Fatalf("expected one chain and status ok, got %d chains and %s", len(chains), status)
 			}
@@ -58,13 +58,13 @@ func TestKubernetesSecretChainsOrdersABundleFromItsLeaf(t *testing.T) {
 func TestKubernetesSecretChainsTreatsACASecretAsItsCertificate(t *testing.T) {
 	p := newTestPKI(t)
 
-	status, chains := kubernetesSecretChains(pemBundle(p.inter), "")
+	status, chains := kubernetesSecretChains(pemBundle(p.inter), "", newSignatureChecker(maxSignatureChecks))
 	if status != StatusOK || len(chains) != 1 {
 		t.Fatalf("expected one chain and status ok, got %d chains and %s", len(chains), status)
 	}
 	assertChain(t, chains[0], ChainKindCA, p.inter)
 
-	_, chains = kubernetesSecretChains(pemBundle(p.root, p.inter), "")
+	_, chains = kubernetesSecretChains(pemBundle(p.root, p.inter), "", newSignatureChecker(maxSignatureChecks))
 	if len(chains) != 1 {
 		t.Fatalf("an intermediate and its root are one chain, got %d", len(chains))
 	}
@@ -79,7 +79,7 @@ func TestKubernetesSecretChainsReadsASelfSignedLeaf(t *testing.T) {
 	}
 	leaf := mustCert(t, tmpl, tmpl, &key.PublicKey, key)
 
-	status, chains := kubernetesSecretChains(pemBundle(leaf), "")
+	status, chains := kubernetesSecretChains(pemBundle(leaf), "", newSignatureChecker(maxSignatureChecks))
 	if status != StatusOK || len(chains) != 1 {
 		t.Fatalf("expected one chain and status ok, got %d chains and %s", len(chains), status)
 	}
@@ -89,13 +89,13 @@ func TestKubernetesSecretChainsReadsASelfSignedLeaf(t *testing.T) {
 func TestKubernetesSecretChainsUsesCACrtOnlyToCompleteAChain(t *testing.T) {
 	p := newTestPKI(t)
 
-	_, chains := kubernetesSecretChains(pemBundle(p.leaf), pemBundle(p.root, p.inter))
+	_, chains := kubernetesSecretChains(pemBundle(p.leaf), pemBundle(p.root, p.inter), newSignatureChecker(maxSignatureChecks))
 	if len(chains) != 1 {
 		t.Fatalf("ca.crt must not start a chain of its own, got %d chains", len(chains))
 	}
 	assertChain(t, chains[0], ChainKindLeaf, p.leaf, p.inter, p.root)
 
-	_, chains = kubernetesSecretChains(pemBundle(p.leaf), "not base64")
+	_, chains = kubernetesSecretChains(pemBundle(p.leaf), "not base64", newSignatureChecker(maxSignatureChecks))
 	if len(chains) != 1 {
 		t.Fatalf("an unreadable ca.crt must not cost the secret its certificate, got %d chains", len(chains))
 	}
@@ -111,7 +111,7 @@ func TestKubernetesSecretChainsKeepsACrossSignedCopyOfAnIntermediate(t *testing.
 	crossTmpl := caTemplate(11, p.inter.Subject.CommonName, p.inter.SubjectKeyId[0], time.Now().Add(24*time.Hour))
 	crossSigned := mustCert(t, crossTmpl, otherRoot, &p.interKey.PublicKey, otherRootKey)
 
-	status, chains := kubernetesSecretChains(pemBundle(p.leaf, p.inter, crossSigned), pemBundle(p.root, otherRoot))
+	status, chains := kubernetesSecretChains(pemBundle(p.leaf, p.inter, crossSigned), pemBundle(p.root, otherRoot), newSignatureChecker(maxSignatureChecks))
 	if status != StatusOK || len(chains) != 2 {
 		t.Fatalf("expected two chains and status ok, got %d chains and %s", len(chains), status)
 	}
@@ -127,7 +127,7 @@ func TestKubernetesSecretChainsKeepsARootInTheLeafsChainWhenTheIntermediateIsInC
 	}
 	for name, bundle := range orders {
 		t.Run(name, func(t *testing.T) {
-			status, chains := kubernetesSecretChains(pemBundle(bundle...), pemBundle(p.inter))
+			status, chains := kubernetesSecretChains(pemBundle(bundle...), pemBundle(p.inter), newSignatureChecker(maxSignatureChecks))
 			if status != StatusOK || len(chains) != 1 {
 				t.Fatalf("the root must not start a chain of its own, got %d chains and status %s", len(chains), status)
 			}
@@ -145,7 +145,7 @@ func TestKubernetesSecretChainsReadsTheSameBlockTypesAsFiles(t *testing.T) {
 		pem.EncodeToMemory(&pem.Block{Type: "X509 CERTIFICATE", Bytes: p.inter.Raw}),
 	))
 
-	status, chains := kubernetesSecretChains(tlsCrt, "")
+	status, chains := kubernetesSecretChains(tlsCrt, "", newSignatureChecker(maxSignatureChecks))
 	if status != StatusOK || len(chains) != 1 {
 		t.Fatalf("expected one chain and status ok, got %d chains and %s", len(chains), status)
 	}
@@ -172,7 +172,7 @@ func TestKubernetesResultBuilderKeepsOnlyTheCertificateFromAPaddedBlock(t *testi
 
 func TestKubernetesSecretChainsDedupesRepeatedCertificates(t *testing.T) {
 	p := newTestPKI(t)
-	_, chains := kubernetesSecretChains(pemBundle(p.leaf, p.leaf, p.inter, p.inter), pemBundle(p.inter))
+	_, chains := kubernetesSecretChains(pemBundle(p.leaf, p.leaf, p.inter, p.inter), pemBundle(p.inter), newSignatureChecker(maxSignatureChecks))
 	if len(chains) != 1 {
 		t.Fatalf("expected one chain, got %d", len(chains))
 	}
@@ -200,7 +200,7 @@ func TestKubernetesSecretChainsTellsEmptyFromUnreadable(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			status, chains := kubernetesSecretChains(tc.tlsCrt, "")
+			status, chains := kubernetesSecretChains(tc.tlsCrt, "", newSignatureChecker(maxSignatureChecks))
 			if status != tc.status {
 				t.Fatalf("expected %s, got %s", tc.status, status)
 			}
@@ -218,7 +218,7 @@ func TestKubernetesSecretChainsCapsUnrelatedCertificates(t *testing.T) {
 		tmpl := caTemplate(int64(100+i), "Unrelated Root "+string(rune('A'+i)), byte(100+i), time.Now().Add(time.Hour))
 		bundle = append(bundle, mustCert(t, tmpl, tmpl, &key.PublicKey, key))
 	}
-	status, chains := kubernetesSecretChains(pemBundle(bundle...), "")
+	status, chains := kubernetesSecretChains(pemBundle(bundle...), "", newSignatureChecker(maxSignatureChecks))
 	if status != StatusOK || len(chains) != maxKubernetesChainsPerSecret {
 		t.Fatalf("expected %d chains and status ok, got %d and %s", maxKubernetesChainsPerSecret, len(chains), status)
 	}
@@ -296,7 +296,7 @@ func TestKubernetesSecretChainsKeepsTheServedLeafPastTheChainLimit(t *testing.T)
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour), BasicConstraintsValid: true,
 	}, p.leaf, &childKey.PublicKey, p.leafKey)
 
-	status, chains := kubernetesSecretChains(pemBundle(certs...), pemBundle(child))
+	status, chains := kubernetesSecretChains(pemBundle(certs...), pemBundle(child), newSignatureChecker(maxSignatureChecks))
 	if status != StatusOK || len(chains) != maxKubernetesChainsPerSecret {
 		t.Fatalf("expected %d chains and status ok, got %d chains and %s", maxKubernetesChainsPerSecret, len(chains), status)
 	}
@@ -316,7 +316,73 @@ func TestKubernetesSecretChainsIgnoresPKCS7Blocks(t *testing.T) {
 	}
 	tlsCrt := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "PKCS7", Bytes: der}))
 
-	if status, chains := kubernetesSecretChains(tlsCrt, ""); status != StatusParseError || len(chains) != 0 {
+	if status, chains := kubernetesSecretChains(tlsCrt, "", newSignatureChecker(maxSignatureChecks)); status != StatusParseError || len(chains) != 0 {
 		t.Fatalf("expected a PKCS7 block to be left unread, got %d chains and status %s", len(chains), status)
+	}
+}
+
+// impostorOf copies the issuing CA's name and key ID onto a certificate with another key.
+func impostorOf(t *testing.T, p testPKI) *x509.Certificate {
+	t.Helper()
+	now := time.Now()
+	key := mustKey(t)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(99), Subject: p.inter.Subject,
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, SubjectKeyId: p.inter.SubjectKeyId,
+	}
+	rootName := &x509.Certificate{Subject: p.root.Subject, SubjectKeyId: p.root.SubjectKeyId}
+	return mustCert(t, tmpl, rootName, &key.PublicKey, key)
+}
+
+func TestKubernetesSecretChainsSkipAnIssuerThatDidNotSignTheCertificate(t *testing.T) {
+	p := newTestPKI(t)
+	impostor := impostorOf(t, p)
+
+	_, chains := kubernetesSecretChains(pemBundle(p.leaf), pemBundle(impostor, p.inter, p.root), newSignatureChecker(maxSignatureChecks))
+	if len(chains) != 1 {
+		t.Fatalf("expected one chain, got %d", len(chains))
+	}
+	assertChain(t, chains[0], ChainKindLeaf, p.leaf, p.inter, p.root)
+
+	_, alone := kubernetesSecretChains(pemBundle(p.leaf), pemBundle(impostor), newSignatureChecker(maxSignatureChecks))
+	if len(alone) != 1 {
+		t.Fatalf("expected one chain, got %d", len(alone))
+	}
+	assertChain(t, alone[0], ChainKindLeaf, p.leaf)
+}
+
+func TestMarkKubernetesIssuersFollowsTheKeyIdentifierRule(t *testing.T) {
+	p := newTestPKI(t)
+	now := time.Now()
+	issued := func(subject string, authorityKeyID []byte) *x509.Certificate {
+		key := mustKey(t)
+		parent := &x509.Certificate{Subject: pkix.Name{CommonName: subject}, SubjectKeyId: authorityKeyID}
+		return mustCert(t, &x509.Certificate{
+			SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: "child"},
+			NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour), BasicConstraintsValid: true,
+		}, parent, &key.PublicKey, key)
+	}
+	ca := func(name string, keyID []byte) *x509.Certificate {
+		key := mustKey(t)
+		// Go gives every CA certificate a key ID, so one without a key ID is left a non-CA certificate.
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name},
+			NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+			IsCA: keyID != nil, BasicConstraintsValid: true, SubjectKeyId: keyID,
+		}
+		rootName := &x509.Certificate{Subject: p.root.Subject, SubjectKeyId: p.root.SubjectKeyId}
+		return mustCert(t, tmpl, rootName, &key.PublicKey, key)
+	}
+	withKeyA, withKeyB, withoutKey := ca("Issuing CA", []byte{0xa}), ca("Issuing CA", []byte{0xb}), ca("Issuing CA", nil)
+	bundle := []*x509.Certificate{withKeyA, withKeyB, withoutKey}
+
+	got := markKubernetesIssuers(bundle, append(slices.Clone(bundle), issued("Issuing CA", []byte{0xa})))
+	if !got[0] || got[1] || !got[2] {
+		t.Fatalf("a child with key ID A marks only the CA with key ID A and the one without a key ID, got %v", got)
+	}
+	got = markKubernetesIssuers(bundle, append(slices.Clone(bundle), issued("Issuing CA", nil)))
+	if !got[0] || !got[1] || !got[2] {
+		t.Fatalf("a child without a key ID marks every CA with that name, got %v", got)
 	}
 }

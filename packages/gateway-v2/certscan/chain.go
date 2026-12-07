@@ -38,17 +38,25 @@ func dedupeCertificates(certs []*x509.Certificate) []*x509.Certificate {
 	return out
 }
 
-func findIssuer(cert *x509.Certificate, pool []*x509.Certificate, visited map[int]bool) int {
+// With a checker, a candidate must also have signed cert, so a certificate that only copies an issuer's name and key
+// ID is never taken for it; a nil checker matches on names and key IDs alone.
+func findIssuer(cert *x509.Certificate, pool []*x509.Certificate, visited map[int]bool, checker *signatureChecker) int {
 	match := -1
 	for i, candidate := range pool {
 		if visited[i] || candidate == cert || !bytes.Equal(candidate.RawSubject, cert.RawIssuer) {
 			continue
 		}
-		if len(cert.AuthorityKeyId) > 0 && len(candidate.SubjectKeyId) > 0 {
-			if bytes.Equal(cert.AuthorityKeyId, candidate.SubjectKeyId) {
-				return i
-			}
+		keyIDsMatch := len(cert.AuthorityKeyId) > 0 && len(candidate.SubjectKeyId) > 0
+		if keyIDsMatch && !bytes.Equal(cert.AuthorityKeyId, candidate.SubjectKeyId) {
 			continue
+		}
+		if checker != nil {
+			if ok, _ := checker.signedBy(cert, candidate); !ok {
+				continue
+			}
+		}
+		if keyIDsMatch {
+			return i
 		}
 		if match == -1 {
 			match = i
@@ -59,13 +67,13 @@ func findIssuer(cert *x509.Certificate, pool []*x509.Certificate, visited map[in
 
 // walkIssuers returns the pool indexes of the chain that starts at start, each followed by its issuer, and marks every
 // one of them in used.
-func walkIssuers(start int, pool []*x509.Certificate, used map[int]bool) []int {
+func walkIssuers(start int, pool []*x509.Certificate, used map[int]bool, checker *signatureChecker) []int {
 	chain := []int{start}
 	used[start] = true
 	visited := map[int]bool{start: true}
 	current := pool[start]
 	for !isSelfIssued(current) && len(chain) < maxChainLength {
-		next := findIssuer(current, pool, visited)
+		next := findIssuer(current, pool, visited, checker)
 		if next == -1 {
 			break
 		}
@@ -87,7 +95,7 @@ func buildChains(certs []*x509.Certificate) []Chain {
 			continue
 		}
 		chain := Chain{Kind: ChainKindLeaf}
-		for _, idx := range walkIssuers(i, pool, used) {
+		for _, idx := range walkIssuers(i, pool, used, nil) {
 			chain.Certificates = append(chain.Certificates, pool[idx].Raw)
 		}
 		chains = append(chains, chain)

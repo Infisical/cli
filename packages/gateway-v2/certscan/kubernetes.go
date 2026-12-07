@@ -58,6 +58,8 @@ type KubernetesResultBuilder struct {
 	secrets     []KubernetesSecretResult
 	chainBytes  int
 	chainBudget int
+	// One signature budget for the whole scan, as for certificate stores; past it, issuers match by name and key ID.
+	signatures *signatureChecker
 }
 
 func NewKubernetesResultBuilder(poolBudget int) *KubernetesResultBuilder {
@@ -69,13 +71,14 @@ func newKubernetesResultBuilder(poolBudget, chainBudget int) *KubernetesResultBu
 		pool:        storeResultBuilder{pool: [][]byte{}, indexOf: map[string]int{}, budget: poolBudget},
 		secrets:     []KubernetesSecretResult{},
 		chainBudget: chainBudget,
+		signatures:  newSignatureChecker(maxSignatureChecks),
 	}
 }
 
 // AddSecret takes tls.crt and ca.crt as the API returns them, base64 encoded. It reports false and records
 // nothing when the secret does not fit the response budget.
 func (b *KubernetesResultBuilder) AddSecret(namespace, name, tlsCrt, caCrt string) bool {
-	status, chains := kubernetesSecretChains(tlsCrt, caCrt)
+	status, chains := kubernetesSecretChains(tlsCrt, caCrt, b.signatures)
 
 	chainBytes := 0
 	var certs []*x509.Certificate
@@ -116,7 +119,7 @@ type kubernetesChain struct {
 	certs []*x509.Certificate
 }
 
-func kubernetesSecretChains(tlsCrt, caCrt string) (FileStatus, []kubernetesChain) {
+func kubernetesSecretChains(tlsCrt, caCrt string, checker *signatureChecker) (FileStatus, []kubernetesChain) {
 	if tlsCrt == "" {
 		return StatusNoCertificates, nil
 	}
@@ -137,7 +140,7 @@ func kubernetesSecretChains(tlsCrt, caCrt string) (FileStatus, []kubernetesChain
 	if caBundle, err := base64.StdEncoding.DecodeString(caCrt); err == nil {
 		issuers = readPEMCertificates(caBundle, false).certs
 	}
-	return StatusOK, buildKubernetesChains(certs, issuers)
+	return StatusOK, buildKubernetesChains(certs, issuers, checker)
 }
 
 // buildKubernetesChains starts one chain at every bottom certificate: one in tls.crt that no other certificate in
@@ -146,39 +149,23 @@ func kubernetesSecretChains(tlsCrt, caCrt string) (FileStatus, []kubernetesChain
 // through, such as a second copy of an intermediate cross-signed by another root, then starts a chain of its own,
 // so every certificate in tls.crt is returned, as buildChains does for files. The ca.crt certificates only
 // complete chains and never start one.
-func buildKubernetesChains(bundle, issuers []*x509.Certificate) []kubernetesChain {
+func buildKubernetesChains(bundle, issuers []*x509.Certificate, checker *signatureChecker) []kubernetesChain {
 	bundle = dedupeCertificates(bundle)
 	// The bundle comes first, so it keeps its indexes and wins over a ca.crt copy of the same certificate.
 	pool := dedupeCertificates(slices.Concat(bundle, issuers))
-
-	bySubject := make(map[string][]int, len(bundle))
-	for i, c := range bundle {
-		bySubject[string(c.RawSubject)] = append(bySubject[string(c.RawSubject)], i)
-	}
-	isIssuer := make([]bool, len(bundle))
-	for _, c := range pool {
-		// A chain ends at a self-issued certificate, so one never has an issuer among the others.
-		if isSelfIssued(c) {
-			continue
-		}
-		for _, i := range bySubject[string(c.RawIssuer)] {
-			if keyIDsAllowIssuer(c, bundle[i]) {
-				isIssuer[i] = true
-			}
-		}
-	}
+	isIssuer := markKubernetesIssuers(bundle, pool)
 
 	used := make(map[int]bool, len(pool))
 	var chains []kubernetesChain
 	for i := range bundle {
 		if !isIssuer[i] && len(chains) < maxKubernetesChainsPerSecret {
-			chains = append(chains, kubernetesChainFrom(i, pool, used))
+			chains = append(chains, kubernetesChainFrom(i, pool, used, checker))
 		}
 	}
 	// Also covers certificates that only issue one another, which leave no bottom.
 	for i := range bundle {
 		if !used[i] && len(chains) < maxKubernetesChainsPerSecret {
-			chains = append(chains, kubernetesChainFrom(i, pool, used))
+			chains = append(chains, kubernetesChainFrom(i, pool, used, checker))
 		}
 	}
 	// The first certificate in tls.crt is the one the secret's key belongs to, so the chain limit never leaves it out:
@@ -187,22 +174,71 @@ func buildKubernetesChains(bundle, issuers []*x509.Certificate) []kubernetesChai
 		if len(chains) == maxKubernetesChainsPerSecret {
 			chains = chains[:len(chains)-1]
 		}
-		chains = append(chains, kubernetesChainFrom(0, pool, used))
+		chains = append(chains, kubernetesChainFrom(0, pool, used, checker))
 	}
 	return chains
 }
 
-// Mirrors the key identifier rule in findIssuer, so a bottom is exactly a certificate no chain can pass through.
-func keyIDsAllowIssuer(cert, issuer *x509.Certificate) bool {
-	return len(cert.AuthorityKeyId) == 0 || len(issuer.SubjectKeyId) == 0 || bytes.Equal(cert.AuthorityKeyId, issuer.SubjectKeyId)
+type subjectKeyID struct{ subject, keyID string }
+
+// markKubernetesIssuers reports which tls.crt certificates a certificate in the pool names as its issuer, by the key
+// identifier rule in findIssuer: a missing key identifier on either side matches on the name alone. Each group of
+// certificates is marked once, so the work stays linear however many certificates name the same issuer.
+func markKubernetesIssuers(bundle, pool []*x509.Certificate) []bool {
+	bySubject := map[string][]int{}
+	bySubjectKeyID := map[subjectKeyID][]int{}
+	withoutKeyID := map[string][]int{}
+	for i, c := range bundle {
+		subject := string(c.RawSubject)
+		bySubject[subject] = append(bySubject[subject], i)
+		if len(c.SubjectKeyId) == 0 {
+			withoutKeyID[subject] = append(withoutKeyID[subject], i)
+		} else {
+			key := subjectKeyID{subject, string(c.SubjectKeyId)}
+			bySubjectKeyID[key] = append(bySubjectKeyID[key], i)
+		}
+	}
+
+	isIssuer := make([]bool, len(bundle))
+	mark := func(indexes []int) {
+		for _, i := range indexes {
+			isIssuer[i] = true
+		}
+	}
+	markedSubjects := map[string]bool{}
+	markedWithoutKeyID := map[string]bool{}
+	markedKeyIDs := map[subjectKeyID]bool{}
+	for _, c := range pool {
+		// A chain ends at a self-issued certificate, so one never has an issuer among the others.
+		if isSelfIssued(c) {
+			continue
+		}
+		subject := string(c.RawIssuer)
+		if len(c.AuthorityKeyId) == 0 {
+			if !markedSubjects[subject] {
+				markedSubjects[subject] = true
+				mark(bySubject[subject])
+			}
+			continue
+		}
+		if key := (subjectKeyID{subject, string(c.AuthorityKeyId)}); !markedKeyIDs[key] {
+			markedKeyIDs[key] = true
+			mark(bySubjectKeyID[key])
+		}
+		if !markedWithoutKeyID[subject] {
+			markedWithoutKeyID[subject] = true
+			mark(withoutKeyID[subject])
+		}
+	}
+	return isIssuer
 }
 
-func kubernetesChainFrom(start int, pool []*x509.Certificate, used map[int]bool) kubernetesChain {
+func kubernetesChainFrom(start int, pool []*x509.Certificate, used map[int]bool, checker *signatureChecker) kubernetesChain {
 	chain := kubernetesChain{kind: ChainKindLeaf}
 	if isCACert(pool[start]) {
 		chain.kind = ChainKindCA
 	}
-	for _, idx := range walkIssuers(start, pool, used) {
+	for _, idx := range walkIssuers(start, pool, used, checker) {
 		chain.certs = append(chain.certs, pool[idx])
 	}
 	return chain
