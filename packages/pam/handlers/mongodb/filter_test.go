@@ -173,6 +173,18 @@ func TestFilterPatternsCoverStringsAndOtherValues(t *testing.T) {
 	require.Equal(t, "x", str(out, "[MASKED]"), "a field named after a value is masked too")
 }
 
+func TestFilterMasksNumbersStoredAsDoubles(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{OutputMasker: masking.NewMatcherMasker([]masking.Matcher{masking.CardNumbers()})})
+	doc := bson.D{{Key: "card", Value: 4111111111111111.0}, {Key: "balance", Value: 1234567.5}}
+
+	reply, _, err := f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 0, doc))
+
+	require.NoError(t, err)
+	out := batchOf(t, reply)[0]
+	require.True(t, isNull(t, out, "card"))
+	require.Equal(t, 1234567.5, out.Lookup("balance").Double())
+}
+
 func TestFilterDistinct(t *testing.T) {
 	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn")})
 	reply := marshal(t, bson.D{{Key: "values", Value: bson.A{"123-45-6789", "987-65-4321"}}, {Key: "ok", Value: 1.0}})
