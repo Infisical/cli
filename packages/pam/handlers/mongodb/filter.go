@@ -485,10 +485,11 @@ func (f *responseFilter) walkDoc(doc bson.D, database, collection string, prefix
 }
 
 func (f *responseFilter) walkField(elem *bson.E, database, collection string, prefix []string, applyRules bool) {
-	// A key can hold a dotted path, as find's returnKey names index keys, and rules can only name it as one.
-	path := append(prefix[:len(prefix):len(prefix)], strings.Split(elem.Key, ".")...)
 	visibility := masking.FieldVisible
+	var path []string
 	if applyRules {
+		// A key can hold a dotted path, as find's returnKey names index keys, and rules can only name it as one.
+		path = append(prefix[:len(prefix):len(prefix)], strings.Split(elem.Key, ".")...)
 		visibility = f.rules.Field(database, collection, path)
 	}
 	elem.Value = f.walkValue(elem.Value, database, collection, path, visibility, applyRules)
@@ -504,6 +505,9 @@ func (f *responseFilter) walkValue(value any, database, collection string, path 
 		return nil
 	}
 	descend := applyRules && visibility == masking.FieldDescend
+	if !descend && f.masker == nil {
+		return value
+	}
 
 	switch v := value.(type) {
 	case nil:

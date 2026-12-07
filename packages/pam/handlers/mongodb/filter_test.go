@@ -2,6 +2,7 @@ package mongodb
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
@@ -627,4 +628,19 @@ func TestFilterMatchesDottedKeysAsPaths(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, isNull(t, batchOf(t, shown)[0], "address.street"))
 	require.Equal(t, "PT", str(batchOf(t, shown)[0], "address.country"))
+}
+
+func TestFilterBuildsPathsOnlyWhileRulesApply(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn")})
+	items := bson.A{}
+	for range 100 {
+		items = append(items, bson.D{{Key: "name", Value: "Ana"}})
+	}
+	doc := bson.D{{Key: strings.Repeat("k.", 250) + "k", Value: items}}
+
+	allocs := testing.AllocsPerRun(10, func() {
+		f.walkValue(doc, "crm", "customers", nil, masking.FieldDescend, true)
+	})
+
+	require.Less(t, allocs, 10.0)
 }
