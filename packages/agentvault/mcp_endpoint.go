@@ -146,6 +146,8 @@ type mcpEndpoint struct {
 	uploads   *sessionBytes
 	calls     *sessionSlots
 	listens   *sessionSlots
+	// tools/list requests each sign-in has running. Each fans out to every service, so a few at once are plenty.
+	listings *sessionSlots
 	// Listings each sign-in has running, so one app can't hold every one of listSlots.
 	signInLists *sessionQueues
 	listSlots   chan struct{}
@@ -166,6 +168,7 @@ func newMCPEndpoint(ps *proxyServer) *mcpEndpoint {
 		uploads:     newSessionBytes(mcpSessionUploadBytes),
 		calls:       newSessionSlots(mcpMaxCallsInFlight),
 		listens:     newSessionSlots(mcpMaxListens),
+		listings:    newSessionSlots(mcpListingsPerSession),
 		signInLists: newSessionQueues(mcpListSlotsPerSession),
 		listSlots:   make(chan struct{}, mcpGlobalListSlots),
 		listenSlots: make(chan struct{}, mcpGlobalListens),
@@ -239,6 +242,11 @@ func (e *mcpEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 	}
 	cfg := e.ps.currentConfig().MCP
+	// The server sets no write timeout, for long tool calls. Everything else answers at once, so a client that stops
+	// reading gets the same limit as on the endpoint's own replies.
+	if !cfg.Enabled || r.URL.Path != mcpEndpointPath {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(streamIdleTimeout))
+	}
 	if !cfg.Enabled {
 		http.NotFound(w, r)
 		return
@@ -744,6 +752,7 @@ const (
 	mcpGlobalListSlots = 32
 	// A quarter of mcpGlobalListSlots, and as many as one request's mcpListFanOut.
 	mcpListSlotsPerSession = 8
+	mcpListingsPerSession  = 4
 )
 
 // serveListen holds a subscriptions/listen stream open with nothing on it but keep-alives: the proxy subscribes to

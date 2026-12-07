@@ -1860,6 +1860,9 @@ func TestMCPHeaderAnnotationsAreBoundedInDepthAndNumber(t *testing.T) {
 		}
 		return `{"type":"object","properties":{` + strings.Join(props, ",") + `}}`
 	}
+	named := func(n int) string {
+		return `{"type":"object","properties":{"` + strings.Repeat("p", n) + `":{"type":"string","x-mcp-header":"H"}}}`
+	}
 	for name, tc := range map[string]struct {
 		schema string
 		kept   bool
@@ -1868,6 +1871,8 @@ func TestMCPHeaderAnnotationsAreBoundedInDepthAndNumber(t *testing.T) {
 		"past the depth cap":      {nested(mcpMaxHeaderPathDepth + 1), false},
 		"at the annotation cap":   {flat(mcpMaxHeadersPerTool), true},
 		"past the annotation cap": {flat(mcpMaxHeadersPerTool + 1), false},
+		"at the name cap":         {named(mcpMaxHeaderPathName), true},
+		"past the name cap":       {named(300), false},
 	} {
 		tool, _ := parseUpstreamTool(svc, json.RawMessage(`{"name":"t","inputSchema":`+tc.schema+`}`))
 		if (tool != nil) != tc.kept {
@@ -2119,6 +2124,128 @@ func TestMCPListingsAreCappedPerSignIn(t *testing.T) {
 	if l := other.listService(ctx, svc); l.failure.class == "no listing slot in time" {
 		t.Fatalf("another sign-in got no listing slot: %+v", l)
 	}
+}
+
+func TestMCPToolsListIsCappedPerSignIn(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	busy := testAccessToken(te.cfg.PublicURL+"/mcp", time.Now().Add(time.Hour), "signin-busy")
+	te.resolver.sessions = map[string]string{busy: "session-busy"}
+	for i := 0; i < mcpListingsPerSession; i++ {
+		if !te.ps.mcp.listings.acquire("session-busy") {
+			t.Fatalf("listing %d was refused", i)
+		}
+	}
+	body, header := modernCall(1, "tools/list", nil)
+	reply := te.post(t, busy, body, header)
+	if reply.status != http.StatusServiceUnavailable || !strings.Contains(reply.body, mcpBusyText) {
+		t.Fatalf("a listing past the sign-in's %d answered %d: %s", mcpListingsPerSession, reply.status, reply.body)
+	}
+	if reply = te.post(t, te.token(), body, header); reply.status != http.StatusOK || !strings.Contains(reply.body, "linear__create_issue") {
+		t.Fatalf("another sign-in's listing answered %d: %s", reply.status, reply.body)
+	}
+	te.ps.mcp.listings.release("session-busy")
+	if reply = te.post(t, busy, body, header); reply.status != http.StatusOK {
+		t.Fatalf("the sign-in's listing after one ended answered %d: %s", reply.status, reply.body)
+	}
+	te.ps.mcp.listings.mu.Lock()
+	held := te.ps.mcp.listings.used["session-busy"]
+	te.ps.mcp.listings.mu.Unlock()
+	if held != mcpListingsPerSession-1 {
+		t.Fatalf("the sign-in holds %d listings after its own ended, want %d", held, mcpListingsPerSession-1)
+	}
+}
+
+// listAllWorkers counts the goroutines listAll has running.
+func listAllWorkers() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	count := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(g, ").listAll.func") {
+			count++
+		}
+	}
+	return count
+}
+
+func TestMCPListingRunsAFixedPoolOfWorkers(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	gate := make(chan struct{})
+	var mu sync.Mutex
+	inFlight := 0
+	up.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		inFlight++
+		mu.Unlock()
+		<-gate
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		up.serve(w, r)
+	})
+	services := make([]*resolvedService, 50)
+	for i := range services {
+		svc := mcpEndpointService(up)
+		svc.id, svc.name = fmt.Sprintf("svc-%d", i), fmt.Sprintf("service%d", i)
+		services[i] = svc
+	}
+	te := newMCPTestEndpoint(t, up, services...)
+	found, err := te.ps.mcpCache.lookup(te.token(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := &mcpRequestCtx{e: te.ps.mcp, token: te.token(), found: found}
+	done := make(chan []serviceListing, 1)
+	go func() { done <- rc.listAll(context.Background(), services) }()
+	waitForMCP(t, "the listing to fill its workers", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return inFlight == mcpListFanOut
+	})
+	if got := listAllWorkers(); got != mcpListFanOut {
+		close(gate)
+		t.Fatalf("a listing of %d services runs %d goroutines, want %d", len(services), got, mcpListFanOut)
+	}
+	close(gate)
+	listings := <-done
+	if len(listings) != len(services) {
+		t.Fatalf("got %d listings for %d services", len(listings), len(services))
+	}
+	for i, l := range listings {
+		if l.svc != services[i] || l.outcome != listOK {
+			t.Fatalf("listing %d = %s %v, want %s listed", i, l.svc.name, l.outcome, services[i].name)
+		}
+	}
+}
+
+func TestMCPEndpointAnswersOutsideTheMCPPathWithAWriteDeadline(t *testing.T) {
+	te := newMCPTestEndpoint(t, nil)
+	check := func(what, path string) {
+		t.Helper()
+		rec := &deadlineWriter{ResponseWriter: httptest.NewRecorder()}
+		te.ps.mcp.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if len(rec.deadlines) == 0 {
+			t.Fatalf("%s got no write deadline", what)
+		}
+		if got := time.Until(rec.deadlines[len(rec.deadlines)-1]); got < streamIdleTimeout-time.Second {
+			t.Fatalf("%s got a write deadline only %v away, want about %v", what, got, streamIdleTimeout)
+		}
+	}
+	check("discovery", prmPath)
+	check("discovery for the MCP path", prmPath+mcpEndpointPath)
+	check("an unknown path", "/nothing")
+
+	te.ps.setConfig(ProxyConfig{TrafficPolicy: TrafficPolicyAnyHost, PollInterval: 60})
+	check("the endpoint turned off", mcpEndpointPath)
+	check("discovery with the endpoint off", prmPath)
 }
 
 func TestMCPToolReplyCountsAgainstTheBudgetUntilWritten(t *testing.T) {

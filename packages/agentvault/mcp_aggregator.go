@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -435,16 +436,18 @@ func parseUpstreamTool(svc *resolvedService, raw json.RawMessage) (*mcpTool, boo
 	return tool, false
 }
 
-// Real annotations are a few shallow properties. Each one keeps a copy of its path, so a deep schema with many of
-// them would otherwise copy the same long path over and over.
+// Real annotations are a few shallow properties with short names. Each one keeps a copy of its path, so a deep
+// schema with many of them would otherwise copy the same long path over and over.
 const (
 	mcpMaxHeaderPathDepth = 16
+	mcpMaxHeaderPathName  = 256
 	mcpMaxHeadersPerTool  = 64
 )
 
 // collectMCPHeaders finds every x-mcp-header annotation and checks it against the 2026-07-28 rules: reachable from
 // the root through properties alone, on a string, integer or boolean, a header token, and unique ignoring case. A
-// tool with an annotation deeper than mcpMaxHeaderPathDepth or more than mcpMaxHeadersPerTool of them is refused.
+// tool with an annotation deeper than mcpMaxHeaderPathDepth, under a property name longer than
+// mcpMaxHeaderPathName bytes, or more than mcpMaxHeadersPerTool of them is refused.
 func collectMCPHeaders(node any, path []string, reachable bool, seen map[string]bool) ([]mcpParamHeader, bool) {
 	switch v := node.(type) {
 	case []any:
@@ -479,10 +482,10 @@ func collectMCPHeaders(node any, path []string, reachable bool, seen map[string]
 					continue
 				}
 				for prop, schema := range props {
-					// Past the depth cap the path stops growing and nothing below counts as reachable, so an
-					// annotation down there refuses the tool without its path being copied.
+					// Past the depth cap, or under an overlong name, the path stops growing and nothing below counts
+					// as reachable, so an annotation down there refuses the tool without its path being copied.
 					childPath, childReachable := path, false
-					if len(path) < mcpMaxHeaderPathDepth {
+					if len(path) < mcpMaxHeaderPathDepth && len(prop) <= mcpMaxHeaderPathName {
 						childPath, childReachable = append(path, prop), reachable
 					}
 					found, ok := collectMCPHeaders(schema, childPath, childReachable, seen)
@@ -723,27 +726,30 @@ func listingSlotTimedOut(svc *resolvedService) serviceListing {
 	return serviceListing{svc: svc, outcome: listFailed, failure: mcpFailure{class: "no listing slot in time"}}
 }
 
-// listAll lists every usable service at once, at most mcpListFanOut per request and mcpGlobalListSlots across the
-// endpoint, within an overall deadline.
+// listAll lists every usable service, mcpListFanOut at a time per request and at most mcpGlobalListSlots across the
+// endpoint, within an overall deadline. A service no worker reached before the deadline counts as timed out.
 func (rc *mcpRequestCtx) listAll(ctx context.Context, services []*resolvedService) []serviceListing {
 	ctx, cancel := context.WithTimeout(ctx, mcpListOverall)
 	defer cancel()
 	out := make([]serviceListing, len(services))
-	slots := make(chan struct{}, mcpListFanOut)
+	var next atomic.Int64
 	var wg sync.WaitGroup
-	for i, svc := range services {
+	for range min(mcpListFanOut, len(services)) {
 		wg.Add(1)
-		go func(i int, svc *resolvedService) {
+		go func() {
 			defer wg.Done()
-			select {
-			case slots <- struct{}{}:
-			case <-ctx.Done():
-				out[i] = listingSlotTimedOut(svc)
-				return
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(services) {
+					return
+				}
+				if ctx.Err() != nil {
+					out[i] = listingSlotTimedOut(services[i])
+					continue
+				}
+				out[i] = rc.listService(ctx, services[i])
 			}
-			defer func() { <-slots }()
-			out[i] = rc.listService(ctx, svc)
-		}(i, svc)
+		}()
 	}
 	wg.Wait()
 	return out
@@ -760,6 +766,13 @@ func (e *mcpEndpoint) serveToolsList(w http.ResponseWriter, r *http.Request, rc 
 		writeMCPJSON(w, http.StatusOK, jsonrpcErrorBody(rc.msg.id, jsonrpcProxyRefused, freeLimitReachedBody(rc.freeLimitErr), nil))
 		return
 	}
+	signIn := rc.signIn()
+	if !e.listings.acquire(signIn) {
+		rc.log.status = http.StatusServiceUnavailable
+		writeMCPJSON(w, http.StatusServiceUnavailable, jsonrpcErrorBody(rc.msg.id, jsonrpcInternalError, mcpBusyText, nil))
+		return
+	}
+	defer e.listings.release(signIn)
 	usable, _ := endpointServices(rc.found.services)
 	listings := rc.listAll(r.Context(), usable)
 
