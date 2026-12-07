@@ -354,7 +354,10 @@ func (rc *mcpRequestCtx) send(ctx context.Context, svc *resolvedService, msg mcp
 	if msg.id == "" {
 		return x
 	}
-	x.reply, x.streamed, x.err = readMCPReply(ctx, resp, msg.id, limit, e.buffered, onProgress)
+	// The tool has already run, so its reply is read even past the budget: refusing it would make the app run it
+	// again.
+	mustDeliver := msg.method == mcpMethodToolsCall
+	x.reply, x.streamed, x.err = readMCPReply(ctx, resp, msg.id, limit, e.buffered, mustDeliver, onProgress)
 	if x.err != nil {
 		return x
 	}
@@ -365,12 +368,13 @@ func (rc *mcpRequestCtx) send(ctx context.Context, svc *resolvedService, msg mcp
 }
 
 // readMCPReply reads the JSON-RPC response to id from a JSON body or an event stream. Every byte held counts
-// against the endpoint's buffer budget.
-func readMCPReply(ctx context.Context, resp *http.Response, id string, limit int, budget *byteBudget, onProgress func(json.RawMessage)) (map[string]json.RawMessage, bool, error) {
+// against the endpoint's buffer budget, except that with mustDeliver the bytes the budget can't take are read
+// uncounted rather than refused.
+func readMCPReply(ctx context.Context, resp *http.Response, id string, limit int, budget *byteBudget, mustDeliver bool, onProgress func(json.RawMessage)) (map[string]json.RawMessage, bool, error) {
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	switch mediaType {
 	case "application/json":
-		body, release, err := readWithBudget(resp.Body, limit, budget)
+		body, release, err := readWithBudget(resp.Body, limit, budget, mustDeliver)
 		defer release()
 		if err != nil {
 			return nil, false, err
@@ -387,7 +391,7 @@ func readMCPReply(ctx context.Context, resp *http.Response, id string, limit int
 		}
 		return msg, false, nil
 	case "text/event-stream":
-		reply, err := readMCPStream(ctx, resp.Body, id, limit, budget, onProgress)
+		reply, err := readMCPStream(ctx, resp.Body, id, limit, budget, mustDeliver, onProgress)
 		return reply, true, err
 	}
 	return nil, false, nil
@@ -413,7 +417,7 @@ func replyFor(msg map[string]json.RawMessage, id string) bool {
 
 // readMCPStream reads events until the response to id. Requests the server sends are not relayed: the proxy
 // declares no client capabilities, so a server has nothing to ask it.
-func readMCPStream(ctx context.Context, body io.Reader, id string, limit int, budget *byteBudget, onProgress func(json.RawMessage)) (map[string]json.RawMessage, error) {
+func readMCPStream(ctx context.Context, body io.Reader, id string, limit int, budget *byteBudget, mustDeliver bool, onProgress func(json.RawMessage)) (map[string]json.RawMessage, error) {
 	src := bufio.NewReader(body)
 	if bom, err := src.Peek(3); err == nil && string(bom) == "\xef\xbb\xbf" {
 		_, _ = src.Discard(3)
@@ -424,8 +428,11 @@ func readMCPStream(ctx context.Context, body io.Reader, id string, limit int, bu
 	afterCR := false
 	defer func() { budget.give(held) }()
 	take := func(n int) bool {
-		if len(data)+len(line)+n > limit || !budget.take(n) {
+		if len(data)+len(line)+n > limit {
 			return false
+		}
+		if !budget.take(n) {
+			return mustDeliver
 		}
 		held += n
 		return true
@@ -735,8 +742,9 @@ var (
 
 const budgetChunk = 32 << 10
 
-// readWithBudget reads r up to limit bytes, taking from budget as it goes. release gives the bytes back.
-func readWithBudget(r io.Reader, limit int, budget *byteBudget) ([]byte, func(), error) {
+// readWithBudget reads r up to limit bytes, taking from budget as it goes. With mustDeliver, bytes the budget can't
+// take are read without it instead of refusing. release gives back only what was taken.
+func readWithBudget(r io.Reader, limit int, budget *byteBudget, mustDeliver bool) ([]byte, func(), error) {
 	var buf bytes.Buffer
 	held := 0
 	release := func() { budget.give(held) }
@@ -747,10 +755,11 @@ func readWithBudget(r io.Reader, limit int, budget *byteBudget) ([]byte, func(),
 			if buf.Len()+n > limit {
 				return nil, release, errMCPBodyTooLarge
 			}
-			if !budget.take(n) {
+			if budget.take(n) {
+				held += n
+			} else if !mustDeliver {
 				return nil, release, errMCPBusy
 			}
-			held += n
 			buf.Write(chunk[:n])
 		}
 		if err == io.EOF {

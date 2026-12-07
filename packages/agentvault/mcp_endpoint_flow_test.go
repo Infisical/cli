@@ -1365,7 +1365,7 @@ func TestReadMCPStreamJoinsACRLFSplitAcrossReads(t *testing.T) {
 		"two data lines, LF split":    {"data: {\"jsonrpc\":\"2.0\",\n", "data: \"id\":\"av-1\",\"result\":{}}\n\n"},
 		"two data lines, CR only":     {"data: {\"jsonrpc\":\"2.0\",\r", "data: \"id\":\"av-1\",\"result\":{}}\r\r"},
 	} {
-		reply, err := readMCPStream(context.Background(), &chunkedReader{chunks: chunks}, "av-1", 1<<20, newByteBudget(1<<30), nil)
+		reply, err := readMCPStream(context.Background(), &chunkedReader{chunks: chunks}, "av-1", 1<<20, newByteBudget(1<<30), false, nil)
 		if err != nil || reply == nil {
 			t.Errorf("%s: reply %v, err %v", name, reply, err)
 		}
@@ -1985,5 +1985,173 @@ func TestMCPSignInBudgetRefusalsAreLoggedOncePerWindow(t *testing.T) {
 	}
 	if errorLines != 1 {
 		t.Fatalf("%d error lines for a flood of sign-in budget refusals: %s", errorLines, logs.String())
+	}
+}
+
+func TestMCPParamHeadersSkipLargeSiblings(t *testing.T) {
+	tool, _ := parseUpstreamTool(&resolvedService{name: "linear"}, json.RawMessage(`{"name":"t","inputSchema":{"type":"object","properties":{
+		"team":{"type":"string","x-mcp-header":"Team"},
+		"o":{"type":"object","properties":{"r":{"type":"integer","x-mcp-header":"R"}}}}}}`))
+	if tool == nil || len(tool.headers) != 2 {
+		t.Fatal("the tool's headers were not collected")
+	}
+	huge := "[" + strings.Repeat("1,", 512<<10) + "1]"
+	arguments := json.RawMessage(`{"files":` + huge + `,"team":"eng","o":{"blob":` + huge + `,"r":42}}`)
+	if got := tool.paramHeaders(arguments); got["Team"] != "eng" || got["R"] != "42" {
+		t.Fatalf("param headers = %v", got)
+	}
+	for args, want := range map[string]string{
+		`{"team":"eng","o":[1]}`:           "Team=eng R=",
+		`{"team":{"a":1},"o":{"r":42}}`:    "Team= R=42",
+		`{"team":"eng","o":{"r":1,"r":2}}`: "Team=eng R=",
+	} {
+		got := tool.paramHeaders(json.RawMessage(args))
+		if summary := "Team=" + got["Team"] + " R=" + got["R"]; summary != want {
+			t.Errorf("%s: %s, want %s", args, summary, want)
+		}
+	}
+
+	// Decoding the arguments whole allocates dozens of times their size; walking the path stays near it.
+	allocated := uint64(1 << 62)
+	for i := 0; i < 3; i++ {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		tool.paramHeaders(arguments)
+		runtime.ReadMemStats(&after)
+		allocated = min(allocated, after.TotalAlloc-before.TotalAlloc)
+	}
+	if limit := uint64(8 * len(arguments)); allocated > limit {
+		t.Fatalf("param headers for %d bytes of arguments allocated %d bytes", len(arguments), allocated)
+	}
+}
+
+func TestMCPToolCallReplyIsReadPastAFullBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		method   string
+		streamed bool
+	}{
+		{"tools/call as JSON", mcpMethodToolsCall, false},
+		{"tools/call as an event stream", mcpMethodToolsCall, true},
+		{"tools/list", "tools/list", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := newFakeMCPServer(t, true)
+			up.streamProgress = tc.streamed
+			svc := mcpEndpointService(up)
+			te := newMCPTestEndpoint(t, up, svc)
+			found, err := te.ps.mcpCache.lookup(te.token(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc := &mcpRequestCtx{e: te.ps.mcp, token: te.token(), found: found, msg: &inboundMCP{method: tc.method}}
+			conn := te.ps.mcp.upstreams.get(rc.upstreamKey(svc), serverURL(svc))
+			budget := te.ps.mcp.buffered
+			budget.used.Store(budget.limit)
+			msg := mcpOutbound{httpMethod: http.MethodPost, id: conn.newID(), method: tc.method, params: map[string]any{}}
+			if tc.method == mcpMethodToolsCall {
+				msg.params = map[string]any{"name": "create_issue"}
+				msg.name = "create_issue"
+			}
+			x := rc.request(context.Background(), svc, conn, msg, mcpMaxCallReply, nil)
+			if tc.method == mcpMethodToolsCall {
+				if x.err != nil || x.reply["result"] == nil || x.streamed != tc.streamed {
+					t.Fatalf("the reply was not delivered: err=%v reply=%v streamed=%v", x.err, x.reply, x.streamed)
+				}
+			} else if !errors.Is(x.err, errMCPBusy) {
+				t.Fatalf("a listing read past a full budget: err=%v", x.err)
+			}
+			if used := budget.used.Load(); used != budget.limit {
+				t.Fatalf("the budget holds %d bytes after the read, want %d", used, budget.limit)
+			}
+		})
+	}
+}
+
+func TestMCPEndpointIgnoresProgressTokensOfTheWrongShape(t *testing.T) {
+	for name, tc := range map[string]struct {
+		token   any
+		relayed string
+	}{
+		"huge string":  {token: strings.Repeat("t", maxProgressTokenLen+1)},
+		"object":       {token: map[string]any{"a": 1}},
+		"null":         {token: nil},
+		"fraction":     {token: 1.5},
+		"short string": {token: "client-token", relayed: `"progressToken":"client-token"`},
+		"integer":      {token: 7, relayed: `"progressToken":7`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			up := newFakeMCPServer(t, true)
+			up.streamProgress = true
+			te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+			body, header := modernCall(3, "tools/call", map[string]any{"name": "linear__create_issue"})
+			var msg map[string]any
+			_ = json.Unmarshal([]byte(body), &msg)
+			msg["params"].(map[string]any)["_meta"].(map[string]any)["progressToken"] = tc.token
+			raw, _ := json.Marshal(msg)
+			reply := te.post(t, te.token(), string(raw), header)
+			if !strings.Contains(reply.body, "done") {
+				t.Fatalf("reply = %.300s", reply.body)
+			}
+			last := up.seen()[len(up.seen())-1]
+			_, sent := last.body["params"].(map[string]any)["_meta"].(map[string]any)["progressToken"]
+			if tc.relayed == "" {
+				if sent || strings.Contains(reply.body, "notifications/progress") {
+					t.Fatalf("progress was asked for: sent=%v reply=%.300s", sent, reply.body)
+				}
+				return
+			}
+			if !sent || !strings.Contains(reply.body, tc.relayed) {
+				t.Fatalf("progress was not relayed: sent=%v reply=%.300s", sent, reply.body)
+			}
+		})
+	}
+}
+
+func TestMCPListingStopsPastTheToolBytesCap(t *testing.T) {
+	logs := captureLogs(t)
+	description := strings.Repeat("x", 1<<20)
+	var mu sync.Mutex
+	pages := 0
+	f := &fakeMCPServer{}
+	f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		pages++
+		page := pages
+		mu.Unlock()
+		tools := []map[string]any{}
+		for i := 0; i < 3; i++ {
+			tools = append(tools, map[string]any{"name": fmt.Sprintf("tool_%d_%d", page, i), "description": description})
+		}
+		writeFakeReply(w, body["id"], map[string]any{"tools": tools, "nextCursor": fmt.Sprintf("page-%d", page+1)})
+	}))
+	t.Cleanup(f.server.Close)
+	f.noAuth = true
+	svc := mcpEndpointService(f)
+	te := newMCPTestEndpoint(t, f, svc)
+	found, err := te.ps.mcpCache.lookup(te.token(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := &mcpRequestCtx{e: te.ps.mcp, token: te.token(), found: found}
+	l := rc.listService(context.Background(), svc)
+	if l.outcome != listOK {
+		t.Fatalf("listing = %+v", l)
+	}
+	kept := 0
+	for _, tool := range l.tools.tools {
+		raw, _ := json.Marshal(tool.object)
+		kept += len(raw)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if kept > mcpMaxListPageBytes || len(l.tools.tools) != 7 || pages != 3 {
+		t.Fatalf("kept %d tools, %d bytes, over %d pages", len(l.tools.tools), kept, pages)
+	}
+	if !strings.Contains(logs.String(), "past 8 MiB of tool definitions") {
+		t.Fatalf("the cap was not logged: %s", logs.String())
 	}
 }

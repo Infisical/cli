@@ -13,6 +13,7 @@ import (
 
 const (
 	maxTraceparentLen   = 128
+	maxProgressTokenLen = 256
 	mcpMaxProgressBytes = 64 << 10
 )
 
@@ -70,7 +71,7 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 		params["arguments"] = arguments
 	}
 	meta := map[string]any{}
-	clientProgress := rc.msg.meta["progressToken"]
+	clientProgress := clientProgressToken(rc.msg.meta["progressToken"])
 	ourProgress := ""
 	if clientProgress != nil {
 		ourProgress = "avp-" + up.newID()
@@ -167,6 +168,26 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 			return
 		}
 	}
+}
+
+// clientProgressToken is the client's progress token when it is one the specification allows, a string or an
+// integer, and short. Any other is treated as absent: it is held for the whole call and echoed in every note.
+func clientProgressToken(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		if token, ok := jsonString(trimmed); !ok || len(token) > maxProgressTokenLen {
+			return nil
+		}
+		return raw
+	}
+	var n json.Number
+	if json.Unmarshal(trimmed, &n) != nil {
+		return nil
+	}
+	if _, err := n.Int64(); err != nil {
+		return nil
+	}
+	return raw
 }
 
 // The server's progress notification, if it is for this call, with the client's token put back.

@@ -394,7 +394,7 @@ func (e *mcpEndpoint) readBody(w http.ResponseWriter, r *http.Request) ([]byte, 
 	if r.ContentLength > mcpMaxRequestBody {
 		return nil, noop, &mcpHTTPError{status: http.StatusRequestEntityTooLarge, code: jsonrpcInvalidRequest, message: fmt.Sprintf("The message is larger than the %d MiB this endpoint accepts.", mcpMaxRequestBody>>20)}
 	}
-	body, release, err := readWithBudget(r.Body, mcpMaxRequestBody, e.buffered)
+	body, release, err := readWithBudget(r.Body, mcpMaxRequestBody, e.buffered, false)
 	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	switch {
 	case errors.Is(err, errMCPBodyTooLarge):

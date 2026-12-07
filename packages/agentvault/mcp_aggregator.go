@@ -293,6 +293,8 @@ func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) s
 	cursors := map[string]bool{}
 	cursor := ""
 	badNames := 0
+	// Each page is capped on its own, but the tools kept from every page stay in memory together.
+	toolBytes, overBytes := 0, false
 	for page := 0; page < mcpMaxListPages; page++ {
 		params := map[string]any{}
 		if cursor != "" {
@@ -324,11 +326,16 @@ func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) s
 				badNames++
 			}
 			if tool != nil && tools.byName[tool.name] == nil {
+				if toolBytes+len(raw) > mcpMaxListPageBytes {
+					overBytes = true
+					break
+				}
+				toolBytes += len(raw)
 				tools.tools = append(tools.tools, tool)
 				tools.byName[tool.name] = tool
 			}
 		}
-		if result.NextCursor == "" || cursors[result.NextCursor] || len(tools.tools) >= mcpMaxToolsPerUpstream {
+		if overBytes || result.NextCursor == "" || cursors[result.NextCursor] || len(tools.tools) >= mcpMaxToolsPerUpstream {
 			break
 		}
 		cursors[result.NextCursor] = true
@@ -339,6 +346,12 @@ func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) s
 		if emit, _ := e.ps.refusalLogs.admit("mcp tool names "+svc.id, time.Now()); emit {
 			log.Warn().Str("door", "mcp").Str("service", svc.name).Int("tools", badNames).
 				Msg("agent-vault: left out tools whose prefixed names are longer than 128 characters or use characters MCP clients don't accept")
+		}
+	}
+	if overBytes {
+		if emit, _ := e.ps.refusalLogs.admit("mcp tool bytes "+svc.id, time.Now()); emit {
+			log.Warn().Str("door", "mcp").Str("service", svc.name).Int("kept", len(tools.tools)).
+				Msg("agent-vault: left out tools past 8 MiB of tool definitions for this MCP server")
 		}
 	}
 	sort.Slice(tools.tools, func(i, j int) bool { return tools.tools[i].name < tools.tools[j].name })
@@ -488,27 +501,36 @@ func stripMCPHeaders(node any) any {
 }
 
 // paramHeaders computes the Mcp-Param-* headers a 2026-07-28 server expects for a call's arguments. A value that
-// is missing, null or of another type is left out, as the specification says.
+// is missing, null or of another type is left out, as the specification says, and so is one under an object the
+// proxy can't read strictly. Only the objects on a header's path are split into members and only the value itself
+// is read, so a large sibling, such as a file's contents, is never decoded.
 func (t *mcpTool) paramHeaders(arguments json.RawMessage) map[string]string {
 	if t == nil || len(t.headers) == 0 || len(arguments) == 0 {
 		return nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(arguments))
-	dec.UseNumber()
-	var args any
-	if dec.Decode(&args) != nil {
-		return nil
-	}
+	objects := map[string]map[string]json.RawMessage{}
 	out := map[string]string{}
 	for _, h := range t.headers {
-		value := args
-		for _, step := range h.path {
-			obj, ok := value.(map[string]any)
-			if !ok {
-				value = nil
+		raw := arguments
+		for i, step := range h.path {
+			key := strings.Join(h.path[:i], "\x00")
+			obj, seen := objects[key]
+			if !seen {
+				obj, _ = strictObject(raw)
+				objects[key] = obj
+			}
+			if raw = obj[step]; raw == nil {
 				break
 			}
-			value = obj[step]
+		}
+		if raw == nil {
+			continue
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		value, err := dec.Token()
+		if err != nil {
+			continue
 		}
 		switch v := value.(type) {
 		case string:
