@@ -94,12 +94,11 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 			}
 			key, _ := command.Lookup("key").StringValueOK()
 			applyRules := f.appliesRules(collection)
-			path, visibility := f.dottedField(dbName, collection, key, applyRules)
 			if f.maxRows > 0 && len(values) > f.maxRows {
 				values = values[:f.maxRows]
 			}
 			for j, value := range values {
-				values[j] = f.walkValue(value, dbName, collection, path, visibility, applyRules)
+				values[j] = f.walkDotted(value, dbName, collection, key, applyRules)
 			}
 			body[i].Value = values
 		case elem.Key == "inprog" && cmd == "currentop":
@@ -287,8 +286,7 @@ func (f *responseFilter) filterUpdateDescription(desc bson.D, database, collecti
 			continue
 		}
 		for j, field := range fields {
-			path, visibility := f.dottedField(database, collection, field.Key, applyRules)
-			fields[j].Value = f.walkValue(field.Value, database, collection, path, visibility, applyRules)
+			fields[j].Value = f.walkDotted(field.Value, database, collection, field.Key, applyRules)
 			if f.masker != nil {
 				fields[j].Key = f.masker.MaskString(field.Key)
 			}
@@ -297,20 +295,19 @@ func (f *responseFilter) filterUpdateDescription(desc bson.D, database, collecti
 	return desc
 }
 
-// dottedField decides a field named by a dotted path, such as a distinct key or an updated field. A numeric
-// segment is an array index or an object key named like one, so the field is masked if either reading is.
-func (f *responseFilter) dottedField(database, collection, key string, applyRules bool) ([]string, masking.FieldVisibility) {
+// walkDotted walks a value named by a dotted path, such as a distinct key or an updated field. A numeric
+// segment is an array index or an object key named like one, so the value is walked under both readings and
+// stays masked wherever either one masks it.
+func (f *responseFilter) walkDotted(value any, database, collection, key string, applyRules bool) any {
 	path := strings.Split(key, ".")
 	if !applyRules {
-		return path, masking.FieldVisible
+		return f.walkValue(value, database, collection, path, masking.FieldVisible, false)
 	}
-	visibility := f.rules.Field(database, collection, path)
+	value = f.walkValue(value, database, collection, path, f.rules.Field(database, collection, path), true)
 	if stripped := fieldPath(key); len(stripped) != len(path) {
-		if strippedVisibility := f.rules.Field(database, collection, stripped); visibilityRank(strippedVisibility) > visibilityRank(visibility) {
-			return stripped, strippedVisibility
-		}
+		value = f.walkValue(value, database, collection, stripped, f.rules.Field(database, collection, stripped), true)
 	}
-	return path, visibility
+	return value
 }
 
 // replyProtocolFields are the reply fields a driver acts on, which the pattern masker leaves alone.
@@ -508,17 +505,6 @@ func (f *responseFilter) walkValue(value any, database, collection string, path 
 		return nil
 	}
 	return value
-}
-
-func visibilityRank(visibility masking.FieldVisibility) int {
-	switch visibility {
-	case masking.FieldHidden:
-		return 2
-	case masking.FieldDescend:
-		return 1
-	default:
-		return 0
-	}
 }
 
 // fieldPath drops the array indexes in a dotted key ("contacts.0.email"), since rules name fields and an

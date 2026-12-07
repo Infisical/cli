@@ -525,3 +525,21 @@ func TestFilterDoesNotCapChangeStreams(t *testing.T) {
 	require.EqualValues(t, 42, cursorID(t, reply))
 	require.Empty(t, f.returned.seen)
 }
+
+func TestFilterMasksDistinctObjectsUnderBothReadings(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.contacts.email", "crm.customers.contacts.*.kind"),
+	})
+	distinct := marshal(t, bson.D{{Key: "distinct", Value: "customers"}, {Key: "key", Value: "contacts.0"}})
+	reply := marshal(t, bson.D{{Key: "ok", Value: 1.0}, {Key: "values", Value: bson.A{
+		bson.D{{Key: "email", Value: "ana@acme.com"}, {Key: "kind", Value: "work"}, {Key: "phone", Value: "555"}},
+	}}})
+
+	filtered, _, err := f.filterReply("distinct", "crm", distinct, reply)
+
+	require.NoError(t, err)
+	out := bson.Raw(filtered)
+	require.True(t, isNull(t, out, "values", "0", "email"))
+	require.True(t, isNull(t, out, "values", "0", "kind"))
+	require.Equal(t, "555", str(out, "values", "0", "phone"))
+}
