@@ -1638,6 +1638,28 @@ func TestMCPEndpointClosesARequestWhoseBodyNeverArrives(t *testing.T) {
 	}
 }
 
+func TestMCPEndpointClosesARefusedUploadThatStalls(t *testing.T) {
+	saved := mcpBodyReadTimeout
+	mcpBodyReadTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { mcpBodyReadTimeout = saved })
+	te := newMCPTestEndpoint(t, nil)
+	budget := te.ps.mcp.buffered
+	budget.used.Store(budget.limit)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(te.server.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// The full budget refuses the first chunk, and the server waits on the rest of the body before it answers.
+	_, _ = fmt.Fprintf(conn, "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nAuthorization: Bearer %s\r\n"+
+		"Transfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n", te.token())
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "HTTP/1.1 503") {
+		t.Fatalf("a refused upload that stalls was held: first line %q, %v", line, err)
+	}
+}
+
 // startMCPUpload posts to the endpoint with a body of contentLength bytes that arrives only as the test writes it.
 func startMCPUpload(t *testing.T, te *mcpTestEndpoint, token string, header http.Header, contentLength int) (*io.PipeWriter, <-chan int) {
 	t.Helper()
@@ -2039,6 +2061,66 @@ func TestMCPListingSlotWaitIsCappedWithoutACallerDeadline(t *testing.T) {
 	}
 }
 
+func TestMCPListingsAreCappedPerSignIn(t *testing.T) {
+	saved := mcpListPerUpstream
+	mcpListPerUpstream = 5 * time.Second
+	t.Cleanup(func() { mcpListPerUpstream = saved })
+	release := make(chan struct{})
+	hanging := newFakeMCPServer(t, true)
+	hanging.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	})
+	svc := mcpEndpointService(hanging)
+	te := newMCPTestEndpoint(t, hanging, svc)
+	busy := testAccessToken(te.cfg.PublicURL+"/mcp", time.Now().Add(time.Hour), "signin-busy")
+	te.resolver.sessions = map[string]string{busy: "session-busy"}
+	lookup := func(token string) *mcpRequestCtx {
+		found, err := te.ps.mcpCache.lookup(token, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &mcpRequestCtx{e: te.ps.mcp, token: token, found: found}
+	}
+	held := lookup(busy)
+	done := make(chan struct{}, mcpListSlotsPerSession)
+	for i := 0; i < mcpListSlotsPerSession; i++ {
+		go func() {
+			held.listService(context.Background(), svc)
+			done <- struct{}{}
+		}()
+	}
+	t.Cleanup(func() {
+		close(release)
+		for i := 0; i < mcpListSlotsPerSession; i++ {
+			<-done
+		}
+	})
+	waitForMCP(t, "the sign-in's listings to hold its slots", func() bool {
+		te.ps.mcp.signInLists.mu.Lock()
+		defer te.ps.mcp.signInLists.mu.Unlock()
+		q := te.ps.mcp.signInLists.queues["session-busy"]
+		return q != nil && len(q.slots) == mcpListSlotsPerSession
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if l := held.listService(ctx, svc); l.failure.class != "no listing slot in time" {
+		t.Fatalf("a sign-in ran a listing past its %d slots: %+v", mcpListSlotsPerSession, l)
+	}
+	other := lookup(te.token())
+	if other.signIn() == held.signIn() {
+		t.Fatal("the two tokens resolved to one sign-in")
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if l := other.listService(ctx, svc); l.failure.class == "no listing slot in time" {
+		t.Fatalf("another sign-in got no listing slot: %+v", l)
+	}
+}
+
 func TestMCPToolReplyCountsAgainstTheBudgetUntilWritten(t *testing.T) {
 	up := newFakeMCPServer(t, true)
 	big := strings.Repeat("x", 20<<20)
@@ -2294,5 +2376,90 @@ func TestMCPListingStopsPastTheToolBytesCap(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "past 8 MiB of tool definitions") {
 		t.Fatalf("the cap was not logged: %s", logs.String())
+	}
+}
+
+func TestMCPListingCountsEveryEntryTowardTheCap(t *testing.T) {
+	var page bytes.Buffer
+	page.WriteString(`{"tools":[`)
+	for i := 0; i < 1_000_000; i++ {
+		page.WriteString(`{},`)
+	}
+	page.WriteString(`{"name":"late"}],"nextCursor":"more"}`)
+	result := json.RawMessage(page.Bytes())
+	var mu sync.Mutex
+	pages := 0
+	f := &fakeMCPServer{}
+	f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		pages++
+		mu.Unlock()
+		id, _ := json.Marshal(body["id"])
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":`, id)
+		_, _ = w.Write(result)
+		_, _ = w.Write([]byte("}"))
+	}))
+	t.Cleanup(f.server.Close)
+	f.noAuth = true
+	svc := mcpEndpointService(f)
+	te := newMCPTestEndpoint(t, f, svc)
+	found, err := te.ps.mcpCache.lookup(te.token(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := &mcpRequestCtx{e: te.ps.mcp, token: te.token(), found: found}
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	l := rc.listService(context.Background(), svc)
+	runtime.ReadMemStats(&after)
+	if l.outcome != listOK || len(l.tools.tools) != 0 {
+		t.Fatalf("listing = %+v", l)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if pages != 1 {
+		t.Fatalf("the listing asked for %d pages after %d entries", pages, mcpMaxToolsPerUpstream)
+	}
+	// Sending, reading and parsing the page costs several times its size; a slice per entry cost about 90 times.
+	if allocated, limit := after.TotalAlloc-before.TotalAlloc, uint64(16*len(result)); allocated > limit {
+		t.Fatalf("a listing of %d bytes allocated %d bytes", len(result), allocated)
+	}
+}
+
+func TestMCPParamHeadersReadASharedObjectOnce(t *testing.T) {
+	var props []string
+	for i := 0; i < mcpMaxHeadersPerTool; i++ {
+		props = append(props, fmt.Sprintf(`"h%d":{"type":"string","x-mcp-header":"H%d"}`, i, i))
+	}
+	tool, _ := parseUpstreamTool(&resolvedService{name: "linear"}, json.RawMessage(`{"name":"t","inputSchema":{"type":"object","properties":{
+		"o":{"type":"object","properties":{`+strings.Join(props, ",")+`}}}}}`))
+	if tool == nil || len(tool.headers) != mcpMaxHeadersPerTool {
+		t.Fatal("the tool's headers were not collected")
+	}
+	var b strings.Builder
+	b.WriteString(`{"o":{"blob":"` + strings.Repeat("x", 8<<20) + `"`)
+	for i := 0; i < mcpMaxHeadersPerTool; i++ {
+		fmt.Fprintf(&b, `,"h%d":"v%d"`, i, i)
+	}
+	b.WriteString("}}")
+	arguments := json.RawMessage(b.String())
+
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	start := time.Now()
+	got := tool.paramHeaders(arguments)
+	took := time.Since(start)
+	runtime.ReadMemStats(&after)
+	if len(got) != mcpMaxHeadersPerTool || got["H0"] != "v0" || got["H63"] != "v63" {
+		t.Fatalf("param headers = %v", got)
+	}
+	if allocated, limit := after.TotalAlloc-before.TotalAlloc, uint64(3*len(arguments)); allocated > limit || took > 2*time.Second {
+		t.Fatalf("%d headers under one object of %d bytes allocated %d bytes in %v", len(got), len(arguments), allocated, took)
 	}
 }

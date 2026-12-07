@@ -146,7 +146,9 @@ type mcpEndpoint struct {
 	uploads   *sessionBytes
 	calls     *sessionSlots
 	listens   *sessionSlots
-	listSlots chan struct{}
+	// Listings each sign-in has running, so one app can't hold every one of listSlots.
+	signInLists *sessionQueues
+	listSlots   chan struct{}
 	// Open listens across every session, which hold a connection each for up to mcpListenMaxLife.
 	listenSlots chan struct{}
 	// The longest one tool call may run, mcpCallMaxDuration outside tests.
@@ -164,6 +166,7 @@ func newMCPEndpoint(ps *proxyServer) *mcpEndpoint {
 		uploads:     newSessionBytes(mcpSessionUploadBytes),
 		calls:       newSessionSlots(mcpMaxCallsInFlight),
 		listens:     newSessionSlots(mcpMaxListens),
+		signInLists: newSessionQueues(mcpListSlotsPerSession),
 		listSlots:   make(chan struct{}, mcpGlobalListSlots),
 		listenSlots: make(chan struct{}, mcpGlobalListens),
 		callMax:     mcpCallMaxDuration,
@@ -410,7 +413,10 @@ func (e *mcpEndpoint) readBody(w http.ResponseWriter, r *http.Request, uploader 
 	}
 	budget := &sessionShare{shared: e.buffered, shares: e.uploads, session: uploader}
 	body, release, err := readWithBudget(r.Body, mcpMaxRequestBody, budget, false)
-	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+	if err == nil {
+		// Only then: the server drains the rest of a refused body, and the deadline still has to cut that off.
+		_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+	}
 	switch {
 	case errors.Is(err, errMCPBodyTooLarge):
 		return nil, release, &mcpHTTPError{status: http.StatusRequestEntityTooLarge, code: jsonrpcInvalidRequest, message: fmt.Sprintf("The message is larger than the %d MiB this endpoint accepts.", mcpMaxRequestBody>>20)}
@@ -638,6 +644,43 @@ func (s *sessionSlots) release(session string) {
 	s.used[session]--
 }
 
+// sessionQueues gives each session limit slots to wait for, where sessionSlots refuses at once. A session's slots
+// are kept only while someone holds or waits for one.
+type sessionQueues struct {
+	limit  int
+	mu     sync.Mutex
+	queues map[string]*sessionQueue
+}
+
+type sessionQueue struct {
+	slots chan struct{}
+	users int
+}
+
+func newSessionQueues(limit int) *sessionQueues {
+	return &sessionQueues{limit: limit, queues: make(map[string]*sessionQueue)}
+}
+
+// join returns the session's slots, to send on to take one and receive from to give it back, and a leave to call
+// once done with them.
+func (s *sessionQueues) join(session string) (chan struct{}, func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	q := s.queues[session]
+	if q == nil {
+		q = &sessionQueue{slots: make(chan struct{}, s.limit)}
+		s.queues[session] = q
+	}
+	q.users++
+	return q.slots, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if q.users--; q.users == 0 {
+			delete(s.queues, session)
+		}
+	}
+}
+
 // sessionBytes counts the request body bytes each session holds, up to limit each.
 type sessionBytes struct {
 	limit int64
@@ -699,6 +742,8 @@ const (
 	mcpGlobalListens   = 64
 	mcpListenMaxLife   = 30 * time.Minute
 	mcpGlobalListSlots = 32
+	// A quarter of mcpGlobalListSlots, and as many as one request's mcpListFanOut.
+	mcpListSlotsPerSession = 8
 )
 
 // serveListen holds a subscriptions/listen stream open with nothing on it but keep-alives: the proxy subscribes to

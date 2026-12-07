@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -260,10 +260,10 @@ func serverURL(svc *resolvedService) string {
 	return u.String()
 }
 
-// listService asks the service's server for its tools, once one of the endpoint's mcpGlobalListSlots is free, so
-// every listing counts against that limit whoever asks for it. Waiting for a slot and the listing each get
-// mcpListPerUpstream, since not every caller's context has a deadline. Nothing is kept: every listing asks again,
-// and it ends with the request that wanted it.
+// listService asks the service's server for its tools, once one of the sign-in's mcpListSlotsPerSession and then
+// one of the endpoint's mcpGlobalListSlots is free, so every listing counts against both limits whoever asks for
+// it. Waiting for the slots and the listing each get mcpListPerUpstream, since not every caller's context has a
+// deadline. Nothing is kept: every listing asks again, and it ends with the request that wanted it.
 func (rc *mcpRequestCtx) listService(ctx context.Context, svc *resolvedService) serviceListing {
 	if credentialPending(svc) {
 		outcome := listAdminBroken
@@ -274,6 +274,16 @@ func (rc *mcpRequestCtx) listService(ctx context.Context, svc *resolvedService) 
 	}
 	wait := time.NewTimer(mcpListPerUpstream)
 	defer wait.Stop()
+	own, leave := rc.e.signInLists.join(rc.signIn())
+	defer leave()
+	select {
+	case own <- struct{}{}:
+	case <-ctx.Done():
+		return listingSlotTimedOut(svc)
+	case <-wait.C:
+		return listingSlotTimedOut(svc)
+	}
+	defer func() { <-own }()
 	select {
 	case rc.e.listSlots <- struct{}{}:
 	case <-ctx.Done():
@@ -287,13 +297,24 @@ func (rc *mcpRequestCtx) listService(ctx context.Context, svc *resolvedService) 
 	return rc.fetchTools(ctx, svc)
 }
 
+// signIn names the sign-in the request counts against: its Agent Vault session, or the token for one Infisical
+// gave no session id.
+func (rc *mcpRequestCtx) signIn() string {
+	if rc.found.sessionID != "" {
+		return rc.found.sessionID
+	}
+	return "token:" + tokenKey(rc.token)
+}
+
+var mcpListResultMembers = map[string]bool{"tools": true, "nextCursor": true}
+
 func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) serviceListing {
 	e := rc.e
 	up := e.upstreams.get(rc.upstreamKey(svc), serverURL(svc))
 	tools := &mcpServiceTools{byName: map[string]*mcpTool{}}
 	cursors := map[string]bool{}
 	cursor := ""
-	badNames := 0
+	badNames, entries := 0, 0
 	// Each page is capped on its own, but the tools kept from every page stay in memory together.
 	toolBytes, overBytes := 0, false
 	for page := 0; page < mcpMaxListPages; page++ {
@@ -311,36 +332,48 @@ func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) s
 				Msg("agent-vault: the MCP server refused tools/list")
 			return serviceListing{svc: svc, outcome: listFailed, failure: failureOf(x)}
 		}
-		var result struct {
-			Tools      []json.RawMessage `json:"tools"`
-			NextCursor string            `json:"nextCursor"`
+		// Read in place: a page of a million tiny entries would otherwise become a million slices before the cap.
+		result := x.reply["result"]
+		var members map[string]json.RawMessage
+		if json.Valid(result) {
+			members = objectMembers(result, mcpListResultMembers)
 		}
-		if json.Unmarshal(x.reply["result"], &result) != nil {
+		var nextCursor string
+		if (members == nil && !bytes.Equal(bytes.TrimSpace(result), []byte("null"))) ||
+			(members["nextCursor"] != nil && json.Unmarshal(members["nextCursor"], &nextCursor) != nil) {
 			return serviceListing{svc: svc, outcome: listFailed, failure: mcpFailure{status: x.status, class: "unreadable result"}}
 		}
-		for _, raw := range result.Tools {
-			if len(tools.tools) >= mcpMaxToolsPerUpstream {
-				break
-			}
-			tool, badName := parseUpstreamTool(svc, raw)
-			if badName {
-				badNames++
-			}
-			if tool != nil && tools.byName[tool.name] == nil {
-				if toolBytes+len(raw) > mcpMaxListPageBytes {
-					overBytes = true
-					break
+		if list := members["tools"]; list != nil && !bytes.Equal(list, []byte("null")) {
+			// Every entry counts toward the cap, broken or not, so entries that are never kept can't run on without end.
+			isArray := eachArrayElement(list, func(raw json.RawMessage) bool {
+				if entries >= mcpMaxToolsPerUpstream {
+					return false
 				}
-				toolBytes += len(raw)
-				tools.tools = append(tools.tools, tool)
-				tools.byName[tool.name] = tool
+				entries++
+				tool, badName := parseUpstreamTool(svc, raw)
+				if badName {
+					badNames++
+				}
+				if tool != nil && tools.byName[tool.name] == nil {
+					if toolBytes+len(raw) > mcpMaxListPageBytes {
+						overBytes = true
+						return false
+					}
+					toolBytes += len(raw)
+					tools.tools = append(tools.tools, tool)
+					tools.byName[tool.name] = tool
+				}
+				return true
+			})
+			if !isArray {
+				return serviceListing{svc: svc, outcome: listFailed, failure: mcpFailure{status: x.status, class: "unreadable result"}}
 			}
 		}
-		if overBytes || result.NextCursor == "" || cursors[result.NextCursor] || len(tools.tools) >= mcpMaxToolsPerUpstream {
+		if overBytes || nextCursor == "" || cursors[nextCursor] || entries >= mcpMaxToolsPerUpstream {
 			break
 		}
-		cursors[result.NextCursor] = true
-		cursor = result.NextCursor
+		cursors[nextCursor] = true
+		cursor = nextCursor
 	}
 	if badNames > 0 {
 		// Every listing finds the same names again, so one line per service a minute is enough.
@@ -502,19 +535,36 @@ func stripMCPHeaders(node any) any {
 }
 
 // paramHeaders computes the Mcp-Param-* headers a 2026-07-28 server expects for a call's arguments. A value that
-// is missing, null or of another type is left out, as the specification says, and so is one under an object the
-// proxy can't read. Keys match exactly and a repeated key's last value wins, as in the JSON the server decodes.
-// Objects on a header's path are walked token by token and only the matching value is copied, so a large sibling,
-// such as a file's contents, is never decoded.
+// is missing, null or of another type is left out, as the specification says, and so is every one when the
+// arguments aren't valid JSON. Keys match exactly and a repeated key's last value wins, as in the JSON the server
+// decodes. Each object on the headers' paths is scanned once, for the members some header goes through, and
+// values are slices of the arguments, so a large sibling, such as a file's contents, is never decoded or copied.
 func (t *mcpTool) paramHeaders(arguments json.RawMessage) map[string]string {
-	if t == nil || len(t.headers) == 0 || len(arguments) == 0 {
+	if t == nil || len(t.headers) == 0 || len(arguments) == 0 || !json.Valid(arguments) {
 		return nil
 	}
+	wanted := map[string]map[string]bool{}
+	for _, h := range t.headers {
+		for i, step := range h.path {
+			prefix := headerPathKey(h.path[:i])
+			if wanted[prefix] == nil {
+				wanted[prefix] = map[string]bool{}
+			}
+			wanted[prefix][step] = true
+		}
+	}
+	objects := map[string]map[string]json.RawMessage{}
 	out := map[string]string{}
 	for _, h := range t.headers {
 		raw := arguments
-		for _, step := range h.path {
-			if raw = objectMember(raw, step); raw == nil {
+		for i, step := range h.path {
+			prefix := headerPathKey(h.path[:i])
+			members, read := objects[prefix]
+			if !read {
+				members = objectMembers(raw, wanted[prefix])
+				objects[prefix] = members
+			}
+			if raw = members[step]; raw == nil {
 				break
 			}
 		}
@@ -541,44 +591,116 @@ func (t *mcpTool) paramHeaders(arguments json.RawMessage) map[string]string {
 	return out
 }
 
-// objectMember returns the last value under key in the JSON object raw, or nil when raw isn't one object or has
-// no such key.
-func objectMember(raw json.RawMessage, key string) json.RawMessage {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+// A JSON array keeps keys that hold "/" or "." apart from paths that split there.
+func headerPathKey(path []string) string {
+	key, _ := json.Marshal(path)
+	return string(key)
+}
+
+// objectMembers returns the values of raw's members whose keys are in want, the last of a repeated key, as slices
+// of raw. raw must be valid JSON; when it isn't an object, there are none.
+func objectMembers(raw []byte, want map[string]bool) map[string]json.RawMessage {
+	i := rawSpaceEnd(raw, 0)
+	if i >= len(raw) || raw[i] != '{' {
 		return nil
 	}
-	var found json.RawMessage
-	for dec.More() {
-		tok, err := dec.Token()
-		if err != nil {
-			return nil
-		}
-		if name, _ := tok.(string); name == key {
-			var value json.RawMessage
-			if err := dec.Decode(&value); err != nil {
-				return nil
+	found := map[string]json.RawMessage{}
+	for i = rawSpaceEnd(raw, i+1); i < len(raw) && raw[i] == '"'; {
+		keyEnd := rawStringEnd(raw, i)
+		key := raw[i:keyEnd]
+		start := rawSpaceEnd(raw, rawSpaceEnd(raw, keyEnd)+1)
+		end := rawValueEnd(raw, start)
+		value := json.RawMessage(raw[start:end:end])
+		// A key without escapes or invalid UTF-8 decodes to its own bytes, so it can be looked up without a copy.
+		if inner := key[1 : len(key)-1]; bytes.IndexByte(inner, '\\') < 0 && utf8.Valid(inner) {
+			if want[string(inner)] {
+				found[string(inner)] = value
 			}
-			found = value
-		} else if err := dec.Decode(&discardedJSON{}); err != nil {
-			return nil
+		} else if name := ""; json.Unmarshal(key, &name) == nil && want[name] {
+			found[name] = value
 		}
-	}
-	if _, err := dec.Token(); err != nil {
-		return nil
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil
+		if i = rawSpaceEnd(raw, end); i < len(raw) && raw[i] == ',' {
+			i = rawSpaceEnd(raw, i+1)
+		}
 	}
 	return found
 }
 
-// discardedJSON skips a value: the decoder hands an Unmarshaler a slice of its own buffer, where reading the value
-// token by token would allocate for every element.
-type discardedJSON struct{}
+// eachArrayElement calls each with every element of raw, as a slice of it, until each returns false. raw must be
+// valid JSON; it returns false when raw isn't an array.
+func eachArrayElement(raw []byte, each func(json.RawMessage) bool) bool {
+	i := rawSpaceEnd(raw, 0)
+	if i >= len(raw) || raw[i] != '[' {
+		return false
+	}
+	for i = rawSpaceEnd(raw, i+1); i < len(raw) && raw[i] != ']'; {
+		end := rawValueEnd(raw, i)
+		if !each(raw[i:end:end]) {
+			return true
+		}
+		if i = rawSpaceEnd(raw, end); i < len(raw) && raw[i] == ',' {
+			i = rawSpaceEnd(raw, i+1)
+		}
+	}
+	return true
+}
 
-func (*discardedJSON) UnmarshalJSON([]byte) error { return nil }
+func rawSpaceEnd(raw []byte, i int) int {
+	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
+		i++
+	}
+	return i
+}
+
+// rawStringEnd returns the end of the string that opens at raw[i]. A quote ends it unless an odd run of
+// backslashes comes before it.
+func rawStringEnd(raw []byte, i int) int {
+	start := i + 1
+	for i = start; ; {
+		q := bytes.IndexByte(raw[i:], '"')
+		if q < 0 {
+			return len(raw)
+		}
+		i += q
+		slashes := 0
+		for j := i - 1; j >= start && raw[j] == '\\'; j-- {
+			slashes++
+		}
+		i++
+		if slashes%2 == 0 {
+			return i
+		}
+	}
+}
+
+// rawValueEnd returns the end of the valid JSON value that starts at raw[i].
+func rawValueEnd(raw []byte, i int) int {
+	depth := 0
+	for i < len(raw) {
+		switch c := raw[i]; {
+		case c == '"':
+			i = rawStringEnd(raw, i)
+			if depth == 0 {
+				return i
+			}
+			continue
+		case c == '{' || c == '[':
+			depth++
+		case c == '}' || c == ']':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		case depth == 0:
+			for i < len(raw) && raw[i] != ',' && raw[i] != '}' && raw[i] != ']' && rawSpaceEnd(raw, i) == i {
+				i++
+			}
+			return i
+		}
+		i++
+	}
+	return i
+}
 
 func placeholderTool(svc *resolvedService) map[string]any {
 	return map[string]any{
