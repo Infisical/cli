@@ -27,12 +27,14 @@ func Parse(data []byte, password *string) ParseResult {
 	}
 }
 
-func parseTrustedCertificate(der []byte) (*x509.Certificate, error) {
+// trustedCertificateDER returns the certificate that starts a TRUSTED CERTIFICATE block, without the trust settings
+// OpenSSL appends to it.
+func trustedCertificateDER(block []byte) ([]byte, error) {
 	var raw asn1.RawValue
-	if _, err := asn1.Unmarshal(der, &raw); err != nil {
+	if _, err := asn1.Unmarshal(block, &raw); err != nil {
 		return nil, err
 	}
-	return x509.ParseCertificate(raw.FullBytes)
+	return raw.FullBytes, nil
 }
 
 type pemCertificates struct {
@@ -42,8 +44,8 @@ type pemCertificates struct {
 }
 
 // readPKCS7 is off for Kubernetes secrets: their certificate fields hold PEM certificates, and a crafted PKCS7 block
-// costs parsing time that no response budget counts.
-func readPEMCertificates(data []byte, readPKCS7 bool) pemCertificates {
+// costs parsing time that no response budget counts. A nil budget parses every certificate block.
+func readPEMCertificates(data []byte, readPKCS7 bool, budget *certificateParseBudget) pemCertificates {
 	read := pemCertificates{onlyPKCS7: true}
 	rest := data
 	for {
@@ -53,16 +55,21 @@ func readPEMCertificates(data []byte, readPKCS7 bool) pemCertificates {
 			return read
 		}
 		switch block.Type {
-		case "CERTIFICATE", "X509 CERTIFICATE":
+		case "CERTIFICATE", "X509 CERTIFICATE", "TRUSTED CERTIFICATE":
 			read.sawCertificateBlock = true
 			read.onlyPKCS7 = false
-			if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
-				read.certs = append(read.certs, cert)
+			der := block.Bytes
+			if block.Type == "TRUSTED CERTIFICATE" {
+				var err error
+				if der, err = trustedCertificateDER(block.Bytes); err != nil {
+					continue
+				}
 			}
-		case "TRUSTED CERTIFICATE":
-			read.sawCertificateBlock = true
-			read.onlyPKCS7 = false
-			if cert, err := parseTrustedCertificate(block.Bytes); err == nil {
+			if !budget.admits(der) {
+				continue
+			}
+			if cert, err := x509.ParseCertificate(der); err == nil {
+				budget.spend(cert)
 				read.certs = append(read.certs, cert)
 			}
 		case "PKCS7":
@@ -79,7 +86,7 @@ func readPEMCertificates(data []byte, readPKCS7 bool) pemCertificates {
 
 func parsePEM(data []byte) ParseResult {
 	result := ParseResult{Format: FormatPEM}
-	read := readPEMCertificates(data, true)
+	read := readPEMCertificates(data, true, nil)
 
 	if len(read.certs) == 0 {
 		if read.sawCertificateBlock {

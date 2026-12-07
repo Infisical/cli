@@ -53,7 +53,9 @@ type fakeKubernetesAPI struct {
 	failFromPage   map[string]int
 	hangFromPage   map[string]int
 	identityStatus int
-	itemsFirst     bool
+	// Replaces the message of the identity request's error Status when it is not empty.
+	identityMessage string
+	itemsFirst      bool
 	// The next throttled list requests get a 429, with Retry-After set to retryAfter when it is not empty.
 	throttled  int
 	retryAfter string
@@ -117,7 +119,11 @@ func (f *fakeKubernetesAPI) serve(w http.ResponseWriter, r *http.Request) {
 
 	if r.URL.Path == "/api/v1/namespaces/kube-system" {
 		if f.identityStatus != 0 {
-			writeKubernetesStatus(w, f.identityStatus, `namespaces "kube-system" is forbidden`)
+			message := `namespaces "kube-system" is forbidden`
+			if f.identityMessage != "" {
+				message = f.identityMessage
+			}
+			writeKubernetesStatus(w, f.identityStatus, message)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Namespace", "metadata": map[string]string{"name": "kube-system", "uid": fakeKubernetesClusterUID}})
@@ -648,6 +654,18 @@ func TestKubernetesScanNeedsTheClusterIdentity(t *testing.T) {
 				t.Fatalf("no secrets may be listed for a cluster that cannot be identified, got %v", got)
 			}
 		})
+	}
+}
+
+func TestKubernetesScanRedactsTheTokenBeforeCuttingAStatusMessage(t *testing.T) {
+	api := newFakeKubernetesAPI(t)
+	api.identityStatus = http.StatusForbidden
+	// The token starts just before the cut, so cutting first would leave its start in the message.
+	api.identityMessage = strings.Repeat("x", maxKubernetesStatusMessage-5) + fakeKubernetesToken
+
+	_, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+	if err == nil || strings.Contains(err.Error(), fakeKubernetesToken[:5]) {
+		t.Fatalf("expected the token to be redacted before the message was cut, got %v", err)
 	}
 }
 

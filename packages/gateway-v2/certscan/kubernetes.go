@@ -119,6 +119,38 @@ func (b *KubernetesResultBuilder) Secrets() []KubernetesSecretResult {
 	return b.secrets
 }
 
+const (
+	// Far above any real certificate, including post-quantum ones, while bounding what one parse can allocate.
+	maxKubernetesCertificateBytes = 128 * 1024
+	maxKubernetesParsedEntries    = 10000
+)
+
+// certificateParseBudget bounds the memory parsing one secret can take. Go's parser keeps every name, constraint
+// and extension a certificate lists, and some (URI names) cost many times their size in the secret. tls.crt is read
+// first, so its certificates are parsed before ca.crt spends the budget.
+type certificateParseBudget struct {
+	entriesLeft int
+}
+
+func newCertificateParseBudget() *certificateParseBudget {
+	return &certificateParseBudget{entriesLeft: maxKubernetesParsedEntries}
+}
+
+func (b *certificateParseBudget) admits(der []byte) bool {
+	return b == nil || (len(der) <= maxKubernetesCertificateBytes && b.entriesLeft > 0)
+}
+
+func (b *certificateParseBudget) spend(cert *x509.Certificate) {
+	if b == nil {
+		return
+	}
+	b.entriesLeft -= len(cert.DNSNames) + len(cert.EmailAddresses) + len(cert.IPAddresses) + len(cert.URIs) +
+		len(cert.PermittedDNSDomains) + len(cert.ExcludedDNSDomains) + len(cert.PermittedIPRanges) +
+		len(cert.ExcludedIPRanges) + len(cert.PermittedEmailAddresses) + len(cert.ExcludedEmailAddresses) +
+		len(cert.PermittedURIDomains) + len(cert.ExcludedURIDomains) + len(cert.CRLDistributionPoints) +
+		len(cert.OCSPServer) + len(cert.IssuingCertificateURL) + len(cert.Policies) + len(cert.Extensions)
+}
+
 type kubernetesChain struct {
 	kind  ChainKind
 	certs []*x509.Certificate
@@ -136,14 +168,15 @@ func kubernetesSecretChains(tlsCrt, caCrt string, checker *signatureChecker) (Fi
 	if len(bytes.TrimSpace(bundle)) == 0 {
 		return StatusNoCertificates, nil
 	}
-	certs := readPEMCertificates(bundle, false).certs
+	budget := newCertificateParseBudget()
+	certs := readPEMCertificates(bundle, false, budget).certs
 	if len(certs) == 0 {
 		return StatusParseError, nil
 	}
 
 	var issuers []*x509.Certificate
 	if caBundle, err := base64.StdEncoding.DecodeString(caCrt); err == nil {
-		issuers = readPEMCertificates(caBundle, false).certs
+		issuers = readPEMCertificates(caBundle, false, budget).certs
 	}
 	return StatusOK, buildKubernetesChains(certs, issuers, checker)
 }

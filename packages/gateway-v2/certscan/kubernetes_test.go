@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"math/big"
+	"net/url"
 	"slices"
 	"testing"
 	"time"
@@ -420,5 +421,56 @@ func TestMarkKubernetesIssuersFollowsTheKeyIdentifierRule(t *testing.T) {
 	got = markKubernetesIssuers(bundle, append(slices.Clone(bundle), issued("Issuing CA", nil)))
 	if !got[0] || !got[1] || !got[2] {
 		t.Fatalf("a child without a key ID marks every CA with that name, got %v", got)
+	}
+}
+
+func uriHeavyCert(t *testing.T, p testPKI, uris int) *x509.Certificate {
+	t.Helper()
+	key := mustKey(t)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(77), Subject: pkix.Name{CommonName: "names.example.com"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), BasicConstraintsValid: true,
+	}
+	for i := 0; i < uris; i++ {
+		tmpl.URIs = append(tmpl.URIs, &url.URL{Scheme: "u", Opaque: big.NewInt(int64(i)).String()})
+	}
+	return mustCert(t, tmpl, p.inter, &key.PublicKey, p.interKey)
+}
+
+func TestKubernetesSecretChainsSkipACertificateBlockPastTheSizeLimit(t *testing.T) {
+	p := newTestPKI(t)
+	oversized := uriHeavyCert(t, p, 30000)
+	if len(oversized.Raw) <= maxKubernetesCertificateBytes {
+		t.Fatalf("the test certificate must exceed the size limit, it is %d bytes", len(oversized.Raw))
+	}
+
+	var bundle bytes.Buffer
+	for _, c := range []*x509.Certificate{oversized, p.inter} {
+		_ = pem.Encode(&bundle, &pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
+	}
+	read := readPEMCertificates(bundle.Bytes(), false, newCertificateParseBudget())
+	if len(read.certs) != 1 || !read.certs[0].Equal(p.inter) {
+		t.Fatalf("expected only the certificate after the oversized block, got %d certificates", len(read.certs))
+	}
+}
+
+func TestKubernetesSecretChainsStopParsingOnceTheSecretsEntriesAreSpent(t *testing.T) {
+	p := newTestPKI(t)
+	heavy := uriHeavyCert(t, p, maxKubernetesParsedEntries)
+	if len(heavy.Raw) > maxKubernetesCertificateBytes {
+		t.Fatalf("the test certificate must fit the size limit, it is %d bytes", len(heavy.Raw))
+	}
+
+	var bundle bytes.Buffer
+	for _, c := range []*x509.Certificate{p.leaf, heavy, p.inter} {
+		_ = pem.Encode(&bundle, &pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
+	}
+	budget := newCertificateParseBudget()
+	read := readPEMCertificates(bundle.Bytes(), false, budget)
+	if len(read.certs) != 2 || !read.certs[0].Equal(p.leaf) || !read.certs[1].Equal(heavy) {
+		t.Fatalf("expected the leaf and the certificate that spent the budget, got %d certificates", len(read.certs))
+	}
+	if budget.entriesLeft > 0 {
+		t.Fatalf("expected the budget to be spent, %d entries left", budget.entriesLeft)
 	}
 }
