@@ -384,3 +384,25 @@ func TestFilterMasksDistinctThroughNumericKeys(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, bson.TypeNull, values[0].Type)
 }
+
+func TestFilterMasksOtherReplyFieldsByPattern(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		OutputMasker: masking.NewMatcherMasker([]masking.Matcher{regexp.MustCompile(`\d{3}-\d{2}-\d{4}`)}),
+	})
+	reply := marshal(t, bson.D{
+		{Key: "totalLinesWritten", Value: int32(1)},
+		{Key: "log", Value: bson.A{`{"msg":"Slow query","attr":{"command":{"filter":{"ssn":"123-45-6789"}}}}`}},
+		{Key: "queryPlanner", Value: bson.D{{Key: "parsedQuery", Value: bson.D{{Key: "ssn", Value: bson.D{{Key: "$eq", Value: "123-45-6789"}}}}}}},
+		{Key: "errorLabels", Value: bson.A{"123-45-6789"}},
+		{Key: "ok", Value: 1.0},
+	})
+
+	filtered, _, err := f.filterReply("getLog", "admin", nil, reply)
+
+	require.NoError(t, err)
+	out := bson.Raw(filtered)
+	require.Equal(t, `{"msg":"Slow query","attr":{"command":{"filter":{"ssn":"[MASKED]"}}}}`, str(out, "log", "0"))
+	require.Equal(t, "[MASKED]", str(out, "queryPlanner", "parsedQuery", "ssn", "$eq"))
+	require.EqualValues(t, 1, out.Lookup("totalLinesWritten").Int32())
+	require.Equal(t, "123-45-6789", str(out, "errorLabels", "0"), "drivers act on protocol fields")
+}

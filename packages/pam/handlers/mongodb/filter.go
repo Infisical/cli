@@ -62,8 +62,8 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 	cmd := strings.ToLower(cmdName)
 	f.forgetClosedCursors(cmd, dbName, command, body)
 	for i, elem := range body {
-		switch elem.Key {
-		case "cursor":
+		switch {
+		case elem.Key == "cursor":
 			cursor, ok := elem.Value.(bson.D)
 			if !ok {
 				return nil, nil, errors.New("the reply has a malformed cursor")
@@ -79,21 +79,13 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 			if kill, err = f.filterCursor(cursor, requestCursor); err != nil {
 				return nil, nil, err
 			}
-		case "value":
-			if cmd != "findandmodify" {
-				continue
-			}
-			if doc, ok := elem.Value.(bson.D); ok {
-				collection := commandCollection(command)
-				body[i].Value = f.walkDoc(doc, dbName, collection, nil, f.appliesRules(collection))
-			}
-		case "values":
-			if cmd != "distinct" {
-				continue
-			}
+		case elem.Key == "value" && cmd == "findandmodify":
+			collection := commandCollection(command)
+			body[i].Value = f.walkValue(elem.Value, dbName, collection, nil, masking.FieldDescend, f.appliesRules(collection))
+		case elem.Key == "values" && cmd == "distinct":
 			values, ok := elem.Value.(bson.A)
 			if !ok {
-				continue
+				return nil, nil, errors.New("the reply has malformed distinct values")
 			}
 			collection := commandCollection(command)
 			if f.rules != nil && collection == "" {
@@ -101,8 +93,8 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 				return nil, nil, errors.New("cannot apply field masking without a collection name")
 			}
 			key, _ := command.Lookup("key").StringValueOK()
-			path := strings.Split(key, ".")
 			applyRules := f.appliesRules(collection)
+			path := strings.Split(key, ".")
 			visibility := masking.FieldVisible
 			if applyRules {
 				// A numeric segment is an array index or an object key named like one, so it's masked if
@@ -122,12 +114,12 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 				values[j] = f.walkValue(value, dbName, collection, path, visibility, applyRules)
 			}
 			body[i].Value = values
-		case "inprog":
+		case elem.Key == "inprog" && cmd == "currentop":
 			// currentOp shows other clients' commands, literal values included.
-			if cmd == "currentop" && f.masker != nil {
+			if f.masker != nil {
 				body[i].Value = f.walkValue(elem.Value, "", "", nil, masking.FieldVisible, false)
 			}
-		case "writeErrors":
+		case elem.Key == "writeErrors":
 			// A duplicate key error quotes the value that collided.
 			if errs, ok := elem.Value.(bson.A); ok {
 				for j, writeErr := range errs {
@@ -136,10 +128,15 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 					}
 				}
 			}
-		case "writeConcernError":
+		case elem.Key == "writeConcernError":
 			if doc, ok := elem.Value.(bson.D); ok {
 				body[i].Value = f.filterError(doc)
 			}
+		case elem.Key == "errmsg", elem.Key == "keyValue", elem.Key == "errInfo", replyProtocolFields[elem.Key]:
+			// filterError masks the error fields below, and drivers act on the protocol ones.
+		case f.masker != nil:
+			// Any other field can quote stored values, such as getLog's lines or the query in an explain plan.
+			body[i].Value = f.maskStrings(elem.Value)
 		}
 	}
 	body = f.filterError(body)
@@ -218,6 +215,33 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*curs
 	}
 	cursor[batchIndex].Value = batch
 	return kill, nil
+}
+
+// replyProtocolFields are the reply fields a driver acts on, which the pattern masker leaves alone.
+var replyProtocolFields = map[string]bool{
+	"ok": true, "code": true, "codeName": true, "errorLabels": true, "operationTime": true, "$clusterTime": true,
+	"$configTime": true, "$topologyTime": true, "topologyVersion": true, "electionId": true, "opTime": true,
+	"recoveryToken": true,
+}
+
+// maskStrings applies the pattern masker to the strings in a reply field the filter doesn't otherwise know,
+// leaving other values alone so counts and flags keep their meaning.
+func (f *responseFilter) maskStrings(value any) any {
+	switch v := value.(type) {
+	case string:
+		return f.masker.MaskString(v)
+	case bson.D:
+		for i, elem := range v {
+			v[i].Value = f.maskStrings(elem.Value)
+		}
+		return v
+	case bson.A:
+		for i, element := range v {
+			v[i] = f.maskStrings(element)
+		}
+		return v
+	}
+	return value
 }
 
 // filterError applies the pattern masker to the parts of an error document that can quote a value: the
