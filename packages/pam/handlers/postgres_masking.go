@@ -94,6 +94,14 @@ func (p *PostgresProxy) trackDescribe(msg pgproto3.FrontendMessage) *pgproto3.De
 	return nil
 }
 
+// forgetBoundPortals drops the portals bound but never executed, so a client that keeps binding portals the
+// server rejects or never runs doesn't grow the map.
+func (p *PostgresProxy) forgetBoundPortals() {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	clear(p.boundPortals)
+}
+
 // filterServerMessage returns what to forward for one server message, which can be nothing, the message, or
 // a notice followed by it.
 func (p *PostgresProxy) filterServerMessage(msg pgproto3.BackendMessage) []pgproto3.BackendMessage {
@@ -161,6 +169,7 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		// Portals end with their transaction.
 		if ready.TxStatus == 'I' {
 			clear(p.portalRows)
+			p.forgetBoundPortals()
 		}
 		p.forgetCatalog()
 		p.popThroughSync()
@@ -281,6 +290,7 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		p.resetRowCount()
 		p.countedPortal = nil
 		clear(p.portalRows)
+		p.forgetBoundPortals()
 		p.maskErrorFields(m)
 	case *pgproto3.NoticeResponse:
 		p.maskErrorFields((*pgproto3.ErrorResponse)(m))

@@ -542,3 +542,21 @@ func TestMaxRowsKeepsCountingAPortalResumedAfterSync(t *testing.T) {
 	assertTypes(t, batch([]pgproto3.FrontendMessage{bind, &pgproto3.Execute{Portal: "c", MaxRows: 2}, &pgproto3.Sync{}}, "1"),
 		"DataRow", "PortalSuspended", "ReadyForQuery")
 }
+
+func TestMaskingForgetsPortalsThatNeverRan(t *testing.T) {
+	p := newMaskingProxy()
+
+	relay(p,
+		[]pgproto3.FrontendMessage{&pgproto3.Bind{DestinationPortal: "p1", PreparedStatement: "missing"}, &pgproto3.Sync{}},
+		[]pgproto3.BackendMessage{&pgproto3.ErrorResponse{Severity: "ERROR", Code: "26000"}, &pgproto3.ReadyForQuery{TxStatus: 'I'}})
+	if len(p.boundPortals) != 0 {
+		t.Fatalf("a rejected bind left %d portals tracked", len(p.boundPortals))
+	}
+
+	relay(p,
+		[]pgproto3.FrontendMessage{&pgproto3.Bind{DestinationPortal: "p2"}, &pgproto3.Sync{}},
+		[]pgproto3.BackendMessage{&pgproto3.BindComplete{}, &pgproto3.ReadyForQuery{TxStatus: 'I'}})
+	if len(p.boundPortals) != 0 {
+		t.Fatalf("a finished transaction left %d portals tracked", len(p.boundPortals))
+	}
+}
