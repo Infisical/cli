@@ -422,20 +422,44 @@ func (f *responseFilter) maskStrings(value any) any {
 // filterError applies the pattern masker to the parts of an error document that can quote a value: the
 // message, and the colliding key and validation details a write error carries.
 func (f *responseFilter) filterError(doc bson.D) bson.D {
-	if f.masker == nil {
-		return doc
-	}
 	for i, elem := range doc {
 		switch elem.Key {
 		case "errmsg":
-			if message, ok := elem.Value.(string); ok {
+			if message, ok := elem.Value.(string); ok && f.masker != nil {
 				doc[i].Value = f.masker.MaskString(message)
 			}
-		case "keyValue", "errInfo":
+		case "keyValue":
 			doc[i].Value = f.walkValue(elem.Value, "", "", nil, masking.FieldVisible, false)
+		case "errInfo":
+			value := elem.Value
+			if f.rules != nil {
+				// A validation error quotes the values it checked, which can come from fields the request never named.
+				value = withholdConsideredValues(value)
+			}
+			doc[i].Value = f.walkValue(value, "", "", nil, masking.FieldVisible, false)
 		}
 	}
 	return doc
+}
+
+// withholdConsideredValues drops the values a document validation error quotes, keeping the details that say
+// which rule failed.
+func withholdConsideredValues(value any) any {
+	switch v := value.(type) {
+	case bson.D:
+		for i, elem := range v {
+			if elem.Key == "consideredValue" || elem.Key == "consideredValues" {
+				v[i].Value = nil
+				continue
+			}
+			v[i].Value = withholdConsideredValues(elem.Value)
+		}
+	case bson.A:
+		for i, element := range v {
+			v[i] = withholdConsideredValues(element)
+		}
+	}
+	return value
 }
 
 // forgetClosedCursors drops the counts of cursors the client closed or the server no longer has, so a

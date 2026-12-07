@@ -748,3 +748,33 @@ func TestFilterShowsTotalsOfCountingAggregations(t *testing.T) {
 	grouped := aggregate(countBy("$ssn"), bson.D{{Key: "_id", Value: "123-45-6789"}, {Key: "n", Value: int32(1)}})
 	require.True(t, isNull(t, grouped, "_id"))
 }
+
+func TestFilterWithholdsValuesValidationErrorsQuote(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.orders.ssn")})
+	failure := bson.D{
+		{Key: "operatorName", Value: "pattern"},
+		{Key: "reason", Value: "regular expression did not match"},
+		{Key: "consideredValue", Value: "999-88-7701"},
+	}
+	errInfo := bson.D{{Key: "details", Value: bson.D{{Key: "schemaRulesNotSatisfied", Value: bson.A{bson.D{
+		{Key: "propertiesNotSatisfied", Value: bson.A{bson.D{{Key: "propertyName", Value: "ssn"}, {Key: "details", Value: bson.A{failure}}}}},
+	}}}}}}
+	reply := marshal(t, bson.D{
+		{Key: "n", Value: int32(0)},
+		{Key: "writeErrors", Value: bson.A{bson.D{
+			{Key: "index", Value: int32(0)},
+			{Key: "code", Value: int32(121)},
+			{Key: "errmsg", Value: "Document failed validation"},
+			{Key: "errInfo", Value: errInfo},
+		}}},
+		{Key: "ok", Value: 1.0},
+	})
+
+	filtered, _, err := f.filterReply("update", "crm", nil, reply)
+
+	require.NoError(t, err)
+	property := bson.Raw(filtered).Lookup("writeErrors", "0", "errInfo", "details", "schemaRulesNotSatisfied", "0", "propertiesNotSatisfied", "0").Document()
+	require.Equal(t, "ssn", str(property, "propertyName"))
+	require.Equal(t, "regular expression did not match", str(property, "details", "0", "reason"))
+	require.True(t, isNull(t, property, "details", "0", "consideredValue"))
+}
