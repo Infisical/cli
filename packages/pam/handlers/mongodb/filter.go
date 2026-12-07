@@ -690,7 +690,7 @@ func (f *responseFilter) walkValue(value any, database, collection string, readi
 	text := fmt.Sprint(value)
 	if number, ok := value.(float64); ok {
 		// fmt writes a double of a million or more with an exponent, and JavaScript drivers store a long number,
-		// such as a card or phone number, as a double.
+		// such as a card number, as a double.
 		text = strconv.FormatFloat(number, 'f', -1, 64)
 	}
 	if f.masker.MaskString(text) != text {
