@@ -171,7 +171,9 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64, metada
 	}
 
 	database, collection, _ := strings.Cut(ns, ".")
-	isMetadata := metadata || isMetadataNamespace(collection)
+	// A client bulkWrite reports each operation's result in a cursor of its own.
+	writeResults := collection == "$cmd.bulkWrite"
+	isMetadata := metadata || writeResults || isMetadataNamespace(collection)
 	applyRules := f.rules != nil && !isMetadata
 
 	var kill *cursorKill
@@ -205,6 +207,10 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64, metada
 	}
 
 	for i, doc := range batch {
+		if result, ok := doc.(bson.D); ok && writeResults {
+			batch[i] = f.filterError(result)
+			continue
+		}
 		if event, ok := doc.(bson.D); ok && changeStream && isChangeEvent(event) {
 			batch[i] = f.filterChangeEvent(event, database, collection)
 			continue

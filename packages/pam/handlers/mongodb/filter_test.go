@@ -691,3 +691,35 @@ func TestFilterLeavesIndexListsAlone(t *testing.T) {
 	require.EqualValues(t, 1, out[1].Lookup("key", "email").Int32())
 	require.Equal(t, "email_1", str(out[1], "name"))
 }
+
+func TestFilterTreatsBulkWriteResultsAsWriteErrors(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		OutputMasker: masking.NewMatcherMasker([]masking.Matcher{regexp.MustCompile(`ana@acme\.com`)}),
+		ColumnRules:  rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name"),
+		MaxRows:      1,
+	})
+	results := bson.A{
+		bson.D{{Key: "ok", Value: 1.0}, {Key: "idx", Value: int32(0)}, {Key: "n", Value: int32(1)}},
+		bson.D{
+			{Key: "ok", Value: 0.0}, {Key: "idx", Value: int32(1)}, {Key: "code", Value: int32(11000)},
+			{Key: "errmsg", Value: `E11000 duplicate key error dup key: { email: "ana@acme.com" }`},
+			{Key: "keyValue", Value: bson.D{{Key: "email", Value: "ana@acme.com"}}},
+		},
+	}
+	reply := marshal(t, bson.D{
+		{Key: "cursor", Value: bson.D{{Key: "id", Value: int64(0)}, {Key: "firstBatch", Value: results}, {Key: "ns", Value: "admin.$cmd.bulkWrite"}}},
+		{Key: "nErrors", Value: int32(1)},
+		{Key: "nInserted", Value: int32(1)},
+		{Key: "ok", Value: 1.0},
+	})
+
+	filtered, _, err := f.filterReply("bulkWrite", "admin", nil, reply)
+
+	require.NoError(t, err)
+	out := batchOf(t, filtered)
+	require.Len(t, out, 2)
+	require.EqualValues(t, 1, out[0].Lookup("n").Int32())
+	require.EqualValues(t, 11000, out[1].Lookup("code").Int32())
+	require.Equal(t, `E11000 duplicate key error dup key: { email: "[MASKED]" }`, str(out[1], "errmsg"))
+	require.Equal(t, "[MASKED]", str(out[1], "keyValue", "email"))
+}
