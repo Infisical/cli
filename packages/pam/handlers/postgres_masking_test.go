@@ -502,6 +502,9 @@ func TestMaxRowsNoticesOnceWhenACursorStopsEarly(t *testing.T) {
 			&pgproto3.ReadyForQuery{TxStatus: 'I'},
 		})
 	assertTypes(t, forwarded, "DataRow", "NoticeResponse", "PortalSuspended", "CommandComplete", "ReadyForQuery")
+	if notice := forwarded[1].(*pgproto3.NoticeResponse).Message; notice != "Infisical: returned 1 row and held back the rest (Max Rows Returned)" {
+		t.Fatalf("notice reads %q", notice)
+	}
 }
 
 func TestMaxRowsAloneBlocksCopy(t *testing.T) {

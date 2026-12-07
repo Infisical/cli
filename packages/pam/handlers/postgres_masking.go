@@ -242,8 +242,12 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		// A client reading through a cursor, like the Data Explorer, can close the portal before the statement
 		// completes, so it would never see the notice sent with CommandComplete.
 		if p.config.MaxRows > 0 && p.rowsSeen > p.config.MaxRows && !p.capNoticeSent {
+			noun := "rows"
+			if p.config.MaxRows == 1 {
+				noun = "row"
+			}
 			p.pendingNotice = p.rowCapNotice(fmt.Sprintf(
-				"Infisical: returned %d rows and held back the rest (Max Rows Returned)", p.config.MaxRows))
+				"Infisical: returned %d %s and held back the rest (Max Rows Returned)", p.config.MaxRows, noun))
 		}
 		p.saveRowCount()
 	case *pgproto3.CommandComplete:
