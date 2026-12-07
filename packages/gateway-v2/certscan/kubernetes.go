@@ -128,14 +128,14 @@ func kubernetesSecretChains(tlsCrt, caCrt string) (FileStatus, []kubernetesChain
 	if len(bytes.TrimSpace(bundle)) == 0 {
 		return StatusNoCertificates, nil
 	}
-	certs := readPEMCertificates(bundle).certs
+	certs := readPEMCertificates(bundle, false).certs
 	if len(certs) == 0 {
 		return StatusParseError, nil
 	}
 
 	var issuers []*x509.Certificate
 	if caBundle, err := base64.StdEncoding.DecodeString(caCrt); err == nil {
-		issuers = readPEMCertificates(caBundle).certs
+		issuers = readPEMCertificates(caBundle, false).certs
 	}
 	return StatusOK, buildKubernetesChains(certs, issuers)
 }
@@ -180,6 +180,14 @@ func buildKubernetesChains(bundle, issuers []*x509.Certificate) []kubernetesChai
 		if !used[i] && len(chains) < maxKubernetesChainsPerSecret {
 			chains = append(chains, kubernetesChainFrom(i, pool, used))
 		}
+	}
+	// The first certificate in tls.crt is the one the secret's key belongs to, so the chain limit never leaves it out:
+	// when no chain reached it, its own chain takes the place of the last one.
+	if len(bundle) > 0 && !used[0] {
+		if len(chains) == maxKubernetesChainsPerSecret {
+			chains = chains[:len(chains)-1]
+		}
+		chains = append(chains, kubernetesChainFrom(0, pool, used))
 	}
 	return chains
 }

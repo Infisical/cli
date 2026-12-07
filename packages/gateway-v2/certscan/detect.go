@@ -41,7 +41,9 @@ type pemCertificates struct {
 	onlyPKCS7           bool
 }
 
-func readPEMCertificates(data []byte) pemCertificates {
+// readPKCS7 is off for Kubernetes secrets: their certificate fields hold PEM certificates, and a crafted PKCS7 block
+// costs parsing time that no response budget counts.
+func readPEMCertificates(data []byte, readPKCS7 bool) pemCertificates {
 	read := pemCertificates{onlyPKCS7: true}
 	rest := data
 	for {
@@ -64,6 +66,9 @@ func readPEMCertificates(data []byte) pemCertificates {
 				read.certs = append(read.certs, cert)
 			}
 		case "PKCS7":
+			if !readPKCS7 {
+				continue
+			}
 			read.sawCertificateBlock = true
 			if p7, err := parsePKCS7(block.Bytes); err == nil {
 				read.certs = append(read.certs, p7.Certificates...)
@@ -74,7 +79,7 @@ func readPEMCertificates(data []byte) pemCertificates {
 
 func parsePEM(data []byte) ParseResult {
 	result := ParseResult{Format: FormatPEM}
-	read := readPEMCertificates(data)
+	read := readPEMCertificates(data, true)
 
 	if len(read.certs) == 0 {
 		if read.sawCertificateBlock {

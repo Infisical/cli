@@ -10,6 +10,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"go.mozilla.org/pkcs7"
 )
 
 func pemBundle(certs ...*x509.Certificate) string {
@@ -271,5 +273,50 @@ func TestKubernetesResultBuilderRefusesASecretPastTheBudget(t *testing.T) {
 	}
 	if chains.AddSecret("prod", "again-tls", pemBundle(p.root), "") {
 		t.Fatal("chains count against their own budget even when the pool does not grow")
+	}
+}
+
+func TestKubernetesSecretChainsKeepsTheServedLeafPastTheChainLimit(t *testing.T) {
+	p := newTestPKI(t)
+	now := time.Now()
+	certs := []*x509.Certificate{p.leaf}
+	for i := 0; i < maxKubernetesChainsPerSecret; i++ {
+		key := mustKey(t)
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(int64(100 + i)), Subject: pkix.Name{CommonName: "decoy"}, DNSNames: []string{"decoy.example.com"},
+			NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour), BasicConstraintsValid: true,
+		}
+		tmpl.Subject.SerialNumber = tmpl.SerialNumber.String()
+		certs = append(certs, mustCert(t, tmpl, tmpl, &key.PublicKey, key))
+	}
+	// A certificate the leaf issued makes the leaf look like an issuer, so no chain starts at it.
+	childKey := mustKey(t)
+	child := mustCert(t, &x509.Certificate{
+		SerialNumber: big.NewInt(200), Subject: pkix.Name{CommonName: "child"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour), BasicConstraintsValid: true,
+	}, p.leaf, &childKey.PublicKey, p.leafKey)
+
+	status, chains := kubernetesSecretChains(pemBundle(certs...), pemBundle(child))
+	if status != StatusOK || len(chains) != maxKubernetesChainsPerSecret {
+		t.Fatalf("expected %d chains and status ok, got %d chains and %s", maxKubernetesChainsPerSecret, len(chains), status)
+	}
+	for _, chain := range chains {
+		if chain.certs[0].Equal(p.leaf) {
+			return
+		}
+	}
+	t.Fatal("expected a chain that starts at the first certificate in tls.crt")
+}
+
+func TestKubernetesSecretChainsIgnoresPKCS7Blocks(t *testing.T) {
+	p := newTestPKI(t)
+	der, err := pkcs7.DegenerateCertificate(p.leaf.Raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCrt := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "PKCS7", Bytes: der}))
+
+	if status, chains := kubernetesSecretChains(tlsCrt, ""); status != StatusParseError || len(chains) != 0 {
+		t.Fatalf("expected a PKCS7 block to be left unread, got %d chains and status %s", len(chains), status)
 	}
 }
