@@ -536,21 +536,20 @@ func kubernetesPageErrorText(err error) string {
 	return kubernetesRequestErrorText(err)
 }
 
-// apiError appends the message of the Status object an API error response carries. The token is redacted before the
-// message is cut, so a cut through the token can't leave part of it behind.
+// apiError returns summary alone. The message of the Status object an API error response carries is the API server's
+// own text, so it only goes to the gateway's debug log, with the token redacted before the message is cut, so a cut
+// through the token can't leave part of it behind.
 func (s *kubernetesScanner) apiError(summary string, body io.Reader) error {
 	var status struct {
 		Message string `json:"message"`
 	}
-	if err := json.NewDecoder(io.LimitReader(body, maxKubernetesObjectBytes)).Decode(&status); err != nil {
-		return errors.New(summary)
+	if err := json.NewDecoder(io.LimitReader(body, maxKubernetesObjectBytes)).Decode(&status); err == nil {
+		if message := s.redact(strings.TrimSpace(status.Message)); message != "" {
+			if len(message) > maxKubernetesStatusMessage {
+				message = message[:maxKubernetesStatusMessage] + "..."
+			}
+			log.Debug().Str("error", summary).Str("message", message).Msg("certscan: the Kubernetes API server returned an error")
+		}
 	}
-	message := s.redact(strings.TrimSpace(status.Message))
-	if message == "" {
-		return errors.New(summary)
-	}
-	if len(message) > maxKubernetesStatusMessage {
-		message = message[:maxKubernetesStatusMessage] + "..."
-	}
-	return fmt.Errorf("%s: %s", summary, message)
+	return errors.New(summary)
 }

@@ -674,15 +674,14 @@ func TestKubernetesScanNeedsTheClusterIdentity(t *testing.T) {
 	}
 }
 
-func TestKubernetesScanRedactsTheTokenBeforeCuttingAStatusMessage(t *testing.T) {
+func TestKubernetesScanLeavesTheAPIServersMessageOutOfErrors(t *testing.T) {
 	api := newFakeKubernetesAPI(t)
 	api.identityStatus = http.StatusForbidden
-	// The token starts just before the cut, so cutting first would leave its start in the message.
-	api.identityMessage = strings.Repeat("x", maxKubernetesStatusMessage-5) + fakeKubernetesToken
+	api.identityMessage = "server-supplied text " + fakeKubernetesToken
 
 	_, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
-	if err == nil || strings.Contains(err.Error(), fakeKubernetesToken[:5]) {
-		t.Fatalf("expected the token to be redacted before the message was cut, got %v", err)
+	if err == nil || strings.Contains(err.Error(), "server-supplied") || strings.Contains(err.Error(), fakeKubernetesToken[:5]) {
+		t.Fatalf("expected an error without the API server's message, got %v", err)
 	}
 }
 
