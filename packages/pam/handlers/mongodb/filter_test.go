@@ -371,3 +371,16 @@ func TestFilterMasksCurrentOpByPattern(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "[MASKED]", bson.Raw(filtered).Lookup("inprog", "0", "command", "filter", "ssn").StringValue())
 }
+
+func TestFilterMasksDistinctThroughNumericKeys(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.profile.2024.ssn")})
+	distinct := marshal(t, bson.D{{Key: "distinct", Value: "customers"}, {Key: "key", Value: "profile.2024.ssn"}})
+	reply := marshal(t, bson.D{{Key: "ok", Value: 1.0}, {Key: "values", Value: bson.A{"123-45-6789"}}})
+
+	filtered, _, err := f.filterReply("distinct", "crm", distinct, reply)
+
+	require.NoError(t, err)
+	values, err := bson.Raw(filtered).Lookup("values").Array().Values()
+	require.NoError(t, err)
+	require.Equal(t, bson.TypeNull, values[0].Type)
+}

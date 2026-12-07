@@ -101,11 +101,19 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 				return nil, nil, errors.New("cannot apply field masking without a collection name")
 			}
 			key, _ := command.Lookup("key").StringValueOK()
-			path := fieldPath(key)
+			path := strings.Split(key, ".")
 			applyRules := f.appliesRules(collection)
 			visibility := masking.FieldVisible
 			if applyRules {
+				// A numeric segment is an array index or an object key named like one, so it's masked if
+				// either reading is.
 				visibility = f.rules.Field(dbName, collection, path)
+				if stripped := fieldPath(key); len(stripped) != len(path) {
+					strippedVisibility := f.rules.Field(dbName, collection, stripped)
+					if visibilityRank(strippedVisibility) > visibilityRank(visibility) {
+						visibility, path = strippedVisibility, stripped
+					}
+				}
 			}
 			if f.maxRows > 0 && len(values) > f.maxRows {
 				values = values[:f.maxRows]
@@ -376,6 +384,17 @@ func (f *responseFilter) walkValue(value any, database, collection string, path 
 		return nil
 	}
 	return value
+}
+
+func visibilityRank(visibility masking.FieldVisibility) int {
+	switch visibility {
+	case masking.FieldHidden:
+		return 2
+	case masking.FieldDescend:
+		return 1
+	default:
+		return 0
+	}
 }
 
 // fieldPath drops the array indexes in a dotted key ("contacts.0.email"), since rules name fields and an
