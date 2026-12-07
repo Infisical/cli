@@ -6,6 +6,8 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"slices"
+
+	"github.com/rs/zerolog/log"
 )
 
 const (
@@ -82,8 +84,13 @@ func (b *KubernetesResultBuilder) AddSecret(ctx context.Context, namespace, name
 	// A checker per secret, so its cache lets go of the secret's certificates once the secret is recorded.
 	checker := newSignatureChecker(b.signaturesLeft)
 	checker.ctx = ctx
-	status, chains := kubernetesSecretChains(tlsCrt, caCrt, checker)
+	budget := newCertificateParseBudget()
+	status, chains := kubernetesSecretChains(tlsCrt, caCrt, checker, budget)
 	b.signaturesLeft = checker.remaining
+	if budget.skipped > 0 {
+		log.Warn().Str("namespace", namespace).Str("secret", name).Int("skipped", budget.skipped).
+			Msg("certscan: skipped certificates in a Kubernetes TLS secret that are over the parsing limits")
+	}
 
 	chainBytes := 0
 	var certs []*x509.Certificate
@@ -130,14 +137,20 @@ const (
 // first, so its certificates are parsed before ca.crt spends the budget.
 type certificateParseBudget struct {
 	entriesLeft int
+	skipped     int
 }
 
 func newCertificateParseBudget() *certificateParseBudget {
 	return &certificateParseBudget{entriesLeft: maxKubernetesParsedEntries}
 }
 
-func (b *certificateParseBudget) admits(der []byte) bool {
-	return b == nil || (len(der) <= maxKubernetesCertificateBytes && b.entriesLeft > 0)
+// admit reports whether a certificate may be parsed, and counts the ones it refuses.
+func (b *certificateParseBudget) admit(der []byte) bool {
+	if b == nil || (len(der) <= maxKubernetesCertificateBytes && b.entriesLeft > 0) {
+		return true
+	}
+	b.skipped++
+	return false
 }
 
 func (b *certificateParseBudget) spend(cert *x509.Certificate) {
@@ -156,7 +169,7 @@ type kubernetesChain struct {
 	certs []*x509.Certificate
 }
 
-func kubernetesSecretChains(tlsCrt, caCrt string, checker *signatureChecker) (FileStatus, []kubernetesChain) {
+func kubernetesSecretChains(tlsCrt, caCrt string, checker *signatureChecker, budget *certificateParseBudget) (FileStatus, []kubernetesChain) {
 	if tlsCrt == "" {
 		return StatusNoCertificates, nil
 	}
@@ -168,7 +181,6 @@ func kubernetesSecretChains(tlsCrt, caCrt string, checker *signatureChecker) (Fi
 	if len(bytes.TrimSpace(bundle)) == 0 {
 		return StatusNoCertificates, nil
 	}
-	budget := newCertificateParseBudget()
 	certs := readPEMCertificates(bundle, false, budget).certs
 	if len(certs) == 0 {
 		return StatusParseError, nil

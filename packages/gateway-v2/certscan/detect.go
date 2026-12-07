@@ -65,7 +65,7 @@ func readPEMCertificates(data []byte, readPKCS7 bool, budget *certificateParseBu
 					continue
 				}
 			}
-			if !budget.admits(der) {
+			if !budget.admit(der) {
 				continue
 			}
 			if cert, err := x509.ParseCertificate(der); err == nil {

@@ -44,6 +44,10 @@ const (
 	maxKubernetesUIDLength        = 128
 	maxKubernetesNamespaceLength  = 63
 	maxKubernetesSecretNameLength = 253
+	// Everything one scan reads from the API server, keys and other ignored fields included. A secret can be padded
+	// to megabytes without adding to any response budget, and this is far above what thousands of real TLS secrets
+	// take.
+	maxKubernetesScanInputBytes = 1024 * 1024 * 1024
 )
 
 const (
@@ -57,6 +61,7 @@ var (
 	errKubernetesNotASecretList = errors.New("the response is not a list of secrets")
 	errKubernetesForeignSecret  = errors.New("the response holds a secret without a name or from outside the listed namespace")
 	errKubernetesItemTooLarge   = fmt.Errorf("the response holds an item over %d bytes", maxKubernetesListItemBytes)
+	errKubernetesInputLimit     = errors.New("the scan read as much from the API server as one scan may")
 	errKubernetesTokenRejected  = &probeError{kind: failureKindAuth, err: errors.New("the Kubernetes API server rejected the token (HTTP 401)")}
 )
 
@@ -100,6 +105,8 @@ type kubernetesAPITarget struct {
 type kubernetesScanLimits struct {
 	maxSecrets int
 	poolBudget int
+	// Zero means maxKubernetesScanInputBytes.
+	inputBytes int64
 }
 
 // Declares only what the scan returns, so decoding never copies tls.key, or any other data key, out of the
@@ -125,6 +132,7 @@ type kubernetesScanner struct {
 	truncated certscan.TruncatedReason
 	// Set when a scope failed after some of its pages were read. Unlike truncated, it does not stop the next scopes.
 	incomplete bool
+	inputLeft  int64
 }
 
 func scanKubernetesCertificates(ctx context.Context, target kubernetesAPITarget, namespaces []string, limits kubernetesScanLimits) (certscan.KubernetesScanResponse, error) {
@@ -145,6 +153,10 @@ func scanKubernetesCertificates(ctx context.Context, target kubernetesAPITarget,
 		token:   target.token,
 		limits:  limits,
 		builder: certscan.NewKubernetesResultBuilder(limits.poolBudget),
+	}
+	s.inputLeft = limits.inputBytes
+	if s.inputLeft <= 0 {
+		s.inputLeft = maxKubernetesScanInputBytes
 	}
 
 	clusterID, err := s.readClusterID(ctx, target.address)
@@ -296,6 +308,11 @@ func (s *kubernetesScanner) listPage(ctx context.Context, namespace, path string
 	if errors.Is(err, errKubernetesScanStopped) {
 		return "", certscan.KubernetesScopePartial, nil
 	}
+	// Reported as the response size limit, whose advice for the user, to scan fewer namespaces at a time, is the same.
+	if errors.Is(err, errKubernetesInputLimit) {
+		s.truncated = certscan.TruncatedResponseSize
+		return "", certscan.KubernetesScopePartial, nil
+	}
 	if err != nil {
 		return "", s.pageFailure(ctx, namespace, kubernetesPageErrorText(err), readEarlierPages), nil
 	}
@@ -369,7 +386,7 @@ func (s *kubernetesScanner) redact(message string) string {
 // readPage walks one SecretList without holding it in memory: the items are decoded one at a time, wherever
 // the items key sits in the object.
 func (s *kubernetesScanner) readPage(ctx context.Context, body io.Reader, namespace string) (string, error) {
-	window := &readWindow{reader: body, limit: maxKubernetesListItemBytes, remaining: maxKubernetesListItemBytes}
+	window := &readWindow{reader: body, limit: maxKubernetesListItemBytes, remaining: maxKubernetesListItemBytes, scanLeft: &s.inputLeft}
 	dec := json.NewDecoder(window)
 
 	if token, err := dec.Token(); err != nil {
@@ -461,11 +478,13 @@ type jsonDiscard struct{}
 func (*jsonDiscard) UnmarshalJSON([]byte) error { return nil }
 
 // readWindow fails once more than limit bytes arrive between two resets. json.Decoder buffers a whole value
-// before decoding it, so without this one endless list item would exhaust the gateway's memory.
+// before decoding it, so without this one endless list item would exhaust the gateway's memory. It also counts down
+// scanLeft, which no reset restores.
 type readWindow struct {
 	reader    io.Reader
 	limit     int
 	remaining int
+	scanLeft  *int64
 }
 
 func (w *readWindow) reset() { w.remaining = w.limit }
@@ -474,11 +493,18 @@ func (w *readWindow) Read(p []byte) (int, error) {
 	if w.remaining <= 0 {
 		return 0, errKubernetesItemTooLarge
 	}
+	if *w.scanLeft <= 0 {
+		return 0, errKubernetesInputLimit
+	}
 	if len(p) > w.remaining {
 		p = p[:w.remaining]
 	}
+	if int64(len(p)) > *w.scanLeft {
+		p = p[:*w.scanLeft]
+	}
 	n, err := w.reader.Read(p)
 	w.remaining -= n
+	*w.scanLeft -= int64(n)
 	return n, err
 }
 

@@ -48,7 +48,7 @@ func TestKubernetesSecretChainsOrdersABundleFromItsLeaf(t *testing.T) {
 	}
 	for name, bundle := range orders {
 		t.Run(name, func(t *testing.T) {
-			status, chains := kubernetesSecretChains(pemBundle(bundle...), "", newSignatureChecker(maxSignatureChecks))
+			status, chains := kubernetesSecretChains(pemBundle(bundle...), "", newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 			if status != StatusOK || len(chains) != 1 {
 				t.Fatalf("expected one chain and status ok, got %d chains and %s", len(chains), status)
 			}
@@ -60,13 +60,13 @@ func TestKubernetesSecretChainsOrdersABundleFromItsLeaf(t *testing.T) {
 func TestKubernetesSecretChainsTreatsACASecretAsItsCertificate(t *testing.T) {
 	p := newTestPKI(t)
 
-	status, chains := kubernetesSecretChains(pemBundle(p.inter), "", newSignatureChecker(maxSignatureChecks))
+	status, chains := kubernetesSecretChains(pemBundle(p.inter), "", newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 	if status != StatusOK || len(chains) != 1 {
 		t.Fatalf("expected one chain and status ok, got %d chains and %s", len(chains), status)
 	}
 	assertChain(t, chains[0], ChainKindCA, p.inter)
 
-	_, chains = kubernetesSecretChains(pemBundle(p.root, p.inter), "", newSignatureChecker(maxSignatureChecks))
+	_, chains = kubernetesSecretChains(pemBundle(p.root, p.inter), "", newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 	if len(chains) != 1 {
 		t.Fatalf("an intermediate and its root are one chain, got %d", len(chains))
 	}
@@ -81,7 +81,7 @@ func TestKubernetesSecretChainsReadsASelfSignedLeaf(t *testing.T) {
 	}
 	leaf := mustCert(t, tmpl, tmpl, &key.PublicKey, key)
 
-	status, chains := kubernetesSecretChains(pemBundle(leaf), "", newSignatureChecker(maxSignatureChecks))
+	status, chains := kubernetesSecretChains(pemBundle(leaf), "", newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 	if status != StatusOK || len(chains) != 1 {
 		t.Fatalf("expected one chain and status ok, got %d chains and %s", len(chains), status)
 	}
@@ -91,13 +91,13 @@ func TestKubernetesSecretChainsReadsASelfSignedLeaf(t *testing.T) {
 func TestKubernetesSecretChainsUsesCACrtOnlyToCompleteAChain(t *testing.T) {
 	p := newTestPKI(t)
 
-	_, chains := kubernetesSecretChains(pemBundle(p.leaf), pemBundle(p.root, p.inter), newSignatureChecker(maxSignatureChecks))
+	_, chains := kubernetesSecretChains(pemBundle(p.leaf), pemBundle(p.root, p.inter), newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 	if len(chains) != 1 {
 		t.Fatalf("ca.crt must not start a chain of its own, got %d chains", len(chains))
 	}
 	assertChain(t, chains[0], ChainKindLeaf, p.leaf, p.inter, p.root)
 
-	_, chains = kubernetesSecretChains(pemBundle(p.leaf), "not base64", newSignatureChecker(maxSignatureChecks))
+	_, chains = kubernetesSecretChains(pemBundle(p.leaf), "not base64", newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 	if len(chains) != 1 {
 		t.Fatalf("an unreadable ca.crt must not cost the secret its certificate, got %d chains", len(chains))
 	}
@@ -113,7 +113,7 @@ func TestKubernetesSecretChainsKeepsACrossSignedCopyOfAnIntermediate(t *testing.
 	crossTmpl := caTemplate(11, p.inter.Subject.CommonName, p.inter.SubjectKeyId[0], time.Now().Add(24*time.Hour))
 	crossSigned := mustCert(t, crossTmpl, otherRoot, &p.interKey.PublicKey, otherRootKey)
 
-	status, chains := kubernetesSecretChains(pemBundle(p.leaf, p.inter, crossSigned), pemBundle(p.root, otherRoot), newSignatureChecker(maxSignatureChecks))
+	status, chains := kubernetesSecretChains(pemBundle(p.leaf, p.inter, crossSigned), pemBundle(p.root, otherRoot), newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 	if status != StatusOK || len(chains) != 2 {
 		t.Fatalf("expected two chains and status ok, got %d chains and %s", len(chains), status)
 	}
@@ -129,7 +129,7 @@ func TestKubernetesSecretChainsKeepsARootInTheLeafsChainWhenTheIntermediateIsInC
 	}
 	for name, bundle := range orders {
 		t.Run(name, func(t *testing.T) {
-			status, chains := kubernetesSecretChains(pemBundle(bundle...), pemBundle(p.inter), newSignatureChecker(maxSignatureChecks))
+			status, chains := kubernetesSecretChains(pemBundle(bundle...), pemBundle(p.inter), newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 			if status != StatusOK || len(chains) != 1 {
 				t.Fatalf("the root must not start a chain of its own, got %d chains and status %s", len(chains), status)
 			}
@@ -147,7 +147,7 @@ func TestKubernetesSecretChainsReadsTheSameBlockTypesAsFiles(t *testing.T) {
 		pem.EncodeToMemory(&pem.Block{Type: "X509 CERTIFICATE", Bytes: p.inter.Raw}),
 	))
 
-	status, chains := kubernetesSecretChains(tlsCrt, "", newSignatureChecker(maxSignatureChecks))
+	status, chains := kubernetesSecretChains(tlsCrt, "", newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 	if status != StatusOK || len(chains) != 1 {
 		t.Fatalf("expected one chain and status ok, got %d chains and %s", len(chains), status)
 	}
@@ -174,7 +174,7 @@ func TestKubernetesResultBuilderKeepsOnlyTheCertificateFromAPaddedBlock(t *testi
 
 func TestKubernetesSecretChainsDedupesRepeatedCertificates(t *testing.T) {
 	p := newTestPKI(t)
-	_, chains := kubernetesSecretChains(pemBundle(p.leaf, p.leaf, p.inter, p.inter), pemBundle(p.inter), newSignatureChecker(maxSignatureChecks))
+	_, chains := kubernetesSecretChains(pemBundle(p.leaf, p.leaf, p.inter, p.inter), pemBundle(p.inter), newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 	if len(chains) != 1 {
 		t.Fatalf("expected one chain, got %d", len(chains))
 	}
@@ -202,7 +202,7 @@ func TestKubernetesSecretChainsTellsEmptyFromUnreadable(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			status, chains := kubernetesSecretChains(tc.tlsCrt, "", newSignatureChecker(maxSignatureChecks))
+			status, chains := kubernetesSecretChains(tc.tlsCrt, "", newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 			if status != tc.status {
 				t.Fatalf("expected %s, got %s", tc.status, status)
 			}
@@ -220,7 +220,7 @@ func TestKubernetesSecretChainsCapsUnrelatedCertificates(t *testing.T) {
 		tmpl := caTemplate(int64(100+i), "Unrelated Root "+string(rune('A'+i)), byte(100+i), time.Now().Add(time.Hour))
 		bundle = append(bundle, mustCert(t, tmpl, tmpl, &key.PublicKey, key))
 	}
-	status, chains := kubernetesSecretChains(pemBundle(bundle...), "", newSignatureChecker(maxSignatureChecks))
+	status, chains := kubernetesSecretChains(pemBundle(bundle...), "", newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 	if status != StatusOK || len(chains) != maxKubernetesChainsPerSecret {
 		t.Fatalf("expected %d chains and status ok, got %d and %s", maxKubernetesChainsPerSecret, len(chains), status)
 	}
@@ -298,7 +298,7 @@ func TestKubernetesSecretChainsKeepsTheServedLeafPastTheChainLimit(t *testing.T)
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour), BasicConstraintsValid: true,
 	}, p.leaf, &childKey.PublicKey, p.leafKey)
 
-	status, chains := kubernetesSecretChains(pemBundle(certs...), pemBundle(child), newSignatureChecker(maxSignatureChecks))
+	status, chains := kubernetesSecretChains(pemBundle(certs...), pemBundle(child), newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 	if status != StatusOK || len(chains) != maxKubernetesChainsPerSecret {
 		t.Fatalf("expected %d chains and status ok, got %d chains and %s", maxKubernetesChainsPerSecret, len(chains), status)
 	}
@@ -318,7 +318,7 @@ func TestKubernetesSecretChainsIgnoresPKCS7Blocks(t *testing.T) {
 	}
 	tlsCrt := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "PKCS7", Bytes: der}))
 
-	if status, chains := kubernetesSecretChains(tlsCrt, "", newSignatureChecker(maxSignatureChecks)); status != StatusParseError || len(chains) != 0 {
+	if status, chains := kubernetesSecretChains(tlsCrt, "", newSignatureChecker(maxSignatureChecks), newCertificateParseBudget()); status != StatusParseError || len(chains) != 0 {
 		t.Fatalf("expected a PKCS7 block to be left unread, got %d chains and status %s", len(chains), status)
 	}
 }
@@ -341,13 +341,13 @@ func TestKubernetesSecretChainsSkipAnIssuerThatDidNotSignTheCertificate(t *testi
 	p := newTestPKI(t)
 	impostor := impostorOf(t, p)
 
-	_, chains := kubernetesSecretChains(pemBundle(p.leaf), pemBundle(impostor, p.inter, p.root), newSignatureChecker(maxSignatureChecks))
+	_, chains := kubernetesSecretChains(pemBundle(p.leaf), pemBundle(impostor, p.inter, p.root), newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 	if len(chains) != 1 {
 		t.Fatalf("expected one chain, got %d", len(chains))
 	}
 	assertChain(t, chains[0], ChainKindLeaf, p.leaf, p.inter, p.root)
 
-	_, alone := kubernetesSecretChains(pemBundle(p.leaf), pemBundle(impostor), newSignatureChecker(maxSignatureChecks))
+	_, alone := kubernetesSecretChains(pemBundle(p.leaf), pemBundle(impostor), newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
 	if len(alone) != 1 {
 		t.Fatalf("expected one chain, got %d", len(alone))
 	}
@@ -448,9 +448,10 @@ func TestKubernetesSecretChainsSkipACertificateBlockPastTheSizeLimit(t *testing.
 	for _, c := range []*x509.Certificate{oversized, p.inter} {
 		_ = pem.Encode(&bundle, &pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
 	}
-	read := readPEMCertificates(bundle.Bytes(), false, newCertificateParseBudget())
-	if len(read.certs) != 1 || !read.certs[0].Equal(p.inter) {
-		t.Fatalf("expected only the certificate after the oversized block, got %d certificates", len(read.certs))
+	budget := newCertificateParseBudget()
+	read := readPEMCertificates(bundle.Bytes(), false, budget)
+	if len(read.certs) != 1 || !read.certs[0].Equal(p.inter) || budget.skipped != 1 {
+		t.Fatalf("expected only the certificate after the oversized block and one skip, got %d certificates and %d skips", len(read.certs), budget.skipped)
 	}
 }
 
@@ -470,7 +471,7 @@ func TestKubernetesSecretChainsStopParsingOnceTheSecretsEntriesAreSpent(t *testi
 	if len(read.certs) != 2 || !read.certs[0].Equal(p.leaf) || !read.certs[1].Equal(heavy) {
 		t.Fatalf("expected the leaf and the certificate that spent the budget, got %d certificates", len(read.certs))
 	}
-	if budget.entriesLeft > 0 {
-		t.Fatalf("expected the budget to be spent, %d entries left", budget.entriesLeft)
+	if budget.entriesLeft > 0 || budget.skipped != 1 {
+		t.Fatalf("expected the budget to be spent and one skip, %d entries left and %d skips", budget.entriesLeft, budget.skipped)
 	}
 }

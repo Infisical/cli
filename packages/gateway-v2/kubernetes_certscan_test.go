@@ -592,6 +592,23 @@ func TestKubernetesScanStopsAtTheResponseBudget(t *testing.T) {
 	}
 }
 
+func TestKubernetesScanStopsAtTheScanInputLimit(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("a", "one"), certs.tlsSecret("a", "two"), certs.tlsSecret("a", "three"), certs.tlsSecret("b", "four"))
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"a", "b"},
+		kubernetesScanLimits{maxSecrets: 100, poolBudget: kubernetesScanPoolBudget, inputBytes: 2048})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"a=partial", "b=skipped"}) {
+		t.Fatalf("unexpected scope statuses: %v", got)
+	}
+	if len(response.Secrets) >= 3 || response.TruncatedReason != certscan.TruncatedResponseSize {
+		t.Fatalf("expected the scan to stop early with a responseSize truncation, got %d secrets and %q", len(response.Secrets), response.TruncatedReason)
+	}
+}
+
 func TestKubernetesScanReturnsWhatItHasWhenTimeRunsOut(t *testing.T) {
 	certs := newTestCertificates(t)
 	api := newFakeKubernetesAPI(t, certs.tlsSecret("a", "one"), certs.tlsSecret("a", "two"), certs.tlsSecret("a", "three"), certs.tlsSecret("b", "four"))
