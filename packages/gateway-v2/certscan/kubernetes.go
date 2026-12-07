@@ -130,27 +130,36 @@ const (
 	// Far above any real certificate, including post-quantum ones, while bounding what one parse can allocate.
 	maxKubernetesCertificateBytes = 128 * 1024
 	maxKubernetesParsedEntries    = 10000
+	// Certificate bytes one secret may hand to the parser, whether or not it parses them: several times a full public
+	// CA bundle.
+	maxKubernetesParsedBytes = 512 * 1024
 )
 
 // certificateParseBudget bounds the memory parsing one secret can take. Go's parser keeps every name, constraint
 // and extension a certificate lists, and some (URI names) cost many times their size in the secret. tls.crt is read
 // first, so its certificates are parsed before ca.crt spends the budget.
 type certificateParseBudget struct {
+	bytesLeft   int
 	entriesLeft int
 	skipped     int
 }
 
 func newCertificateParseBudget() *certificateParseBudget {
-	return &certificateParseBudget{entriesLeft: maxKubernetesParsedEntries}
+	return &certificateParseBudget{bytesLeft: maxKubernetesParsedBytes, entriesLeft: maxKubernetesParsedEntries}
 }
 
-// admit reports whether a certificate may be parsed, and counts the ones it refuses.
+// admit reports whether a certificate may be parsed, and counts the ones it refuses. It charges the bytes before
+// parsing, because Go reads a certificate's extensions before it rejects one, so a refused parse costs as much.
 func (b *certificateParseBudget) admit(der []byte) bool {
-	if b == nil || (len(der) <= maxKubernetesCertificateBytes && b.entriesLeft > 0) {
+	if b == nil {
 		return true
 	}
-	b.skipped++
-	return false
+	if len(der) > maxKubernetesCertificateBytes || len(der) > b.bytesLeft || b.entriesLeft <= 0 {
+		b.skipped++
+		return false
+	}
+	b.bytesLeft -= len(der)
+	return true
 }
 
 func (b *certificateParseBudget) spend(cert *x509.Certificate) {

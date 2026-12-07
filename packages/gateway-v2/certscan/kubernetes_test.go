@@ -475,3 +475,27 @@ func TestKubernetesSecretChainsStopParsingOnceTheSecretsEntriesAreSpent(t *testi
 		t.Fatalf("expected the budget to be spent and one skip, %d entries left and %d skips", budget.entriesLeft, budget.skipped)
 	}
 }
+
+func TestKubernetesSecretChainsChargeACertificateTheParserRejects(t *testing.T) {
+	p := newTestPKI(t)
+	rejected := append(slices.Clone(uriHeavyCert(t, p, 2000).Raw), 0)
+	var bundle bytes.Buffer
+	for _, der := range [][]byte{rejected, p.inter.Raw} {
+		_ = pem.Encode(&bundle, &pem.Block{Type: "CERTIFICATE", Bytes: der})
+	}
+
+	budget := newCertificateParseBudget()
+	read := readPEMCertificates(bundle.Bytes(), false, budget)
+	if len(read.certs) != 1 || !read.certs[0].Equal(p.inter) {
+		t.Fatalf("expected only the certificate after the rejected block, got %d certificates", len(read.certs))
+	}
+	if want := maxKubernetesParsedBytes - len(rejected) - len(p.inter.Raw); budget.bytesLeft != want {
+		t.Fatalf("expected the rejected block to be charged, %d bytes left, want %d", budget.bytesLeft, want)
+	}
+
+	budget = newCertificateParseBudget()
+	budget.bytesLeft = len(rejected) + len(p.inter.Raw) - 1
+	if read := readPEMCertificates(bundle.Bytes(), false, budget); len(read.certs) != 0 || budget.skipped != 1 {
+		t.Fatalf("expected the budget a rejected block spent to keep the next one out, got %d certificates and %d skips", len(read.certs), budget.skipped)
+	}
+}

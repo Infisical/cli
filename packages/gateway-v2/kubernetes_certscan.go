@@ -93,6 +93,10 @@ func readKubernetesInClusterConfig(tokenPath, caCertificatePath string) (kuberne
 	if err != nil {
 		return kubernetesInClusterConfig{}, fmt.Errorf("the gateway could not read its Kubernetes service account CA certificate: %w", err)
 	}
+	// An empty bundle would make the TLS config fall back to the host's trust store before the token is sent.
+	if strings.TrimSpace(string(caCertificate)) == "" {
+		return kubernetesInClusterConfig{}, fmt.Errorf("the gateway's Kubernetes service account CA certificate at %s is empty", caCertificatePath)
+	}
 	return kubernetesInClusterConfig{host: host, port: port, token: strings.TrimSpace(string(token)), caCertificate: string(caCertificate)}, nil
 }
 

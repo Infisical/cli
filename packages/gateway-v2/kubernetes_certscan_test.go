@@ -920,6 +920,12 @@ func TestReadKubernetesInClusterConfig(t *testing.T) {
 		t.Fatalf("unexpected config: %+v", config)
 	}
 
+	write(caPath, " \n")
+	if _, err := readKubernetesInClusterConfig(tokenPath, caPath); err == nil {
+		t.Fatal("an empty CA file must not fall back to the host's trust store")
+	}
+	write(caPath, "ca")
+
 	write(tokenPath, "  \n")
 	if _, err := readKubernetesInClusterConfig(tokenPath, caPath); err == nil {
 		t.Fatal("an empty token file is not a usable service account")
