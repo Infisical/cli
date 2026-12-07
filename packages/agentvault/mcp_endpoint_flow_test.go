@@ -1658,11 +1658,11 @@ func TestMCPRequestLogWritesOnlyPlausibleNames(t *testing.T) {
 	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
 	logs := captureLogs(t)
 	header := http.Header{mcpProtocolVersionHeader: {mcpLatestLegacyVersion}}
-	te.post(t, te.token(), legacyCall(1, "tools/call", map[string]any{"name": "linear__ sk_live_toolsecret"}), header)
-	te.post(t, te.token(), legacyCall(2, "sk_live_methodsecret please", nil), header)
+	te.post(t, te.token(), legacyCall(1, "tools/call", map[string]any{"name": "linear__ pasted-tool-value"}), header)
+	te.post(t, te.token(), legacyCall(2, "pasted-method-value please", nil), header)
 	te.post(t, te.token(), legacyCall(3, "tools/list", nil), header)
 	out := logs.String()
-	if strings.Contains(out, "sk_live_") {
+	if strings.Contains(out, "pasted-") {
 		t.Fatalf("a name the app sent reached the log: %s", out)
 	}
 	if !strings.Contains(out, `"tool":"unparsed"`) || !strings.Contains(out, `"mcpMethod":"unparsed"`) || !strings.Contains(out, `"mcpMethod":"tools/list"`) {
@@ -1855,7 +1855,7 @@ func TestMCPListingRefusalLogsNoServerMessage(t *testing.T) {
 	f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		writeMCPJSON(w, http.StatusOK, marshalJSONRPC(map[string]any{"jsonrpc": "2.0", "id": body["id"], "error": map[string]any{"code": -32001, "message": "bad key sk_live_echoed"}}))
+		writeMCPJSON(w, http.StatusOK, marshalJSONRPC(map[string]any{"jsonrpc": "2.0", "id": body["id"], "error": map[string]any{"code": -32001, "message": "bad key echoed-credential-value"}}))
 	}))
 	t.Cleanup(f.server.Close)
 	te := newMCPTestEndpoint(t, f, mcpEndpointService(f))
@@ -1865,7 +1865,7 @@ func TestMCPListingRefusalLogsNoServerMessage(t *testing.T) {
 	if !strings.Contains(out, "refused tools/list") {
 		t.Fatalf("the refusal was not logged: %s", out)
 	}
-	if strings.Contains(out, "sk_live_echoed") {
+	if strings.Contains(out, "echoed-credential-value") {
 		t.Fatalf("the server's message reached the log: %s", out)
 	}
 }
