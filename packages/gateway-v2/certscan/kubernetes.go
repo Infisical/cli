@@ -2,6 +2,7 @@ package certscan
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"encoding/base64"
 	"slices"
@@ -59,7 +60,7 @@ type KubernetesResultBuilder struct {
 	chainBytes  int
 	chainBudget int
 	// One signature budget for the whole scan, as for certificate stores; past it, issuers match by name and key ID.
-	signatures *signatureChecker
+	signaturesLeft int
 }
 
 func NewKubernetesResultBuilder(poolBudget int) *KubernetesResultBuilder {
@@ -68,17 +69,21 @@ func NewKubernetesResultBuilder(poolBudget int) *KubernetesResultBuilder {
 
 func newKubernetesResultBuilder(poolBudget, chainBudget int) *KubernetesResultBuilder {
 	return &KubernetesResultBuilder{
-		pool:        storeResultBuilder{pool: [][]byte{}, indexOf: map[string]int{}, budget: poolBudget},
-		secrets:     []KubernetesSecretResult{},
-		chainBudget: chainBudget,
-		signatures:  newSignatureChecker(maxSignatureChecks),
+		pool:           storeResultBuilder{pool: [][]byte{}, indexOf: map[string]int{}, budget: poolBudget},
+		secrets:        []KubernetesSecretResult{},
+		chainBudget:    chainBudget,
+		signaturesLeft: maxSignatureChecks,
 	}
 }
 
 // AddSecret takes tls.crt and ca.crt as the API returns them, base64 encoded. It reports false and records
-// nothing when the secret does not fit the response budget.
-func (b *KubernetesResultBuilder) AddSecret(namespace, name, tlsCrt, caCrt string) bool {
-	status, chains := kubernetesSecretChains(tlsCrt, caCrt, b.signatures)
+// nothing when the secret does not fit the response budget. Once ctx is done, issuers match by name and key ID.
+func (b *KubernetesResultBuilder) AddSecret(ctx context.Context, namespace, name, tlsCrt, caCrt string) bool {
+	// A checker per secret, so its cache lets go of the secret's certificates once the secret is recorded.
+	checker := newSignatureChecker(b.signaturesLeft)
+	checker.ctx = ctx
+	status, chains := kubernetesSecretChains(tlsCrt, caCrt, checker)
+	b.signaturesLeft = checker.remaining
 
 	chainBytes := 0
 	var certs []*x509.Certificate

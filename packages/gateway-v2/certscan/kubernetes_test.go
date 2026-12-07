@@ -2,6 +2,7 @@ package certscan
 
 import (
 	"bytes"
+	"context"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -158,7 +159,7 @@ func TestKubernetesResultBuilderKeepsOnlyTheCertificateFromAPaddedBlock(t *testi
 	tlsCrt := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "TRUSTED CERTIFICATE", Bytes: padded}))
 
 	b := NewKubernetesResultBuilder(1 << 20)
-	if !b.AddSecret("prod", "padded-tls", tlsCrt, "") {
+	if !b.AddSecret(context.Background(), "prod", "padded-tls", tlsCrt, "") {
 		t.Fatal("expected the secret to fit the budget")
 	}
 	pool := b.Pool()
@@ -234,10 +235,10 @@ func TestKubernetesResultBuilderSharesIssuersInThePool(t *testing.T) {
 	other := mustCert(t, otherTmpl, p.inter, &otherKey.PublicKey, p.interKey)
 
 	b := NewKubernetesResultBuilder(1024 * 1024)
-	if !b.AddSecret("prod", "api-tls", pemBundle(p.leaf, p.inter), "") || !b.AddSecret("prod", "web-tls", pemBundle(other, p.inter), "") {
+	if !b.AddSecret(context.Background(), "prod", "api-tls", pemBundle(p.leaf, p.inter), "") || !b.AddSecret(context.Background(), "prod", "web-tls", pemBundle(other, p.inter), "") {
 		t.Fatal("both secrets fit the budget")
 	}
-	if !b.AddSecret("prod", "pending-tls", "", "") {
+	if !b.AddSecret(context.Background(), "prod", "pending-tls", "", "") {
 		t.Fatal("a secret without a certificate is still recorded")
 	}
 
@@ -257,10 +258,10 @@ func TestKubernetesResultBuilderRefusesASecretPastTheBudget(t *testing.T) {
 	p := newTestPKI(t)
 
 	pool := NewKubernetesResultBuilder(len(p.leaf.Raw) + len(p.inter.Raw))
-	if !pool.AddSecret("prod", "api-tls", pemBundle(p.leaf, p.inter), "") {
+	if !pool.AddSecret(context.Background(), "prod", "api-tls", pemBundle(p.leaf, p.inter), "") {
 		t.Fatal("the first secret fits exactly")
 	}
-	if pool.AddSecret("prod", "root-tls", pemBundle(p.root), "") {
+	if pool.AddSecret(context.Background(), "prod", "root-tls", pemBundle(p.root), "") {
 		t.Fatal("a certificate past the pool budget must be refused")
 	}
 	if len(pool.Secrets()) != 1 || len(pool.Pool()) != 2 {
@@ -268,10 +269,10 @@ func TestKubernetesResultBuilderRefusesASecretPastTheBudget(t *testing.T) {
 	}
 
 	chains := newKubernetesResultBuilder(1024*1024, kubernetesChainOverheadBytes+kubernetesChainIndexBytes)
-	if !chains.AddSecret("prod", "root-tls", pemBundle(p.root), "") {
+	if !chains.AddSecret(context.Background(), "prod", "root-tls", pemBundle(p.root), "") {
 		t.Fatal("one single-certificate chain fits the chain budget")
 	}
-	if chains.AddSecret("prod", "again-tls", pemBundle(p.root), "") {
+	if chains.AddSecret(context.Background(), "prod", "again-tls", pemBundle(p.root), "") {
 		t.Fatal("chains count against their own budget even when the pool does not grow")
 	}
 }
@@ -350,6 +351,41 @@ func TestKubernetesSecretChainsSkipAnIssuerThatDidNotSignTheCertificate(t *testi
 		t.Fatalf("expected one chain, got %d", len(alone))
 	}
 	assertChain(t, alone[0], ChainKindLeaf, p.leaf)
+}
+
+func TestKubernetesResultBuilderSpendsOneSignatureBudgetAcrossSecrets(t *testing.T) {
+	p := newTestPKI(t)
+	b := NewKubernetesResultBuilder(1024 * 1024)
+	if !b.AddSecret(context.Background(), "prod", "api-tls", pemBundle(p.leaf), pemBundle(p.inter, p.root)) {
+		t.Fatal("the secret fits the budget")
+	}
+	used := maxSignatureChecks - b.signaturesLeft
+	if used == 0 {
+		t.Fatal("expected the chain's issuers to be checked")
+	}
+	if !b.AddSecret(context.Background(), "staging", "api-tls", pemBundle(p.leaf), pemBundle(p.inter, p.root)) {
+		t.Fatal("the secret fits the budget")
+	}
+	if got := maxSignatureChecks - b.signaturesLeft; got != 2*used {
+		t.Fatalf("each secret checks its own chain against the scan's budget: expected %d checks, got %d", 2*used, got)
+	}
+}
+
+func TestKubernetesResultBuilderStopsCheckingSignaturesOnceTheScanIsCancelled(t *testing.T) {
+	p := newTestPKI(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	b := NewKubernetesResultBuilder(1024 * 1024)
+	if !b.AddSecret(ctx, "prod", "api-tls", pemBundle(p.leaf), pemBundle(p.inter, p.root)) {
+		t.Fatal("the secret fits the budget")
+	}
+	if b.signaturesLeft != maxSignatureChecks {
+		t.Fatalf("expected no signature checks after cancellation, used %d", maxSignatureChecks-b.signaturesLeft)
+	}
+	if chains := b.Secrets()[0].Chains; len(chains) != 1 || len(chains[0].Indexes) != 3 {
+		t.Fatalf("issuers still match by name and key ID, got %+v", chains)
+	}
 }
 
 func TestMarkKubernetesIssuersFollowsTheKeyIdentifierRule(t *testing.T) {

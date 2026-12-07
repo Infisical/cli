@@ -446,7 +446,7 @@ func (s *kubernetesScanner) readItems(ctx context.Context, dec *json.Decoder, wi
 			return errKubernetesForeignSecret
 		}
 		s.listed++
-		if !s.builder.AddSecret(secretNamespace, name, secret.Data.TLSCrt, secret.Data.CACrt) {
+		if !s.builder.AddSecret(ctx, secretNamespace, name, secret.Data.TLSCrt, secret.Data.CACrt) {
 			s.truncated = certscan.TruncatedResponseSize
 			return errKubernetesScanStopped
 		}

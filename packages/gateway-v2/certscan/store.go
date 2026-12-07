@@ -2,6 +2,8 @@ package certscan
 
 import (
 	"bytes"
+	"context"
+	"crypto/rsa"
 	"crypto/x509"
 	"errors"
 	"time"
@@ -12,6 +14,10 @@ const maxStoreResponseBytes = 12 * 1024 * 1024
 
 // Bounds the signature work a hostile host can force; past it, issuers match by name as for SHA-1.
 const maxSignatureChecks = 50000
+
+// The crypto/tls default. Verifying with an RSA key costs time that grows with the square of its size, so one
+// certificate with a huge key could otherwise hold the scan for minutes.
+const maxRSAKeyBits = 8192
 
 // Requested is false for certificates read only to build chains.
 type StoreCertificate struct {
@@ -169,7 +175,11 @@ func chainForStoreCertificate(cert *x509.Certificate, ownsKey bool, issuers issu
 }
 
 // signedBy reports whether parent's key signed child; checked is false when Go refuses the algorithm (MD5, SHA-1).
+// An RSA key over maxRSAKeyBits signed nothing, so a certificate can't pass as an issuer by being too costly to check.
 func signedBy(child, parent *x509.Certificate) (ok, checked bool) {
+	if key, isRSA := parent.PublicKey.(*rsa.PublicKey); isRSA && key.N.BitLen() > maxRSAKeyBits {
+		return false, false
+	}
 	err := parent.CheckSignature(child.SignatureAlgorithm, child.RawTBSCertificate, child.Signature)
 	if err == nil {
 		return true, true
@@ -185,13 +195,16 @@ type signaturePair struct{ child, parent *x509.Certificate }
 
 type signatureResult struct{ ok, checked bool }
 
+// The cache keeps every certificate it was asked about in memory, so a checker lives only as long as those certificates.
 type signatureChecker struct {
 	remaining int
-	results   map[signaturePair]signatureResult
+	// Once ctx is done, the checker stops checking as if its budget had run out.
+	ctx     context.Context
+	results map[signaturePair]signatureResult
 }
 
 func newSignatureChecker(maxChecks int) *signatureChecker {
-	return &signatureChecker{remaining: maxChecks, results: map[signaturePair]signatureResult{}}
+	return &signatureChecker{remaining: maxChecks, ctx: context.Background(), results: map[signaturePair]signatureResult{}}
 }
 
 func (s *signatureChecker) signedBy(child, parent *x509.Certificate) (ok, checked bool) {
@@ -199,7 +212,7 @@ func (s *signatureChecker) signedBy(child, parent *x509.Certificate) (ok, checke
 	if r, hit := s.results[key]; hit {
 		return r.ok, r.checked
 	}
-	if s.remaining <= 0 {
+	if s.remaining <= 0 || s.ctx.Err() != nil {
 		return true, false
 	}
 	s.remaining--
