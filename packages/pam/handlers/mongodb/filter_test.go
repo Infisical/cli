@@ -543,3 +543,22 @@ func TestFilterMasksDistinctObjectsUnderBothReadings(t *testing.T) {
 	require.True(t, isNull(t, out, "values", "0", "kind"))
 	require.Equal(t, "555", str(out, "values", "0", "phone"))
 }
+
+func TestFilterCapsResumableFinds(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 1})
+	reply := marshal(t, bson.D{
+		{Key: "cursor", Value: bson.D{
+			{Key: "firstBatch", Value: bson.A{customer(1), customer(2), customer(3)}},
+			{Key: "postBatchResumeToken", Value: bson.D{{Key: "$recordId", Value: int64(3)}}},
+			{Key: "id", Value: int64(42)},
+			{Key: "ns", Value: "crm.customers"},
+		}},
+		{Key: "ok", Value: 1.0},
+	})
+
+	filtered, kill, err := f.filterReply("find", "crm", nil, reply)
+
+	require.NoError(t, err)
+	require.NotNil(t, kill)
+	require.Len(t, batchOf(t, filtered), 1)
+}

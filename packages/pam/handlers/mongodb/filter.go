@@ -175,7 +175,8 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*curs
 
 	var kill *cursorKill
 	// A change stream runs until the client closes it, so the cap would end the stream rather than limit a result.
-	if f.maxRows > 0 && !isMetadata && !changeStream {
+	// A resumable find also carries a postBatchResumeToken, so only a batch of change events skips the cap.
+	if f.maxRows > 0 && !isMetadata && !(changeStream && allChangeEvents(batch)) {
 		countedID := id
 		if requestCursor >= 0 {
 			countedID = requestCursor
@@ -223,6 +224,15 @@ func isChangeEvent(doc bson.D) bool {
 		}
 	}
 	return false
+}
+
+func allChangeEvents(batch bson.A) bool {
+	for _, doc := range batch {
+		if event, ok := doc.(bson.D); !ok || !isChangeEvent(event) {
+			return false
+		}
+	}
+	return true
 }
 
 // filterChangeEvent applies the field rules to the documents a change event carries. The fields that describe
