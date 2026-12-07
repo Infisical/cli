@@ -47,6 +47,7 @@ type PostgresProxy struct {
 	activePortal       string
 
 	describes       []describeEntry
+	copyIn          bool
 	boundPortals    map[string]bool
 	portalRows      map[string]portalRowCount
 	countedPortal   *string

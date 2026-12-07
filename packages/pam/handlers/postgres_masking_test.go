@@ -3,7 +3,9 @@ package handlers
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
@@ -64,7 +66,7 @@ func messageTypes(msgs []pgproto3.BackendMessage) []string {
 		case *pgproto3.NoticeResponse:
 			types = append(types, "NoticeResponse")
 		default:
-			types = append(types, "other")
+			types = append(types, strings.TrimPrefix(fmt.Sprintf("%T", msg), "*pgproto3."))
 		}
 	}
 	return types
@@ -562,4 +564,28 @@ func TestMaskingForgetsPortalsThatNeverRan(t *testing.T) {
 	if len(p.boundPortals) != 0 {
 		t.Fatalf("a finished transaction left %d portals tracked", len(p.boundPortals))
 	}
+}
+
+func TestSyncSentDuringCopyInKeepsDescribesInStep(t *testing.T) {
+	p := NewPostgresProxy(PostgresProxyConfig{MaxRows: 1})
+	_, forwarded := relay(p,
+		[]pgproto3.FrontendMessage{&pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{}},
+		[]pgproto3.BackendMessage{&pgproto3.BindComplete{}, &pgproto3.NoData{}, &pgproto3.CopyInResponse{}})
+	assertTypes(t, forwarded, "BindComplete", "CopyInResponse")
+
+	_, forwarded = relay(p,
+		[]pgproto3.FrontendMessage{&pgproto3.CopyData{Data: []byte("1\n")}, &pgproto3.CopyDone{}, &pgproto3.Sync{}},
+		[]pgproto3.BackendMessage{&pgproto3.CommandComplete{CommandTag: []byte("COPY 1")}, &pgproto3.ReadyForQuery{TxStatus: 'I'}})
+	assertTypes(t, forwarded, "CommandComplete", "ReadyForQuery")
+
+	_, forwarded = relay(p,
+		[]pgproto3.FrontendMessage{&pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{}},
+		[]pgproto3.BackendMessage{
+			&pgproto3.BindComplete{},
+			rowDescription(0, pgtype.TextOID),
+			dataRow([]byte("1")), dataRow([]byte("2")),
+			&pgproto3.CommandComplete{CommandTag: []byte("SELECT 2")},
+			&pgproto3.ReadyForQuery{TxStatus: 'I'},
+		})
+	assertTypes(t, forwarded, "BindComplete", "DataRow", "NoticeResponse", "CommandComplete", "ReadyForQuery")
 }

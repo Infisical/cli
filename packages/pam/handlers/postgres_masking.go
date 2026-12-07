@@ -43,6 +43,8 @@ type describeEntry struct {
 	// Execute, which makes it a new query rather than a resumed one.
 	portal string
 	fresh  bool
+	// For syncPoint, whether a Sync set it rather than a simple query or function call.
+	fromSync bool
 }
 
 // A portal read in batches keeps its count across Syncs inside a transaction, so a client can't reset it by
@@ -88,10 +90,34 @@ func (p *PostgresProxy) trackDescribe(msg pgproto3.FrontendMessage) *pgproto3.De
 		delete(p.boundPortals, m.Portal)
 		p.describes = append(p.describes, describeEntry{source: describeForMasking, portal: m.Portal, fresh: fresh})
 		return &pgproto3.Describe{ObjectType: 'P', Name: m.Portal}
-	case *pgproto3.Sync, *pgproto3.Query, *pgproto3.FunctionCall:
+	case *pgproto3.Sync:
+		// The server ignores a Sync that arrives while it reads COPY data, so that Sync gets no ReadyForQuery.
+		if !p.copyIn {
+			p.describes = append(p.describes, describeEntry{source: syncPoint, fromSync: true})
+		}
+	case *pgproto3.Query, *pgproto3.FunctionCall:
 		p.describes = append(p.describes, describeEntry{source: syncPoint})
+	case *pgproto3.CopyDone, *pgproto3.CopyFail:
+		p.copyIn = false
 	}
 	return nil
+}
+
+// startCopyIn drops the Syncs a client sent right after a COPY FROM STDIN's Execute, as tokio-postgres does,
+// since the server ignores them, and keeps further ones out of the queue until the COPY data ends.
+func (p *PostgresProxy) startCopyIn() {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.copyIn = true
+	for len(p.describes) > 0 && p.describes[0].fromSync {
+		p.describes = p.describes[1:]
+	}
+}
+
+func (p *PostgresProxy) endCopyIn() {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.copyIn = false
 }
 
 // forgetBoundPortals drops the portals bound but never executed, so a client that keeps binding portals the
@@ -259,6 +285,8 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 			}
 		}
 		p.endRowCount()
+	case *pgproto3.CopyInResponse:
+		p.startCopyIn()
 	case *pgproto3.CopyOutResponse:
 		// COPY escapes its fields, so patterns can miss values in it, and its rows skip the row limit.
 		p.discarding = true
@@ -290,6 +318,8 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 			m.Value = p.maskString(m.Value)
 		}
 	case *pgproto3.ErrorResponse:
+		// An error also ends a COPY, after which the server answers the next Sync.
+		p.endCopyIn()
 		// An error aborts the transaction, and its portals with it.
 		p.resetRowCount()
 		p.countedPortal = nil
