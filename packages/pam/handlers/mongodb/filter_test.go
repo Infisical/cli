@@ -670,3 +670,24 @@ func TestFilterDecidesFieldsBeforeMaskingTheirKeys(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, isNull(t, bson.Raw(filtered), "values", "0", "[MASKED]"))
 }
+
+func TestFilterLeavesIndexListsAlone(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name"),
+		MaxRows:     1,
+	})
+	indexes := []bson.D{
+		{{Key: "v", Value: int32(2)}, {Key: "key", Value: bson.D{{Key: "_id", Value: int32(1)}}}, {Key: "name", Value: "_id_"}},
+		{{Key: "v", Value: int32(2)}, {Key: "key", Value: bson.D{{Key: "email", Value: int32(1)}}}, {Key: "name", Value: "email_1"}},
+	}
+
+	reply, kill, err := f.filterReply("listIndexes", "crm", nil, cursorReply(t, "firstBatch", 0, indexes...))
+
+	require.NoError(t, err)
+	require.Nil(t, kill)
+	out := batchOf(t, reply)
+	require.Len(t, out, 2)
+	require.EqualValues(t, 2, out[1].Lookup("v").Int32())
+	require.EqualValues(t, 1, out[1].Lookup("key", "email").Int32())
+	require.Equal(t, "email_1", str(out[1], "name"))
+}

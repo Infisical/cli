@@ -76,7 +76,7 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 				}
 			}
 			var err error
-			if kill, err = f.filterCursor(cursor, requestCursor); err != nil {
+			if kill, err = f.filterCursor(cursor, requestCursor, describesData(cmd)); err != nil {
 				return nil, nil, err
 			}
 		case elem.Key == "value" && cmd == "findandmodify":
@@ -135,8 +135,9 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 	return filtered, kill, nil
 }
 
-// requestCursor is the cursor a getMore continues, or -1 for a command that opens one.
-func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*cursorKill, error) {
+// requestCursor is the cursor a getMore continues, or -1 for a command that opens one. metadata marks a cursor
+// that describes the data rather than returning it, which field rules and the row cap leave alone.
+func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64, metadata bool) (*cursorKill, error) {
 	var ns string
 	var id int64
 	batchIndex := -1
@@ -170,8 +171,8 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64) (*curs
 	}
 
 	database, collection, _ := strings.Cut(ns, ".")
-	isMetadata := isMetadataNamespace(collection)
-	applyRules := f.appliesRules(collection)
+	isMetadata := metadata || isMetadataNamespace(collection)
+	applyRules := f.rules != nil && !isMetadata
 
 	var kill *cursorKill
 	// A change stream runs until the client closes it, so the cap would end the stream rather than limit a result.
@@ -520,6 +521,12 @@ func (f *responseFilter) appliesRules(collection string) bool {
 // aggregate ($cmd.aggregate) can $lookup collection data, so it's filtered like any other cursor.
 func isMetadataNamespace(collection string) bool {
 	return strings.HasPrefix(collection, "$cmd.list")
+}
+
+// describesData reports whether a command's cursor describes the data rather than returning it, as the index
+// list does, which MongoDB 8 names by the collection's own namespace rather than $cmd.listIndexes.
+func describesData(cmd string) bool {
+	return cmd == "listindexes"
 }
 
 func (f *responseFilter) walkDoc(doc bson.D, database, collection string, readings [][]string, applyRules bool) bson.D {
