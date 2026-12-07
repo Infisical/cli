@@ -343,3 +343,16 @@ func TestFilterForgetsKilledCursors(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, f.returned.seen)
 }
+
+func TestFilterMasksDistinctThroughArrayIndexes(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.contacts.email")})
+	distinct := marshal(t, bson.D{{Key: "distinct", Value: "customers"}, {Key: "key", Value: "contacts.0.email"}})
+	reply := marshal(t, bson.D{{Key: "ok", Value: 1.0}, {Key: "values", Value: bson.A{"ana@acme.com"}}})
+
+	filtered, _, err := f.filterReply("distinct", "crm", distinct, reply)
+
+	require.NoError(t, err)
+	values, err := bson.Raw(filtered).Lookup("values").Array().Values()
+	require.NoError(t, err)
+	require.Equal(t, bson.TypeNull, values[0].Type)
+}

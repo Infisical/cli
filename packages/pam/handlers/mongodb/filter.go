@@ -3,6 +3,7 @@ package mongodb
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -96,7 +97,7 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 			}
 			collection := commandCollection(command)
 			key, _ := command.Lookup("key").StringValueOK()
-			path := strings.Split(key, ".")
+			path := fieldPath(key)
 			applyRules := f.appliesRules(collection)
 			visibility := masking.FieldVisible
 			if applyRules {
@@ -366,6 +367,20 @@ func (f *responseFilter) walkValue(value any, database, collection string, path 
 		return nil
 	}
 	return value
+}
+
+// fieldPath drops the array indexes in a dotted key ("contacts.0.email"), since rules name fields and an
+// array's elements share their field's path.
+func fieldPath(key string) []string {
+	segments := strings.Split(key, ".")
+	path := segments[:0]
+	for _, segment := range segments {
+		if _, err := strconv.Atoi(segment); err == nil {
+			continue
+		}
+		path = append(path, segment)
+	}
+	return path
 }
 
 func commandCollection(command bson.Raw) string {
