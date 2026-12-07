@@ -57,6 +57,26 @@ func findIssuer(cert *x509.Certificate, pool []*x509.Certificate, visited map[in
 	return match
 }
 
+// walkIssuers returns the pool indexes of the chain that starts at start, each followed by its issuer, and marks every
+// one of them in used.
+func walkIssuers(start int, pool []*x509.Certificate, used map[int]bool) []int {
+	chain := []int{start}
+	used[start] = true
+	visited := map[int]bool{start: true}
+	current := pool[start]
+	for !isSelfIssued(current) && len(chain) < maxChainLength {
+		next := findIssuer(current, pool, visited)
+		if next == -1 {
+			break
+		}
+		visited[next] = true
+		used[next] = true
+		chain = append(chain, next)
+		current = pool[next]
+	}
+	return chain
+}
+
 func buildChains(certs []*x509.Certificate) []Chain {
 	pool := dedupeCertificates(certs)
 	used := make(map[int]bool, len(pool))
@@ -66,19 +86,9 @@ func buildChains(certs []*x509.Certificate) []Chain {
 		if isCACert(cert) {
 			continue
 		}
-		used[i] = true
-		chain := Chain{Kind: ChainKindLeaf, Certificates: [][]byte{cert.Raw}}
-		visited := map[int]bool{i: true}
-		current := cert
-		for !isSelfIssued(current) && len(chain.Certificates) < maxChainLength {
-			next := findIssuer(current, pool, visited)
-			if next == -1 {
-				break
-			}
-			visited[next] = true
-			used[next] = true
-			chain.Certificates = append(chain.Certificates, pool[next].Raw)
-			current = pool[next]
+		chain := Chain{Kind: ChainKindLeaf}
+		for _, idx := range walkIssuers(i, pool, used) {
+			chain.Certificates = append(chain.Certificates, pool[idx].Raw)
 		}
 		chains = append(chains, chain)
 	}

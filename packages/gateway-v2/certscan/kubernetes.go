@@ -189,24 +189,13 @@ func keyIDsAllowIssuer(cert, issuer *x509.Certificate) bool {
 	return len(cert.AuthorityKeyId) == 0 || len(issuer.SubjectKeyId) == 0 || bytes.Equal(cert.AuthorityKeyId, issuer.SubjectKeyId)
 }
 
-// Marks every certificate the chain includes in used.
 func kubernetesChainFrom(start int, pool []*x509.Certificate, used map[int]bool) kubernetesChain {
-	current := pool[start]
-	chain := kubernetesChain{kind: ChainKindLeaf, certs: []*x509.Certificate{current}}
-	if isCACert(current) {
+	chain := kubernetesChain{kind: ChainKindLeaf}
+	if isCACert(pool[start]) {
 		chain.kind = ChainKindCA
 	}
-	used[start] = true
-	visited := map[int]bool{start: true}
-	for !isSelfIssued(current) && len(chain.certs) < maxChainLength {
-		next := findIssuer(current, pool, visited)
-		if next == -1 {
-			break
-		}
-		visited[next] = true
-		used[next] = true
-		current = pool[next]
-		chain.certs = append(chain.certs, current)
+	for _, idx := range walkIssuers(start, pool, used) {
+		chain.certs = append(chain.certs, pool[idx])
 	}
 	return chain
 }
