@@ -576,13 +576,15 @@ func (rc *mcpRequestCtx) ensureLegacySession(ctx context.Context, svc *resolvedS
 		return session, version, nil
 	}
 	type opened struct{ session, version string }
+	// The handshake can outlive this caller, so it holds only what sending needs, never the caller's request.
+	initRC := &mcpRequestCtx{e: rc.e, token: rc.token, found: rc.found}
 	shared := up.init.DoChan("init", func() (any, error) {
 		if _, session, version := up.state(); version != "" {
 			return opened{session, version}, nil
 		}
 		initCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mcpInitTimeout)
 		defer cancel()
-		x := rc.send(initCtx, svc, mcpOutbound{
+		x := initRC.send(initCtx, svc, mcpOutbound{
 			httpMethod: http.MethodPost,
 			id:         up.newID(),
 			method:     "initialize",
@@ -609,7 +611,7 @@ func (rc *mcpRequestCtx) ensureLegacySession(ctx context.Context, svc *resolvedS
 		}
 		// The session is ready only once the server accepted initialized: until then a concurrent request must wait
 		// here rather than reach a server that may refuse it, and a refused notification fails the handshake.
-		note := rc.send(initCtx, svc, mcpOutbound{
+		note := initRC.send(initCtx, svc, mcpOutbound{
 			httpMethod: http.MethodPost,
 			method:     "notifications/initialized",
 			era:        mcpEraLegacy,

@@ -41,6 +41,7 @@ const (
 	mcpLoggedTokenKeyLen = 12
 	mcpUnavailableRetry  = "5"
 	mcpUnparsedName      = "unparsed"
+	mcpSignInBudgetSpent = "sign-in budget spent"
 )
 
 // How long a request's body may take to arrive, counted from when the request does. A variable so tests can
@@ -324,7 +325,7 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 		freeLimit = true
 		rc.freeLimitErr = err
 	case errors.Is(err, errResolveBudget):
-		entry.decision, entry.status, entry.reason = decisionError, http.StatusServiceUnavailable, "sign-in budget spent"
+		entry.decision, entry.status, entry.reason = decisionError, http.StatusServiceUnavailable, mcpSignInBudgetSpent
 		e.writeUnavailable(w, "Too many sign-ins are being checked right now. Try again in a moment.", "1")
 		return
 	case isProxyTokenRejected(err):
@@ -399,7 +400,7 @@ func (e *mcpEndpoint) readBody(w http.ResponseWriter, r *http.Request) ([]byte, 
 	case errors.Is(err, errMCPBodyTooLarge):
 		return nil, release, &mcpHTTPError{status: http.StatusRequestEntityTooLarge, code: jsonrpcInvalidRequest, message: fmt.Sprintf("The message is larger than the %d MiB this endpoint accepts.", mcpMaxRequestBody>>20)}
 	case errors.Is(err, errMCPBusy):
-		return nil, release, &mcpHTTPError{status: http.StatusServiceUnavailable, code: jsonrpcInternalError, message: "The MCP endpoint is busy. Try again in a moment."}
+		return nil, release, &mcpHTTPError{status: http.StatusServiceUnavailable, code: jsonrpcInternalError, message: mcpBusyText}
 	case err != nil:
 		return nil, release, mcpBadRequest(jsonrpcParseError, "The message couldn't be read.")
 	}
@@ -539,8 +540,10 @@ func (e *mcpEndpoint) logRequest(entry *mcpRequestLog, rc *mcpRequestCtx, r *htt
 		event = log.Debug()
 	}
 	// A flood of refused requests or tokens would otherwise write a line per request. Refusals before the request
-	// is tied to a session (rc nil) and refused tokens are what a scanner sends.
-	if entry.decision == decisionBlocked && entry.status != http.StatusMethodNotAllowed && (rc == nil || entry.status == http.StatusUnauthorized) {
+	// is tied to a session (rc nil) and refused tokens are what a scanner sends, and so are the plausible tokens
+	// that spend the sign-in budget, whose refusal stays an error.
+	refused := entry.decision == decisionBlocked && entry.status != http.StatusMethodNotAllowed && (rc == nil || entry.status == http.StatusUnauthorized)
+	if refused || entry.reason == mcpSignInBudgetSpent {
 		if emit, suppressed := e.ps.refusalLogs.admit("mcp "+entry.reason, time.Now()); !emit {
 			event.Discard()
 			event = log.Debug()

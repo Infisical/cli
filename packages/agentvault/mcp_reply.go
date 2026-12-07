@@ -39,6 +39,8 @@ func unreachableText(svc *resolvedService) string {
 	return fmt.Sprintf("Couldn't reach the %s MCP server. Try again in a moment.", svc.name)
 }
 
+const mcpBusyText = "The MCP endpoint is busy. Try again in a moment."
+
 const inputRequiredText = "This tool needs more input from you, which Agent Vault can't pass on yet."
 
 func (rc *mcpRequestCtx) writeToolError(w http.ResponseWriter, text string) {
@@ -150,6 +152,12 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 				}
 				rc.endSession(w, ended)
 				return
+			}
+			// A client that reads slowly holds the reply until the write deadline, so it counts against the budget
+			// until it is written. The tool has already run, so a reply that doesn't fit is still delivered rather
+			// than refused: a refusal would make the app run it again.
+			if e.buffered.take(len(body)) {
+				defer e.buffered.give(len(body))
 			}
 			if stream.started {
 				stream.send(body)

@@ -260,8 +260,9 @@ func serverURL(svc *resolvedService) string {
 }
 
 // listService asks the service's server for its tools, once one of the endpoint's mcpGlobalListSlots is free, so
-// every listing counts against that limit whoever asks for it. Nothing is kept: every listing asks again, and it
-// ends with the request that wanted it.
+// every listing counts against that limit whoever asks for it. Waiting for a slot and the listing each get
+// mcpListPerUpstream, since not every caller's context has a deadline. Nothing is kept: every listing asks again,
+// and it ends with the request that wanted it.
 func (rc *mcpRequestCtx) listService(ctx context.Context, svc *resolvedService) serviceListing {
 	if credentialPending(svc) {
 		outcome := listAdminBroken
@@ -270,9 +271,13 @@ func (rc *mcpRequestCtx) listService(ctx context.Context, svc *resolvedService) 
 		}
 		return serviceListing{svc: svc, outcome: outcome}
 	}
+	wait := time.NewTimer(mcpListPerUpstream)
+	defer wait.Stop()
 	select {
 	case rc.e.listSlots <- struct{}{}:
 	case <-ctx.Done():
+		return listingSlotTimedOut(svc)
+	case <-wait.C:
 		return listingSlotTimedOut(svc)
 	}
 	defer func() { <-rc.e.listSlots }()

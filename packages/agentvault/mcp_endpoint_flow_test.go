@@ -1869,3 +1869,121 @@ func TestMCPListingRefusalLogsNoServerMessage(t *testing.T) {
 		t.Fatalf("the server's message reached the log: %s", out)
 	}
 }
+
+func TestMCPLegacyHandshakeKeepsNoCallersRequest(t *testing.T) {
+	up := newFailingLegacyMCPServer(t, 2*time.Second, http.StatusInternalServerError)
+	svc := mcpEndpointService(up)
+	te := newMCPTestEndpoint(t, up, svc)
+	found, err := te.ps.mcpCache.lookup(te.token(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	func() {
+		rc := &mcpRequestCtx{e: te.ps.mcp, token: te.token(), found: found, msg: &inboundMCP{method: mcpMethodToolsCall}}
+		runtime.AddCleanup(rc.msg, func(ch chan struct{}) { close(ch) }, released)
+		conn := te.ps.mcp.upstreams.get(rc.upstreamKey(svc), serverURL(svc))
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		if _, _, x := rc.ensureLegacySession(ctx, svc, conn); x == nil {
+			t.Fatal("the handshake finished before the caller's deadline")
+		}
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		runtime.GC()
+		select {
+		case <-released:
+			if got := strings.Join(up.methods(), ","); got != "initialize" {
+				t.Fatalf("upstream saw %s", got)
+			}
+			return
+		case <-time.After(20 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the shared initialize still holds the request of a caller that left")
+		}
+	}
+}
+
+func TestMCPListingSlotWaitIsCappedWithoutACallerDeadline(t *testing.T) {
+	saved := mcpListPerUpstream
+	mcpListPerUpstream = 200 * time.Millisecond
+	t.Cleanup(func() { mcpListPerUpstream = saved })
+	up := newFakeMCPServer(t, true)
+	svc := mcpEndpointService(up)
+	te := newMCPTestEndpoint(t, up, svc)
+	for i := 0; i < cap(te.ps.mcp.listSlots); i++ {
+		te.ps.mcp.listSlots <- struct{}{}
+	}
+	rc := &mcpRequestCtx{e: te.ps.mcp, token: te.token()}
+	done := make(chan serviceListing, 1)
+	go func() { done <- rc.listService(context.Background(), svc) }()
+	select {
+	case l := <-done:
+		if l.outcome != listFailed || l.failure.class != "no listing slot in time" {
+			t.Fatalf("listing = %+v", l)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a listing with no deadline waited for a slot without limit")
+	}
+}
+
+func TestMCPToolReplyCountsAgainstTheBudgetUntilWritten(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	big := strings.Repeat("x", 20<<20)
+	up.callResult = map[string]any{"content": []map[string]any{{"type": "text", "text": big}}}
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue"})
+	req, _ := http.NewRequest(http.MethodPost, te.server.URL+"/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+te.token())
+	for k, v := range header {
+		req.Header[k] = v
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used := te.ps.mcp.buffered.used.Load(); used < int64(len(big)) {
+		resp.Body.Close()
+		t.Fatalf("a reply the client hasn't read holds %d budget bytes", used)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(raw), big[:64]) {
+		t.Fatalf("reply = %.200s", raw)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for te.ps.mcp.buffered.used.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("budget still holds %d bytes after the reply was written", te.ps.mcp.buffered.used.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestMCPSignInBudgetRefusalsAreLoggedOncePerWindow(t *testing.T) {
+	logs := captureLogs(t)
+	te := newMCPTestEndpoint(t, nil)
+	for te.ps.mcp.budget.admit("") {
+	}
+	body, header := modernCall(1, "tools/list", nil)
+	for i := 0; i < 5; i++ {
+		token := testAccessToken(te.cfg.PublicURL+"/mcp", time.Now().Add(time.Hour), fmt.Sprintf("forged-%d", i))
+		if reply := te.post(t, token, body, header); reply.status != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d", reply.status)
+		}
+	}
+	var errorLines int
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) == nil && entry["reason"] == mcpSignInBudgetSpent && entry["level"] == "error" {
+			errorLines++
+		}
+	}
+	if errorLines != 1 {
+		t.Fatalf("%d error lines for a flood of sign-in budget refusals: %s", errorLines, logs.String())
+	}
+}
