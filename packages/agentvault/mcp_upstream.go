@@ -47,8 +47,9 @@ type mcpUpstreamKey struct {
 
 // One user's connection state with one MCP server, era included: nothing is shared between users.
 type mcpServerConn struct {
-	key    mcpUpstreamKey
-	origin string
+	key mcpUpstreamKey
+	// The server URL this state was learned from, serverURL.
+	url string
 
 	mu            sync.Mutex
 	era           string
@@ -100,18 +101,18 @@ func newMCPUpstreamPool() *mcpUpstreamPool {
 	return &mcpUpstreamPool{conns: make(map[mcpUpstreamKey]*mcpServerConn)}
 }
 
-func (p *mcpUpstreamPool) get(key mcpUpstreamKey, origin string) *mcpServerConn {
+func (p *mcpUpstreamPool) get(key mcpUpstreamKey, serverURL string) *mcpServerConn {
 	now := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	up, ok := p.conns[key]
-	if ok && up.origin != origin {
+	if ok && up.url != serverURL {
 		// The service now points at another server, whose session and era this one's say nothing about.
 		delete(p.conns, key)
 		ok = false
 	}
 	if !ok {
-		up = &mcpServerConn{key: key, origin: origin}
+		up = &mcpServerConn{key: key, url: serverURL}
 		if len(p.conns) >= mcpMaxUpstreams {
 			p.evictOldestLocked()
 		}
@@ -198,6 +199,8 @@ func (m mcpOutbound) body() []byte {
 
 // What came back for one upstream request, as forward judged it and as the server answered.
 type mcpExchange struct {
+	// The JSON-RPC method sent, so a caller handed back the proxy's own initialize can tell it from its request.
+	method  string
 	verdict forwardVerdict
 	outcome forwardOutcome
 	// forward's error, or the reply's when it couldn't be read.
@@ -339,7 +342,7 @@ func (rc *mcpRequestCtx) send(ctx context.Context, svc *resolvedService, msg mcp
 	e.ps.recordForward(t, matched, outcome, verdict, record, nil)
 	rc.noteUpstream(verdict)
 
-	x := mcpExchange{verdict: verdict, outcome: outcome, err: err, forwardErr: err, status: verdict.status}
+	x := mcpExchange{method: msg.method, verdict: verdict, outcome: outcome, err: err, forwardErr: err, status: verdict.status}
 	if err != nil {
 		return x
 	}
@@ -566,13 +569,14 @@ func withModernMeta(params map[string]any) map[string]any {
 }
 
 // ensureLegacySession runs the initialize handshake once per connection, shared by concurrent callers. A server
-// that takes no session gets requests without one.
+// that takes no session gets requests without one. The handshake runs to mcpInitTimeout for whoever waits on it,
+// while each caller stops waiting at its own deadline.
 func (rc *mcpRequestCtx) ensureLegacySession(ctx context.Context, svc *resolvedService, up *mcpServerConn) (string, string, *mcpExchange) {
 	if _, session, version := up.state(); version != "" {
 		return session, version, nil
 	}
 	type opened struct{ session, version string }
-	result, err, _ := up.init.Do("init", func() (any, error) {
+	shared := up.init.DoChan("init", func() (any, error) {
 		if _, session, version := up.state(); version != "" {
 			return opened{session, version}, nil
 		}
@@ -618,6 +622,16 @@ func (rc *mcpRequestCtx) ensureLegacySession(ctx context.Context, svc *resolvedS
 		up.setLegacy(session, result.ProtocolVersion)
 		return opened{session, result.ProtocolVersion}, nil
 	})
+	var result any
+	var err error
+	select {
+	case done := <-shared:
+		result, err = done.Val, done.Err
+	case <-ctx.Done():
+		x := mcpExchange{method: "initialize", err: ctx.Err(), forwardErr: ctx.Err(), verdict: classifyForward(nil, forwardOutcome{}, ctx.Err())}
+		x.status = x.verdict.status
+		return "", "", &x
+	}
 	if err != nil {
 		var failed *mcpExchangeError
 		if errors.As(err, &failed) {
@@ -676,7 +690,8 @@ func (e *mcpEndpoint) endLegacySession(up *mcpServerConn) {
 		return
 	}
 	svc := pinnedService(found.services, up.key.service)
-	if svc == nil || svc.mcp == nil {
+	// A service that now points at another server must not be sent the old server's session id.
+	if svc == nil || svc.mcp == nil || serverURL(svc) != up.url {
 		return
 	}
 	_, session, version := up.state()

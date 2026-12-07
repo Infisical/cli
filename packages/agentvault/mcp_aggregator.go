@@ -251,12 +251,17 @@ func (rc *mcpRequestCtx) upstreamKey(svc *resolvedService) mcpUpstreamKey {
 	return mcpUpstreamKey{session: rc.found.sessionID, service: svc.id}
 }
 
-func serverOrigin(svc *resolvedService) string {
-	return svc.mcp.url.Scheme + "://" + strings.ToLower(svc.mcp.url.Host)
+// The whole URL, not just the origin: one host can serve several MCP servers on different paths, and a session id
+// one of them issued means nothing to another.
+func serverURL(svc *resolvedService) string {
+	u := *svc.mcp.url
+	u.Host = strings.ToLower(u.Host)
+	return u.String()
 }
 
-// listService asks the service's server for its tools. Nothing is kept: every listing asks again, and it ends with
-// the request that wanted it.
+// listService asks the service's server for its tools, once one of the endpoint's mcpGlobalListSlots is free, so
+// every listing counts against that limit whoever asks for it. Nothing is kept: every listing asks again, and it
+// ends with the request that wanted it.
 func (rc *mcpRequestCtx) listService(ctx context.Context, svc *resolvedService) serviceListing {
 	if credentialPending(svc) {
 		outcome := listAdminBroken
@@ -265,6 +270,12 @@ func (rc *mcpRequestCtx) listService(ctx context.Context, svc *resolvedService) 
 		}
 		return serviceListing{svc: svc, outcome: outcome}
 	}
+	select {
+	case rc.e.listSlots <- struct{}{}:
+	case <-ctx.Done():
+		return listingSlotTimedOut(svc)
+	}
+	defer func() { <-rc.e.listSlots }()
 	ctx, cancel := context.WithTimeout(ctx, mcpListPerUpstream)
 	defer cancel()
 	return rc.fetchTools(ctx, svc)
@@ -272,7 +283,7 @@ func (rc *mcpRequestCtx) listService(ctx context.Context, svc *resolvedService) 
 
 func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) serviceListing {
 	e := rc.e
-	up := e.upstreams.get(rc.upstreamKey(svc), serverOrigin(svc))
+	up := e.upstreams.get(rc.upstreamKey(svc), serverURL(svc))
 	tools := &mcpServiceTools{byName: map[string]*mcpTool{}}
 	cursors := map[string]bool{}
 	cursor := ""
@@ -286,8 +297,9 @@ func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) s
 		if outcome, message := classifyExchange(x, svc); outcome != listOK {
 			return serviceListing{svc: svc, outcome: outcome, message: message, failure: failureOf(x)}
 		}
-		if code, message, ok := x.replyError(); ok {
-			log.Warn().Str("service", svc.name).Int("code", code).Str("upstreamMessage", truncateLogged(message, 256)).
+		if code, _, ok := x.replyError(); ok {
+			// Not the server's message: it controls that text, and it can echo the credential the proxy sent it.
+			log.Warn().Str("service", svc.name).Int("code", code).
 				Msg("agent-vault: the MCP server refused tools/list")
 			return serviceListing{svc: svc, outcome: listFailed, failure: failureOf(x)}
 		}
@@ -371,8 +383,16 @@ func parseUpstreamTool(svc *resolvedService, raw json.RawMessage) (*mcpTool, boo
 	return tool, false
 }
 
+// Real annotations are a few shallow properties. Each one keeps a copy of its path, so a deep schema with many of
+// them would otherwise copy the same long path over and over.
+const (
+	mcpMaxHeaderPathDepth = 16
+	mcpMaxHeadersPerTool  = 64
+)
+
 // collectMCPHeaders finds every x-mcp-header annotation and checks it against the 2026-07-28 rules: reachable from
-// the root through properties alone, on a string, integer or boolean, a header token, and unique ignoring case.
+// the root through properties alone, on a string, integer or boolean, a header token, and unique ignoring case. A
+// tool with an annotation deeper than mcpMaxHeaderPathDepth or more than mcpMaxHeadersPerTool of them is refused.
 func collectMCPHeaders(node any, path []string, reachable bool, seen map[string]bool) ([]mcpParamHeader, bool) {
 	switch v := node.(type) {
 	case []any:
@@ -391,7 +411,7 @@ func collectMCPHeaders(node any, path []string, reachable bool, seen map[string]
 			name, isString := raw.(string)
 			typ, _ := v["type"].(string)
 			if !reachable || len(path) == 0 || !isString || name == "" || !isHeaderToken(name) || seen[strings.ToLower(name)] ||
-				(typ != "string" && typ != "integer" && typ != "boolean") {
+				(typ != "string" && typ != "integer" && typ != "boolean") || len(seen) >= mcpMaxHeadersPerTool {
 				return nil, false
 			}
 			seen[strings.ToLower(name)] = true
@@ -407,7 +427,13 @@ func collectMCPHeaders(node any, path []string, reachable bool, seen map[string]
 					continue
 				}
 				for prop, schema := range props {
-					found, ok := collectMCPHeaders(schema, append(path, prop), reachable, seen)
+					// Past the depth cap the path stops growing and nothing below counts as reachable, so an
+					// annotation down there refuses the tool without its path being copied.
+					childPath, childReachable := path, false
+					if len(path) < mcpMaxHeaderPathDepth {
+						childPath, childReachable = append(path, prop), reachable
+					}
+					found, ok := collectMCPHeaders(schema, childPath, childReachable, seen)
 					if !ok {
 						return nil, false
 					}
@@ -510,10 +536,13 @@ type serviceListing struct {
 	failure mcpFailure
 }
 
+func listingSlotTimedOut(svc *resolvedService) serviceListing {
+	return serviceListing{svc: svc, outcome: listFailed, failure: mcpFailure{class: "no listing slot in time"}}
+}
+
 // listAll lists every usable service at once, at most mcpListFanOut per request and mcpGlobalListSlots across the
 // endpoint, within an overall deadline.
 func (rc *mcpRequestCtx) listAll(ctx context.Context, services []*resolvedService) []serviceListing {
-	e := rc.e
 	ctx, cancel := context.WithTimeout(ctx, mcpListOverall)
 	defer cancel()
 	out := make([]serviceListing, len(services))
@@ -523,21 +552,13 @@ func (rc *mcpRequestCtx) listAll(ctx context.Context, services []*resolvedServic
 		wg.Add(1)
 		go func(i int, svc *resolvedService) {
 			defer wg.Done()
-			waited := serviceListing{svc: svc, outcome: listFailed, failure: mcpFailure{class: "no listing slot in time"}}
 			select {
 			case slots <- struct{}{}:
 			case <-ctx.Done():
-				out[i] = waited
+				out[i] = listingSlotTimedOut(svc)
 				return
 			}
 			defer func() { <-slots }()
-			select {
-			case e.listSlots <- struct{}{}:
-			case <-ctx.Done():
-				out[i] = waited
-				return
-			}
-			defer func() { <-e.listSlots }()
 			out[i] = rc.listService(ctx, svc)
 		}(i, svc)
 	}
@@ -710,7 +731,7 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 		return
 	}
 	defer e.calls.release(rc.found.sessionID)
-	e.callTool(w, r, rc, svc, e.upstreams.get(rc.upstreamKey(svc), serverOrigin(svc)), tool, arguments)
+	e.callTool(w, r, rc, svc, e.upstreams.get(rc.upstreamKey(svc), serverURL(svc)), tool, arguments)
 }
 
 func (t *mcpServiceTools) byNameOrNil(name string) *mcpTool {

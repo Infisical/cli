@@ -90,6 +90,10 @@ func mcpBadRequest(code int, message string) *mcpHTTPError {
 
 var errJSONRPCDuplicateKey = errors.New("a key appears twice, or in two spellings")
 
+// Far more than any JSON-RPC message, its params or _meta hold. Each member is kept twice until the message is
+// checked, so without a cap a body of millions of short keys holds many times its size.
+const strictObjectMaxMembers = 1024
+
 // strictObject decodes one JSON object into its members. A key repeated, or spelled twice in different cases, is
 // refused: parsers disagree on which copy wins, and Go's own decoder matches field names without case.
 func strictObject(raw []byte) (map[string]json.RawMessage, error) {
@@ -105,6 +109,9 @@ func strictObject(raw []byte) (map[string]json.RawMessage, error) {
 	out := map[string]json.RawMessage{}
 	folded := map[string]bool{}
 	for dec.More() {
+		if len(out) >= strictObjectMaxMembers {
+			return nil, errJSONRPCUnreadable
+		}
 		key, err := readJSONString(dec)
 		if err != nil {
 			return nil, err

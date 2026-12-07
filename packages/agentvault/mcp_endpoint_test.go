@@ -35,8 +35,10 @@ type fakeMCPServer struct {
 	sessions int
 	// Set to make the next tools/call stream progress first.
 	streamProgress bool
-	callResult     map[string]any
-	status         int
+	// Added to the streamed progress note, to make it as large as a test needs.
+	progressPadding string
+	callResult      map[string]any
+	status          int
 	// The legacy session the server still knows; empty accepts any.
 	liveSession string
 	// Set for a server that takes no credential.
@@ -166,7 +168,7 @@ func (f *fakeMCPServer) serve(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			token := meta["progressToken"]
-			_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", marshalJSONRPC(map[string]any{"jsonrpc": "2.0", "method": "notifications/progress", "params": map[string]any{"progressToken": token, "progress": 1}}))
+			_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", marshalJSONRPC(map[string]any{"jsonrpc": "2.0", "method": "notifications/progress", "params": map[string]any{"progressToken": token, "progress": 1, "message": f.progressPadding}}))
 			_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", marshalJSONRPC(map[string]any{"jsonrpc": "2.0", "id": body["id"], "result": result}))
 			return
 		}

@@ -32,7 +32,6 @@ const (
 	mcpIdleTimeout       = 2 * time.Minute
 	mcpMaxHeaderBytes    = 64 << 10
 	mcpMaxConns          = 256
-	mcpBodyReadTimeout   = 60 * time.Second
 	mcpMaxRequestBody    = 32 << 20
 	mcpBufferedBytes     = 256 << 20
 	mcpMaxCallsInFlight  = 16
@@ -41,7 +40,12 @@ const (
 	mcpMaxLoggedTool     = 128
 	mcpLoggedTokenKeyLen = 12
 	mcpUnavailableRetry  = "5"
+	mcpUnparsedName      = "unparsed"
 )
+
+// How long a request's body may take to arrive, counted from when the request does. A variable so tests can
+// shorten it.
+var mcpBodyReadTimeout = 60 * time.Second
 
 // MCPEndpointOptions turns on the MCP endpoint's listener. Whether it answers is Infisical's setting: with the
 // endpoint off there, every path is a 404.
@@ -215,6 +219,17 @@ func listenMCP(opts *MCPEndpointOptions) (net.Listener, error) {
 }
 
 func (e *mcpEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Set before any refusal: the server drains an unread body after the handler returns, and a client that never
+	// sends it would otherwise hold the connection with no deadline. readBody clears it once the body is in.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(mcpBodyReadTimeout))
+	// The forward proxy drains first during shutdown; a call started now could change something upstream and
+	// lose its reply when the process exits, and the app's retry would make the change twice.
+	select {
+	case <-e.closing:
+		e.writeUnavailable(w, "The proxy is shutting down. Try again in a moment.", mcpUnavailableRetry)
+		return
+	default:
+	}
 	cfg := e.ps.currentConfig().MCP
 	if !cfg.Enabled {
 		http.NotFound(w, r)
@@ -359,7 +374,7 @@ func (e *mcpEndpoint) writeUnavailable(w http.ResponseWriter, message, retryAfte
 }
 
 // readBody reads a JSON body whole, after the token checked out, within the endpoint's per-request and overall
-// byte limits and a read deadline.
+// byte limits and the read deadline ServeHTTP set when the request arrived.
 func (e *mcpEndpoint) readBody(w http.ResponseWriter, r *http.Request) ([]byte, func(), *mcpHTTPError) {
 	noop := func() {}
 	if len(r.Header.Values("Content-Type")) != 1 {
@@ -378,10 +393,8 @@ func (e *mcpEndpoint) readBody(w http.ResponseWriter, r *http.Request) ([]byte, 
 	if r.ContentLength > mcpMaxRequestBody {
 		return nil, noop, &mcpHTTPError{status: http.StatusRequestEntityTooLarge, code: jsonrpcInvalidRequest, message: fmt.Sprintf("The message is larger than the %d MiB this endpoint accepts.", mcpMaxRequestBody>>20)}
 	}
-	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Now().Add(mcpBodyReadTimeout))
 	body, release, err := readWithBudget(r.Body, mcpMaxRequestBody, e.buffered)
-	_ = rc.SetReadDeadline(time.Time{})
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	switch {
 	case errors.Is(err, errMCPBodyTooLarge):
 		return nil, release, &mcpHTTPError{status: http.StatusRequestEntityTooLarge, code: jsonrpcInvalidRequest, message: fmt.Sprintf("The message is larger than the %d MiB this endpoint accepts.", mcpMaxRequestBody>>20)}
@@ -539,11 +552,12 @@ func (e *mcpEndpoint) logRequest(entry *mcpRequestLog, rc *mcpRequestCtx, r *htt
 		Str("decision", entry.decision).
 		Int("status", entry.status).
 		Int64("durationMs", time.Since(start).Milliseconds())
+	// The app picks these names, and one could carry a credential; the session log's rule applies here too.
 	if entry.method != "" {
-		event = event.Str("mcpMethod", truncateLogged(entry.method, mcpMaxLoggedTool))
+		event = event.Str("mcpMethod", loggedMCPName(entry.method))
 	}
 	if entry.tool != "" {
-		event = event.Str("tool", truncateLogged(entry.tool, mcpMaxLoggedTool))
+		event = event.Str("tool", loggedMCPName(entry.tool))
 	}
 	if entry.service != "" {
 		event = event.Str("service", entry.service)
@@ -566,6 +580,13 @@ func (e *mcpEndpoint) logRequest(entry *mcpRequestLog, rc *mcpRequestCtx, r *htt
 		rc.mu.Unlock()
 	}
 	event.Msg("agent-vault: MCP request")
+}
+
+func loggedMCPName(name string) string {
+	if !mcpNamePattern.MatchString(name) {
+		return mcpUnparsedName
+	}
+	return name
 }
 
 // sessionSlots caps what one Agent Vault session may have running at once.

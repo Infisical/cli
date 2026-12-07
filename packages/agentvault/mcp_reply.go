@@ -11,7 +11,10 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-const maxTraceparentLen = 128
+const (
+	maxTraceparentLen   = 128
+	mcpMaxProgressBytes = 64 << 10
+)
 
 func connectText(svc *resolvedService) string {
 	return fmt.Sprintf("%s isn't connected for you. Connect it under Services in Infisical Agent Vault, then try again.", svc.name)
@@ -84,10 +87,18 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 	progress := make(chan json.RawMessage, 64)
 	done := make(chan mcpExchange, 1)
 	go func() {
-		onProgress := func(p json.RawMessage) {
-			select {
-			case progress <- p:
-			default:
+		// Queued events no longer count against the endpoint's byte budget, so only queue what will be forwarded,
+		// and only events the size of a real progress note: 64 of them then hold at most 4 MiB.
+		var onProgress func(json.RawMessage)
+		if rc.acceptsSSE && clientProgress != nil {
+			onProgress = func(p json.RawMessage) {
+				if len(p) > mcpMaxProgressBytes {
+					return
+				}
+				select {
+				case progress <- p:
+				default:
+				}
 			}
 		}
 		msg := mcpOutbound{httpMethod: http.MethodPost, id: up.newID(), method: mcpMethodToolsCall, params: params, name: toolName}
@@ -105,8 +116,9 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 				}
 			}
 		}
-		// Once per app call, however many exchanges the era probe, a forgotten session or a listing for headers took.
-		if x.verdict.decision == decisionBrokered {
+		// Once per app call, however many exchanges the era probe, a forgotten session or a listing for headers took,
+		// and only when the exchange handed back is the call: a legacy initialize that failed comes back instead.
+		if x.method == mcpMethodToolsCall && x.verdict.decision == decisionBrokered {
 			rc.e.ps.usage.add(1)
 		}
 		done <- x
@@ -118,10 +130,8 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 	for {
 		select {
 		case p := <-progress:
-			if rc.acceptsSSE && clientProgress != nil {
-				if note := clientProgressNotification(p, ourProgress, clientProgress); note != nil {
-					stream.send(note)
-				}
+			if note := clientProgressNotification(p, ourProgress, clientProgress); note != nil {
+				stream.send(note)
 			}
 		case <-keepAlive.C:
 			if rc.acceptsSSE {

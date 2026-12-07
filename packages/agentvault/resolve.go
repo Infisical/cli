@@ -58,6 +58,8 @@ func newMCPResolver(proxyToken func() string) (*infisicalResolver, error) {
 		return nil, err
 	}
 	r.selectorHeader = api.AgentVaultAccessTokenHeader
+	// Go drops only Authorization on a redirect to another host, so following one would send the app's token along.
+	r.client.SetRedirectPolicy(resty.NoRedirectPolicy())
 	return r, nil
 }
 

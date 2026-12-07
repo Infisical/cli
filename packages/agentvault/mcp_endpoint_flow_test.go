@@ -1,14 +1,18 @@
 package agentvault
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1546,5 +1550,322 @@ func TestAgentVaultSessionClientDecodesTheAppKey(t *testing.T) {
 	encoded, _ := json.Marshal(unknown)
 	if string(encoded) != `{"id":"my-app","name":"My App","host":null,"key":null}` {
 		t.Fatalf("hook payload client = %s", encoded)
+	}
+}
+
+// A legacy server whose initialize answers initStatus after initDelay. It refuses a 2026-07-28 request the way the
+// TypeScript SDK does, so the proxy falls back to legacy.
+func newFailingLegacyMCPServer(t *testing.T, initDelay time.Duration, initStatus int) *fakeMCPServer {
+	f := &fakeMCPServer{}
+	f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		method, _ := body["method"].(string)
+		f.mu.Lock()
+		f.requests = append(f.requests, fakeMCPRequest{method: method, header: r.Header.Clone(), body: body})
+		f.mu.Unlock()
+		params, _ := body["params"].(map[string]any)
+		meta, _ := params["_meta"].(map[string]any)
+		if _, modern := meta[mcpMetaProtocolVersion]; modern {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","error":{"code":-32000,"message":"Bad Request: No valid session ID provided"},"id":null}`))
+			return
+		}
+		if method == "initialize" && initDelay > 0 {
+			select {
+			case <-time.After(initDelay):
+			case <-r.Context().Done():
+			}
+		}
+		w.WriteHeader(initStatus)
+	}))
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+func TestMCPEndpointDoesNotBillAToolCallWhoseLegacyInitializeFailed(t *testing.T) {
+	up := newFailingLegacyMCPServer(t, 0, http.StatusInternalServerError)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	te.ps.usage = newUsageReporter(nil, nil)
+	header := http.Header{mcpProtocolVersionHeader: {mcpLatestLegacyVersion}}
+	for i := 1; i <= 3; i++ {
+		te.post(t, te.token(), legacyCall(i, "tools/call", map[string]any{"name": "linear__create_issue"}), header)
+	}
+	if n := te.ps.usage.brokered.Load(); n != 0 {
+		t.Fatalf("billed %d for calls whose initialize failed", n)
+	}
+}
+
+func TestMCPListingLeavesALegacyInitializeAtItsOwnDeadline(t *testing.T) {
+	saved := mcpListPerUpstream
+	mcpListPerUpstream = 300 * time.Millisecond
+	t.Cleanup(func() { mcpListPerUpstream = saved })
+	up := newFailingLegacyMCPServer(t, 4*time.Second, http.StatusInternalServerError)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	body, header := modernCall(1, "tools/list", nil)
+	start := time.Now()
+	te.post(t, te.token(), body, header)
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("tools/list took %v with a 300ms per-server budget: it waited out the shared initialize", took)
+	}
+}
+
+func TestMCPEndpointClosesARequestWhoseBodyNeverArrives(t *testing.T) {
+	saved := mcpBodyReadTimeout
+	mcpBodyReadTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { mcpBodyReadTimeout = saved })
+	te := newMCPTestEndpoint(t, nil)
+	srv := newMCPServer(te.ps.mcp)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Refused before the body is read, which the server then waits for before it answers.
+	_, _ = fmt.Fprintf(conn, "POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n")
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "HTTP/1.1 401") {
+		t.Fatalf("a request whose body never arrives was held: first line %q, %v", line, err)
+	}
+}
+
+func TestMCPEndpointRefusesNewRequestsOnceShuttingDown(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	te.ps.mcp.close()
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue"})
+	reply := te.post(t, te.token(), body, header)
+	if reply.status != http.StatusServiceUnavailable || reply.header.Get("Retry-After") != mcpUnavailableRetry ||
+		!strings.Contains(reply.body, "The proxy is shutting down. Try again in a moment.") {
+		t.Fatalf("reply = %d %v: %s", reply.status, reply.header, reply.body)
+	}
+	if len(up.seen()) != 0 {
+		t.Fatalf("a call during shutdown reached the server: %v", up.methods())
+	}
+}
+
+func TestMCPRequestLogWritesOnlyPlausibleNames(t *testing.T) {
+	up := newFakeMCPServer(t, false)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	logs := captureLogs(t)
+	header := http.Header{mcpProtocolVersionHeader: {mcpLatestLegacyVersion}}
+	te.post(t, te.token(), legacyCall(1, "tools/call", map[string]any{"name": "linear__ sk_live_toolsecret"}), header)
+	te.post(t, te.token(), legacyCall(2, "sk_live_methodsecret please", nil), header)
+	te.post(t, te.token(), legacyCall(3, "tools/list", nil), header)
+	out := logs.String()
+	if strings.Contains(out, "sk_live_") {
+		t.Fatalf("a name the app sent reached the log: %s", out)
+	}
+	if !strings.Contains(out, `"tool":"unparsed"`) || !strings.Contains(out, `"mcpMethod":"unparsed"`) || !strings.Contains(out, `"mcpMethod":"tools/list"`) {
+		t.Fatalf("log lines = %s", out)
+	}
+}
+
+func TestMCPStrictObjectCapsItsMembers(t *testing.T) {
+	object := func(n int) []byte {
+		var b bytes.Buffer
+		b.WriteString("{")
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, `"%x":0`, i)
+		}
+		b.WriteString("}")
+		return b.Bytes()
+	}
+	if m, err := strictObject(object(strictObjectMaxMembers)); err != nil || len(m) != strictObjectMaxMembers {
+		t.Fatalf("an object at the cap: %d members, %v", len(m), err)
+	}
+	if _, err := strictObject(object(strictObjectMaxMembers + 1)); err == nil {
+		t.Fatal("an object over the cap was accepted")
+	}
+
+	// A body of millions of short keys stops at the cap rather than holding them all.
+	var b bytes.Buffer
+	b.WriteString(`{"jsonrpc":"2.0"`)
+	for i := 0; b.Len() < mcpMaxRequestBody-32; i++ {
+		fmt.Fprintf(&b, `,"%x":0`, i)
+	}
+	b.WriteString("}")
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if _, fail := parseInboundMCP(b.Bytes()); fail == nil {
+		t.Fatal("a message of millions of members was accepted")
+	}
+	runtime.ReadMemStats(&after)
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > 16<<20 {
+		t.Fatalf("refusing it allocated %d MiB", grew>>20)
+	}
+}
+
+func TestMCPHeaderAnnotationsAreBoundedInDepthAndNumber(t *testing.T) {
+	svc := &resolvedService{name: "linear"}
+	nested := func(depth int) string {
+		var b strings.Builder
+		b.WriteString(`{"type":"object"`)
+		for i := 1; i < depth; i++ {
+			b.WriteString(`,"properties":{"p":{"type":"object"`)
+		}
+		b.WriteString(`,"properties":{"h":{"type":"string","x-mcp-header":"H"}}`)
+		b.WriteString(strings.Repeat("}}", depth-1))
+		b.WriteString("}")
+		return b.String()
+	}
+	flat := func(n int) string {
+		props := make([]string, n)
+		for i := range props {
+			props[i] = fmt.Sprintf(`"p%d":{"type":"string","x-mcp-header":"H%d"}`, i, i)
+		}
+		return `{"type":"object","properties":{` + strings.Join(props, ",") + `}}`
+	}
+	for name, tc := range map[string]struct {
+		schema string
+		kept   bool
+	}{
+		"at the depth cap":        {nested(mcpMaxHeaderPathDepth), true},
+		"past the depth cap":      {nested(mcpMaxHeaderPathDepth + 1), false},
+		"at the annotation cap":   {flat(mcpMaxHeadersPerTool), true},
+		"past the annotation cap": {flat(mcpMaxHeadersPerTool + 1), false},
+	} {
+		tool, _ := parseUpstreamTool(svc, json.RawMessage(`{"name":"t","inputSchema":`+tc.schema+`}`))
+		if (tool != nil) != tc.kept {
+			t.Errorf("%s: kept = %v", name, tool != nil)
+		}
+	}
+
+	// A deep shared prefix over many annotations used to copy the whole path once per annotation.
+	depth, n := 2000, 20000
+	var b strings.Builder
+	b.WriteString(`{"type":"object"`)
+	b.WriteString(strings.Repeat(`,"properties":{"p":{"type":"object"`, depth))
+	b.WriteString(`,"properties":{`)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `"b%d":{"type":"string","x-mcp-header":"H%d"}`, i, i)
+	}
+	b.WriteString("}")
+	b.WriteString(strings.Repeat("}}", depth))
+	b.WriteString("}")
+	dec := json.NewDecoder(strings.NewReader(b.String()))
+	dec.UseNumber()
+	var schema any
+	if err := dec.Decode(&schema); err != nil {
+		t.Fatal(err)
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, ok := collectMCPHeaders(schema, nil, true, map[string]bool{})
+	runtime.ReadMemStats(&after)
+	if ok {
+		t.Fatal("a tool with annotations 2000 levels deep was kept")
+	}
+	if grew := after.TotalAlloc - before.TotalAlloc; grew > 16<<20 {
+		t.Fatalf("checking it allocated %d MiB", grew>>20)
+	}
+}
+
+func TestMCPLegacyStateIsTiedToTheFullServerURL(t *testing.T) {
+	pool := newMCPUpstreamPool()
+	key := mcpUpstreamKey{session: "s1", service: "svc"}
+	a := pool.get(key, "https://mcp.example.com/a")
+	a.setLegacy("session-a", mcpLatestLegacyVersion)
+	if pool.get(key, "https://mcp.example.com/a") != a {
+		t.Fatal("the same URL lost its state")
+	}
+	if b := pool.get(key, "https://mcp.example.com/b"); b == a {
+		t.Fatal("another path on the same host kept the first server's session")
+	}
+
+	up := newFakeMCPServer(t, false)
+	svc := mcpEndpointService(up)
+	te := newMCPTestEndpoint(t, up, svc)
+	header := http.Header{mcpProtocolVersionHeader: {mcpLatestLegacyVersion}}
+	te.post(t, te.token(), legacyCall(1, "tools/list", nil), header)
+	te.ps.mcp.upstreams.mu.Lock()
+	conn := te.ps.mcp.upstreams.conns[mcpUpstreamKey{session: mcpTestSession, service: svc.id}]
+	te.ps.mcp.upstreams.mu.Unlock()
+	if conn == nil {
+		t.Fatal("no upstream state after a listing")
+	}
+
+	moved := *svc.mcp.url
+	moved.Path = "/other"
+	svc.mcp.url = &moved
+	te.ps.mcp.endLegacySession(conn)
+	for _, method := range up.methods() {
+		if method == "DELETE" {
+			t.Fatal("idle cleanup sent the old session id to the service's new URL")
+		}
+	}
+
+	moved.Path = "/mcp"
+	te.ps.mcp.endLegacySession(conn)
+	if got := up.methods(); got[len(got)-1] != "DELETE" {
+		t.Fatalf("idle cleanup on an unchanged URL sent no DELETE: %v", got)
+	}
+}
+
+func TestMCPEndpointDropsOversizedProgress(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	up.streamProgress = true
+	up.progressPadding = strings.Repeat("x", mcpMaxProgressBytes)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	body, header := modernCall(3, "tools/call", map[string]any{"name": "linear__create_issue"})
+	var msg map[string]any
+	_ = json.Unmarshal([]byte(body), &msg)
+	msg["params"].(map[string]any)["_meta"].(map[string]any)["progressToken"] = "client-token"
+	raw, _ := json.Marshal(msg)
+	reply := te.post(t, te.token(), string(raw), header)
+	if strings.Contains(reply.body, "client-token") || !strings.Contains(reply.body, "done") {
+		t.Fatalf("stream = %.300s", reply.body)
+	}
+}
+
+func TestMCPEveryListingTakesASharedSlot(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	svc := mcpEndpointService(up)
+	te := newMCPTestEndpoint(t, up, svc)
+	for i := 0; i < cap(te.ps.mcp.listSlots); i++ {
+		te.ps.mcp.listSlots <- struct{}{}
+	}
+	rc := &mcpRequestCtx{e: te.ps.mcp, token: te.token()}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	l := rc.listService(ctx, svc)
+	if l.outcome != listFailed || l.failure.class != "no listing slot in time" || len(up.seen()) != 0 {
+		t.Fatalf("a listing ran with every shared slot taken: %+v, upstream saw %v", l, up.methods())
+	}
+}
+
+func TestMCPListingRefusalLogsNoServerMessage(t *testing.T) {
+	logs := captureLogs(t)
+	f := &fakeMCPServer{}
+	f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		writeMCPJSON(w, http.StatusOK, marshalJSONRPC(map[string]any{"jsonrpc": "2.0", "id": body["id"], "error": map[string]any{"code": -32001, "message": "bad key sk_live_echoed"}}))
+	}))
+	t.Cleanup(f.server.Close)
+	te := newMCPTestEndpoint(t, f, mcpEndpointService(f))
+	body, header := modernCall(1, "tools/list", nil)
+	te.post(t, te.token(), body, header)
+	out := logs.String()
+	if !strings.Contains(out, "refused tools/list") {
+		t.Fatalf("the refusal was not logged: %s", out)
+	}
+	if strings.Contains(out, "sk_live_echoed") {
+		t.Fatalf("the server's message reached the log: %s", out)
 	}
 }
