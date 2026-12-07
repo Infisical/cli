@@ -96,6 +96,10 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 				continue
 			}
 			collection := commandCollection(command)
+			if f.rules != nil && collection == "" {
+				// distinct can name its collection by UUID, which rules can't match.
+				return nil, nil, errors.New("cannot apply field masking without a collection name")
+			}
 			key, _ := command.Lookup("key").StringValueOK()
 			path := fieldPath(key)
 			applyRules := f.appliesRules(collection)
