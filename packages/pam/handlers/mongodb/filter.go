@@ -318,26 +318,71 @@ func (f *responseFilter) filterUpdateDescription(desc bson.D, database, collecti
 }
 
 // walkDotted walks a value named by a dotted path, such as a distinct key or an updated field. A numeric
-// segment is an array index or an object key named like one. In mask listed mode the value is walked under both
-// readings and stays masked wherever either one masks it. In show only mode it's shown if listed under either.
+// segment is an array index or an object key named like one, so the path is read both ways.
 func (f *responseFilter) walkDotted(value any, database, collection, key string, applyRules bool) any {
-	path := strings.Split(key, ".")
 	if !applyRules {
-		return f.walkValue(value, database, collection, path, masking.FieldVisible, false)
+		return f.walkValue(value, database, collection, nil, masking.FieldVisible, false)
 	}
-	stripped := fieldPath(key)
-	visibility := f.rules.Field(database, collection, path)
-	if f.rules.ShowOnly() {
-		if visibility == masking.FieldHidden && len(stripped) != len(path) {
-			path, visibility = stripped, f.rules.Field(database, collection, stripped)
+	readings := [][]string{strings.Split(key, ".")}
+	if stripped := fieldPath(key); len(stripped) != len(readings[0]) {
+		readings = append(readings, stripped)
+	}
+	visibility, readings := f.decide(database, collection, readings)
+	return f.walkValue(value, database, collection, readings, visibility, true)
+}
+
+// maxReadings bounds the readings kept for one field, since each dotted key below it can double them.
+const maxReadings = 16
+
+// decide combines the rules' answer for every reading of a field. In mask listed mode the field is masked if any
+// reading masks it, and in show only mode it's shown if any reading lists it. It returns the readings whose
+// subfields are still to be decided.
+func (f *responseFilter) decide(database, collection string, readings [][]string) (masking.FieldVisibility, [][]string) {
+	showOnly := f.rules.ShowOnly()
+	var descend [][]string
+	for _, path := range readings {
+		switch f.rules.Field(database, collection, path) {
+		case masking.FieldDescend:
+			descend = append(descend, path)
+		case masking.FieldHidden:
+			if !showOnly {
+				return masking.FieldHidden, nil
+			}
+		case masking.FieldVisible:
+			if showOnly {
+				return masking.FieldVisible, nil
+			}
 		}
-		return f.walkValue(value, database, collection, path, visibility, true)
 	}
-	value = f.walkValue(value, database, collection, path, visibility, true)
-	if len(stripped) != len(path) {
-		value = f.walkValue(value, database, collection, stripped, f.rules.Field(database, collection, stripped), true)
+	switch {
+	case len(descend) > maxReadings:
+		return masking.FieldHidden, nil
+	case len(descend) > 0:
+		return masking.FieldDescend, descend
+	case showOnly:
+		return masking.FieldHidden, nil
 	}
-	return value
+	return masking.FieldVisible, nil
+}
+
+// childReadings extends the readings of a field's parent, nil at the top of a document, with its key. A key
+// holding dots is read both as one field, since MongoDB allows dots in a field name, and as a path, since find's
+// returnKey names index keys by theirs.
+func childReadings(parents [][]string, key string) [][]string {
+	if parents == nil {
+		parents = [][]string{nil}
+	}
+	keys := [][]string{{key}}
+	if strings.Contains(key, ".") {
+		keys = append(keys, strings.Split(key, "."))
+	}
+	readings := make([][]string, 0, len(parents)*len(keys))
+	for _, parent := range parents {
+		for _, segments := range keys {
+			readings = append(readings, append(parent[:len(parent):len(parent)], segments...))
+		}
+	}
+	return readings
 }
 
 // replyProtocolFields are the reply fields a driver acts on, which the pattern masker leaves alone.
@@ -477,30 +522,29 @@ func isMetadataNamespace(collection string) bool {
 	return strings.HasPrefix(collection, "$cmd.list")
 }
 
-func (f *responseFilter) walkDoc(doc bson.D, database, collection string, prefix []string, applyRules bool) bson.D {
+func (f *responseFilter) walkDoc(doc bson.D, database, collection string, readings [][]string, applyRules bool) bson.D {
 	for i := range doc {
-		f.walkField(&doc[i], database, collection, prefix, applyRules)
+		f.walkField(&doc[i], database, collection, readings, applyRules)
 	}
 	return doc
 }
 
-func (f *responseFilter) walkField(elem *bson.E, database, collection string, prefix []string, applyRules bool) {
+// walkField decides a field by its original key before the pattern masker can rename it.
+func (f *responseFilter) walkField(elem *bson.E, database, collection string, parents [][]string, applyRules bool) {
 	visibility := masking.FieldVisible
-	var path []string
+	var readings [][]string
 	if applyRules {
-		// A key can hold a dotted path, as find's returnKey names index keys, and rules can only name it as one.
-		path = append(prefix[:len(prefix):len(prefix)], strings.Split(elem.Key, ".")...)
-		visibility = f.rules.Field(database, collection, path)
+		visibility, readings = f.decide(database, collection, childReadings(parents, elem.Key))
 	}
-	elem.Value = f.walkValue(elem.Value, database, collection, path, visibility, applyRules)
+	elem.Value = f.walkValue(elem.Value, database, collection, readings, visibility, applyRules)
 	if f.masker != nil {
 		// $arrayToObject and $group can name a field after a value.
 		elem.Key = f.masker.MaskString(elem.Key)
 	}
 }
 
-// Array elements share their array's path, so a rule on a field covers it in every element.
-func (f *responseFilter) walkValue(value any, database, collection string, path []string, visibility masking.FieldVisibility, applyRules bool) any {
+// Array elements share their array's readings, so a rule on a field covers it in every element.
+func (f *responseFilter) walkValue(value any, database, collection string, readings [][]string, visibility masking.FieldVisibility, applyRules bool) any {
 	if visibility == masking.FieldHidden {
 		return nil
 	}
@@ -513,10 +557,10 @@ func (f *responseFilter) walkValue(value any, database, collection string, path 
 	case nil:
 		return nil
 	case bson.D:
-		return f.walkDoc(v, database, collection, path, descend)
+		return f.walkDoc(v, database, collection, readings, descend)
 	case bson.A:
 		for i, element := range v {
-			v[i] = f.walkValue(element, database, collection, path, visibility, applyRules)
+			v[i] = f.walkValue(element, database, collection, readings, visibility, applyRules)
 		}
 		return v
 	}

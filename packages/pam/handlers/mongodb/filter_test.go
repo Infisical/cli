@@ -644,3 +644,29 @@ func TestFilterBuildsPathsOnlyWhileRulesApply(t *testing.T) {
 
 	require.Less(t, allocs, 10.0)
 }
+
+func TestFilterReadsDottedKeysAsOneFieldToo(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.*.ssn")})
+	doc := bson.D{{Key: "profile.info", Value: bson.D{{Key: "ssn", Value: "123-45-6789"}, {Key: "name", Value: "Ana"}}}}
+
+	reply, _, err := f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 0, doc))
+
+	require.NoError(t, err)
+	out := batchOf(t, reply)[0]
+	require.True(t, isNull(t, out, "profile.info", "ssn"))
+	require.Equal(t, "Ana", str(out, "profile.info", "name"))
+}
+
+func TestFilterDecidesFieldsBeforeMaskingTheirKeys(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		OutputMasker: masking.NewMatcherMasker([]masking.Matcher{regexp.MustCompile(`apiKey`)}),
+		ColumnRules:  rules(t, masking.ColumnModeMaskListed, "crm.customers.contacts.apiKey"),
+	})
+	distinct := marshal(t, bson.D{{Key: "distinct", Value: "customers"}, {Key: "key", Value: "contacts.0"}})
+	reply := marshal(t, bson.D{{Key: "ok", Value: 1.0}, {Key: "values", Value: bson.A{bson.D{{Key: "apiKey", Value: "s3cr3t"}}}}})
+
+	filtered, _, err := f.filterReply("distinct", "crm", distinct, reply)
+
+	require.NoError(t, err)
+	require.True(t, isNull(t, bson.Raw(filtered), "values", "0", "[MASKED]"))
+}
