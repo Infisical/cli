@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -502,24 +503,18 @@ func stripMCPHeaders(node any) any {
 
 // paramHeaders computes the Mcp-Param-* headers a 2026-07-28 server expects for a call's arguments. A value that
 // is missing, null or of another type is left out, as the specification says, and so is one under an object the
-// proxy can't read strictly. Only the objects on a header's path are split into members and only the value itself
-// is read, so a large sibling, such as a file's contents, is never decoded.
+// proxy can't read. Keys match exactly and a repeated key's last value wins, as in the JSON the server decodes.
+// Objects on a header's path are walked token by token and only the matching value is copied, so a large sibling,
+// such as a file's contents, is never decoded.
 func (t *mcpTool) paramHeaders(arguments json.RawMessage) map[string]string {
 	if t == nil || len(t.headers) == 0 || len(arguments) == 0 {
 		return nil
 	}
-	objects := map[string]map[string]json.RawMessage{}
 	out := map[string]string{}
 	for _, h := range t.headers {
 		raw := arguments
-		for i, step := range h.path {
-			key := strings.Join(h.path[:i], "\x00")
-			obj, seen := objects[key]
-			if !seen {
-				obj, _ = strictObject(raw)
-				objects[key] = obj
-			}
-			if raw = obj[step]; raw == nil {
+		for _, step := range h.path {
+			if raw = objectMember(raw, step); raw == nil {
 				break
 			}
 		}
@@ -545,6 +540,45 @@ func (t *mcpTool) paramHeaders(arguments json.RawMessage) map[string]string {
 	}
 	return out
 }
+
+// objectMember returns the last value under key in the JSON object raw, or nil when raw isn't one object or has
+// no such key.
+func objectMember(raw json.RawMessage, key string) json.RawMessage {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil
+	}
+	var found json.RawMessage
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		if name, _ := tok.(string); name == key {
+			var value json.RawMessage
+			if err := dec.Decode(&value); err != nil {
+				return nil
+			}
+			found = value
+		} else if err := dec.Decode(&discardedJSON{}); err != nil {
+			return nil
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil
+	}
+	return found
+}
+
+// discardedJSON skips a value: the decoder hands an Unmarshaler a slice of its own buffer, where reading the value
+// token by token would allocate for every element.
+type discardedJSON struct{}
+
+func (*discardedJSON) UnmarshalJSON([]byte) error { return nil }
 
 func placeholderTool(svc *resolvedService) map[string]any {
 	return map[string]any{

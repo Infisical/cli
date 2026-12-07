@@ -44,6 +44,9 @@ const (
 	mcpSignInBudgetSpent = "sign-in budget spent"
 )
 
+// One sign-in's share of mcpBufferedBytes for request bodies, so slow uploads from one app can't refuse everyone.
+const mcpSessionUploadBytes = 64 << 20
+
 // How long a request's body may take to arrive, counted from when the request does. A variable so tests can
 // shorten it.
 var mcpBodyReadTimeout = 60 * time.Second
@@ -95,8 +98,7 @@ func checkedMCPConfig(cfg MCPConfig) MCPConfig {
 	key := cfg.PublicURL + "\x00" + cfg.AuthorizationServer
 	if last, _ := lastInvalidMCPConfig.Load().(string); last != key {
 		lastInvalidMCPConfig.Store(key)
-		log.Error().Str("mcpPublicUrl", cfg.PublicURL).Str("authorizationServer", cfg.AuthorizationServer).
-			Msgf("agent-vault: the MCP endpoint is turned on in Infisical but %s, so it stays off", problem)
+		log.Error().Msgf("agent-vault: the MCP endpoint is turned on in Infisical but %s, so it stays off", problem)
 	}
 	return MCPConfig{}
 }
@@ -141,6 +143,7 @@ type mcpEndpoint struct {
 	budget    *mcpMissBudget
 	upstreams *mcpUpstreamPool
 	buffered  *byteBudget
+	uploads   *sessionBytes
 	calls     *sessionSlots
 	listens   *sessionSlots
 	listSlots chan struct{}
@@ -158,6 +161,7 @@ func newMCPEndpoint(ps *proxyServer) *mcpEndpoint {
 		budget:      newMCPMissBudget(),
 		upstreams:   newMCPUpstreamPool(),
 		buffered:    newByteBudget(mcpBufferedBytes),
+		uploads:     newSessionBytes(mcpSessionUploadBytes),
 		calls:       newSessionSlots(mcpMaxCallsInFlight),
 		listens:     newSessionSlots(mcpMaxListens),
 		listSlots:   make(chan struct{}, mcpGlobalListSlots),
@@ -339,11 +343,21 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 		return
 	}
 
-	body, release, fail := e.readBody(w, r)
+	uploader := found.sessionID
+	if uploader == "" {
+		uploader = "token:" + tokenKey(token)
+	}
+	body, release, fail := e.readBody(w, r, uploader)
 	defer release()
 	if fail != nil {
 		entry.status, entry.reason = fail.status, fail.message
 		writeMCPHTTPError(w, nil, fail)
+		return
+	}
+	// The body may have taken a while: a call must not go out after the endpoint was turned off or moved.
+	if now := e.ps.currentConfig().MCP; !now.Enabled || now.PublicURL != cfg.PublicURL {
+		entry.status, entry.reason = http.StatusNotFound, "endpoint turned off in Infisical"
+		http.NotFound(w, r)
 		return
 	}
 	msg, fail := parseInboundMCP(body)
@@ -375,8 +389,8 @@ func (e *mcpEndpoint) writeUnavailable(w http.ResponseWriter, message, retryAfte
 }
 
 // readBody reads a JSON body whole, after the token checked out, within the endpoint's per-request and overall
-// byte limits and the read deadline ServeHTTP set when the request arrived.
-func (e *mcpEndpoint) readBody(w http.ResponseWriter, r *http.Request) ([]byte, func(), *mcpHTTPError) {
+// byte limits, the uploader's share of them, and the read deadline ServeHTTP set when the request arrived.
+func (e *mcpEndpoint) readBody(w http.ResponseWriter, r *http.Request, uploader string) ([]byte, func(), *mcpHTTPError) {
 	noop := func() {}
 	if len(r.Header.Values("Content-Type")) != 1 {
 		return nil, noop, &mcpHTTPError{status: http.StatusUnsupportedMediaType, code: jsonrpcInvalidRequest, message: "Send the message as application/json."}
@@ -394,7 +408,8 @@ func (e *mcpEndpoint) readBody(w http.ResponseWriter, r *http.Request) ([]byte, 
 	if r.ContentLength > mcpMaxRequestBody {
 		return nil, noop, &mcpHTTPError{status: http.StatusRequestEntityTooLarge, code: jsonrpcInvalidRequest, message: fmt.Sprintf("The message is larger than the %d MiB this endpoint accepts.", mcpMaxRequestBody>>20)}
 	}
-	body, release, err := readWithBudget(r.Body, mcpMaxRequestBody, e.buffered, false)
+	budget := &sessionShare{shared: e.buffered, shares: e.uploads, session: uploader}
+	body, release, err := readWithBudget(r.Body, mcpMaxRequestBody, budget, false)
 	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	switch {
 	case errors.Is(err, errMCPBodyTooLarge):
@@ -621,6 +636,62 @@ func (s *sessionSlots) release(session string) {
 		return
 	}
 	s.used[session]--
+}
+
+// sessionBytes counts the request body bytes each session holds, up to limit each.
+type sessionBytes struct {
+	limit int64
+	mu    sync.Mutex
+	used  map[string]int64
+}
+
+func newSessionBytes(limit int64) *sessionBytes {
+	return &sessionBytes{limit: limit, used: make(map[string]int64)}
+}
+
+func (s *sessionBytes) take(session string, n int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.used[session]+int64(n) > s.limit {
+		return false
+	}
+	s.used[session] += int64(n)
+	return true
+}
+
+func (s *sessionBytes) give(session string, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.used[session] <= int64(n) {
+		delete(s.used, session)
+		return
+	}
+	s.used[session] -= int64(n)
+}
+
+// sessionShare takes from one session's share and the endpoint's shared budget together.
+type sessionShare struct {
+	shared  *byteBudget
+	shares  *sessionBytes
+	session string
+}
+
+func (b *sessionShare) take(n int) bool {
+	if !b.shares.take(b.session, n) {
+		return false
+	}
+	if !b.shared.take(n) {
+		b.shares.give(b.session, n)
+		return false
+	}
+	return true
+}
+
+func (b *sessionShare) give(n int) {
+	if n > 0 {
+		b.shared.give(n)
+		b.shares.give(b.session, n)
+	}
 }
 
 const (

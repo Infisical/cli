@@ -1638,6 +1638,116 @@ func TestMCPEndpointClosesARequestWhoseBodyNeverArrives(t *testing.T) {
 	}
 }
 
+// startMCPUpload posts to the endpoint with a body of contentLength bytes that arrives only as the test writes it.
+func startMCPUpload(t *testing.T, te *mcpTestEndpoint, token string, header http.Header, contentLength int) (*io.PipeWriter, <-chan int) {
+	t.Helper()
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pw.CloseWithError(errors.New("test over")) })
+	req, err := http.NewRequest(http.MethodPost, te.server.URL+"/mcp", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = int64(contentLength)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+token)
+	for k, v := range header {
+		req.Header[k] = v
+	}
+	status := make(chan int, 1)
+	go func() {
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			status <- 0
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		status <- resp.StatusCode
+	}()
+	return pw, status
+}
+
+func waitForMCP(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !done() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func uploadBytesHeld(te *mcpTestEndpoint, session string) (int64, int) {
+	te.ps.mcp.uploads.mu.Lock()
+	defer te.ps.mcp.uploads.mu.Unlock()
+	return te.ps.mcp.uploads.used[session], len(te.ps.mcp.uploads.used)
+}
+
+func TestMCPEndpointSlowUploadsSpendOnlyTheirSessionsShare(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	busy := testAccessToken(te.cfg.PublicURL+"/mcp", time.Now().Add(time.Hour), "signin-busy")
+	te.resolver.sessions = map[string]string{busy: "session-busy"}
+	header := http.Header{mcpProtocolVersionHeader: {mcpLatestLegacyVersion}}
+
+	var pipes []*io.PipeWriter
+	for i := 0; i < 2; i++ {
+		pw, _ := startMCPUpload(t, te, busy, header, mcpMaxRequestBody)
+		pipes = append(pipes, pw)
+		go func() { _, _ = pw.Write(bytes.Repeat([]byte(" "), mcpMaxRequestBody-1)) }()
+	}
+	waitForMCP(t, "the slow uploads to fill their session's share", func() bool {
+		held, _ := uploadBytesHeld(te, "session-busy")
+		return held == 2*(mcpMaxRequestBody-1)
+	})
+
+	body := legacyCall(1, "tools/list", nil)
+	reply := te.post(t, busy, body, header)
+	if reply.status != http.StatusServiceUnavailable || !strings.Contains(reply.body, mcpBusyText) {
+		t.Fatalf("an upload past its session's share answered %d: %s", reply.status, reply.body)
+	}
+	if reply = te.post(t, te.token(), body, header); reply.status != http.StatusOK {
+		t.Fatalf("another session's upload answered %d: %s", reply.status, reply.body)
+	}
+
+	for _, pw := range pipes {
+		_ = pw.CloseWithError(errors.New("upload abandoned"))
+	}
+	waitForMCP(t, "the abandoned uploads to give their share back", func() bool {
+		_, sessions := uploadBytesHeld(te, "session-busy")
+		return sessions == 0
+	})
+}
+
+func TestMCPEndpointTurnedOffDuringAnUploadSendsNothing(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue"})
+	pw, status := startMCPUpload(t, te, te.token(), header, len(body))
+	half := len(body) / 2
+	if _, err := pw.Write([]byte(body[:half])); err != nil {
+		t.Fatal(err)
+	}
+	waitForMCP(t, "the upload to start", func() bool {
+		held, _ := uploadBytesHeld(te, mcpTestSession)
+		return held > 0
+	})
+
+	te.ps.setConfig(ProxyConfig{TrafficPolicy: TrafficPolicyAnyHost, PollInterval: 60})
+	if _, err := pw.Write([]byte(body[half:])); err != nil {
+		t.Fatal(err)
+	}
+	_ = pw.Close()
+	if got := <-status; got != http.StatusNotFound {
+		t.Fatalf("a call whose endpoint was turned off during its upload answered %d", got)
+	}
+	if len(up.seen()) != 0 {
+		t.Fatalf("a call whose endpoint was turned off reached the server: %v", up.methods())
+	}
+}
+
 func TestMCPEndpointRefusesNewRequestsOnceShuttingDown(t *testing.T) {
 	up := newFakeMCPServer(t, true)
 	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
@@ -2003,7 +2113,7 @@ func TestMCPParamHeadersSkipLargeSiblings(t *testing.T) {
 	for args, want := range map[string]string{
 		`{"team":"eng","o":[1]}`:           "Team=eng R=",
 		`{"team":{"a":1},"o":{"r":42}}`:    "Team= R=42",
-		`{"team":"eng","o":{"r":1,"r":2}}`: "Team=eng R=",
+		`{"team":"eng","o":{"r":1,"r":2}}`: "Team=eng R=2",
 	} {
 		got := tool.paramHeaders(json.RawMessage(args))
 		if summary := "Team=" + got["Team"] + " R=" + got["R"]; summary != want {
@@ -2023,6 +2133,37 @@ func TestMCPParamHeadersSkipLargeSiblings(t *testing.T) {
 	}
 	if limit := uint64(8 * len(arguments)); allocated > limit {
 		t.Fatalf("param headers for %d bytes of arguments allocated %d bytes", len(arguments), allocated)
+	}
+}
+
+func TestMCPParamHeadersMatchKeysExactly(t *testing.T) {
+	tool, _ := parseUpstreamTool(&resolvedService{name: "linear"}, json.RawMessage(`{"name":"t","inputSchema":{"type":"object","properties":{
+		"team":{"type":"string","x-mcp-header":"Team"},
+		"":{"type":"object","properties":{"r":{"type":"integer","x-mcp-header":"Inner"}}},
+		"r":{"type":"integer","x-mcp-header":"Outer"}}}}`))
+	if tool == nil || len(tool.headers) != 3 {
+		t.Fatal("the tool's headers were not collected")
+	}
+	for args, want := range map[string]string{
+		`{"team":"eng","Team":"other"}`:  "Team=eng Inner= Outer=",
+		`{"":{"r":42},"r":7}`:            "Team= Inner=42 Outer=7",
+		`{"team":"old","team":"new"}`:    "Team=new Inner= Outer=",
+		`{"r":7,"":{"r":1},"":{"r":42}}`: "Team= Inner=42 Outer=7",
+	} {
+		got := tool.paramHeaders(json.RawMessage(args))
+		if summary := "Team=" + got["Team"] + " Inner=" + got["Inner"] + " Outer=" + got["Outer"]; summary != want {
+			t.Errorf("%s: %s, want %s", args, summary, want)
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("{")
+	for i := 0; i < 2000; i++ {
+		fmt.Fprintf(&b, `"k%d":%d,`, i, i)
+	}
+	b.WriteString(`"team":"eng"}`)
+	if got := tool.paramHeaders(json.RawMessage(b.String())); got["Team"] != "eng" {
+		t.Fatalf("param headers for an object of 2001 members = %v", got)
 	}
 }
 

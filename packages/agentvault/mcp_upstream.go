@@ -735,6 +735,11 @@ func (b *byteBudget) give(n int) {
 	}
 }
 
+type bufferBudget interface {
+	take(n int) bool
+	give(n int)
+}
+
 var (
 	errMCPBodyTooLarge = errors.New("the body is larger than the endpoint accepts")
 	errMCPBusy         = errors.New("the endpoint is holding as much as it can right now")
@@ -744,7 +749,7 @@ const budgetChunk = 32 << 10
 
 // readWithBudget reads r up to limit bytes, taking from budget as it goes. With mustDeliver, bytes the budget can't
 // take are read without it instead of refusing. release gives back only what was taken.
-func readWithBudget(r io.Reader, limit int, budget *byteBudget, mustDeliver bool) ([]byte, func(), error) {
+func readWithBudget(r io.Reader, limit int, budget bufferBudget, mustDeliver bool) ([]byte, func(), error) {
 	var buf bytes.Buffer
 	held := 0
 	release := func() { budget.give(held) }

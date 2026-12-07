@@ -191,7 +191,7 @@ func writeFakeReply(w http.ResponseWriter, id any, result any) {
 	_, _ = w.Write(marshalJSONRPC(map[string]any{"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
-// Resolves every token to one oauth session, or fails with err.
+// Resolves every token to one oauth session, or to the one sessions names for it, or fails with err.
 type mcpTestResolver struct {
 	mu        sync.Mutex
 	services  []*resolvedService
@@ -200,9 +200,10 @@ type mcpTestResolver struct {
 	calls     int
 	grant     *sessionLogGrant
 	client    *api.AgentVaultSessionClient
+	sessions  map[string]string
 }
 
-func (r *mcpTestResolver) resolve(string, *sessionLogGrant) (*resolveResult, error) {
+func (r *mcpTestResolver) resolve(token string, _ *sessionLogGrant) (*resolveResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls++
@@ -213,8 +214,12 @@ func (r *mcpTestResolver) resolve(string, *sessionLogGrant) (*resolveResult, err
 	if client == nil {
 		client = &api.AgentVaultSessionClient{ID: "https://claude.ai/oauth/mcp-oauth-client-metadata", Name: "Claude", Host: ptr("claude.ai"), Key: ptr("claude")}
 	}
+	sessionID := mcpTestSession
+	if named, ok := r.sessions[token]; ok {
+		sessionID = named
+	}
 	return &resolveResult{
-		SessionID:  mcpTestSession,
+		SessionID:  sessionID,
 		ExpiresAt:  r.expiresAt,
 		Services:   r.services,
 		SessionLog: r.grant,
