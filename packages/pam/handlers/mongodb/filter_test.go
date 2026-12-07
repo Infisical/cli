@@ -723,3 +723,28 @@ func TestFilterTreatsBulkWriteResultsAsWriteErrors(t *testing.T) {
 	require.Equal(t, `E11000 duplicate key error dup key: { email: "[MASKED]" }`, str(out[1], "errmsg"))
 	require.Equal(t, "[MASKED]", str(out[1], "keyValue", "email"))
 }
+
+func TestFilterShowsTotalsOfCountingAggregations(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name")})
+	aggregate := func(stage bson.D, result bson.D) bson.Raw {
+		command := marshal(t, bson.D{
+			{Key: "aggregate", Value: "customers"},
+			{Key: "pipeline", Value: bson.A{bson.D{{Key: "$match", Value: bson.D{}}}, stage}},
+		})
+		reply, _, err := f.filterReply("aggregate", "crm", command, cursorReply(t, "firstBatch", 0, result))
+		require.NoError(t, err)
+		return batchOf(t, reply)[0]
+	}
+	countBy := func(id any) bson.D {
+		return bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: id}, {Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}}}}}
+	}
+
+	counted := aggregate(countBy(int32(1)), bson.D{{Key: "_id", Value: int32(1)}, {Key: "n", Value: int32(20)}})
+	require.EqualValues(t, 20, counted.Lookup("n").Int32())
+
+	total := aggregate(bson.D{{Key: "$count", Value: "total"}}, bson.D{{Key: "total", Value: int32(20)}})
+	require.EqualValues(t, 20, total.Lookup("total").Int32())
+
+	grouped := aggregate(countBy("$ssn"), bson.D{{Key: "_id", Value: "123-45-6789"}, {Key: "n", Value: int32(1)}})
+	require.True(t, isNull(t, grouped, "_id"))
+}

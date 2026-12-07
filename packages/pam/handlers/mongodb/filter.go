@@ -76,7 +76,7 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 				}
 			}
 			var err error
-			if kill, err = f.filterCursor(cursor, requestCursor, describesData(cmd)); err != nil {
+			if kill, err = f.filterCursor(cursor, requestCursor, describesData(cmd, command)); err != nil {
 				return nil, nil, err
 			}
 		case elem.Key == "value" && cmd == "findandmodify":
@@ -529,10 +529,82 @@ func isMetadataNamespace(collection string) bool {
 	return strings.HasPrefix(collection, "$cmd.list")
 }
 
-// describesData reports whether a command's cursor describes the data rather than returning it, as the index
-// list does, which MongoDB 8 names by the collection's own namespace rather than $cmd.listIndexes.
-func describesData(cmd string) bool {
-	return cmd == "listindexes"
+// describesData reports whether a command's cursor describes the data rather than returning it: the index list,
+// which MongoDB 8 names by the collection's own namespace rather than $cmd.listIndexes, or the total of an
+// aggregation that only counts, as countDocuments runs.
+func describesData(cmd string, command bson.Raw) bool {
+	switch cmd {
+	case "listindexes":
+		return true
+	case "aggregate":
+		return countsOnly(command)
+	}
+	return false
+}
+
+// countsOnly reports whether an aggregation ends in $count, or in a $group by a literal id whose fields only sum
+// numbers, so its one document holds a total rather than stored values.
+func countsOnly(command bson.Raw) bool {
+	pipeline, err := command.LookupErr("pipeline")
+	if err != nil {
+		return false
+	}
+	stages, ok := pipeline.ArrayOK()
+	if !ok {
+		return false
+	}
+	values, err := stages.Values()
+	if err != nil || len(values) == 0 {
+		return false
+	}
+	last, ok := values[len(values)-1].DocumentOK()
+	if !ok {
+		return false
+	}
+	stage, err := last.Elements()
+	if err != nil || len(stage) != 1 {
+		return false
+	}
+	switch stage[0].Key() {
+	case "$count":
+		return true
+	case "$group":
+		group, ok := stage[0].Value().DocumentOK()
+		if !ok {
+			return false
+		}
+		fields, err := group.Elements()
+		if err != nil {
+			return false
+		}
+		for _, field := range fields {
+			value := field.Value()
+			if field.Key() == "_id" {
+				if !isNumber(value) && value.Type != bson.TypeNull {
+					return false
+				}
+				continue
+			}
+			accumulator, ok := value.DocumentOK()
+			if !ok {
+				return false
+			}
+			sum, err := accumulator.Elements()
+			if err != nil || len(sum) != 1 || sum[0].Key() != "$sum" || !isNumber(sum[0].Value()) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isNumber(value bson.RawValue) bool {
+	switch value.Type {
+	case bson.TypeInt32, bson.TypeInt64, bson.TypeDouble, bson.TypeDecimal128:
+		return true
+	}
+	return false
 }
 
 func (f *responseFilter) walkDoc(doc bson.D, database, collection string, readings [][]string, applyRules bool) bson.D {
