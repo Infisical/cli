@@ -400,7 +400,6 @@ func (s *kubernetesScanner) getPage(ctx context.Context, path string, query url.
 		if deadline, hasDeadline := ctx.Deadline(); hasDeadline && time.Now().Add(wait).After(deadline) {
 			return resp, nil
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxKubernetesObjectBytes))
 		resp.Body.Close()
 		log.Debug().Int("status", resp.StatusCode).Dur("wait", wait).Msg("certscan: the Kubernetes API server asked to retry a page")
 
