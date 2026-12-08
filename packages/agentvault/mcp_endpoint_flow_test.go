@@ -1539,6 +1539,68 @@ func TestReadMCPStreamCountsOnlyTheEventItHolds(t *testing.T) {
 	}
 }
 
+func TestMCPListingRefusesAServerThatSwitchesProtocols(t *testing.T) {
+	saved := mcpListPerUpstream
+	mcpListPerUpstream = 300 * time.Millisecond
+	t.Cleanup(func() { mcpListPerUpstream = saved })
+
+	healthy := newFakeMCPServer(t, true)
+	upgrading := newFakeMCPServer(t, true)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	upgrading.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\nContent-Type: text/event-stream\r\n\r\n")
+		_ = buf.Flush()
+		<-release
+	})
+	odd := mcpEndpointService(upgrading)
+	odd.id, odd.name = "svc-odd", "odd"
+	te := newMCPTestEndpoint(t, healthy, mcpEndpointService(healthy), odd)
+
+	body, header := modernCall(1, "tools/list", nil)
+	start := time.Now()
+	reply := te.post(t, te.token(), body, header)
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("the listing waited %v on a server that switched protocols", took)
+	}
+	if got := strings.Join(toolNames(t, reply), ","); got != "linear__create_issue,linear__search" {
+		t.Fatalf("tools = %s", got)
+	}
+}
+
+func TestMCPLegacyCancelsAreCappedAndSkipped(t *testing.T) {
+	te := newMCPTestEndpoint(t, nil)
+	e := te.ps.mcp
+	rc := &mcpRequestCtx{e: e, token: te.token(), found: cacheLookup{sessionID: "s-1"}}
+
+	for i := 0; i < mcpCancelsPerSession; i++ {
+		e.cancels.acquire("s-1")
+	}
+	rc.cancelLegacy(nil, nil, "av-1")
+	if n := len(e.cancelSlots); n != 0 {
+		t.Fatalf("a sign-in at its cap still took %d endpoint slots", n)
+	}
+	for i := 0; i < mcpCancelsPerSession; i++ {
+		e.cancels.release("s-1")
+	}
+
+	for i := 0; i < mcpGlobalCancels; i++ {
+		e.cancelSlots <- struct{}{}
+	}
+	rc.cancelLegacy(nil, nil, "av-1")
+	e.cancels.mu.Lock()
+	held := len(e.cancels.used)
+	e.cancels.mu.Unlock()
+	if held != 0 {
+		t.Fatal("a skipped cancel kept its sign-in's slot")
+	}
+}
+
 func TestMCPListingWaitsForAHangingServerOnlyItsOwnBudget(t *testing.T) {
 	saved := mcpListPerUpstream
 	mcpListPerUpstream = 300 * time.Millisecond

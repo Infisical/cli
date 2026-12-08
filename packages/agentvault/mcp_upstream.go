@@ -346,6 +346,11 @@ func (rc *mcpRequestCtx) send(ctx context.Context, svc *resolvedService, msg mcp
 		startedAt: time.Now(),
 	}
 	resp, matched, outcome, err := e.ps.forward(req, t)
+	// A 101 hands back the raw connection, which the request's deadline no longer covers, and MCP never upgrades.
+	if err == nil && resp.StatusCode == http.StatusSwitchingProtocols {
+		_ = resp.Body.Close()
+		resp, err = nil, errMCPSwitchedProtocols
+	}
 	verdict := classifyForward(resp, outcome, err)
 	e.ps.recordForward(t, matched, outcome, verdict, record, nil)
 	rc.noteUpstream(verdict)
@@ -689,10 +694,25 @@ func validMCPSessionID(id string) bool {
 // A legacy server can only be told to stop with a notification, since closing the request's stream doesn't cancel
 // it there. Sent in the background, after the client has gone.
 func (rc *mcpRequestCtx) cancelLegacy(svc *resolvedService, up *mcpServerConn, id string) {
+	// A courtesy the server may ignore anyway, so past the caps the notification is skipped rather than queued.
+	signIn := rc.signIn()
+	if !rc.e.cancels.acquire(signIn) {
+		return
+	}
+	select {
+	case rc.e.cancelSlots <- struct{}{}:
+	default:
+		rc.e.cancels.release(signIn)
+		return
+	}
 	_, session, version := up.state()
 	// Only what send needs, so the call's arguments aren't kept alive after the request has given them back.
 	cancelRC := &mcpRequestCtx{e: rc.e, token: rc.token, found: rc.found}
 	go func() {
+		defer func() {
+			<-cancelRC.e.cancelSlots
+			cancelRC.e.cancels.release(signIn)
+		}()
 		ctx, cancel := context.WithTimeout(context.Background(), mcpCancelTimeout)
 		defer cancel()
 		cancelRC.send(ctx, svc, mcpOutbound{
@@ -760,8 +780,9 @@ type bufferBudget interface {
 }
 
 var (
-	errMCPBodyTooLarge = errors.New("the body is larger than the endpoint accepts")
-	errMCPBusy         = errors.New("the endpoint is holding as much as it can right now")
+	errMCPBodyTooLarge      = errors.New("the body is larger than the endpoint accepts")
+	errMCPBusy              = errors.New("the endpoint is holding as much as it can right now")
+	errMCPSwitchedProtocols = errors.New("the MCP server switched protocols")
 )
 
 const budgetChunk = 32 << 10

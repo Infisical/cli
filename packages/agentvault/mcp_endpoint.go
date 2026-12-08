@@ -54,6 +54,12 @@ const mcpSessionListBytes = 64 << 20
 // Requests that may wait on token checks at once, as many as the endpoint has connections.
 const mcpMaxTokenWaits = 256
 
+// Legacy cancel notifications that may be in flight at once, across the endpoint and per sign-in.
+const (
+	mcpGlobalCancels     = 64
+	mcpCancelsPerSession = 4
+)
+
 // How long a request's body may take to arrive, counted from when the request does. A variable so tests can
 // shorten it.
 var mcpBodyReadTimeout = 60 * time.Second
@@ -161,6 +167,9 @@ type mcpEndpoint struct {
 	listSlots   chan struct{}
 	// Open listens across every session, which hold a connection each for up to mcpListenMaxLife.
 	listenSlots chan struct{}
+	// Legacy cancel notifications in flight, across the endpoint and per sign-in.
+	cancelSlots chan struct{}
+	cancels     *sessionSlots
 	// Requests waiting on a token check, which share one lookup per token and so aren't bounded by the budget.
 	tokenWaits atomic.Int64
 	// The longest one tool call may run, mcpCallMaxDuration outside tests.
@@ -183,6 +192,8 @@ func newMCPEndpoint(ps *proxyServer) *mcpEndpoint {
 		signInLists: newSessionQueues(mcpListSlotsPerSession),
 		listSlots:   make(chan struct{}, mcpGlobalListSlots),
 		listenSlots: make(chan struct{}, mcpGlobalListens),
+		cancelSlots: make(chan struct{}, mcpGlobalCancels),
+		cancels:     newSessionSlots(mcpCancelsPerSession),
 		callMax:     mcpCallMaxDuration,
 		closing:     make(chan struct{}),
 	}
