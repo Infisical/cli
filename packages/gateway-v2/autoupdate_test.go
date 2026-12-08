@@ -666,11 +666,56 @@ func TestTrialIsConfirmedByTheFirstHeartbeat(t *testing.T) {
 	if _, err := os.Stat(previousPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the previous release was kept: %v", err)
 	}
-	if u.endTrial() {
+	if u.endTrial(false) {
 		t.Fatal("the trial can still be rolled back after it was confirmed")
 	}
 	if report := u.Report(); report.Status != autoUpdateStatusIdle {
 		t.Fatalf("unexpected report: %+v", report)
+	}
+}
+
+func TestTrialConfirmationIsSavedAtALaterHeartbeat(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only directory")
+	}
+	u := newTestAutoUpdater(t, "0.45.20", "")
+	previousPath := u.placeRelease(t, "0.45.19")
+	trialPath := u.placeRelease(t, "0.45.20")
+	u.writeState(t, &autoUpdateState{
+		Active: &activeRelease{Version: "0.45.19", Path: previousPath, InstalledVersion: "0.45.18"},
+		Trial:  &trialRelease{Version: "0.45.20", Path: trialPath, StartedAt: time.Now()},
+	})
+	u.resumeAfterExec()
+
+	// A full or read-only disk: the next start would still find the release on trial, and go back.
+	if err := os.Chmod(u.dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(u.dir, 0o700) })
+	u.HandleHeartbeat(directive("0.45.20", false))
+	if state := u.state(t); state.Trial == nil {
+		t.Fatalf("the trial ended in a state that couldn't be saved: %+v", state)
+	}
+	if !isExecutableFile(previousPath) {
+		t.Fatal("removed the release to go back to before the confirmation was saved")
+	}
+	if !u.busy() {
+		t.Fatal("ready to move on before the confirmation was saved")
+	}
+
+	if err := os.Chmod(u.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	u.HandleHeartbeat(directive("0.45.20", false))
+	state := u.state(t)
+	if state.Trial != nil || state.Active == nil || state.Active.Version != "0.45.20" || state.Active.Path != trialPath {
+		t.Fatalf("the next heartbeat didn't save the confirmation: %+v", state)
+	}
+	if isExecutableFile(previousPath) {
+		t.Fatal("kept the previous release after the confirmation was saved")
+	}
+	if u.busy() || u.endTrial(false) {
+		t.Fatal("the confirmed trial still holds the gateway back")
 	}
 }
 

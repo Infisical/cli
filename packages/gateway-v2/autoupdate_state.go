@@ -160,13 +160,31 @@ func (u *AutoUpdater) loadState() (*autoUpdateState, error) {
 func (u *AutoUpdater) updateState(change func(*autoUpdateState)) error {
 	u.stateMu.Lock()
 	defer u.stateMu.Unlock()
+	_, err := u.changeState(change)
+	return err
+}
+
+// Also removes the releases the new state no longer points at, but only once it's saved: until then, the next start
+// reads the previous state, which can still need them.
+func (u *AutoUpdater) updateStateAndPrune(change func(*autoUpdateState)) error {
+	u.stateMu.Lock()
+	defer u.stateMu.Unlock()
+	state, err := u.changeState(change)
+	if err != nil {
+		return err
+	}
+	u.pruneReleases(state)
+	return nil
+}
+
+func (u *AutoUpdater) changeState(change func(*autoUpdateState)) (*autoUpdateState, error) {
 	state, err := u.readState()
 	if err != nil {
 		log.Warn().Err(err).Str("path", u.statePath()).Msg("Auto-update state is unreadable, starting over")
 		state = &autoUpdateState{}
 	}
 	change(state)
-	return u.writeState(state)
+	return state, u.writeState(state)
 }
 
 func (u *AutoUpdater) readState() (*autoUpdateState, error) {

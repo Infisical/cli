@@ -87,6 +87,7 @@ type AutoUpdater struct {
 	restarting bool
 	trial      *trialRelease
 	trialOver  bool
+	trialKept  bool
 	trialTimer *time.Timer
 
 	wake chan struct{}
@@ -199,9 +200,8 @@ func PrepareAutoUpdate(options AutoUpdateOptions) *AutoUpdater {
 		log.Info().Str("version", active.Version).Msg("Starting the gateway release installed by auto-update")
 		err := u.exec(active.Path)
 		log.Warn().Err(err).Str("version", active.Version).Msg("Couldn't start the release installed by auto-update, running the installed binary instead")
-		if err := u.updateState(func(state *autoUpdateState) {
+		if err := u.updateStateAndPrune(func(state *autoUpdateState) {
 			state.Active = nil
-			u.pruneReleases(state)
 		}); err != nil {
 			log.Warn().Err(err).Msg("Couldn't save the auto-update state")
 		}
@@ -263,7 +263,7 @@ func discardReleases(gatewayName string) {
 func (u *AutoUpdater) prepareFreshStart() (*activeRelease, error) {
 	var run *activeRelease
 	var failed *failedRelease
-	err := u.updateState(func(state *autoUpdateState) {
+	err := u.updateStateAndPrune(func(state *autoUpdateState) {
 		state.Installed = &releaseBinary{Version: u.current, Path: installedBinaryPath()}
 		trial := state.Trial
 		state.Trial = nil
@@ -305,7 +305,6 @@ func (u *AutoUpdater) prepareFreshStart() (*activeRelease, error) {
 			}
 		}
 
-		u.pruneReleases(state)
 		_ = os.RemoveAll(u.downloadsDir())
 		failed = state.Failed
 	})
@@ -342,14 +341,16 @@ func (u *AutoUpdater) startTrialWatchdog() {
 	})
 }
 
-// Ends the trial exactly once, for whichever of confirming and rolling back gets there first.
-func (u *AutoUpdater) endTrial() bool {
+// Ends the trial exactly once, for whichever of confirming and rolling back gets there first. Confirming can end it
+// again, to try saving a confirmation that couldn't be saved before.
+func (u *AutoUpdater) endTrial(confirming bool) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.trial == nil || u.trialOver {
+	if u.trial == nil || (u.trialOver && !(confirming && u.trialKept)) {
 		return false
 	}
 	u.trialOver = true
+	u.trialKept = confirming
 	if u.trialTimer != nil {
 		u.trialTimer.Stop()
 	}
@@ -357,13 +358,13 @@ func (u *AutoUpdater) endTrial() bool {
 }
 
 func (u *AutoUpdater) rollBackTrial(reason string) {
-	if !u.endTrial() {
+	if !u.endTrial(false) {
 		return
 	}
 	u.setRestarting()
 
 	var previous *releaseBinary
-	err := u.updateState(func(state *autoUpdateState) {
+	err := u.updateStateAndPrune(func(state *autoUpdateState) {
 		previous = u.rollbackTarget(state)
 		wentBackTo := "the installed version"
 		if previous != nil {
@@ -371,7 +372,6 @@ func (u *AutoUpdater) rollBackTrial(reason string) {
 		}
 		state.Failed = &failedRelease{Version: u.current, At: u.now(), Reason: fmt.Sprintf("%s, so the gateway went back to %s.", reason, wentBackTo)}
 		state.Trial = nil
-		u.pruneReleases(state)
 	})
 	if err != nil {
 		log.Error().Err(err).Msg("Couldn't record the failed auto-update")
@@ -404,10 +404,9 @@ func (u *AutoUpdater) rollbackTarget(state *autoUpdateState) *releaseBinary {
 // The exec into a new release failed, so the gateway never left the one it runs: record the failure and start that
 // one again.
 func (u *AutoUpdater) abandonUpdate(version string, execErr error) {
-	if err := u.updateState(func(state *autoUpdateState) {
+	if err := u.updateStateAndPrune(func(state *autoUpdateState) {
 		state.Trial = nil
 		state.Failed = &failedRelease{Version: version, At: u.now(), Reason: fmt.Sprintf("Couldn't start version %s (%v).", version, execErr)}
-		u.pruneReleases(state)
 	}); err != nil {
 		log.Error().Err(err).Msg("Couldn't record the failed auto-update")
 	}
@@ -419,29 +418,31 @@ func (u *AutoUpdater) abandonUpdate(version string, execErr error) {
 }
 
 // HandleHeartbeat takes the directive from a successful heartbeat. The first one confirms that the release this
-// process runs reached Infisical.
+// process runs reached Infisical, and later ones until that confirmation is saved.
 func (u *AutoUpdater) HandleHeartbeat(directive *api.GatewayAutoUpdateDirective) {
 	if u == nil {
 		return
 	}
 	u.mu.Lock()
 	u.directive = directive
-	first := !u.confirmed
-	u.confirmed = true
+	confirmed := u.confirmed
 	u.mu.Unlock()
 
-	if first && u.disabled == "" {
-		u.confirmStart()
+	if !confirmed && (u.disabled != "" || u.confirmStart()) {
+		u.mu.Lock()
+		u.confirmed = true
+		u.mu.Unlock()
 	}
 	u.poke()
 }
 
-func (u *AutoUpdater) confirmStart() {
+// Returns false when the confirmation couldn't be saved, so the next heartbeat tries again.
+func (u *AutoUpdater) confirmStart() bool {
 	if u.trial != nil {
-		if !u.endTrial() {
-			return
+		if !u.endTrial(true) {
+			return true
 		}
-		err := u.updateState(func(state *autoUpdateState) {
+		err := u.updateStateAndPrune(func(state *autoUpdateState) {
 			installedVersion := ""
 			if state.Installed != nil {
 				installedVersion = state.Installed.Version
@@ -451,28 +452,32 @@ func (u *AutoUpdater) confirmStart() {
 			if state.Failed != nil && state.Failed.Version == u.current {
 				state.Failed = nil
 			}
-			u.pruneReleases(state)
 		})
 		if err != nil {
-			log.Warn().Err(err).Msg("Couldn't record that the new release reached Infisical")
-			return
+			log.Warn().Err(err).Msg("Couldn't record that the new release reached Infisical, trying again at the next heartbeat")
+			return false
 		}
+		u.mu.Lock()
+		u.trial = nil
+		u.mu.Unlock()
 		log.Info().Str("version", u.current).Msg("Auto-update finished: the new release reached Infisical")
 		u.setReport(autoUpdateStatusIdle, "", "")
-		return
+		return true
 	}
 
 	state, err := u.loadState()
 	if err != nil || state.Active == nil || state.Active.Version != u.current || state.Active.UnconfirmedStarts == 0 {
-		return
+		return true
 	}
 	if err := u.updateState(func(state *autoUpdateState) {
 		if state.Active != nil && state.Active.Version == u.current {
 			state.Active.UnconfirmedStarts = 0
 		}
 	}); err != nil {
-		log.Warn().Err(err).Msg("Couldn't save the auto-update state")
+		log.Warn().Err(err).Msg("Couldn't save the auto-update state, trying again at the next heartbeat")
+		return false
 	}
+	return true
 }
 
 // Report is what the gateway tells Infisical about auto-update with each heartbeat.
@@ -561,12 +566,12 @@ func (u *AutoUpdater) setRestarting() {
 	u.restarting = true
 }
 
-// A release on trial has to reach Infisical before the gateway moves on, and a gateway already restarting has
-// nothing left to do.
+// A release on trial has to reach Infisical, and that has to be saved, before the gateway moves on. A gateway already
+// restarting has nothing left to do.
 func (u *AutoUpdater) busy() bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return u.restarting || (u.trial != nil && !u.trialOver)
+	return u.restarting || u.trial != nil
 }
 
 func (u *AutoUpdater) poke() {
