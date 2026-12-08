@@ -34,6 +34,18 @@ var kubernetesCertScanSlots = make(chan struct{}, kubernetesCertScanConcurrency)
 
 var kubernetesNamespacePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
+var kubernetesAPIHostnamePattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+
+// kubernetesAPIAddress joins host and port only once the host is an IP address or a DNS name, so a host such as
+// "user@other.example" can never be read as user info that points the request, and the token, at another server.
+func kubernetesAPIAddress(host string, port int) (string, bool) {
+	validHost := net.ParseIP(host) != nil || (len(host) <= 253 && kubernetesAPIHostnamePattern.MatchString(host))
+	if !validHost || port < 1 || port > 65535 {
+		return "", false
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), true
+}
+
 // The API server's host and port are deliberately not part of the request: they come from the signed gateway
 // certificate, or from the gateway's own pod when authMethod is "gateway".
 type kubernetesCertScanRequest struct {
@@ -129,11 +141,18 @@ func handleDiscoveryScanKubernetesCertificates(w http.ResponseWriter, r *http.Re
 			writeRPCErrorWithKind(w, http.StatusBadGateway, "the gateway's Kubernetes service account CA certificate could not be parsed", string(failureKindNotInCluster))
 			return
 		}
-		apiTarget = kubernetesAPITarget{address: net.JoinHostPort(config.host, config.port), token: config.token, tlsConfig: tlsConfig}
+		port, _ := strconv.Atoi(config.port)
+		address, ok := kubernetesAPIAddress(config.host, port)
+		if !ok {
+			writeRPCErrorWithKind(w, http.StatusBadGateway, "the gateway's Kubernetes service address is not a valid host and port", string(failureKindNotInCluster))
+			return
+		}
+		apiTarget = kubernetesAPITarget{address: address, token: config.token, tlsConfig: tlsConfig}
 	} else {
 		target, _ := r.Context().Value(rpcTargetContextKey{}).(rpcTarget)
-		if target.host == "" || target.port <= 0 {
-			writeRPCError(w, http.StatusBadRequest, "The request is not bound to a Kubernetes API server address")
+		address, ok := kubernetesAPIAddress(target.host, target.port)
+		if !ok {
+			writeRPCError(w, http.StatusBadRequest, "The request is not bound to a valid Kubernetes API server address")
 			return
 		}
 		rejectUnauthorized := !req.Insecure
@@ -142,7 +161,7 @@ func handleDiscoveryScanKubernetesCertificates(w http.ResponseWriter, r *http.Re
 			writeRPCError(w, http.StatusBadRequest, "caCertificate is not a PEM encoded certificate")
 			return
 		}
-		apiTarget = kubernetesAPITarget{address: net.JoinHostPort(target.host, strconv.Itoa(target.port)), token: req.Token, tlsConfig: tlsConfig}
+		apiTarget = kubernetesAPITarget{address: address, token: req.Token, tlsConfig: tlsConfig}
 	}
 
 	waitCtx, cancelWait := context.WithTimeout(r.Context(), certScanQueueWait)

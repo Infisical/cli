@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -64,6 +65,8 @@ type fakeKubernetesAPI struct {
 	continueToken string
 	// Replaces the whole body of every list response when it is not empty.
 	listBody string
+	// Answers every request with 101 Switching Protocols and leaves the connection open.
+	upgrade bool
 }
 
 func newFakeKubernetesAPI(t *testing.T, secrets ...fakeSecret) *fakeKubernetesAPI {
@@ -116,6 +119,18 @@ func (f *fakeKubernetesAPI) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	f.requests = append(f.requests, request)
 	f.mu.Unlock()
+
+	if f.upgrade {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: fake\r\n\r\n")
+		_ = buf.Flush()
+		<-r.Context().Done()
+		_ = conn.Close()
+		return
+	}
 
 	if r.Header.Get("Authorization") != "Bearer "+fakeKubernetesToken {
 		writeKubernetesStatus(w, http.StatusUnauthorized, "Unauthorized")
@@ -436,6 +451,72 @@ func TestKubernetesScanStopsAScopeAtAnOversizedContinueToken(t *testing.T) {
 	}
 	if len(response.Secrets) != 2 || len(api.seen()) != 2 {
 		t.Fatalf("expected the first page and no request with the token, got %d secrets and requests %v", len(response.Secrets), api.seen())
+	}
+}
+
+func TestKubernetesScanStopsAScopeWhoseContinueTokenRepeats(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "a-tls"), certs.tlsSecret("web", "b-tls"), certs.tlsSecret("web", "c-tls"))
+	api.continueToken = "same-token"
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"web"}, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"web=partial"}) || response.TruncatedReason != certscan.TruncatedIncomplete {
+		t.Fatalf("expected a partial scope and an incomplete scan, got %v and %q", got, response.TruncatedReason)
+	}
+	if got := len(api.seen()); got != 3 {
+		t.Fatalf("expected the identity request and two pages before the repeat was seen, got %d requests", got)
+	}
+}
+
+func TestKubernetesScanStopsAtThePageLimit(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("a", "one"), certs.tlsSecret("a", "two"), certs.tlsSecret("a", "three"), certs.tlsSecret("b", "four"))
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"a", "b"},
+		kubernetesScanLimits{maxSecrets: 100, poolBudget: kubernetesScanPoolBudget, maxPages: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"a=partial", "b=skipped"}) {
+		t.Fatalf("unexpected scope statuses: %v", got)
+	}
+	if len(response.Secrets) != 2 || response.TruncatedReason != certscan.TruncatedResponseSize {
+		t.Fatalf("expected the first page and a responseSize truncation, got %d secrets and %q", len(response.Secrets), response.TruncatedReason)
+	}
+}
+
+func TestKubernetesScanRefusesAProtocolUpgrade(t *testing.T) {
+	api := newFakeKubernetesAPI(t)
+	api.upgrade = true
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := scanKubernetesCertificates(ctx, api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "switched protocols") {
+			t.Fatalf("expected the upgrade to fail the scan, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the scan was still reading an upgraded connection")
+	}
+}
+
+func TestKubernetesRequestErrorTextIsBounded(t *testing.T) {
+	location := &url.Error{Op: "Get", URL: "https://k8s.example.com", Err: fmt.Errorf("failed to parse Location header %q: invalid", strings.Repeat("x", 1<<20))}
+	if got := kubernetesRequestErrorText(location); strings.Contains(got, "xxx") {
+		t.Fatalf("a Location header must not be repeated, got %d bytes", len(got))
+	}
+	long := &url.Error{Op: "Get", URL: "https://k8s.example.com", Err: errors.New(strings.Repeat("y", 10000))}
+	if got := kubernetesRequestErrorText(long); len(got) > maxKubernetesStatusMessage+3 {
+		t.Fatalf("expected the error text to be cut, got %d bytes", len(got))
 	}
 }
 
@@ -828,6 +909,40 @@ func TestKubernetesScanRPCLeavesARejectedNamespaceOutOfTheError(t *testing.T) {
 	}
 	if !bytes.Contains(got.raw, []byte("namespaces[1]")) {
 		t.Fatalf("the error should name the position of the rejected namespace: %s", got.raw)
+	}
+}
+
+func TestKubernetesAPIAddressAcceptsOnlyAHostAndPort(t *testing.T) {
+	for _, tc := range []struct {
+		host string
+		port int
+		want string
+	}{
+		{"10.43.0.1", 443, "10.43.0.1:443"},
+		{"fd00::1", 6443, "[fd00::1]:6443"},
+		{"k8s.example.com", 6443, "k8s.example.com:6443"},
+		{"user@other.example.com", 6443, ""},
+		{"k8s.example.com/path", 6443, ""},
+		{"k8s.example.com:1", 6443, ""},
+		{"", 6443, ""},
+		{"k8s.example.com", 0, ""},
+		{"k8s.example.com", 70000, ""},
+	} {
+		got, ok := kubernetesAPIAddress(tc.host, tc.port)
+		if got != tc.want || ok != (tc.want != "") {
+			t.Errorf("kubernetesAPIAddress(%q, %d) = %q, %v; want %q", tc.host, tc.port, got, ok, tc.want)
+		}
+	}
+}
+
+func TestKubernetesScanRPCRefusesABoundHostWithUserInfo(t *testing.T) {
+	api := newFakeKubernetesAPI(t)
+	host, port := api.hostPort(t)
+	body := map[string]any{"authMethod": "token", "token": fakeKubernetesToken, "caCertificate": api.caCertificate(), "insecure": true, "maxSecrets": 100}
+
+	got := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: "user@" + host, port: port})
+	if got.status != http.StatusBadRequest || len(api.seen()) != 0 {
+		t.Fatalf("expected a 400 before any request, got %d and requests %v", got.status, api.seen())
 	}
 }
 
