@@ -41,6 +41,29 @@ type pemCertificates struct {
 	certs               []*x509.Certificate
 	sawCertificateBlock bool
 	onlyPKCS7           bool
+	// The first certificate block was over the parse limits or could not be parsed, so certs[0], if any, came later.
+	firstUnread bool
+}
+
+// readCertificateBlock returns the certificate in a certificate block, or nil when it is over budget's limits or does
+// not parse.
+func readCertificateBlock(block *pem.Block, budget *certificateParseBudget) *x509.Certificate {
+	der := block.Bytes
+	if block.Type == "TRUSTED CERTIFICATE" {
+		var err error
+		if der, err = trustedCertificateDER(block.Bytes); err != nil {
+			return nil
+		}
+	}
+	if !budget.admit(der) {
+		return nil
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil
+	}
+	budget.spend(cert)
+	return cert
 }
 
 // readPKCS7 is off for Kubernetes secrets: their certificate fields hold PEM certificates, and a crafted PKCS7 block
@@ -60,21 +83,13 @@ func readPEMCertificates(data []byte, readPKCS7 bool, budget *certificateParseBu
 		}
 		switch block.Type {
 		case "CERTIFICATE", "X509 CERTIFICATE", "TRUSTED CERTIFICATE":
+			first := !read.sawCertificateBlock
 			read.sawCertificateBlock = true
 			read.onlyPKCS7 = false
-			der := block.Bytes
-			if block.Type == "TRUSTED CERTIFICATE" {
-				var err error
-				if der, err = trustedCertificateDER(block.Bytes); err != nil {
-					continue
-				}
-			}
-			if !budget.admit(der) {
-				continue
-			}
-			if cert, err := x509.ParseCertificate(der); err == nil {
-				budget.spend(cert)
+			if cert := readCertificateBlock(block, budget); cert != nil {
 				read.certs = append(read.certs, cert)
+			} else if first {
+				read.firstUnread = true
 			}
 		case "PKCS7":
 			if !readPKCS7 {

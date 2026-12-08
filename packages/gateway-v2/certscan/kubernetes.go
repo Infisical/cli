@@ -252,10 +252,12 @@ func kubernetesSecretChains(tlsCrt, caCrt string, checker *signatureChecker, bud
 	if len(bytes.TrimSpace(bundle)) == 0 {
 		return StatusNoCertificates, nil
 	}
-	certs := readPEMCertificates(bundle, false, budget).certs
-	if len(certs) == 0 {
+	read := readPEMCertificates(bundle, false, budget)
+	// The first certificate is the one the secret's key belongs to, so a later one must not stand in for it.
+	if len(read.certs) == 0 || read.firstUnread {
 		return StatusParseError, nil
 	}
+	certs := read.certs
 
 	var issuers []*x509.Certificate
 	if caBundle, err := base64.StdEncoding.DecodeString(caCrt); err == nil {

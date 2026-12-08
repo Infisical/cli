@@ -456,6 +456,24 @@ func TestKubernetesSecretChainsSkipACertificateBlockPastTheSizeLimit(t *testing.
 	}
 }
 
+func TestKubernetesSecretChainsReportASecretWhoseFirstCertificateIsUnread(t *testing.T) {
+	p := newTestPKI(t)
+	oversized := uriHeavyCert(t, p, 30000)
+	unparseable := &x509.Certificate{Raw: []byte("not a certificate")}
+
+	for name, first := range map[string]*x509.Certificate{"over the size limit": oversized, "unparseable": unparseable} {
+		t.Run(name, func(t *testing.T) {
+			status, chains := kubernetesSecretChains(pemBundle(first, p.inter), "", newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
+			if status != StatusParseError || len(chains) != 0 {
+				t.Fatalf("expected the secret to be unreadable rather than reported by its second certificate, got %s with %d chains", status, len(chains))
+			}
+		})
+	}
+	if status, _ := kubernetesSecretChains(pemBundle(p.leaf, oversized), "", newSignatureChecker(maxSignatureChecks), newCertificateParseBudget()); status != StatusOK {
+		t.Fatalf("a later certificate past the limit leaves the secret readable, got %s", status)
+	}
+}
+
 func TestKubernetesSecretChainsStopParsingOnceTheSecretsEntriesAreSpent(t *testing.T) {
 	p := newTestPKI(t)
 	heavy := uriHeavyCert(t, p, maxKubernetesParsedEntries)
