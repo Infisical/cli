@@ -134,10 +134,29 @@ type kubernetesTLSSecret struct {
 		Name      string `json:"name"`
 		Namespace string `json:"namespace"`
 	} `json:"metadata"`
-	Data struct {
-		TLSCrt string `json:"tls.crt"`
-		CACrt  string `json:"ca.crt"`
-	} `json:"data"`
+	Data kubernetesTLSSecretData `json:"data"`
+}
+
+type kubernetesTLSSecretData struct {
+	TLSCrt string
+	CACrt  string
+}
+
+// UnmarshalJSON reads only the exact tls.crt and ca.crt keys. encoding/json matches struct tags without regard to
+// case, and a secret can also hold keys such as TLS.CRT or CA.CRT.
+func (d *kubernetesTLSSecretData) UnmarshalJSON(data []byte) error {
+	var values map[string]jsonValueRef
+	if err := json.Unmarshal(data, &values); err != nil {
+		return err
+	}
+	for key, field := range map[string]*string{"tls.crt": &d.TLSCrt, "ca.crt": &d.CACrt} {
+		if value, ok := values[key]; ok {
+			if err := json.Unmarshal(value, field); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type kubernetesScanner struct {
@@ -542,6 +561,15 @@ func (s *kubernetesScanner) readItems(ctx context.Context, dec *json.Decoder, wi
 type jsonDiscard struct{}
 
 func (*jsonDiscard) UnmarshalJSON([]byte) error { return nil }
+
+// jsonValueRef points at a value in the buffer being decoded, without copying it, so it is valid only until the
+// UnmarshalJSON that decoded it returns.
+type jsonValueRef []byte
+
+func (r *jsonValueRef) UnmarshalJSON(value []byte) error {
+	*r = value
+	return nil
+}
 
 // readWindow fails once more than limit bytes arrive between two resets. json.Decoder buffers a whole value
 // before decoding it, so without this one endless list item would exhaust the gateway's memory. It also counts down

@@ -43,6 +43,8 @@ const (
 type fakeSecret struct {
 	namespace, name, secretType string
 	tlsCrt, caCrt               string
+	// Other data keys, base64 encoded.
+	extraData map[string]string
 }
 
 type fakeKubernetesAPI struct {
@@ -232,6 +234,9 @@ func (f *fakeKubernetesAPI) serve(w http.ResponseWriter, r *http.Request) {
 		data := map[string]string{"tls.crt": s.tlsCrt, "tls.key": base64.StdEncoding.EncodeToString([]byte(fakePrivateKeyMarker))}
 		if s.caCrt != "" {
 			data["ca.crt"] = s.caCrt
+		}
+		for key, value := range s.extraData {
+			data[key] = value
 		}
 		items = append(items, map[string]any{
 			"metadata": map[string]string{"name": s.name, "namespace": s.namespace, "uid": "uid-" + s.name},
@@ -674,6 +679,30 @@ func TestKubernetesScanAsksForUncompressedResponses(t *testing.T) {
 	}
 	if len(api.acceptEncodings) < 2 {
 		t.Fatalf("expected the identity and list requests, got %v", api.acceptEncodings)
+	}
+}
+
+func TestKubernetesScanReadsOnlyTheExactDataKeys(t *testing.T) {
+	certs := newTestCertificates(t)
+	upper := fakeSecret{namespace: "web", name: "upper-ca", secretType: fakeTLSSecretType, tlsCrt: encodeBundle(certs.leaf("upper.example.com")),
+		extraData: map[string]string{"CA.CRT": encodeBundle(certs.inter)}}
+	exact := fakeSecret{namespace: "web", name: "exact-ca", secretType: fakeTLSSecretType, tlsCrt: encodeBundle(certs.leaf("exact.example.com")),
+		caCrt: encodeBundle(certs.inter)}
+	api := newFakeKubernetesAPI(t, upper, exact)
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"web"}, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lengths := map[string]int{}
+	for _, secret := range response.Secrets {
+		if len(secret.Chains) != 1 {
+			t.Fatalf("%s: expected one chain, got %d", secret.Name, len(secret.Chains))
+		}
+		lengths[secret.Name] = len(secret.Chains[0].Indexes)
+	}
+	if lengths["exact-ca"] != 2 || lengths["upper-ca"] != 1 {
+		t.Fatalf("expected the issuer from ca.crt only, got chain lengths %v", lengths)
 	}
 }
 
