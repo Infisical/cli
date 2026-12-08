@@ -179,11 +179,11 @@ var (
 	pemLineEndMarker = []byte("\n-----END ")
 )
 
-// nextPEMBlock decodes the next PEM block that has no headers. It finds blocks the way pem.Decode does, in one
-// forward pass: the first END line, then the last BEGIN before it, which must start the input or a line. So the work
-// stays linear however many unmatched BEGIN lines a secret holds, and a BEGIN marker inside a line can't add a
-// certificate the cluster never serves. A block with headers is skipped without decoding, because pem.Decode builds a
-// map entry for every "Key: value" line, and no certificate in a Kubernetes secret has any.
+// nextPEMBlock decodes the next PEM block. It finds blocks the way pem.Decode does, in one forward pass: the first END
+// line, then the last BEGIN before it, which must start the input or a line. So the work stays linear however many
+// unmatched BEGIN lines a secret holds, and a BEGIN marker inside a line can't add a certificate the cluster never
+// serves. A block with "Key: value" header lines is decoded from a copy without them, because pem.Decode builds a map
+// entry for every one, while the cluster's TLS loader still serves the certificate such a block holds.
 func (b *certificateParseBudget) nextPEMBlock(data []byte) (*pem.Block, []byte) {
 	for {
 		end := bytes.Index(data, pemLineEndMarker)
@@ -202,9 +202,8 @@ func (b *certificateParseBudget) nextPEMBlock(data []byte) (*pem.Block, []byte) 
 			continue
 		}
 		block := segment[begin:]
-		if pemBlockHasHeaders(block) {
-			b.skipped++
-			continue
+		if body := pemHeadersEnd(block); body > 0 {
+			block = slices.Concat(block[:bytes.IndexByte(block, '\n')+1], block[body:])
 		}
 		if decoded, _ := pem.Decode(block); decoded != nil {
 			return decoded, rest
@@ -212,17 +211,28 @@ func (b *certificateParseBudget) nextPEMBlock(data []byte) (*pem.Block, []byte) 
 	}
 }
 
-// pemBlockHasHeaders reports whether the line after a block's BEGIN line is a "Key: value" header.
-func pemBlockHasHeaders(block []byte) bool {
-	firstLineEnd := bytes.IndexByte(block, '\n')
-	if firstLineEnd < 0 {
-		return false
+// pemHeadersEnd returns where the header lines after a block's BEGIN line end, as pem.Decode reads them: at the first
+// line without a colon. It returns 0 for a block without any.
+func pemHeadersEnd(block []byte) int {
+	lineEnd := bytes.IndexByte(block, '\n')
+	if lineEnd < 0 {
+		return 0
 	}
-	secondLine := block[firstLineEnd+1:]
-	if newline := bytes.IndexByte(secondLine, '\n'); newline >= 0 {
-		secondLine = secondLine[:newline]
+	offset := lineEnd + 1
+	for offset < len(block) {
+		line := block[offset:]
+		if newline := bytes.IndexByte(line, '\n'); newline >= 0 {
+			line = line[:newline+1]
+		}
+		if bytes.IndexByte(line, ':') < 0 {
+			break
+		}
+		offset += len(line)
 	}
-	return bytes.IndexByte(secondLine, ':') >= 0
+	if offset == lineEnd+1 {
+		return 0
+	}
+	return offset
 }
 
 type kubernetesChain struct {

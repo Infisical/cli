@@ -7,6 +7,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net/url"
 	"slices"
@@ -500,19 +501,37 @@ func TestKubernetesSecretChainsChargeACertificateTheParserRejects(t *testing.T) 
 	}
 }
 
-func TestKubernetesSecretChainsSkipPEMBlocksWithHeaders(t *testing.T) {
+func TestKubernetesSecretChainsReadPEMBlocksWithHeaders(t *testing.T) {
 	p := newTestPKI(t)
-	headered := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Headers: map[string]string{"Proc-Type": "4,ENCRYPTED", "X-Padding": "x"}, Bytes: p.inter.Raw})
+	// The cluster's TLS loader serves a leaf whose block has headers, so the scan must read it too.
+	headered := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Headers: map[string]string{"Comment": "served leaf", "X-Padding": "x"}, Bytes: p.inter.Raw})
 	plain := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.root.Raw})
 	malformed := []byte("-----BEGIN CERTIFICATE-----\n!!!not base64!!!\n-----END CERTIFICATE-----\n")
 
-	budget := newCertificateParseBudget()
-	read := readPEMCertificates(slices.Concat(malformed, headered, plain), false, budget)
-	if len(read.certs) != 1 || !read.certs[0].Equal(p.root) || budget.skipped != 1 {
-		t.Fatalf("expected only the block without headers and one skip, got %d certificates and %d skips", len(read.certs), budget.skipped)
+	for _, budget := range []*certificateParseBudget{newCertificateParseBudget(), nil} {
+		read := readPEMCertificates(slices.Concat(malformed, headered, plain), false, budget)
+		if len(read.certs) != 2 || !read.certs[0].Equal(p.inter) || !read.certs[1].Equal(p.root) {
+			t.Fatalf("expected the block with headers and the one without, in order, got %d certificates", len(read.certs))
+		}
 	}
-	if read := readPEMCertificates(slices.Concat(malformed, headered, plain), false, nil); len(read.certs) != 2 {
-		t.Fatalf("file scans still read blocks with headers, got %d certificates", len(read.certs))
+}
+
+func TestKubernetesSecretChainsReadHeadersWithoutAMapEntryEach(t *testing.T) {
+	p := newTestPKI(t)
+	headers := map[string]string{}
+	for i := 0; i < 10000; i++ {
+		headers[fmt.Sprintf("X-Header-%d", i)] = "v"
+	}
+	block := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Headers: headers, Bytes: p.leaf.Raw})
+
+	budget := newCertificateParseBudget()
+	allocs := testing.AllocsPerRun(3, func() {
+		if decoded, _ := budget.nextPEMBlock(block); decoded == nil || !bytes.Equal(decoded.Bytes, p.leaf.Raw) {
+			t.Fatal("expected the certificate in the block")
+		}
+	})
+	if allocs > 10 {
+		t.Fatalf("expected no allocation per header line, got %.0f allocations", allocs)
 	}
 }
 
