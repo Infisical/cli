@@ -73,6 +73,8 @@ type fakeKubernetesAPI struct {
 	upgrade bool
 	// TLS connections the scanner opened.
 	connections int
+	// The Accept-Encoding header of every request.
+	acceptEncodings []string
 	// Adds this many 1 KiB headers to every response.
 	extraHeaders int
 }
@@ -134,6 +136,7 @@ func (f *fakeKubernetesAPI) serve(w http.ResponseWriter, r *http.Request) {
 		request += "?" + r.URL.Query().Encode()
 	}
 	f.requests = append(f.requests, request)
+	f.acceptEncodings = append(f.acceptEncodings, r.Header.Get("Accept-Encoding"))
 	f.mu.Unlock()
 
 	for i := 0; i < f.extraHeaders; i++ {
@@ -618,6 +621,59 @@ func TestKubernetesScanRefusesAListThatIsNotASecretList(t *testing.T) {
 				t.Fatalf("a body that is not a SecretList must not read as a complete listing, got %v", got)
 			}
 		})
+	}
+}
+
+func TestKubernetesScanLeavesMalformedResponseHeadersOutOfErrors(t *testing.T) {
+	for name, head := range map[string]string{
+		"header line":       "HTTP/1.1 200 OK\r\nX-Other s3cret\r\n",
+		"status code":       "HTTP/1.1 2s3cret OK\r\n",
+		"content length":    "HTTP/1.1 200 OK\r\nContent-Length: s3cret\r\n",
+		"content lengths":   "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2s3cret\r\n",
+		"transfer encoding": "HTTP/1.1 200 OK\r\nTransfer-Encoding: s3cret\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, buf, err := http.NewResponseController(w).Hijack()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_, _ = buf.WriteString(head + "\r\n")
+				_ = buf.Flush()
+			}))
+			t.Cleanup(server.Close)
+			target := kubernetesAPITarget{
+				address:   server.Listener.Addr().String(),
+				token:     fakeKubernetesToken,
+				tlsConfig: server.Client().Transport.(*http.Transport).TLSClientConfig,
+			}
+			logs := captureLogs(t)
+
+			_, err := scanKubernetesCertificates(context.Background(), target, nil, defaultKubernetesScanLimits)
+			if err == nil || strings.Contains(err.Error(), "s3cret") || strings.Contains(logs.String(), "s3cret") {
+				t.Fatalf("expected the header to be left out, got %v and logs %s", err, logs.String())
+			}
+		})
+	}
+}
+
+func TestKubernetesScanAsksForUncompressedResponses(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "web-tls"))
+
+	if _, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"web"}, defaultKubernetesScanLimits); err != nil {
+		t.Fatal(err)
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	for _, encoding := range api.acceptEncodings {
+		if strings.Contains(encoding, "gzip") {
+			t.Fatalf("expected no request to accept a compressed response, got %v", api.acceptEncodings)
+		}
+	}
+	if len(api.acceptEncodings) < 2 {
+		t.Fatalf("expected the identity and list requests, got %v", api.acceptEncodings)
 	}
 }
 
