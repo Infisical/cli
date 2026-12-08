@@ -69,6 +69,8 @@ type fakeKubernetesAPI struct {
 	upgrade bool
 	// TLS connections the scanner opened.
 	connections int
+	// Adds this many 1 KiB headers to every response.
+	extraHeaders int
 }
 
 func newFakeKubernetesAPI(t *testing.T, secrets ...fakeSecret) *fakeKubernetesAPI {
@@ -130,6 +132,9 @@ func (f *fakeKubernetesAPI) serve(w http.ResponseWriter, r *http.Request) {
 	f.requests = append(f.requests, request)
 	f.mu.Unlock()
 
+	for i := 0; i < f.extraHeaders; i++ {
+		w.Header().Set(fmt.Sprintf("X-Padding-%d", i), strings.Repeat("p", 1024))
+	}
 	if f.upgrade {
 		conn, buf, err := w.(http.Hijacker).Hijack()
 		if err != nil {
@@ -430,6 +435,20 @@ func TestKubernetesScanListsOnlyRequestedNamespaces(t *testing.T) {
 	}
 	if got := api.seen(); !slices.Equal(got, wantRequests) {
 		t.Fatalf("unexpected requests:\n got %v\nwant %v", got, wantRequests)
+	}
+}
+
+func TestKubernetesScanRefusesOversizedResponseHeaders(t *testing.T) {
+	api := newFakeKubernetesAPI(t)
+	api.extraHeaders = 100
+
+	if _, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits); err == nil {
+		t.Fatal("expected a response with 100 KiB of headers to fail")
+	}
+
+	api.extraHeaders = 8
+	if _, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits); err != nil {
+		t.Fatalf("a response with a few KiB of headers still works: %v", err)
 	}
 }
 

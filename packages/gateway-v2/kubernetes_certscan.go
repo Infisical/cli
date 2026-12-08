@@ -50,7 +50,8 @@ const (
 	// take.
 	maxKubernetesScanInputBytes = 1024 * 1024 * 1024
 	// A Kubernetes continue token is well under 1 KiB, and each one is percent-encoded into the next request.
-	maxKubernetesContinueBytes = 16 * 1024
+	maxKubernetesContinueBytes       = 16 * 1024
+	maxKubernetesResponseHeaderBytes = 64 * 1024
 	// List requests one scan may send, retries included. The secret limit takes about 20 full pages; a page can come
 	// back with few or no secrets, but not hundreds of times over.
 	maxKubernetesScanRequests = 1000
@@ -158,6 +159,8 @@ func scanKubernetesCertificates(ctx context.Context, target kubernetesAPITarget,
 		// Go logs bytes that arrive on an idle kept-alive connection straight to stderr, where the redactor never sees
 		// them, so every request gets its own connection.
 		DisableKeepAlives: true,
+		// Go's default is 10 MiB, all parsed before readWindow sees the body; the API server's headers are tiny.
+		MaxResponseHeaderBytes: maxKubernetesResponseHeaderBytes,
 	}
 	defer transport.CloseIdleConnections()
 	s := &kubernetesScanner{
