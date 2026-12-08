@@ -683,6 +683,24 @@ func TestReportWhenDisabled(t *testing.T) {
 	nilUpdater.HandleHeartbeat(directive("0.45.20", false))
 }
 
+func TestPipelineHidesExitCode(t *testing.T) {
+	cases := map[string]struct {
+		args  []string
+		hides bool
+	}{
+		"log file service before auto-update": {[]string{"/bin/bash", "-c", `infisical gateway start 2>&1 | tee "/var/log/gateway.log"`}, true},
+		"log file service with pipefail":      {[]string{"/bin/bash", "-c", `set -o pipefail; infisical gateway start 2>&1 | tee "/var/log/gateway.log"`}, false},
+		"shell without a pipeline":            {[]string{"/bin/sh", "-c", "infisical gateway start"}, false},
+		"systemd":                             {[]string{"/usr/lib/systemd/systemd", "--system"}, false},
+		"interactive shell":                   {[]string{"-bash"}, false},
+	}
+	for name, tc := range cases {
+		if got := pipelineHidesExitCode(tc.args); got != tc.hides {
+			t.Fatalf("%s: pipelineHidesExitCode() = %v, want %v", name, got, tc.hides)
+		}
+	}
+}
+
 func TestTruncateUTF8(t *testing.T) {
 	if got := truncateUTF8("héllo", 2); got != "h" {
 		t.Fatalf("truncateUTF8() = %q", got)

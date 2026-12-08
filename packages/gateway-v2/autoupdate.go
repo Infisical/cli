@@ -169,6 +169,10 @@ func PrepareAutoUpdate(options AutoUpdateOptions) *AutoUpdater {
 		u.disabled = fmt.Sprintf("Auto-update can't run: %v.", sourceErr)
 		return u
 	}
+	if parentHidesExitCode() {
+		u.disabled = "Auto-update is off because this gateway's systemd service pipes its output to tee without pipefail, so systemd wouldn't restart the gateway if an update failed. Add \"set -o pipefail;\" to the start of the command in the service's ExecStart line, then run systemctl daemon-reload and restart the service."
+		return u
+	}
 
 	dir, err := autoUpdateDir(options.GatewayName)
 	if err != nil {
@@ -213,6 +217,24 @@ func (u *AutoUpdater) unsupportedReason() string {
 		return fmt.Sprintf("Auto-update isn't available on this host: %v.", err)
 	}
 	return ""
+}
+
+// Services that `gateway systemd install --log-file` set up before auto-update run the gateway as
+// `bash -c 'infisical gateway start 2>&1 | tee <file>'` without pipefail. Systemd sees tee's exit code there, so it
+// never restarts a release that stops on trial, and the gateway would stay down instead of going back.
+func parentHidesExitCode() bool {
+	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", os.Getppid()))
+	if err != nil {
+		return false
+	}
+	return pipelineHidesExitCode(strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00"))
+}
+
+func pipelineHidesExitCode(args []string) bool {
+	if len(args) < 3 || !strings.HasSuffix(filepath.Base(args[0]), "sh") || args[1] != "-c" {
+		return false
+	}
+	return strings.Contains(args[2], "| tee") && !strings.Contains(args[2], "pipefail")
 }
 
 // A host that opted out runs exactly the binary it installed.
