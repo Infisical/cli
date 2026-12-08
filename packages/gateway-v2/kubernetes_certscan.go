@@ -1,6 +1,7 @@
 package gatewayv2
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -142,21 +143,105 @@ type kubernetesTLSSecretData struct {
 	CACrt  string
 }
 
+var errKubernetesSecretData = errors.New("the data of a secret is not a JSON object")
+
 // UnmarshalJSON reads only the exact tls.crt and ca.crt keys. encoding/json matches struct tags without regard to
-// case, and a secret can also hold keys such as TLS.CRT or CA.CRT.
+// case, and a secret can also hold keys such as TLS.CRT or CA.CRT. It walks the object in place, so it keeps nothing
+// for other keys, which a secret can hold any number of, empty, within its size limit, and copies no other value. A
+// key is compared as written, so an escaped spelling of tls.crt, which the API server never writes, does not match.
 func (d *kubernetesTLSSecretData) UnmarshalJSON(data []byte) error {
-	var values map[string]jsonValueRef
-	if err := json.Unmarshal(data, &values); err != nil {
-		return err
+	rest := skipJSONSpace(data)
+	if bytes.HasPrefix(rest, []byte("null")) {
+		return nil
 	}
-	for key, field := range map[string]*string{"tls.crt": &d.TLSCrt, "ca.crt": &d.CACrt} {
-		if value, ok := values[key]; ok {
-			if err := json.Unmarshal(value, field); err != nil {
+	if len(rest) == 0 || rest[0] != '{' {
+		return errKubernetesSecretData
+	}
+	rest = skipJSONSpace(rest[1:])
+	for len(rest) > 0 && rest[0] != '}' {
+		if rest[0] == ',' {
+			rest = skipJSONSpace(rest[1:])
+		}
+		keyEnd := jsonValueEnd(rest)
+		if keyEnd < 2 || rest[0] != '"' {
+			return errKubernetesSecretData
+		}
+		key := rest[1 : keyEnd-1]
+		rest = skipJSONSpace(rest[keyEnd:])
+		if len(rest) == 0 || rest[0] != ':' {
+			return errKubernetesSecretData
+		}
+		rest = skipJSONSpace(rest[1:])
+		valueEnd := jsonValueEnd(rest)
+		if valueEnd == 0 {
+			return errKubernetesSecretData
+		}
+		var field *string
+		switch string(key) {
+		case "tls.crt":
+			field = &d.TLSCrt
+		case "ca.crt":
+			field = &d.CACrt
+		}
+		if field != nil {
+			if err := json.Unmarshal(rest[:valueEnd], field); err != nil {
 				return err
 			}
 		}
+		rest = skipJSONSpace(rest[valueEnd:])
+	}
+	if len(rest) == 0 {
+		return errKubernetesSecretData
 	}
 	return nil
+}
+
+func skipJSONSpace(b []byte) []byte {
+	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t' || b[0] == '\n' || b[0] == '\r') {
+		b = b[1:]
+	}
+	return b
+}
+
+// jsonValueEnd returns the length of the JSON value b starts with, or len(b) when it does not end in b.
+func jsonValueEnd(b []byte) int {
+	if len(b) == 0 {
+		return 0
+	}
+	switch b[0] {
+	case '"':
+		for i := 1; i < len(b); i++ {
+			switch b[i] {
+			case '\\':
+				i++
+			case '"':
+				return i + 1
+			}
+		}
+		return len(b)
+	case '{', '[':
+		depth := 0
+		for i := 0; i < len(b); i++ {
+			switch b[i] {
+			case '"':
+				i += jsonValueEnd(b[i:]) - 1
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+		}
+		return len(b)
+	default:
+		i := 0
+		for i < len(b) && strings.IndexByte(",}] \t\n\r", b[i]) < 0 {
+			i++
+		}
+		return i
+	}
 }
 
 type kubernetesScanner struct {
@@ -561,15 +646,6 @@ func (s *kubernetesScanner) readItems(ctx context.Context, dec *json.Decoder, wi
 type jsonDiscard struct{}
 
 func (*jsonDiscard) UnmarshalJSON([]byte) error { return nil }
-
-// jsonValueRef points at a value in the buffer being decoded, without copying it, so it is valid only until the
-// UnmarshalJSON that decoded it returns.
-type jsonValueRef []byte
-
-func (r *jsonValueRef) UnmarshalJSON(value []byte) error {
-	*r = value
-	return nil
-}
 
 // readWindow fails once more than limit bytes arrive between two resets. json.Decoder buffers a whole value
 // before decoding it, so without this one endless list item would exhaust the gateway's memory. It also counts down

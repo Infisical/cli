@@ -706,6 +706,55 @@ func TestKubernetesScanReadsOnlyTheExactDataKeys(t *testing.T) {
 	}
 }
 
+func TestKubernetesSecretDataReadsOnlyTheExactKeys(t *testing.T) {
+	for name, tc := range map[string]struct {
+		data          string
+		tlsCrt, caCrt string
+		wantsAnError  bool
+	}{
+		"exact keys":            {data: `{"ca.crt":"Q0E=","tls.crt":"VExT","tls.key":"S0VZ"}`, tlsCrt: "VExT", caCrt: "Q0E="},
+		"other cases":           {data: `{"CA.CRT":"Q0E=","TLS.CRT":"VExT","tls.crt":""}`},
+		"nested and escaped":    {data: ` { "a" : {"b":["}\\\"]",{"c":null}]}, "tls.crt" : "VExT" , "x\"y":1.5e3,"z":true } `, tlsCrt: "VExT"},
+		"escaped key spelling":  {data: `{"tls\u002ecrt":"VExT"}`},
+		"null data":             {data: `null`},
+		"null value":            {data: `{"tls.crt":null}`},
+		"empty object":          {data: `{}`},
+		"not an object":         {data: `"VExT"`, wantsAnError: true},
+		"value of a wrong type": {data: `{"tls.crt":5}`, wantsAnError: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var d kubernetesTLSSecretData
+			err := json.Unmarshal([]byte(tc.data), &d)
+			if (err != nil) != tc.wantsAnError {
+				t.Fatalf("expected an error: %v, got %v", tc.wantsAnError, err)
+			}
+			if !tc.wantsAnError && (d.TLSCrt != tc.tlsCrt || d.CACrt != tc.caCrt) {
+				t.Fatalf("expected %q and %q, got %q and %q", tc.tlsCrt, tc.caCrt, d.TLSCrt, d.CACrt)
+			}
+		})
+	}
+}
+
+func TestKubernetesSecretDataKeepsNothingForOtherKeys(t *testing.T) {
+	var data strings.Builder
+	data.WriteString("{")
+	for i := 0; i < 200000; i++ {
+		fmt.Fprintf(&data, `"k%d":"",`, i)
+	}
+	data.WriteString(`"tls.crt":"VExT"}`)
+	raw := []byte(data.String())
+
+	allocs := testing.AllocsPerRun(3, func() {
+		var d kubernetesTLSSecretData
+		if err := d.UnmarshalJSON(raw); err != nil || d.TLSCrt != "VExT" {
+			t.Fatalf("expected tls.crt, got %q and %v", d.TLSCrt, err)
+		}
+	})
+	if allocs > 5 {
+		t.Fatalf("expected no allocation per ignored key, got %.0f allocations", allocs)
+	}
+}
+
 func TestKubernetesScanRefusesASecretOfAnotherType(t *testing.T) {
 	certs := newTestCertificates(t)
 	opaque := certs.tlsSecret("web", "opaque-cert")
