@@ -72,11 +72,14 @@ type PendingRequest struct {
 }
 
 func NewPostgresProxy(config PostgresProxyConfig) *PostgresProxy {
-	return &PostgresProxy{
+	p := &PostgresProxy{
 		config:             config,
 		pendingRequests:    make(map[string]*PendingRequest),
 		preparedStatements: make(map[string]string),
 	}
+	// Made here rather than on first use, so the reply goroutine can't make one after the session closed it.
+	p.catalog = &pgSideCatalog{proxy: p, tables: map[uint32]*pgTable{}}
+	return p
 }
 
 // HandleConnection handles a single client connection using the provided connection

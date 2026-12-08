@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -84,22 +85,15 @@ func isReadableCatalog(table *pgTable) bool {
 }
 
 func (p *PostgresProxy) resolveTable(oid uint32, attnum int16) (*pgTable, error) {
-	if p.catalog == nil {
-		p.catalog = &pgSideCatalog{proxy: p, tables: map[uint32]*pgTable{}}
-	}
 	return p.catalog.lookupTable(oid, attnum)
 }
 
 func (p *PostgresProxy) forgetCatalog() {
-	if p.catalog != nil {
-		p.catalog.forget()
-	}
+	p.catalog.forget()
 }
 
 func (p *PostgresProxy) closeCatalog() {
-	if p.catalog != nil {
-		p.catalog.close()
-	}
+	p.catalog.close()
 }
 
 // pgSideCatalog asks the server on a second connection, since a query on the client's connection would
@@ -109,7 +103,12 @@ type pgSideCatalog struct {
 	mu     sync.Mutex
 	conn   *pgx.Conn
 	tables map[uint32]*pgTable
+	// The reply goroutine can still be filtering a result when the session ends, and a connection it opened
+	// after that would never be closed.
+	closed bool
 }
+
+var errCatalogClosed = errors.New("the session has ended")
 
 const pgTableColumnsQuery = `SELECT n.nspname, c.relname, a.attnum, a.attname
 FROM pg_catalog.pg_attribute a
@@ -121,6 +120,9 @@ func (c *pgSideCatalog) lookupTable(oid uint32, attnum int16) (*pgTable, error) 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	if c.closed {
+		return nil, errCatalogClosed
+	}
 	if table, ok := c.tables[oid]; ok {
 		if _, known := table.columns[attnum]; known || attnum <= 0 {
 			return table, nil
@@ -219,5 +221,6 @@ func (c *pgSideCatalog) dropConn() {
 func (c *pgSideCatalog) close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closed = true
 	c.dropConn()
 }
