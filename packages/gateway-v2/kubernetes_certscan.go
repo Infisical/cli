@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"strconv"
@@ -577,6 +578,11 @@ func (s *kubernetesScanner) requestErrorText(err error) string {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		err = urlErr.Err
+	}
+	// Go quotes the malformed line, which can hold a header the API server, or something on the way, sent.
+	var protocolErr textproto.ProtocolError
+	if errors.As(err, &protocolErr) || strings.Contains(err.Error(), "malformed HTTP") {
+		return "the API server's response is not valid HTTP"
 	}
 	text := s.redact(err.Error())
 	if strings.Contains(text, "Location header") {

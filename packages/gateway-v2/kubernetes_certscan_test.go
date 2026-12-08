@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"net/url"
 	"os"
 	"slices"
@@ -580,6 +581,13 @@ func TestKubernetesRequestErrorTextIsBounded(t *testing.T) {
 	long := &url.Error{Op: "Get", URL: "https://k8s.example.com", Err: errors.New(strings.Repeat("y", 10000))}
 	if got := s.requestErrorText(long); len(got) > maxKubernetesStatusMessage+3 {
 		t.Fatalf("expected the error text to be cut, got %d bytes", len(got))
+	}
+	header := &url.Error{Op: "Get", URL: "https://k8s.example.com", Err: fmt.Errorf("net/http: HTTP/1.x transport connection broken: %w", textproto.ProtocolError(`malformed MIME header line: "X-Other-Secret: s3cret"`))}
+	if got := s.requestErrorText(header); strings.Contains(got, "s3cret") {
+		t.Fatalf("a malformed header line must not be repeated, got %q", got)
+	}
+	if got := s.requestErrorText(errors.New(`malformed HTTP response "s3cret"`)); strings.Contains(got, "s3cret") {
+		t.Fatalf("a malformed status line must not be repeated, got %q", got)
 	}
 	// The token starts just before the cut, so cutting first would leave its start in the text.
 	reflected := errors.New(strings.Repeat("z", maxKubernetesStatusMessage-5) + fakeKubernetesToken)

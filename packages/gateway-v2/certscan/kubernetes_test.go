@@ -499,3 +499,19 @@ func TestKubernetesSecretChainsChargeACertificateTheParserRejects(t *testing.T) 
 		t.Fatalf("expected the budget a rejected block spent to keep the next one out, got %d certificates and %d skips", len(read.certs), budget.skipped)
 	}
 }
+
+func TestKubernetesSecretChainsSkipPEMBlocksWithHeaders(t *testing.T) {
+	p := newTestPKI(t)
+	headered := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Headers: map[string]string{"Proc-Type": "4,ENCRYPTED", "X-Padding": "x"}, Bytes: p.inter.Raw})
+	plain := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.root.Raw})
+	malformed := []byte("-----BEGIN CERTIFICATE-----\n!!!not base64!!!\n-----END CERTIFICATE-----\n")
+
+	budget := newCertificateParseBudget()
+	read := readPEMCertificates(slices.Concat(malformed, headered, plain), false, budget)
+	if len(read.certs) != 1 || !read.certs[0].Equal(p.root) || budget.skipped != 1 {
+		t.Fatalf("expected only the block without headers and one skip, got %d certificates and %d skips", len(read.certs), budget.skipped)
+	}
+	if read := readPEMCertificates(slices.Concat(malformed, headered, plain), false, nil); len(read.certs) != 2 {
+		t.Fatalf("file scans still read blocks with headers, got %d certificates", len(read.certs))
+	}
+}

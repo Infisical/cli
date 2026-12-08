@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"slices"
 
 	"github.com/rs/zerolog/log"
@@ -171,6 +172,50 @@ func (b *certificateParseBudget) spend(cert *x509.Certificate) {
 		len(cert.ExcludedIPRanges) + len(cert.PermittedEmailAddresses) + len(cert.ExcludedEmailAddresses) +
 		len(cert.PermittedURIDomains) + len(cert.ExcludedURIDomains) + len(cert.CRLDistributionPoints) +
 		len(cert.OCSPServer) + len(cert.IssuingCertificateURL) + len(cert.Policies) + len(cert.Extensions)
+}
+
+var (
+	pemBeginMarker = []byte("-----BEGIN ")
+	pemEndMarker   = []byte("-----END ")
+)
+
+// nextPEMBlock decodes the next PEM block that has no headers, and skips, without decoding, one that has them:
+// pem.Decode builds a map entry for every "Key: value" line, and no certificate in a Kubernetes secret carries any.
+// Each block is decoded on its own, so a malformed block can't make the decoder reach into the next one.
+func (b *certificateParseBudget) nextPEMBlock(data []byte) (*pem.Block, []byte) {
+	for {
+		begin := bytes.Index(data, pemBeginMarker)
+		if begin < 0 {
+			return nil, nil
+		}
+		data = data[begin:]
+		end := bytes.Index(data, pemEndMarker)
+		if end < 0 {
+			return nil, nil
+		}
+		stop := len(data)
+		if newline := bytes.IndexByte(data[end:], '\n'); newline >= 0 {
+			stop = end + newline + 1
+		}
+		block, rest := data[:stop], data[stop:]
+		data = rest
+
+		firstLineEnd := bytes.IndexByte(block, '\n')
+		if firstLineEnd < 0 {
+			continue
+		}
+		secondLine := block[firstLineEnd+1:]
+		if newline := bytes.IndexByte(secondLine, '\n'); newline >= 0 {
+			secondLine = secondLine[:newline]
+		}
+		if bytes.IndexByte(secondLine, ':') >= 0 {
+			b.skipped++
+			continue
+		}
+		if decoded, _ := pem.Decode(block); decoded != nil {
+			return decoded, rest
+		}
+	}
 }
 
 type kubernetesChain struct {

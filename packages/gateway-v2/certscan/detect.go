@@ -50,7 +50,11 @@ func readPEMCertificates(data []byte, readPKCS7 bool, budget *certificateParseBu
 	rest := data
 	for {
 		var block *pem.Block
-		block, rest = pem.Decode(rest)
+		if budget != nil {
+			block, rest = budget.nextPEMBlock(rest)
+		} else {
+			block, rest = pem.Decode(rest)
+		}
 		if block == nil {
 			return read
 		}
