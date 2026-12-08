@@ -325,6 +325,12 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 	found, err := e.ps.mcpCache.lookup(token, func() bool { return e.budget.admit(claims.TokenVersionID) })
 	freeLimit := false
 	switch {
+	// Tool call slots and server connections are keyed by the session, so sign-ins without one would share them.
+	case err == nil && found.sessionID == "":
+		entry.decision, entry.status, entry.reason = decisionError, http.StatusServiceUnavailable, "Infisical unreachable"
+		log.Warn().Str("door", "mcp").Str("tokenKey", tokenKey(token)).Msg("agent-vault: Infisical answered an MCP access token check without a session id")
+		e.writeUnavailable(w, "Agent Vault can't check your sign-in right now. Try again in a moment.", mcpUnavailableRetry)
+		return
 	case err == nil:
 		e.budget.recordSuccess(claims.TokenVersionID)
 		rc.found = found

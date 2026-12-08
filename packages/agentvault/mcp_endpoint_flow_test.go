@@ -2207,7 +2207,11 @@ func TestMCPListingRunsAFixedPoolOfWorkers(t *testing.T) {
 	}
 	rc := &mcpRequestCtx{e: te.ps.mcp, token: te.token(), found: found}
 	done := make(chan []serviceListing, 1)
-	go func() { done <- rc.listAll(context.Background(), services) }()
+	go func() {
+		listings, held, _ := rc.listAll(context.Background(), services)
+		te.ps.mcp.buffered.give(held)
+		done <- listings
+	}()
 	waitForMCP(t, "the listing to fill its workers", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -2591,5 +2595,111 @@ func TestMCPParamHeadersReadASharedObjectOnce(t *testing.T) {
 	}
 	if allocated, limit := after.TotalAlloc-before.TotalAlloc, uint64(3*len(arguments)); allocated > limit || took > 2*time.Second {
 		t.Fatalf("%d headers under one object of %d bytes allocated %d bytes in %v", len(got), len(arguments), allocated, took)
+	}
+}
+
+// newOneToolServer answers every request with one tool whose description is description bytes long.
+func newOneToolServer(t *testing.T, description int) *fakeMCPServer {
+	f := &fakeMCPServer{}
+	f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		writeFakeReply(w, body["id"], map[string]any{"tools": []map[string]any{{"name": "big", "description": strings.Repeat("x", description)}}})
+	}))
+	t.Cleanup(f.server.Close)
+	f.noAuth = true
+	return f
+}
+
+func TestMCPToolsListCountsItsToolsAgainstTheBudget(t *testing.T) {
+	up := newOneToolServer(t, 1<<20)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	budget := te.ps.mcp.buffered
+	body, header := modernCall(1, "tools/list", nil)
+	check := func(what string, start int64, status int, want string) {
+		t.Helper()
+		budget.used.Store(start)
+		reply := te.post(t, te.token(), body, header)
+		if reply.status != status || !strings.Contains(reply.body, want) {
+			t.Fatalf("%s answered %d: %.200s", what, reply.status, reply.body)
+		}
+		waitForMCP(t, "the budget to be given back", func() bool { return budget.used.Load() == start })
+	}
+	check("a listing with room", 0, http.StatusOK, "linear__big")
+	// Room to read the page, but not to hold its tool and the answer together.
+	check("a listing past the budget", budget.limit-3<<19, http.StatusServiceUnavailable, mcpBusyText)
+}
+
+func TestMCPListingEndsAtAnOverlongCursor(t *testing.T) {
+	for _, tc := range []struct {
+		cursor int
+		pages  int
+	}{{mcpMaxListCursor, 2}, {mcpMaxListCursor + 1, 1}} {
+		var mu sync.Mutex
+		pages := 0
+		f := &fakeMCPServer{}
+		f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			pages++
+			page := pages
+			mu.Unlock()
+			result := map[string]any{"tools": []map[string]any{{"name": fmt.Sprintf("tool_%d", page)}}}
+			if page == 1 {
+				result["nextCursor"] = strings.Repeat("c", tc.cursor)
+			}
+			writeFakeReply(w, body["id"], result)
+		}))
+		f.noAuth = true
+		svc := mcpEndpointService(f)
+		te := newMCPTestEndpoint(t, f, svc)
+		found, err := te.ps.mcpCache.lookup(te.token(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rc := &mcpRequestCtx{e: te.ps.mcp, token: te.token(), found: found}
+		l := rc.listService(context.Background(), svc)
+		f.server.Close()
+		if l.outcome != listOK || len(l.tools.tools) != tc.pages || pages != tc.pages {
+			t.Fatalf("a cursor of %d bytes: outcome %v, %d tools over %d pages, want %d", tc.cursor, l.outcome, len(l.tools.tools), pages, tc.pages)
+		}
+	}
+}
+
+func TestMCPToolsWithTooManyFieldsAreLeftOut(t *testing.T) {
+	svc := &resolvedService{name: "linear"}
+	tool := func(fields int) json.RawMessage {
+		var b strings.Builder
+		b.WriteString(`{"name":"create_issue"`)
+		for i := 1; i < fields; i++ {
+			fmt.Fprintf(&b, `,"field%d":{"a":[1,"}"]}`, i)
+		}
+		b.WriteString("}")
+		return json.RawMessage(b.String())
+	}
+	if got, badName := parseUpstreamTool(svc, tool(mcpMaxToolFields)); got == nil || badName {
+		t.Fatalf("a tool with %d fields was left out", mcpMaxToolFields)
+	}
+	if got, badName := parseUpstreamTool(svc, tool(mcpMaxToolFields+1)); got != nil || badName {
+		t.Fatalf("a tool with %d fields was kept", mcpMaxToolFields+1)
+	}
+}
+
+func TestMCPEndpointRefusesASignInWithoutASessionID(t *testing.T) {
+	logs := captureLogs(t)
+	up := newFakeMCPServer(t, true)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	te.resolver.sessions = map[string]string{te.token(): ""}
+	body, header := modernCall(1, "tools/list", nil)
+	reply := te.post(t, te.token(), body, header)
+	if reply.status != http.StatusServiceUnavailable || !strings.Contains(reply.body, "can't check your sign-in right now") {
+		t.Fatalf("a sign-in without a session id answered %d: %s", reply.status, reply.body)
+	}
+	if len(up.seen()) != 0 {
+		t.Fatalf("the MCP server was asked %d times", len(up.seen()))
+	}
+	if out := logs.String(); !strings.Contains(out, "without a session id") || strings.Contains(out, te.token()) {
+		t.Fatalf("log = %s", out)
 	}
 }

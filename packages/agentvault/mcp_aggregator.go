@@ -34,6 +34,13 @@ const (
 	mcpMaxSafeInteger      int64 = 1<<53 - 1
 )
 
+const (
+	// Real cursors are short tokens. A longer one ends the listing rather than being held and sent back.
+	mcpMaxListCursor = 1024
+	// Real tools have a handful of fields. A tool with more is left out before it's decoded into a map.
+	mcpMaxToolFields = 64
+)
+
 // How long one server's listing may take. Every tools/list waits for the slowest server, since nothing is kept
 // between listings, so one that hangs costs each listing this much. A variable so tests can shorten it.
 var mcpListPerUpstream = 5 * time.Second
@@ -340,8 +347,13 @@ func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) s
 			members = objectMembers(result, mcpListResultMembers)
 		}
 		var nextCursor string
+		// Measured as sent, quotes aside, so an overlong cursor is never decoded.
+		rawCursor := members["nextCursor"]
+		if len(rawCursor) > mcpMaxListCursor+2 {
+			rawCursor = nil
+		}
 		if (members == nil && !bytes.Equal(bytes.TrimSpace(result), []byte("null"))) ||
-			(members["nextCursor"] != nil && json.Unmarshal(members["nextCursor"], &nextCursor) != nil) {
+			(rawCursor != nil && json.Unmarshal(rawCursor, &nextCursor) != nil) {
 			return serviceListing{svc: svc, outcome: listFailed, failure: mcpFailure{status: x.status, class: "unreadable result"}}
 		}
 		if list := members["tools"]; list != nil && !bytes.Equal(list, []byte("null")) {
@@ -390,13 +402,21 @@ func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) s
 		}
 	}
 	sort.Slice(tools.tools, func(i, j int) bool { return tools.tools[i].name < tools.tools[j].name })
-	return serviceListing{svc: svc, tools: tools, outcome: listOK}
+	return serviceListing{svc: svc, tools: tools, outcome: listOK, toolBytes: toolBytes}
 }
 
 // parseUpstreamTool keeps a tool the client can call by its prefixed name and whose x-mcp-header annotations are
 // valid. The annotations are taken out of what the client sees: the proxy mirrors them itself on the way up. badName
 // is set when the tool was left out for its name.
 func parseUpstreamTool(svc *resolvedService, raw json.RawMessage) (*mcpTool, bool) {
+	fields := 0
+	eachObjectMember(raw, func(_, _ []byte) bool {
+		fields++
+		return fields <= mcpMaxToolFields
+	})
+	if fields > mcpMaxToolFields {
+		return nil, false
+	}
 	var object map[string]json.RawMessage
 	if json.Unmarshal(raw, &object) != nil {
 		return nil, false
@@ -629,17 +649,8 @@ func headerPathKey(path []string) string {
 // objectMembers returns the values of raw's members whose keys are in want, the last of a repeated key, as slices
 // of raw. raw must be valid JSON; when it isn't an object, there are none.
 func objectMembers(raw []byte, want map[string]bool) map[string]json.RawMessage {
-	i := rawSpaceEnd(raw, 0)
-	if i >= len(raw) || raw[i] != '{' {
-		return nil
-	}
 	found := map[string]json.RawMessage{}
-	for i = rawSpaceEnd(raw, i+1); i < len(raw) && raw[i] == '"'; {
-		keyEnd := rawStringEnd(raw, i)
-		key := raw[i:keyEnd]
-		start := rawSpaceEnd(raw, rawSpaceEnd(raw, keyEnd)+1)
-		end := rawValueEnd(raw, start)
-		value := json.RawMessage(raw[start:end:end])
+	isObject := eachObjectMember(raw, func(key, value []byte) bool {
 		// A key without escapes or invalid UTF-8 decodes to its own bytes, so it can be looked up without a copy.
 		if inner := key[1 : len(key)-1]; bytes.IndexByte(inner, '\\') < 0 && utf8.Valid(inner) {
 			if want[string(inner)] {
@@ -648,11 +659,33 @@ func objectMembers(raw []byte, want map[string]bool) map[string]json.RawMessage 
 		} else if name := ""; json.Unmarshal(key, &name) == nil && want[name] {
 			found[name] = value
 		}
+		return true
+	})
+	if !isObject {
+		return nil
+	}
+	return found
+}
+
+// eachObjectMember calls each with every member of raw, its key still quoted and its value, as slices of raw, until
+// each returns false. raw must be valid JSON; it returns false when raw isn't an object.
+func eachObjectMember(raw []byte, each func(key, value []byte) bool) bool {
+	i := rawSpaceEnd(raw, 0)
+	if i >= len(raw) || raw[i] != '{' {
+		return false
+	}
+	for i = rawSpaceEnd(raw, i+1); i < len(raw) && raw[i] == '"'; {
+		keyEnd := rawStringEnd(raw, i)
+		start := rawSpaceEnd(raw, rawSpaceEnd(raw, keyEnd)+1)
+		end := rawValueEnd(raw, start)
+		if !each(raw[i:keyEnd], raw[start:end:end]) {
+			return true
+		}
 		if i = rawSpaceEnd(raw, end); i < len(raw) && raw[i] == ',' {
 			i = rawSpaceEnd(raw, i+1)
 		}
 	}
-	return found
+	return true
 }
 
 // eachArrayElement calls each with every element of raw, as a slice of it, until each returns false. raw must be
@@ -746,6 +779,8 @@ type serviceListing struct {
 	outcome mcpListOutcome
 	message string
 	failure mcpFailure
+	// The bytes of the tools kept, as the server sent them.
+	toolBytes int
 }
 
 func listingSlotTimedOut(svc *resolvedService) serviceListing {
@@ -754,11 +789,15 @@ func listingSlotTimedOut(svc *resolvedService) serviceListing {
 
 // listAll lists every usable service, mcpListFanOut at a time per request and at most mcpGlobalListSlots across the
 // endpoint, within an overall deadline. A service no worker reached before the deadline counts as timed out.
-func (rc *mcpRequestCtx) listAll(ctx context.Context, services []*resolvedService) []serviceListing {
+// The tools each listing keeps stay in memory until the answer is written, so they are taken from the endpoint's
+// buffer budget as the listing finishes; the caller gives back held. Once one doesn't fit, busy is set and the
+// services not listed yet are skipped.
+func (rc *mcpRequestCtx) listAll(ctx context.Context, services []*resolvedService) (out []serviceListing, held int, busy bool) {
 	ctx, cancel := context.WithTimeout(ctx, mcpListOverall)
 	defer cancel()
-	out := make([]serviceListing, len(services))
-	var next atomic.Int64
+	out = make([]serviceListing, len(services))
+	var next, taken atomic.Int64
+	var full atomic.Bool
 	var wg sync.WaitGroup
 	for range min(mcpListFanOut, len(services)) {
 		wg.Add(1)
@@ -769,16 +808,25 @@ func (rc *mcpRequestCtx) listAll(ctx context.Context, services []*resolvedServic
 				if i >= len(services) {
 					return
 				}
-				if ctx.Err() != nil {
+				if ctx.Err() != nil || full.Load() {
 					out[i] = listingSlotTimedOut(services[i])
 					continue
 				}
-				out[i] = rc.listService(ctx, services[i])
+				l := rc.listService(ctx, services[i])
+				if l.toolBytes > 0 {
+					if rc.e.buffered.take(l.toolBytes) {
+						taken.Add(int64(l.toolBytes))
+					} else {
+						full.Store(true)
+						l.tools = nil
+					}
+				}
+				out[i] = l
 			}
 		}()
 	}
 	wg.Wait()
-	return out
+	return out, int(taken.Load()), full.Load()
 }
 
 func (e *mcpEndpoint) serveToolsList(w http.ResponseWriter, r *http.Request, rc *mcpRequestCtx) {
@@ -792,15 +840,20 @@ func (e *mcpEndpoint) serveToolsList(w http.ResponseWriter, r *http.Request, rc 
 		writeMCPJSON(w, http.StatusOK, jsonrpcErrorBody(rc.msg.id, jsonrpcProxyRefused, freeLimitReachedBody(rc.freeLimitErr), nil))
 		return
 	}
-	signIn := rc.signIn()
-	if !e.listings.acquire(signIn) {
+	// A listing has no side effects, so the app can simply ask again.
+	writeBusy := func() {
 		rc.log.status = http.StatusServiceUnavailable
 		writeMCPJSON(w, http.StatusServiceUnavailable, jsonrpcErrorBody(rc.msg.id, jsonrpcInternalError, mcpBusyText, nil))
+	}
+	signIn := rc.signIn()
+	if !e.listings.acquire(signIn) {
+		writeBusy()
 		return
 	}
 	defer e.listings.release(signIn)
 	usable, _ := endpointServices(rc.found.services)
-	listings := rc.listAll(r.Context(), usable)
+	listings, held, busy := rc.listAll(r.Context(), usable)
+	defer e.buffered.give(held)
 
 	tools := []any{}
 	degraded := false
@@ -826,6 +879,10 @@ func (e *mcpEndpoint) serveToolsList(w http.ResponseWriter, r *http.Request, rc 
 				Msg("agent-vault: an MCP service's credential needs an admin, so its tools are left out")
 		}
 	}
+	if busy {
+		writeBusy()
+		return
+	}
 	if len(tools) > mcpToolsWarnAbove {
 		log.Warn().Str("door", "mcp").Int("tools", len(tools)).Str("sessionId", rc.found.sessionID).
 			Msg("agent-vault: a session offers more tools than some MCP clients use")
@@ -840,8 +897,15 @@ func (e *mcpEndpoint) serveToolsList(w http.ResponseWriter, r *http.Request, rc 
 		result["ttlMs"] = ttl
 		result["cacheScope"] = "private"
 	}
+	// A client that reads slowly holds the answer until the write deadline, so it counts until it's written.
+	body := jsonrpcResultBody(rc.msg.id, result)
+	if !e.buffered.take(len(body)) {
+		writeBusy()
+		return
+	}
+	defer e.buffered.give(len(body))
 	rc.log.decision = decisionBrokered
-	e.writeResult(w, rc, result)
+	writeMCPJSON(w, http.StatusOK, body)
 }
 
 func appendTools(out []any, svc *resolvedService, tools *mcpServiceTools) []any {
