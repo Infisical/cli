@@ -528,3 +528,19 @@ func TestKubernetesSecretChainsFindPEMBlocksWhereGoDoes(t *testing.T) {
 		t.Fatalf("a BEGIN marker inside a line is not a block, got %d certificates (pem.Decode found %d)", len(got), len(want))
 	}
 }
+
+func TestKubernetesSecretChainsReadUnmatchedBeginLinesInLinearTime(t *testing.T) {
+	p := newTestPKI(t)
+	begins := bytes.Repeat([]byte("-----BEGIN CERTIFICATE-----\n"), 50000)
+	real := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.leaf.Raw})
+
+	start := time.Now()
+	withoutEnd := readPEMCertificates(begins, false, newCertificateParseBudget())
+	withEnd := readPEMCertificates(slices.Concat(begins, real), false, newCertificateParseBudget())
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("expected one pass over 50,000 unmatched BEGIN lines, took %s", elapsed)
+	}
+	if len(withoutEnd.certs) != 0 || len(withEnd.certs) != 1 || !withEnd.certs[0].Equal(p.leaf) {
+		t.Fatalf("expected no certificate without an END line and the real one after them, got %d and %d", len(withoutEnd.certs), len(withEnd.certs))
+	}
+}

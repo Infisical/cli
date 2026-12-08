@@ -175,38 +175,40 @@ func (b *certificateParseBudget) spend(cert *x509.Certificate) {
 }
 
 var (
-	pemBeginMarker     = []byte("-----BEGIN ")
-	pemLineBeginMarker = []byte("\n-----BEGIN ")
-	pemLineEndMarker   = []byte("\n-----END ")
+	pemBeginMarker   = []byte("-----BEGIN ")
+	pemLineEndMarker = []byte("\n-----END ")
 )
 
-// nextPEMBlock decodes the next PEM block that has no headers. It finds blocks where pem.Decode and Go's TLS loader
-// do, at a BEGIN line that starts the input or a line, so a BEGIN marker inside a line can't add a certificate the
-// cluster never serves. A block with headers is skipped without decoding, because pem.Decode builds a map entry for
-// every "Key: value" line, and no certificate in a Kubernetes secret has any. Each block is decoded on its own, so a
-// malformed block can't make the decoder reach into the next one.
+// nextPEMBlock decodes the next PEM block that has no headers. It finds blocks the way pem.Decode does, in one
+// forward pass: the first END line, then the last BEGIN before it, which must start the input or a line. So the work
+// stays linear however many unmatched BEGIN lines a secret holds, and a BEGIN marker inside a line can't add a
+// certificate the cluster never serves. A block with headers is skipped without decoding, because pem.Decode builds a
+// map entry for every "Key: value" line, and no certificate in a Kubernetes secret has any.
 func (b *certificateParseBudget) nextPEMBlock(data []byte) (*pem.Block, []byte) {
 	for {
-		if !bytes.HasPrefix(data, pemBeginMarker) {
-			begin := bytes.Index(data, pemLineBeginMarker)
-			if begin < 0 {
-				return nil, nil
-			}
-			data = data[begin+1:]
+		end := bytes.Index(data, pemLineEndMarker)
+		if end < 0 {
+			return nil, nil
 		}
-		block := data
-		if end := bytes.Index(data, pemLineEndMarker); end >= 0 {
-			if newline := bytes.IndexByte(data[end+1:], '\n'); newline >= 0 {
-				block = data[:end+1+newline+1]
-			}
+		stop := len(data)
+		if newline := bytes.IndexByte(data[end+1:], '\n'); newline >= 0 {
+			stop = end + 1 + newline + 1
 		}
+		segment, rest := data[:stop], data[stop:]
+		data = rest
+
+		begin := bytes.LastIndex(segment[:end], pemBeginMarker)
+		if begin < 0 || (begin > 0 && segment[begin-1] != '\n') {
+			continue
+		}
+		block := segment[begin:]
 		if pemBlockHasHeaders(block) {
 			b.skipped++
-		} else if decoded, _ := pem.Decode(block); decoded != nil {
-			return decoded, data[len(block):]
+			continue
 		}
-		// Like pem.Decode after a block it can't read, look for the next BEGIN line after this one.
-		data = data[len(pemBeginMarker):]
+		if decoded, _ := pem.Decode(block); decoded != nil {
+			return decoded, rest
+		}
 	}
 }
 
