@@ -147,12 +147,19 @@ func readBodyWithin(body io.Reader, limit int64, abort func() error, timeout tim
 		read, err = io.ReadAll(io.LimitReader(body, limit))
 		return err
 	}, abort, timeout)
+	if err != nil && !errors.Is(err, errRPCTimedOut) {
+		// A read error can quote the request's bytes, such as a malformed chunked trailer, and the body can hold
+		// credentials.
+		return nil, errors.New("the request body could not be read")
+	}
 	return read, err
 }
 
 func writeResponseWithin(conn *tls.Conn, rw *bufferedResponseWriter, timeout time.Duration) error {
 	return runWithin(func() error { return rw.writeTo(conn) }, conn.Close, timeout)
 }
+
+var errRPCTimedOut = errors.New("timed out")
 
 // runWithin runs work and, if it is still running after timeout, calls abort and waits for work to return.
 // Closing the connection is the abort that unblocks a read or write on any transport, relay included.
@@ -167,7 +174,7 @@ func runWithin(work func() error, abort func() error, timeout time.Duration) err
 	case <-timer.C:
 		_ = abort()
 		<-done
-		return errors.New("timed out")
+		return errRPCTimedOut
 	}
 }
 

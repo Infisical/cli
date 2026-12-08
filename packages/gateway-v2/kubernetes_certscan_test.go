@@ -1,6 +1,7 @@
 package gatewayv2
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -888,10 +889,14 @@ func TestKubernetesScanLeavesTheAPIServersMessageOutOfErrors(t *testing.T) {
 	api := newFakeKubernetesAPI(t)
 	api.identityStatus = http.StatusForbidden
 	api.identityMessage = "server-supplied text " + fakeKubernetesToken
+	logs := captureLogs(t)
 
 	_, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), nil, defaultKubernetesScanLimits)
 	if err == nil || strings.Contains(err.Error(), "server-supplied") || strings.Contains(err.Error(), fakeKubernetesToken[:5]) {
 		t.Fatalf("expected an error without the API server's message, got %v", err)
+	}
+	if strings.Contains(logs.String(), "server-supplied") {
+		t.Fatalf("expected the logs to leave out the API server's message, got %s", logs.String())
 	}
 }
 
@@ -1190,6 +1195,19 @@ func TestReadBodyWithinAbortsARequestThatStalls(t *testing.T) {
 	}
 	if body, _ := readBodyWithin(strings.NewReader("x"), discoveryRoutes().maxBodyBytes["/v1/unknown"], func() error { return nil }, time.Second); len(body) != 0 {
 		t.Fatalf("a route with no limit reads no body, got %d bytes", len(body))
+	}
+}
+
+func TestReadBodyWithinLeavesTheRequestBytesOutOfItsError(t *testing.T) {
+	raw := "POST /v1/exec HTTP/1.1\r\nHost: gateway\r\nTransfer-Encoding: chunked\r\n\r\n" +
+		"3\r\nabc\r\n0\r\nnot a header " + fakeKubernetesToken + "\r\n\r\n"
+	req, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = readBodyWithin(req.Body, 1024, func() error { return nil }, time.Second)
+	if err == nil || strings.Contains(err.Error(), fakeKubernetesToken[:5]) {
+		t.Fatalf("expected an error without the request's bytes, got %v", err)
 	}
 }
 

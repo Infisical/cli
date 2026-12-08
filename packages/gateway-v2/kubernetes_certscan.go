@@ -259,13 +259,13 @@ func (s *kubernetesScanner) readClusterID(ctx context.Context, address string) (
 	case http.StatusUnauthorized:
 		return "", errKubernetesTokenRejected
 	case http.StatusForbidden:
-		return "", &probeError{kind: failureKindClusterIdentity, err: s.apiError(
-			"the token is not allowed to read the kube-system namespace, which identifies the cluster (HTTP 403)", resp.Body)}
+		return "", &probeError{kind: failureKindClusterIdentity, err: errors.New(
+			"the token is not allowed to read the kube-system namespace, which identifies the cluster (HTTP 403)")}
 	case http.StatusNotFound:
-		return "", &probeError{kind: failureKindClusterIdentity, err: s.apiError(
-			"the kube-system namespace, which identifies the cluster, was not found (HTTP 404)", resp.Body)}
+		return "", &probeError{kind: failureKindClusterIdentity, err: errors.New(
+			"the kube-system namespace, which identifies the cluster, was not found (HTTP 404)")}
 	default:
-		return "", s.apiError(fmt.Sprintf("the Kubernetes API server returned HTTP %d for the kube-system namespace", resp.StatusCode), resp.Body)
+		return "", fmt.Errorf("the Kubernetes API server returned HTTP %d for the kube-system namespace", resp.StatusCode)
 	}
 
 	var namespace struct {
@@ -342,10 +342,10 @@ func (s *kubernetesScanner) listPage(ctx context.Context, namespace, path string
 	case http.StatusUnauthorized:
 		return "", "", errKubernetesTokenRejected
 	case http.StatusForbidden:
-		log.Debug().Str("namespace", namespace).Str("reason", s.redact(s.apiError("HTTP 403", resp.Body).Error())).Msg("certscan: not allowed to list Kubernetes TLS secrets")
+		log.Debug().Str("namespace", namespace).Msg("certscan: not allowed to list Kubernetes TLS secrets")
 		return "", certscan.KubernetesScopeForbidden, nil
 	default:
-		return "", s.pageFailure(ctx, namespace, s.apiError(fmt.Sprintf("HTTP %d", resp.StatusCode), resp.Body).Error(), readEarlierPages), nil
+		return "", s.pageFailure(ctx, namespace, fmt.Sprintf("HTTP %d", resp.StatusCode), readEarlierPages), nil
 	}
 
 	next, err = s.readPage(ctx, resp.Body, namespace)
@@ -604,22 +604,4 @@ func (s *kubernetesScanner) pageErrorText(err error) string {
 		return fmt.Sprintf("unexpected JSON type at byte %d", typeErr.Offset)
 	}
 	return s.requestErrorText(err)
-}
-
-// apiError returns summary alone. The message of the Status object an API error response carries is the API server's
-// own text, so it only goes to the gateway's debug log, with the token redacted before the message is cut, so a cut
-// through the token can't leave part of it behind.
-func (s *kubernetesScanner) apiError(summary string, body io.Reader) error {
-	var status struct {
-		Message string `json:"message"`
-	}
-	if err := json.NewDecoder(io.LimitReader(body, maxKubernetesObjectBytes)).Decode(&status); err == nil {
-		if message := s.redact(strings.TrimSpace(status.Message)); message != "" {
-			if len(message) > maxKubernetesStatusMessage {
-				message = message[:maxKubernetesStatusMessage] + "..."
-			}
-			log.Debug().Str("error", summary).Str("message", message).Msg("certscan: the Kubernetes API server returned an error")
-		}
-	}
-	return errors.New(summary)
 }
