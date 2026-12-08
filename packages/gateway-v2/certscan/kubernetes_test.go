@@ -588,7 +588,11 @@ func TestKubernetesSecretChainsFindPEMBlocksWhereGoDoes(t *testing.T) {
 		"BEGIN inside a line":         {slices.Concat([]byte("comment "), block(p.inter), block(p.leaf)), []*x509.Certificate{p.leaf}},
 		"END marker before a BEGIN":   {slices.Concat([]byte("\n-----END "), block(p.leaf), block(p.inter), block(p.root)), []*x509.Certificate{p.leaf, p.inter, p.root}},
 		"END line that ends no block": {slices.Concat([]byte("text\n-----END CERTIFICATE-----\n"), block(p.leaf)), []*x509.Certificate{p.leaf}},
-		"block that does not decode":  {slices.Concat([]byte("-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n"), block(p.leaf)), []*x509.Certificate{p.leaf}},
+		"END line read as a header": {
+			slices.Concat(block(p.leaf), []byte("-----BEGIN CERTIFICATE-----\nA: b\n-----END CERTIFICATE-----: c\n"), block(p.inter)),
+			[]*x509.Certificate{p.leaf},
+		},
+		"block that does not decode": {slices.Concat([]byte("-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n"), block(p.leaf)), []*x509.Certificate{p.leaf}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := readPEMCertificates(tc.data, false, newCertificateParseBudget()).certs
