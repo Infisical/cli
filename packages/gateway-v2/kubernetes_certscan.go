@@ -23,8 +23,9 @@ import (
 
 const (
 	kubernetesClusterIdentityPath = "/api/v1/namespaces/kube-system"
+	kubernetesTLSSecretType       = "kubernetes.io/tls"
 	// Fixed here so no caller can widen the listing to other secret types.
-	kubernetesTLSSecretSelector = "type=kubernetes.io/tls"
+	kubernetesTLSSecretSelector = "type=" + kubernetesTLSSecretType
 	kubernetesSecretPageSize    = 250
 
 	kubernetesDialTimeout     = 10 * time.Second
@@ -67,7 +68,7 @@ var (
 	errKubernetesScanTimedOut   = errors.New("the certificate scan did not finish in time")
 	errKubernetesScanStopped    = errors.New("the scan stopped at a limit")
 	errKubernetesNotASecretList = errors.New("the response is not a list of secrets")
-	errKubernetesForeignSecret  = errors.New("the response holds a secret without a name or from outside the listed namespace")
+	errKubernetesForeignSecret  = errors.New("the response holds a secret without a name, from outside the listed namespace, or of a type other than kubernetes.io/tls")
 	errKubernetesItemTooLarge   = fmt.Errorf("the response holds an item over %d bytes", maxKubernetesListItemBytes)
 	errKubernetesInputLimit     = errors.New("the scan read as much from the API server as one scan may")
 	errKubernetesRequestLimit   = errors.New("the scan sent as many list requests as one scan may")
@@ -128,6 +129,7 @@ type kubernetesScanLimits struct {
 // Declares only what the scan returns, so decoding never copies tls.key, or any other data key, out of the
 // read buffer.
 type kubernetesTLSSecret struct {
+	Type     string `json:"type"`
 	Metadata struct {
 		Name      string `json:"name"`
 		Namespace string `json:"namespace"`
@@ -518,8 +520,9 @@ func (s *kubernetesScanner) readItems(ctx context.Context, dec *json.Decoder, wi
 		window.reset()
 
 		name, secretNamespace := secret.Metadata.Name, secret.Metadata.Namespace
+		// The type is checked as well as selected, in case a server or proxy ignores the field selector.
 		if name == "" || len(name) > maxKubernetesSecretNameLength || secretNamespace == "" || len(secretNamespace) > maxKubernetesNamespaceLength ||
-			(namespace != "" && secretNamespace != namespace) {
+			(namespace != "" && secretNamespace != namespace) || secret.Type != kubernetesTLSSecretType {
 			return errKubernetesForeignSecret
 		}
 		s.listed++

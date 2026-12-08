@@ -67,6 +67,8 @@ type fakeKubernetesAPI struct {
 	continueToken string
 	// Replaces the whole body of every list response when it is not empty.
 	listBody string
+	// Lists every secret type, as a server that ignores the field selector would.
+	ignoreFieldSelector bool
 	// Answers every request with 101 Switching Protocols and leaves the connection open.
 	upgrade bool
 	// TLS connections the scanner opened.
@@ -201,7 +203,7 @@ func (f *fakeKubernetesAPI) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var wanted string
-	if selector := r.URL.Query().Get("fieldSelector"); selector != "" {
+	if selector := r.URL.Query().Get("fieldSelector"); selector != "" && !f.ignoreFieldSelector {
 		wanted = strings.TrimPrefix(selector, "type=")
 	}
 	var matching []fakeSecret
@@ -616,6 +618,25 @@ func TestKubernetesScanRefusesAListThatIsNotASecretList(t *testing.T) {
 				t.Fatalf("a body that is not a SecretList must not read as a complete listing, got %v", got)
 			}
 		})
+	}
+}
+
+func TestKubernetesScanRefusesASecretOfAnotherType(t *testing.T) {
+	certs := newTestCertificates(t)
+	opaque := certs.tlsSecret("web", "opaque-cert")
+	opaque.secretType = "Opaque"
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "web-tls"), opaque)
+	api.ignoreFieldSelector = true
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"web"}, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"web=failed"}) {
+		t.Fatalf("a listing that holds another secret type must not read as complete, got %v", got)
+	}
+	if slices.Contains(secretNames(response), "web/opaque-cert") {
+		t.Fatalf("expected no secret of another type in the response, got %v", secretNames(response))
 	}
 }
 
