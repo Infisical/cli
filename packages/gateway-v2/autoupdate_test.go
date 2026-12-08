@@ -402,6 +402,8 @@ func TestAutoUpdateWaitsForOpenConnections(t *testing.T) {
 func TestAutoUpdateStopsWaitingWhenTheTargetChanges(t *testing.T) {
 	server := newFakeReleaseServer(t, map[string]fakeRelease{"0.45.20": {binary: binaryWithAutoUpdate}})
 	u := newTestAutoUpdater(t, "0.45.19", server.URL)
+	running := u.placeRelease(t, "0.45.19")
+	u.writeState(t, &autoUpdateState{Active: &activeRelease{Version: "0.45.19", Path: running}})
 	u.host.open.Store(1)
 	u.HandleHeartbeat(directive("0.45.20", false))
 
@@ -422,6 +424,12 @@ func TestAutoUpdateStopsWaitingWhenTheTargetChanges(t *testing.T) {
 	}
 	if u.Draining() {
 		t.Fatal("still draining after the update was called off")
+	}
+	if _, err := os.Stat(filepath.Dir(u.releaseBinaryPath("0.45.20"))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("kept the release staged for the update that was called off (%v)", err)
+	}
+	if _, err := os.Stat(running); err != nil {
+		t.Fatalf("removed the release the gateway runs: %v", err)
 	}
 }
 

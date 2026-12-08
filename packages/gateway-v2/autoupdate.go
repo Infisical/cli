@@ -657,6 +657,9 @@ func (u *AutoUpdater) reconcile(ctx context.Context) {
 				u.restartInto(target, binPath)
 				return
 			}
+		} else {
+			// Nothing will run the release staged for an update that was called off.
+			u.pruneUnusedReleases()
 		}
 		u.setDraining(false)
 	}

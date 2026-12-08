@@ -284,6 +284,17 @@ func (u *AutoUpdater) writeState(state *autoUpdateState) error {
 	return os.Rename(tmp.Name(), u.statePath())
 }
 
+func (u *AutoUpdater) pruneUnusedReleases() {
+	u.stateMu.Lock()
+	defer u.stateMu.Unlock()
+	state, err := u.readState()
+	if err != nil {
+		log.Warn().Err(err).Msg("Couldn't read the auto-update state")
+		return
+	}
+	u.pruneReleases(state)
+}
+
 // Removes every downloaded release the state no longer points at.
 func (u *AutoUpdater) pruneReleases(state *autoUpdateState) {
 	keep := map[string]bool{}
