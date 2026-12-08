@@ -32,6 +32,7 @@ const (
 	mcpMaxListPageBytes = 8 << 20
 	mcpMaxCallReply     = 32 << 20
 	mcpMaxSessionIDLen  = 1024
+	mcpCleanupWorkers   = 8
 )
 
 var (
@@ -370,7 +371,7 @@ func (rc *mcpRequestCtx) send(ctx context.Context, svc *resolvedService, msg mcp
 	// The tool has already run, so its reply is read even past the budget: refusing it would make the app run it
 	// again.
 	mustDeliver := msg.method == mcpMethodToolsCall
-	x.reply, x.streamed, x.err = readMCPReply(ctx, resp, msg.id, limit, e.buffered, mustDeliver, onProgress)
+	x.reply, x.streamed, x.err = readMCPReply(ctx, resp, msg.id, limit, rc.replyShare(), mustDeliver, onProgress)
 	if x.err != nil {
 		return x
 	}
@@ -381,9 +382,9 @@ func (rc *mcpRequestCtx) send(ctx context.Context, svc *resolvedService, msg mcp
 }
 
 // readMCPReply reads the JSON-RPC response to id from a JSON body or an event stream. Every byte held counts
-// against the endpoint's buffer budget, except that with mustDeliver the bytes the budget can't take are read
-// uncounted rather than refused.
-func readMCPReply(ctx context.Context, resp *http.Response, id string, limit int, budget *byteBudget, mustDeliver bool, onProgress func(json.RawMessage)) (map[string]json.RawMessage, bool, error) {
+// against budget, except that with mustDeliver the bytes the budget can't take are read uncounted rather than
+// refused.
+func readMCPReply(ctx context.Context, resp *http.Response, id string, limit int, budget bufferBudget, mustDeliver bool, onProgress func(json.RawMessage)) (map[string]json.RawMessage, bool, error) {
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	switch mediaType {
 	case "application/json":
@@ -430,7 +431,7 @@ func replyFor(msg map[string]json.RawMessage, id string) bool {
 
 // readMCPStream reads events until the response to id. Requests the server sends are not relayed: the proxy
 // declares no client capabilities, so a server has nothing to ask it.
-func readMCPStream(ctx context.Context, body io.Reader, id string, limit int, budget *byteBudget, mustDeliver bool, onProgress func(json.RawMessage)) (map[string]json.RawMessage, error) {
+func readMCPStream(ctx context.Context, body io.Reader, id string, limit int, budget bufferBudget, mustDeliver bool, onProgress func(json.RawMessage)) (map[string]json.RawMessage, error) {
 	src := bufio.NewReader(body)
 	if bom, err := src.Peek(3); err == nil && string(bom) == "\xef\xbb\xbf" {
 		_, _ = src.Discard(3)
@@ -824,7 +825,36 @@ func readWithBudget(r io.Reader, limit int, budget bufferBudget, mustDeliver boo
 
 // Kept for the eviction loop: the endpoint never starts one per request.
 func (e *mcpEndpoint) evictUpstreams(now time.Time) {
-	for _, up := range e.upstreams.evict(now, e.ps.mcpCache.hasSession) {
-		go e.endLegacySession(up)
+	ended := e.upstreams.evict(now, e.ps.mcpCache.hasSession)
+	if len(ended) == 0 {
+		return
 	}
+	// Ending a legacy session is a courtesy its server's own idle timeout also covers, so while a slow pass still
+	// runs the next one leaves its sessions to that timeout rather than piling up lookups and DELETEs.
+	if !e.cleaning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer e.cleaning.Store(false)
+		e.endLegacySessions(ended)
+	}()
+}
+
+func (e *mcpEndpoint) endLegacySessions(ended []*mcpServerConn) {
+	work := make(chan *mcpServerConn)
+	var wg sync.WaitGroup
+	for range min(mcpCleanupWorkers, len(ended)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for up := range work {
+				e.endLegacySession(up)
+			}
+		}()
+	}
+	for _, up := range ended {
+		work <- up
+	}
+	close(work)
+	wg.Wait()
 }

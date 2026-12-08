@@ -3002,3 +3002,152 @@ func TestMCPEndpointRefusesASignInWithoutASessionID(t *testing.T) {
 		t.Fatalf("log = %s", out)
 	}
 }
+
+func TestMCPToolRepliesTakeFromTheirSignInsShare(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	big := strings.Repeat("x", 20<<20)
+	up.callResult = map[string]any{"content": []map[string]any{{"type": "text", "text": big}}}
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	other := testAccessToken(te.cfg.PublicURL+"/mcp", time.Now().Add(time.Hour), "signin-2")
+	te.resolver.sessions = map[string]string{other: "av-session-2"}
+	budget, replies := te.ps.mcp.buffered, te.ps.mcp.replies
+	// Room for this sign-in's share and one more reply, so replies counted only against the shared budget would
+	// leave too little for another sign-in's upload.
+	start := budget.limit - mcpSessionReplyBytes - 20<<20
+	budget.used.Store(start)
+
+	const calls = 4
+	responses := make(chan *http.Response, calls)
+	for i := range calls {
+		go func() {
+			body, header := modernCall(i+1, "tools/call", map[string]any{"name": "linear__create_issue"})
+			req, _ := http.NewRequest(http.MethodPost, te.server.URL+"/mcp", strings.NewReader(body))
+			req.Header = header.Clone()
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set("Authorization", "Bearer "+te.token())
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Error(err)
+			}
+			responses <- resp
+		}()
+	}
+	var held []*http.Response
+	defer func() {
+		for _, resp := range held {
+			resp.Body.Close()
+		}
+	}()
+	for range calls {
+		if resp := <-responses; resp != nil {
+			held = append(held, resp)
+		}
+	}
+	if len(held) != calls {
+		t.Fatal("not every call was answered")
+	}
+	replies.mu.Lock()
+	share := replies.used[mcpTestSession]
+	replies.mu.Unlock()
+	if share > mcpSessionReplyBytes {
+		t.Fatalf("unread replies hold %d bytes of a %d byte share", share, mcpSessionReplyBytes)
+	}
+	if used := budget.used.Load() - start; used > mcpSessionReplyBytes+1<<20 {
+		t.Fatalf("one sign-in's unread replies hold %d bytes of the shared budget", used)
+	}
+
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue", "arguments": map[string]any{"pad": strings.Repeat("y", 6<<20)}})
+	if reply := te.post(t, other, body, header); reply.status != http.StatusOK || strings.Contains(reply.body, mcpBusyText) {
+		t.Fatalf("another sign-in's upload answered %d: %.200s", reply.status, reply.body)
+	}
+
+	for _, resp := range held {
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !strings.Contains(string(raw), big) {
+			t.Fatalf("a reply past the share wasn't delivered: %.200s", raw)
+		}
+	}
+	waitForMCP(t, "the replies to be given back", func() bool {
+		replies.mu.Lock()
+		defer replies.mu.Unlock()
+		return budget.used.Load() == start && len(replies.used) == 0
+	})
+}
+
+func TestMCPIdleCleanupEndsLegacySessionsWithAFewWorkers(t *testing.T) {
+	up := newFakeMCPServer(t, false)
+	var services []*resolvedService
+	for i := range 20 {
+		svc := mcpEndpointService(up)
+		svc.id, svc.name = fmt.Sprintf("svc-%d", i), fmt.Sprintf("svc%d", i)
+		services = append(services, svc)
+	}
+	te := newMCPTestEndpoint(t, up, services...)
+	te.post(t, te.token(), legacyCall(1, "tools/list", nil), http.Header{mcpProtocolVersionHeader: {mcpLatestLegacyVersion}})
+	if n := te.ps.mcp.upstreams.size(); n != len(services) {
+		t.Fatalf("the listing left %d legacy sessions, want %d", n, len(services))
+	}
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseAll()
+	var running, most atomic.Int64
+	up.mu.Lock()
+	up.onDelete = func() {
+		n := running.Add(1)
+		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+		}
+		<-release
+		running.Add(-1)
+	}
+	up.mu.Unlock()
+
+	later := time.Now().Add(2 * mcpUpstreamIdleTTL)
+	te.ps.mcp.evictUpstreams(later)
+	waitForMCP(t, "the cleanup workers to be busy", func() bool { return running.Load() >= mcpCleanupWorkers })
+
+	skipped := te.ps.mcp.upstreams.get(mcpUpstreamKey{session: mcpTestSession, service: services[0].id}, serverURL(services[0]))
+	skipped.setLegacy("skipped-session", mcpLatestLegacyVersion)
+	te.ps.mcp.evictUpstreams(later)
+	if n := te.ps.mcp.upstreams.size(); n != 0 {
+		t.Fatalf("a pass that skipped its cleanup kept %d connections", n)
+	}
+	time.Sleep(50 * time.Millisecond)
+	releaseAll()
+	waitForMCP(t, "the cleanup to end", func() bool { return !te.ps.mcp.cleaning.Load() })
+
+	if got := most.Load(); got > mcpCleanupWorkers {
+		t.Fatalf("%d legacy sessions were ended at once", got)
+	}
+	deletes := 0
+	for _, r := range up.seen() {
+		if r.method != "DELETE" {
+			continue
+		}
+		deletes++
+		if r.header.Get(mcpSessionIDHeader) == "skipped-session" {
+			t.Fatal("a pass that overlapped a running one still ended its sessions")
+		}
+	}
+	if deletes != len(services) {
+		t.Fatalf("idle cleanup sent %d DELETEs, want %d", deletes, len(services))
+	}
+}
+
+func TestMCPServiceWithoutAnIDIsNotServed(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	kept, unnamed := mcpEndpointService(up), mcpEndpointService(up)
+	unnamed.id, unnamed.name = "", "github"
+	another := mcpEndpointService(up)
+	another.id, another.name = "", "notion"
+	usable, notes := endpointServices([]*resolvedService{unnamed, kept, another})
+	if len(usable) != 1 || usable[0] != kept {
+		t.Fatalf("usable = %v", usable)
+	}
+	if want := []string{"github (Infisical sent no id for it)", "notion (Infisical sent no id for it)"}; strings.Join(notes, "|") != strings.Join(want, "|") {
+		t.Fatalf("notes = %q", notes)
+	}
+}

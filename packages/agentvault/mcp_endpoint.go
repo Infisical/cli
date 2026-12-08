@@ -51,6 +51,10 @@ const mcpSessionUploadBytes = 64 << 20
 // everyone else's.
 const mcpSessionListBytes = 64 << 20
 
+// One sign-in's share of mcpBufferedBytes for the tool and listing replies it holds, so one app's large replies
+// can't refuse everyone else's requests.
+const mcpSessionReplyBytes = 64 << 20
+
 // Requests that may wait on token checks at once, as many as the endpoint has connections.
 const mcpMaxTokenWaits = 256
 
@@ -158,6 +162,7 @@ type mcpEndpoint struct {
 	buffered  *byteBudget
 	uploads   *sessionBytes
 	listed    *sessionBytes
+	replies   *sessionBytes
 	calls     *sessionSlots
 	listens   *sessionSlots
 	// tools/list requests each sign-in has running. Each fans out to every service, so a few at once are plenty.
@@ -172,6 +177,8 @@ type mcpEndpoint struct {
 	cancels     *sessionSlots
 	// Requests waiting on a token check, which share one lookup per token and so aren't bounded by the budget.
 	tokenWaits atomic.Int64
+	// Set while a pass of idle cleanup still ends legacy sessions upstream.
+	cleaning atomic.Bool
 	// The longest one tool call may run, mcpCallMaxDuration outside tests.
 	callMax   time.Duration
 	closing   chan struct{}
@@ -186,6 +193,7 @@ func newMCPEndpoint(ps *proxyServer) *mcpEndpoint {
 		buffered:    newByteBudget(mcpBufferedBytes),
 		uploads:     newSessionBytes(mcpSessionUploadBytes),
 		listed:      newSessionBytes(mcpSessionListBytes),
+		replies:     newSessionBytes(mcpSessionReplyBytes),
 		calls:       newSessionSlots(mcpMaxCallsInFlight),
 		listens:     newSessionSlots(mcpMaxListens),
 		listings:    newSessionSlots(mcpListingsPerSession),

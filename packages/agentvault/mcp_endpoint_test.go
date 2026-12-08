@@ -47,6 +47,8 @@ type fakeMCPServer struct {
 	requireParamHeaders bool
 	// How long a tools/call runs, silently, before it answers.
 	callDelay time.Duration
+	// Called on each DELETE before it is answered.
+	onDelete func()
 }
 
 type fakeMCPRequest struct {
@@ -94,8 +96,11 @@ func (f *fakeMCPServer) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	f.requests = append(f.requests, fakeMCPRequest{method: method, header: r.Header.Clone(), body: body})
-	status := f.status
+	status, onDelete := f.status, f.onDelete
 	f.mu.Unlock()
+	if method == "DELETE" && onDelete != nil {
+		onDelete()
+	}
 	if status != 0 {
 		w.WriteHeader(status)
 		return

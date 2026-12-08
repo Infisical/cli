@@ -86,10 +86,15 @@ func endpointServices(services []*resolvedService) ([]*resolvedService, []string
 		if svc.kind != serviceKindMCP || seenID[svc.id] {
 			continue
 		}
-		seenID[svc.id] = true
+		if svc.id != "" {
+			seenID[svc.id] = true
+		}
 		switch {
 		case !usableServiceName(svc.name) || seenName[svc.name]:
 			notes = append(notes, svc.name+" (its name can't prefix tool names)")
+		case svc.id == "":
+			// Without an id the forward can't be pinned to the service and would fall back to matching hosts.
+			notes = append(notes, svc.name+" (Infisical sent no id for it)")
 		case svc.mcp == nil:
 			notes = append(notes, svc.name+" (Infisical sent no server URL for it)")
 		case svc.mcp.transport == mcpTransportSSE:
@@ -305,13 +310,18 @@ func (rc *mcpRequestCtx) listService(ctx context.Context, svc *resolvedService) 
 	return rc.fetchTools(ctx, svc)
 }
 
-// signIn names the sign-in the request counts against: its Agent Vault session, or the token for one Infisical
-// gave no session id.
 // listingShare takes a listing's bytes from the sign-in's share and the endpoint's budget together.
 func (rc *mcpRequestCtx) listingShare() *sessionShare {
 	return &sessionShare{shared: rc.e.buffered, shares: rc.e.listed, session: rc.signIn()}
 }
 
+// replyShare takes the bytes of upstream replies from the sign-in's share and the endpoint's budget together.
+func (rc *mcpRequestCtx) replyShare() *sessionShare {
+	return &sessionShare{shared: rc.e.buffered, shares: rc.e.replies, session: rc.signIn()}
+}
+
+// signIn names the sign-in the request counts against: its Agent Vault session, or the token for one Infisical
+// gave no session id.
 func (rc *mcpRequestCtx) signIn() string {
 	if rc.found.sessionID != "" {
 		return rc.found.sessionID

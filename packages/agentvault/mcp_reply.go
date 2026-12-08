@@ -157,8 +157,8 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 			// A client that reads slowly holds the reply until the write deadline, so it counts against the budget
 			// until it is written. The tool has already run, so a reply that doesn't fit is still delivered rather
 			// than refused: a refusal would make the app run it again.
-			if e.buffered.take(len(body)) {
-				defer e.buffered.give(len(body))
+			if share := rc.replyShare(); share.take(len(body)) {
+				defer share.give(len(body))
 			}
 			if stream.started {
 				stream.send(body)
