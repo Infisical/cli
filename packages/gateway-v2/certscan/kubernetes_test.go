@@ -3,6 +3,7 @@ package certscan
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -532,6 +533,28 @@ func TestKubernetesSecretChainsReadPEMBlocksWithHeaders(t *testing.T) {
 			t.Fatalf("expected the block with headers and the one without, in order, got %d certificates", len(read.certs))
 		}
 	}
+}
+
+func TestKubernetesSecretChainsSkipAHeaderOnlyBlockAsGoDoes(t *testing.T) {
+	p := newTestPKI(t)
+	headerOnly := "-----BEGIN CERTIFICATE-----\nComment: no body\n-----END CERTIFICATE-----\n"
+	bundle := headerOnly + string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.leaf.Raw})) +
+		string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.inter.Raw}))
+
+	keyDER, err := x509.MarshalECPrivateKey(p.leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair, err := tls.X509KeyPair([]byte(bundle), pem.EncodeToMemory(&pem.Block{Type: "EC " + "PRIVATE KEY", Bytes: keyDER}))
+	if err != nil || !bytes.Equal(pair.Certificate[0], p.leaf.Raw) {
+		t.Fatalf("expected Go's TLS loader to serve the leaf after the header-only block, got %v", err)
+	}
+
+	status, chains := kubernetesSecretChains(base64.StdEncoding.EncodeToString([]byte(bundle)), "", newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
+	if status != StatusOK || len(chains) != 1 {
+		t.Fatalf("expected the leaf's chain, got %s with %d chains", status, len(chains))
+	}
+	assertChain(t, chains[0], ChainKindLeaf, p.leaf, p.inter)
 }
 
 func TestKubernetesSecretChainsReadHeadersWithoutAMapEntryEach(t *testing.T) {

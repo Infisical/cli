@@ -203,6 +203,10 @@ func (b *certificateParseBudget) nextPEMBlock(data []byte) (*pem.Block, []byte) 
 		}
 		block := segment[begin:]
 		if body := pemHeadersEnd(block); body > 0 {
+			// pem.Decode skips a block whose header lines run into its END line, and reads the next one.
+			if begin+body > end {
+				continue
+			}
 			block = slices.Concat(block[:bytes.IndexByte(block, '\n')+1], block[body:])
 		}
 		if decoded, _ := pem.Decode(block); decoded != nil {
