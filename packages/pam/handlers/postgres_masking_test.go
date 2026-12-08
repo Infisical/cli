@@ -648,3 +648,18 @@ func TestColumnMaskingCoversWholeRowReferences(t *testing.T) {
 		t.Fatal("a whole row of listed columns was masked")
 	}
 }
+
+func TestColumnMaskingChecksAWholeRowOnceForARepeatedReference(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeMaskListed, 0, "public.users.ssn")
+	wholeRow := sourcedField("u", usersOID, 0, 16402)
+	if !p.columnMasked(wholeRow) {
+		t.Fatal("a whole row was shown with a masked column in it")
+	}
+
+	// Checking the columns again would now find nothing to mask.
+	table, _ := p.resolveTable(usersOID)
+	delete(table.columns, 2)
+	if !p.columnMasked(wholeRow) {
+		t.Fatal("a repeated whole-row reference checked every column again")
+	}
+}

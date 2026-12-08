@@ -22,6 +22,9 @@ type pgTable struct {
 	schema  string
 	name    string
 	columns map[int16]string
+	// wholeRow keeps wholeRowMasked's answer, which checks every column, for a result that repeats the reference.
+	// A table is cached for one statement, and the rules don't change during a session.
+	wholeRow *bool
 }
 
 // pgCatalog resolves a table OID from a RowDescription. A nil table with no error means no such table is
@@ -70,15 +73,19 @@ func (p *PostgresProxy) columnMasked(field pgproto3.FieldDescription) bool {
 // A whole-row reference, such as SELECT u FROM users u, holds every column of the table, so it's masked if any
 // of them would be.
 func wholeRowMasked(rules *masking.ColumnRules, table *pgTable) bool {
-	if rules.ShowOnly() && isReadableCatalog(table) {
-		return false
-	}
-	for _, column := range table.columns {
-		if rules.Hides([]string{table.schema, table.name, column}) {
-			return true
+	if table.wholeRow == nil {
+		hidden := false
+		if !rules.ShowOnly() || !isReadableCatalog(table) {
+			for _, column := range table.columns {
+				if rules.Hides([]string{table.schema, table.name, column}) {
+					hidden = true
+					break
+				}
+			}
 		}
+		table.wholeRow = &hidden
 	}
-	return false
+	return *table.wholeRow
 }
 
 // Clients read the system catalogs to describe tables, but these views hold sample values of user columns.
