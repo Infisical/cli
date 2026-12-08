@@ -48,8 +48,6 @@ func (p *PostgresProxy) columnMasked(field pgproto3.FieldDescription) bool {
 	attnum := int16(field.TableAttributeNumber)
 	table, err := p.resolveTable(field.TableOID)
 	if err != nil {
-		log.Warn().Err(err).Str("sessionID", p.config.SessionID).Uint32("tableOID", field.TableOID).
-			Msg("Could not resolve a result column's source table, masking it")
 		return true
 	}
 	if table == nil {
@@ -152,6 +150,9 @@ func (c *pgSideCatalog) lookupTable(oid uint32) (*pgTable, error) {
 	}
 	table, err := c.readTable(oid)
 	if err != nil {
+		// Logged here rather than per column, since a wide result would repeat it for each.
+		log.Warn().Err(err).Str("sessionID", c.proxy.config.SessionID).Uint32("tableOID", oid).
+			Msg("Could not look up a result's source table, masking the statement's columns")
 		c.err = err
 		return nil, err
 	}

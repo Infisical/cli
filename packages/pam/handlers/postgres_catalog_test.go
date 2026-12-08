@@ -1,9 +1,11 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +13,8 @@ import (
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 )
 
 type catalogColumn struct {
@@ -205,5 +209,28 @@ func TestCatalogResolvesOperatorsOnlyInPgCatalog(t *testing.T) {
 	}
 	if path := server.startupParam("search_path"); path != "pg_catalog" {
 		t.Fatalf("the catalog connection asked for search_path %q, want pg_catalog", path)
+	}
+}
+
+func TestCatalogLogsAFailedLookupOncePerStatement(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Logger
+	log.Logger = zerolog.New(&logs)
+	defer func() { log.Logger = previous }()
+
+	_, addr := startCatalogServer(t, true)
+	rules, err := masking.NewColumnRules(masking.ColumnModeMaskListed, []string{"public.users.ssn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewPostgresProxy(PostgresProxyConfig{TargetAddr: addr, ColumnRules: rules})
+
+	for attnum := uint16(1); attnum <= 3; attnum++ {
+		if !p.columnMasked(sourcedField("c", usersOID, attnum, pgtype.TextOID)) {
+			t.Fatal("a column was shown without its source table")
+		}
+	}
+	if lines := strings.Count(logs.String(), "\n"); lines != 1 {
+		t.Fatalf("logged %d lines for one failed statement, want 1:\n%s", lines, logs.String())
 	}
 }
