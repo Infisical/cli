@@ -578,14 +578,30 @@ func TestKubernetesSecretChainsReadHeadersWithoutAMapEntryEach(t *testing.T) {
 
 func TestKubernetesSecretChainsFindPEMBlocksWhereGoDoes(t *testing.T) {
 	p := newTestPKI(t)
-	decoy := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.inter.Raw})
-	real := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.leaf.Raw})
-	data := slices.Concat([]byte("comment "), decoy, real)
-
-	got := readPEMCertificates(data, false, newCertificateParseBudget()).certs
-	want := readPEMCertificates(data, false, nil).certs
-	if len(got) != 1 || len(want) != 1 || !got[0].Equal(p.leaf) || !want[0].Equal(p.leaf) {
-		t.Fatalf("a BEGIN marker inside a line is not a block, got %d certificates (pem.Decode found %d)", len(got), len(want))
+	block := func(c *x509.Certificate) []byte {
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
+	}
+	for name, tc := range map[string]struct {
+		data []byte
+		want []*x509.Certificate
+	}{
+		"BEGIN inside a line":         {slices.Concat([]byte("comment "), block(p.inter), block(p.leaf)), []*x509.Certificate{p.leaf}},
+		"END marker before a BEGIN":   {slices.Concat([]byte("\n-----END "), block(p.leaf), block(p.inter), block(p.root)), []*x509.Certificate{p.leaf, p.inter, p.root}},
+		"END line that ends no block": {slices.Concat([]byte("text\n-----END CERTIFICATE-----\n"), block(p.leaf)), []*x509.Certificate{p.leaf}},
+		"block that does not decode":  {slices.Concat([]byte("-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n"), block(p.leaf)), []*x509.Certificate{p.leaf}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := readPEMCertificates(tc.data, false, newCertificateParseBudget()).certs
+			fromDecode := readPEMCertificates(tc.data, false, nil).certs
+			if len(got) != len(tc.want) || len(fromDecode) != len(tc.want) {
+				t.Fatalf("expected %d certificates, got %d (pem.Decode found %d)", len(tc.want), len(got), len(fromDecode))
+			}
+			for i := range tc.want {
+				if !got[i].Equal(tc.want[i]) || !fromDecode[i].Equal(tc.want[i]) {
+					t.Fatalf("certificate %d differs from what pem.Decode finds", i)
+				}
+			}
+		})
 	}
 }
 

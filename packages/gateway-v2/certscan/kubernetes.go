@@ -195,7 +195,8 @@ func (b *certificateParseBudget) nextPEMBlock(data []byte) (*pem.Block, []byte) 
 			stop = end + 1 + newline + 1
 		}
 		segment, rest := data[:stop], data[stop:]
-		data = rest
+		// Like pem.Decode, a search that can't use this END marker resumes just after it, not after its line.
+		data = data[end+len(pemLineEndMarker):]
 
 		begin := bytes.LastIndex(segment[:end], pemBeginMarker)
 		if begin < 0 || (begin > 0 && segment[begin-1] != '\n') {
