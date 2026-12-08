@@ -72,6 +72,7 @@ type AutoUpdater struct {
 	now          func() time.Time
 	jitter       func() time.Duration
 	exec         func(path string) error
+	executable   func() (string, error)
 	exit         func(code int)
 	trialTimeout time.Duration
 	stopGrace    time.Duration
@@ -146,6 +147,7 @@ func newAutoUpdater(current string, platform releasePlatform, source releaseSour
 		now:          time.Now,
 		jitter:       func() time.Duration { return rand.N(autoUpdateMaxJitter) },
 		exec:         execGatewayBinary,
+		executable:   os.Executable,
 		exit:         os.Exit,
 		trialTimeout: autoUpdateTrialTimeout,
 		stopGrace:    autoUpdateStopGrace,

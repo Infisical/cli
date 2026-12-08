@@ -187,6 +187,26 @@ func (u *AutoUpdater) isDownloadedRelease(version, path string) bool {
 	return ok && path == u.releaseBinaryPath(version) && isExecutableFile(path)
 }
 
+// The directory of the downloaded release this process runs, or "" when it runs the installed binary.
+func (u *AutoUpdater) runningReleaseDir() string {
+	if u == nil || u.dir == "" {
+		return ""
+	}
+	self, err := u.executable()
+	if err != nil {
+		return ""
+	}
+	running, err := os.Stat(self)
+	if err != nil {
+		return ""
+	}
+	release := u.releaseBinaryPath(u.current)
+	if downloaded, err := os.Stat(release); err != nil || !os.SameFile(running, downloaded) {
+		return ""
+	}
+	return filepath.Dir(release)
+}
+
 func (u *AutoUpdater) downloadsDir() string {
 	return filepath.Join(u.dir, "downloads")
 }

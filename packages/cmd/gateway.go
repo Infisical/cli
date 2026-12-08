@@ -132,7 +132,7 @@ var gatewayStartCmd = &cobra.Command{
 		if info.IsDir() {
 			return fmt.Errorf("--pkcs11-module path is a directory, expected a driver file: %q", pkcs11ModulePath)
 		}
-		return gatewayv2.MaybeExecPkcs11Launcher(pkcs11ModulePath, os.Args)
+		return gatewayv2.MaybeExecPkcs11Launcher(pkcs11ModulePath, os.Args, gatewayAutoUpdater)
 	},
 	Run: func(cmd *cobra.Command, args []string) {
 		enrollMethod, _ := cmd.Flags().GetString("enroll-method")

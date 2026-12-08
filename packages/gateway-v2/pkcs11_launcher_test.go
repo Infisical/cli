@@ -101,11 +101,11 @@ func readFile(t *testing.T, path string) string {
 func TestPkcs11BinaryInstallLeavesOtherVersionsAlone(t *testing.T) {
 	downloads := servePkcs11Releases(t, "0.45.20", "0.45.21")
 
-	running, err := ensurePkcs11Binary("0.45.20", "linux", "amd64")
+	running, err := ensurePkcs11Binary("0.45.20", "linux", "amd64", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated, err := ensurePkcs11Binary("0.45.21", "linux", "amd64")
+	updated, err := ensurePkcs11Binary("0.45.21", "linux", "amd64", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestPkcs11BinaryInstallLeavesOtherVersionsAlone(t *testing.T) {
 	if err := os.Chtimes(running, old, old); err != nil {
 		t.Fatal(err)
 	}
-	again, err := ensurePkcs11Binary("0.45.20", "linux", "amd64")
+	again, err := ensurePkcs11Binary("0.45.20", "linux", "amd64", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,10 +136,73 @@ func TestPkcs11BinaryInstallLeavesOtherVersionsAlone(t *testing.T) {
 	}
 }
 
+// A gateway that goes back to the binary it was installed with needs that version's infisical-pkcs11, however many
+// releases other gateways that run as the same user update to.
+func TestDownloadedReleasesKeepTheirPkcs11BinaryWithThem(t *testing.T) {
+	servePkcs11Releases(t, "0.45.20", "0.45.21", "0.45.22")
+	installed, err := ensurePkcs11Binary("0.45.20", "linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(installed, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, version := range []string{"0.45.21", "0.45.22"} {
+		releaseDir := filepath.Join(t.TempDir(), "versions", version)
+		if err := os.MkdirAll(releaseDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path, err := ensurePkcs11Binary(version, "linux", "amd64", releaseDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if path != filepath.Join(releaseDir, pkcs11BinaryName) || readFile(t, path) != "infisical-pkcs11 "+version {
+			t.Fatalf("installed infisical-pkcs11 %s at %s, want it with the release", version, path)
+		}
+	}
+
+	if got := readFile(t, installed); got != "infisical-pkcs11 0.45.20" {
+		t.Fatalf("the installed binary's infisical-pkcs11 holds %q", got)
+	}
+}
+
+func TestRunningReleaseDirIsTheDownloadedReleaseThisProcessRuns(t *testing.T) {
+	u := newTestAutoUpdater(t, "0.45.21", "")
+	release := u.placeRelease(t, "0.45.21")
+	u.executable = func() (string, error) { return release, nil }
+	if got := u.runningReleaseDir(); got != filepath.Dir(release) {
+		t.Fatalf("runningReleaseDir() = %q for the downloaded release, want %q", got, filepath.Dir(release))
+	}
+
+	// The kernel reports where the binary really is, which differs from the updater's path when that runs through a
+	// symlink.
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(u.dir, alias); err != nil {
+		t.Fatal(err)
+	}
+	u.executable = func() (string, error) { return filepath.Join(alias, "versions", "0.45.21", releaseBinaryName), nil }
+	if got := u.runningReleaseDir(); got != filepath.Dir(release) {
+		t.Fatalf("runningReleaseDir() = %q for the downloaded release through a symlink, want %q", got, filepath.Dir(release))
+	}
+
+	installed := filepath.Join(t.TempDir(), releaseBinaryName)
+	writeExecutable(t, installed, binaryWithAutoUpdate)
+	u.executable = func() (string, error) { return installed, nil }
+	if got := u.runningReleaseDir(); got != "" {
+		t.Fatalf("runningReleaseDir() = %q for the installed binary", got)
+	}
+
+	if got := (*AutoUpdater)(nil).runningReleaseDir(); got != "" {
+		t.Fatalf("runningReleaseDir() = %q without an updater", got)
+	}
+}
+
 func TestPkcs11ReleaseMirrorHasToUseHTTPS(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv(envReleaseURLBaseOverride, "http://mirror.example.com/infisical-cli")
-	if _, err := ensurePkcs11Binary("0.45.20", "linux", "amd64"); err == nil || !strings.Contains(err.Error(), envReleaseURLBaseOverride) {
+	if _, err := ensurePkcs11Binary("0.45.20", "linux", "amd64", ""); err == nil || !strings.Contains(err.Error(), envReleaseURLBaseOverride) {
 		t.Fatalf("ensurePkcs11Binary() accepted an http mirror: %v", err)
 	}
 }

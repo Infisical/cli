@@ -28,7 +28,8 @@ const (
 	envReleaseURLBaseOverride = "INFISICAL_PKCS11_RELEASE_URL_BASE"
 	pkcs11SystemBinDir        = "/var/lib/infisical/bin"
 	pkcs11BinaryName          = "infisical-pkcs11"
-	// The two most recently used: the one a gateway runs and the one it goes back to if an update fails.
+	// The two most recently used. Releases auto-update downloaded keep theirs beside them, so only installed binaries,
+	// which change when someone upgrades the CLI, keep theirs here.
 	pkcs11BinariesKept = 2
 )
 
@@ -38,7 +39,7 @@ func pkcs11TarballName(version, goos, goarch string) string {
 	return fmt.Sprintf("infisical-pkcs11_%s_%s_%s.tar.gz", version, goos, goarch)
 }
 
-func MaybeExecPkcs11Launcher(pkcs11ModulePath string, originalArgs []string) error {
+func MaybeExecPkcs11Launcher(pkcs11ModulePath string, originalArgs []string, updater *AutoUpdater) error {
 	if strings.TrimSpace(pkcs11ModulePath) == "" {
 		return nil
 	}
@@ -48,7 +49,7 @@ func MaybeExecPkcs11Launcher(pkcs11ModulePath string, originalArgs []string) err
 	if util.IsDevelopmentMode() {
 		return fmt.Errorf("--pkcs11-module auto-download is not available in development builds")
 	}
-	binPath, err := ensurePkcs11Binary(util.CLI_VERSION, runtime.GOOS, runtime.GOARCH)
+	binPath, err := ensurePkcs11Binary(util.CLI_VERSION, runtime.GOOS, runtime.GOARCH, updater.runningReleaseDir())
 	if err != nil {
 		return fmt.Errorf("failed to provision infisical-pkcs11: %w", err)
 	}
@@ -63,10 +64,16 @@ func pkcs11BinDir() string {
 	return pkcs11SystemBinDir
 }
 
-func ensurePkcs11Binary(version, goos, goarch string) (string, error) {
+// releaseDir is where auto-update keeps the release this process runs, or "" when it runs the installed binary.
+func ensurePkcs11Binary(version, goos, goarch, releaseDir string) (string, error) {
 	binDir := pkcs11BinDir()
 	// One file per version: gateways that run as the same user share binDir and can run different versions.
 	binPath := filepath.Join(binDir, pkcs11BinaryName+"-"+version)
+	if releaseDir != "" {
+		// Kept with the release, so it's there for as long as the gateway can go back to that release, whatever other
+		// gateways that run as this user install.
+		binDir, binPath = releaseDir, filepath.Join(releaseDir, pkcs11BinaryName)
+	}
 
 	if isExecutableFile(binPath) {
 		now := time.Now()
@@ -109,7 +116,9 @@ func ensurePkcs11Binary(version, goos, goarch string) (string, error) {
 	if err := extractPkcs11FromTarball(tarBytes, binPath); err != nil {
 		return "", err
 	}
-	prunePkcs11Binaries(binDir)
+	if releaseDir == "" {
+		prunePkcs11Binaries(binDir)
+	}
 	log.Info().Str("path", binPath).Msg("infisical-pkcs11 installed")
 	return binPath, nil
 }
