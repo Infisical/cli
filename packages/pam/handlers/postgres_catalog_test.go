@@ -97,10 +97,51 @@ func TestCatalogConnectsNoMoreOnceTheSessionEnds(t *testing.T) {
 	p := NewPostgresProxy(PostgresProxyConfig{TargetAddr: addr})
 
 	p.closeCatalog()
-	if _, err := p.resolveTable(usersOID, 1); err == nil {
+	if _, err := p.resolveTable(usersOID); err == nil {
 		t.Fatal("a lookup after the session ended succeeded")
 	}
 	if conns := server.conns.Load(); conns != 0 {
 		t.Fatalf("a lookup after the session ended opened %d connections", conns)
+	}
+}
+
+func TestCatalogQueriesForATableOncePerStatement(t *testing.T) {
+	server, addr := startCatalogServer(t, false)
+	p := NewPostgresProxy(PostgresProxyConfig{TargetAddr: addr})
+	defer p.closeCatalog()
+
+	for range 3 {
+		if table, err := p.resolveTable(usersOID); table != nil || err != nil {
+			t.Fatalf("got %v, %v, want no table", table, err)
+		}
+	}
+	if queries := server.queries.Load(); queries != 1 {
+		t.Fatalf("a table that isn't visible was queried %d times in one statement, want once", queries)
+	}
+
+	p.forgetCatalog()
+	_, _ = p.resolveTable(usersOID)
+	if queries := server.queries.Load(); queries != 2 {
+		t.Fatalf("queried %d times in all, want once more for the next statement", queries)
+	}
+}
+
+func TestCatalogTriesToConnectOncePerStatement(t *testing.T) {
+	server, addr := startCatalogServer(t, true)
+	p := NewPostgresProxy(PostgresProxyConfig{TargetAddr: addr})
+
+	for _, oid := range []uint32{usersOID, pgStatsOID, pgClassOID} {
+		if _, err := p.resolveTable(oid); err == nil {
+			t.Fatal("a lookup succeeded with no connection")
+		}
+	}
+	if conns := server.conns.Load(); conns != 1 {
+		t.Fatalf("one statement tried to connect %d times, want once", conns)
+	}
+
+	p.forgetCatalog()
+	_, _ = p.resolveTable(usersOID)
+	if conns := server.conns.Load(); conns != 2 {
+		t.Fatalf("tried to connect %d times in all, want once more for the next statement", conns)
 	}
 }

@@ -316,7 +316,7 @@ type stubCatalog struct {
 	forgets int
 }
 
-func (c *stubCatalog) lookupTable(oid uint32, _ int16) (*pgTable, error) {
+func (c *stubCatalog) lookupTable(oid uint32) (*pgTable, error) {
 	if c.err != nil {
 		return nil, c.err
 	}

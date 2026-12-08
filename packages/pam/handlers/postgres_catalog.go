@@ -23,11 +23,10 @@ type pgTable struct {
 }
 
 // pgCatalog resolves a table OID from a RowDescription. A nil table with no error means no such table is
-// visible, for example one created in the client's uncommitted transaction. attnum lets a cached table
-// that predates an added column be read again.
+// visible, for example one created in the client's uncommitted transaction.
 type pgCatalog interface {
-	lookupTable(oid uint32, attnum int16) (*pgTable, error)
-	// forget drops cached names at the end of a statement, since a rename keeps a column's OID and attnum.
+	lookupTable(oid uint32) (*pgTable, error)
+	// forget drops what it learned at the end of a statement, since a rename keeps a column's OID and attnum.
 	forget()
 	close()
 }
@@ -45,7 +44,7 @@ func (p *PostgresProxy) columnMasked(field pgproto3.FieldDescription) bool {
 
 	// The protocol sends attnum unsigned, but system columns such as ctid have negative ones.
 	attnum := int16(field.TableAttributeNumber)
-	table, err := p.resolveTable(field.TableOID, attnum)
+	table, err := p.resolveTable(field.TableOID)
 	if err != nil {
 		log.Warn().Err(err).Str("sessionID", p.config.SessionID).Uint32("tableOID", field.TableOID).
 			Msg("Could not resolve a result column's source table, masking it")
@@ -84,8 +83,8 @@ func isReadableCatalog(table *pgTable) bool {
 	return false
 }
 
-func (p *PostgresProxy) resolveTable(oid uint32, attnum int16) (*pgTable, error) {
-	return p.catalog.lookupTable(oid, attnum)
+func (p *PostgresProxy) resolveTable(oid uint32) (*pgTable, error) {
+	return p.catalog.lookupTable(oid)
 }
 
 func (p *PostgresProxy) forgetCatalog() {
@@ -99,10 +98,13 @@ func (p *PostgresProxy) closeCatalog() {
 // pgSideCatalog asks the server on a second connection, since a query on the client's connection would
 // interleave with its protocol stream and fail inside its aborted transactions.
 type pgSideCatalog struct {
-	proxy  *PostgresProxy
-	mu     sync.Mutex
-	conn   *pgx.Conn
+	proxy *PostgresProxy
+	mu    sync.Mutex
+	conn  *pgx.Conn
+	// What this statement's lookups found. A table that isn't visible stays nil and a failure stays set until
+	// the statement ends, so neither costs a query or a connection attempt for each column.
 	tables map[uint32]*pgTable
+	err    error
 	// The reply goroutine can still be filtering a result when the session ends, and a connection it opened
 	// after that would never be closed.
 	closed bool
@@ -116,19 +118,29 @@ JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE a.attrelid = $1 AND a.attnum > 0`
 
-func (c *pgSideCatalog) lookupTable(oid uint32, attnum int16) (*pgTable, error) {
+func (c *pgSideCatalog) lookupTable(oid uint32) (*pgTable, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if c.closed {
 		return nil, errCatalogClosed
 	}
-	if table, ok := c.tables[oid]; ok {
-		if _, known := table.columns[attnum]; known || attnum <= 0 {
-			return table, nil
-		}
+	if c.err != nil {
+		return nil, c.err
 	}
+	if table, ok := c.tables[oid]; ok {
+		return table, nil
+	}
+	table, err := c.readTable(oid)
+	if err != nil {
+		c.err = err
+		return nil, err
+	}
+	c.tables[oid] = table
+	return table, nil
+}
 
+func (c *pgSideCatalog) readTable(oid uint32) (*pgTable, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), pgCatalogTimeout)
 	defer cancel()
 
@@ -162,9 +174,6 @@ func (c *pgSideCatalog) lookupTable(oid uint32, attnum int16) (*pgTable, error) 
 	if err := rows.Err(); err != nil {
 		c.dropConn()
 		return nil, fmt.Errorf("catalog rows: %w", err)
-	}
-	if table != nil {
-		c.tables[oid] = table
 	}
 	return table, nil
 }
@@ -205,6 +214,7 @@ func (c *pgSideCatalog) forget() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	clear(c.tables)
+	c.err = nil
 }
 
 // A broken connection would fail every later lookup, so the next one dials again.
