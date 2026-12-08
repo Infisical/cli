@@ -28,19 +28,21 @@ type pgColumnFormat struct {
 	masked  bool
 }
 
-// The server answers Describes in request order, so a queue of these says whose answer each one is.
+// The server answers Describes and Closes in request order, so a queue of these says whose answer each one is.
 type describeSource int
 
 const (
 	describeForClient describeSource = iota
 	describeForMasking
+	closePortal
+	closeStatement
 	syncPoint
 )
 
 type describeEntry struct {
 	source describeSource
 	// For describeForMasking, the portal the following Execute reads and whether it was bound since its last
-	// Execute, which makes it a new query rather than a resumed one.
+	// Execute, which makes it a new query rather than a resumed one. For closePortal, the portal closed.
 	portal string
 	fresh  bool
 	// For syncPoint, whether a Sync set it rather than a simple query or function call.
@@ -85,6 +87,13 @@ func (p *PostgresProxy) trackDescribe(msg pgproto3.FrontendMessage) *pgproto3.De
 		p.boundPortals[m.DestinationPortal] = true
 	case *pgproto3.Describe:
 		p.describes = append(p.describes, describeEntry{source: describeForClient})
+	case *pgproto3.Close:
+		if m.ObjectType == 'P' {
+			delete(p.boundPortals, m.Name)
+			p.describes = append(p.describes, describeEntry{source: closePortal, portal: m.Name})
+		} else {
+			p.describes = append(p.describes, describeEntry{source: closeStatement})
+		}
 	case *pgproto3.Execute:
 		fresh := p.boundPortals[m.Portal]
 		delete(p.boundPortals, m.Portal)
@@ -285,6 +294,11 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 			}
 		}
 		p.endRowCount()
+	case *pgproto3.CloseComplete:
+		// A client can keep a transaction open for as long as it likes, so a closed portal's count goes now.
+		if entry, ok := p.popDescribe(); ok && entry.source == closePortal {
+			delete(p.portalRows, entry.portal)
+		}
 	case *pgproto3.CopyInResponse:
 		p.startCopyIn()
 	case *pgproto3.CopyOutResponse:

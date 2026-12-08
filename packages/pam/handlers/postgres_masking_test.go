@@ -599,3 +599,34 @@ func TestShowOnlyMasksNotificationPayloads(t *testing.T) {
 		t.Fatalf("payload came through as %s", payload)
 	}
 }
+
+func TestMaxRowsForgetsClosedPortals(t *testing.T) {
+	p := NewPostgresProxy(PostgresProxyConfig{MaxRows: 2})
+	relay(p,
+		[]pgproto3.FrontendMessage{
+			&pgproto3.Bind{DestinationPortal: "read"}, &pgproto3.Execute{Portal: "read", MaxRows: 1},
+			&pgproto3.Bind{DestinationPortal: "unread"}, &pgproto3.Sync{},
+		},
+		[]pgproto3.BackendMessage{
+			&pgproto3.BindComplete{}, rowDescription(0, pgtype.TextOID), dataRow([]byte("1")), &pgproto3.PortalSuspended{},
+			&pgproto3.BindComplete{}, &pgproto3.ReadyForQuery{TxStatus: 'T'},
+		})
+
+	_, forwarded := relay(p,
+		[]pgproto3.FrontendMessage{
+			&pgproto3.Close{ObjectType: 'S', Name: "statement"},
+			&pgproto3.Close{ObjectType: 'P', Name: "read"},
+			&pgproto3.Close{ObjectType: 'P', Name: "unread"},
+			&pgproto3.Describe{ObjectType: 'S', Name: "statement"},
+			&pgproto3.Sync{},
+		},
+		[]pgproto3.BackendMessage{
+			&pgproto3.CloseComplete{}, &pgproto3.CloseComplete{}, &pgproto3.CloseComplete{},
+			&pgproto3.ParameterDescription{}, rowDescription(0, pgtype.TextOID), &pgproto3.ReadyForQuery{TxStatus: 'T'},
+		})
+	assertTypes(t, forwarded,
+		"CloseComplete", "CloseComplete", "CloseComplete", "ParameterDescription", "RowDescription", "ReadyForQuery")
+	if len(p.portalRows) != 0 || len(p.boundPortals) != 0 {
+		t.Fatalf("closed portals left %d row counts and %d bindings tracked", len(p.portalRows), len(p.boundPortals))
+	}
+}
