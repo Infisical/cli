@@ -46,7 +46,7 @@ func TestHandshakeSlotReleasedWhenHandshakeResolves(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
 
-	go g.handleGatewayConnection(server, func() { close(released) })
+	go g.handleGatewayConnection(server, func(bool) { close(released) })
 
 	// The drain matters: net.Pipe is unbuffered, so a client that stops reading leaves the server
 	// blocked writing its alert, and the release would come from the deadline instead.
@@ -74,7 +74,7 @@ func TestHandshakeSlotReleasedWhenTLSConfigIsMissing(t *testing.T) {
 
 	released := make(chan struct{})
 	_, server := net.Pipe()
-	g.handleGatewayConnection(server, func() { close(released) })
+	g.handleGatewayConnection(server, func(bool) { close(released) })
 
 	select {
 	case <-released:
@@ -90,9 +90,80 @@ func TestHandshakeSlotReleasedOnlyOnce(t *testing.T) {
 	calls := 0
 	_, server := net.Pipe()
 	_ = server.Close()
-	g.handleGatewayConnection(server, func() { calls++ })
+	g.handleGatewayConnection(server, func(bool) { calls++ })
 
 	if calls != 1 {
 		t.Fatalf("expected exactly one release, got %d", calls)
 	}
+}
+
+// Settles a handshake between the gateway and a client with clientConfig, and returns whether the gateway took the
+// peer as authenticated.
+func settleHandshake(t *testing.T, serverConfig, clientConfig *tls.Config) bool {
+	t.Helper()
+	g := &Gateway{}
+	g.tlsConfig.Store(serverConfig)
+	settled := make(chan bool, 1)
+	client, server := net.Pipe()
+	defer client.Close()
+
+	go g.handleGatewayConnection(server, func(authenticated bool) { settled <- authenticated })
+	go func() {
+		_ = tls.Client(client, clientConfig).Handshake()
+		buf := make([]byte, 256)
+		for {
+			if _, err := client.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case authenticated := <-settled:
+		return authenticated
+	case <-time.After(directHandshakeTimeout - time.Second):
+		t.Fatal("the handshake never settled")
+		return false
+	}
+}
+
+func TestHandshakeSettlesWithWhetherThePeerAuthenticated(t *testing.T) {
+	serverConfig := testTLSConfig(t)
+	cert, err := x509.ParseCertificate(serverConfig.Certificates[0].Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConfig.ClientCAs = x509.NewCertPool()
+	serverConfig.ClientCAs.AddCert(cert)
+
+	trusted := &tls.Config{Certificates: serverConfig.Certificates, InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}
+	if !settleHandshake(t, serverConfig, trusted) {
+		t.Fatal("a peer with a trusted client certificate didn't count as authenticated")
+	}
+	anonymous := &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}
+	if settleHandshake(t, serverConfig, anonymous) {
+		t.Fatal("a peer without a client certificate counted as authenticated")
+	}
+}
+
+// Otherwise a peer that keeps a handshake stalled would hold off an update's restart until the drain gives up.
+func TestDirectConnectionIsntOpenUntilItsPeerAuthenticates(t *testing.T) {
+	g := &Gateway{}
+	g.tlsConfig.Store(testTLSConfig(t))
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		g.serveDirectConnection(server, func() {})
+		close(done)
+	}()
+
+	// net.Pipe hands the byte over only once the gateway reads it, so its handshake has started.
+	if _, err := client.Write([]byte{0x16}); err != nil {
+		t.Fatal(err)
+	}
+	if open := g.openConnections(); open != 0 {
+		t.Fatalf("openConnections() = %d before the peer authenticated", open)
+	}
+	_ = client.Close()
+	receive(t, done)
 }

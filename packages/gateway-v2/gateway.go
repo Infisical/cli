@@ -878,15 +878,27 @@ func (g *Gateway) startDirectListener(ctx context.Context, fatal chan<- error) e
 				_ = conn.Close()
 				continue
 			}
-			g.directActiveChannels.Add(1)
-			go func() {
-				defer g.directActiveChannels.Add(-1)
-				g.handleGatewayConnection(conn, func() { <-pending })
-			}()
+			go g.serveDirectConnection(conn, func() { <-pending })
 		}
 	}()
 
 	return nil
+}
+
+// Counts the connection once its peer authenticates. One that never does isn't load, and an update shouldn't wait for
+// it to close.
+func (g *Gateway) serveDirectConnection(conn net.Conn, releaseSlot func()) {
+	authenticated := false
+	g.handleGatewayConnection(conn, func(ok bool) {
+		releaseSlot()
+		if ok {
+			authenticated = true
+			g.directActiveChannels.Add(1)
+		}
+	})
+	if authenticated {
+		g.directActiveChannels.Add(-1)
+	}
 }
 
 // A relay that is down while direct listen is serving traffic is a degraded state, not a failure,
@@ -1243,19 +1255,19 @@ func (g *Gateway) handleIncomingChannel(newChannel ssh.NewChannel, generation in
 	g.handleGatewayConnection(&virtualConnection{channel: channel}, nil)
 }
 
-// onHandshakeSettled fires once the handshake resolves either way. The direct listener releases its
-// pre-auth slot there, since holding it for the session would cap sessions at the pre-auth limit.
-func (g *Gateway) handleGatewayConnection(conn net.Conn, onHandshakeSettled func()) {
+// onHandshakeSettled fires once the handshake resolves either way, with whether the peer authenticated. The direct
+// listener releases its pre-auth slot there, since holding it for the session would cap sessions at the pre-auth limit.
+func (g *Gateway) handleGatewayConnection(conn net.Conn, onHandshakeSettled func(authenticated bool)) {
 	settled := false
-	settle := func() {
+	settle := func(authenticated bool) {
 		if onHandshakeSettled == nil || settled {
 			return
 		}
 		settled = true
-		onHandshakeSettled()
+		onHandshakeSettled(authenticated)
 	}
 	// Covers every return before the handshake resolves.
-	defer settle()
+	defer settle(false)
 
 	tlsConfig := g.tlsConfig.Load()
 	if tlsConfig == nil {
@@ -1275,7 +1287,7 @@ func (g *Gateway) handleGatewayConnection(conn net.Conn, onHandshakeSettled func
 		return
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
-	settle()
+	settle(true)
 	log.Info().Msg("TLS handshake completed successfully")
 
 	// Create reader for the TLS connection
