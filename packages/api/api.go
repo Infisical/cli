@@ -1110,22 +1110,24 @@ func CallUpdateRawSecretsV3(httpClient *resty.Client, request UpdateRawSecretByN
 	return nil
 }
 
-func CallGatewayHeartBeatV2(httpClient *resty.Client, request GatewayHeartbeatRequest) error {
+func CallGatewayHeartBeatV2(httpClient *resty.Client, request GatewayHeartbeatRequest) (GatewayHeartbeatResponse, error) {
+	var heartbeatResponse GatewayHeartbeatResponse
 	response, err := httpClient.
 		R().
 		SetHeader("User-Agent", USER_AGENT).
 		SetBody(request).
+		SetResult(&heartbeatResponse).
 		Post(fmt.Sprintf("%v/v2/gateways/heartbeat", config.INFISICAL_URL))
 
 	if err != nil {
-		return NewGenericRequestError(operationCallGatewayHeartBeatV2, err)
+		return GatewayHeartbeatResponse{}, NewGenericRequestError(operationCallGatewayHeartBeatV2, err)
 	}
 
 	if response.IsError() {
-		return NewAPIErrorWithResponse(operationCallGatewayHeartBeatV2, response, nil)
+		return GatewayHeartbeatResponse{}, NewAPIErrorWithResponse(operationCallGatewayHeartBeatV2, response, nil)
 	}
 
-	return nil
+	return heartbeatResponse, nil
 }
 
 func CallGatewayMetricsReportV2(ctx context.Context, httpClient *resty.Client, request GatewayMetricsReportRequest) error {

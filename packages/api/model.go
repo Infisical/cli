@@ -1298,11 +1298,32 @@ type RelayHeartbeatRequest struct {
 }
 
 type GatewayHeartbeatRequest struct {
-	Capabilities map[string]any `json:"capabilities,omitempty"`
+	Capabilities map[string]any           `json:"capabilities,omitempty"`
+	AutoUpdate   *GatewayAutoUpdateReport `json:"autoUpdate,omitempty"`
+}
+
+type GatewayAutoUpdateReport struct {
+	Status  string `json:"status"`
+	Version string `json:"version,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// Platforms older than gateway auto-update leave out AutoUpdate.
+type GatewayHeartbeatResponse struct {
+	AutoUpdate *GatewayAutoUpdateDirective `json:"autoUpdate"`
+}
+
+type GatewayAutoUpdateDirective struct {
+	// Empty when the gateway should stay on its version.
+	TargetVersion string `json:"targetVersion"`
+	Pinned        bool   `json:"pinned"`
 }
 
 type GatewayMetricsReportRequest struct {
 	ActiveChannels int64 `json:"activeChannels"`
+	// Set while the gateway waits to restart into an update, so gateway pools send new work to their other members.
+	// Platforms that don't know the field ignore it.
+	Draining bool `json:"draining,omitempty"`
 }
 
 type RelayLoginRequest struct {

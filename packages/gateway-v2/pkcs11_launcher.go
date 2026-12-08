@@ -24,7 +24,6 @@ import (
 )
 
 const (
-	releaseURLBase            = "https://github.com/Infisical/cli/releases/download"
 	envReleaseURLBaseOverride = "INFISICAL_PKCS11_RELEASE_URL_BASE"
 	pkcs11SystemBinDir        = "/var/lib/infisical/bin"
 )
@@ -75,7 +74,7 @@ func ensurePkcs11Binary(version, goos, goarch string) (string, error) {
 		return "", fmt.Errorf("failed to create %s for the infisical-pkcs11 binary, set HOME to a writable directory: %w", binDir, err)
 	}
 
-	base := releaseURLBase
+	base := defaultReleaseSource().baseURL
 	if override := os.Getenv(envReleaseURLBaseOverride); override != "" {
 		base = strings.TrimRight(override, "/")
 	}

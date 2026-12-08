@@ -1,0 +1,194 @@
+package gatewayv2
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/rs/zerolog/log"
+)
+
+const (
+	autoUpdateStateSchema = 1
+	autoUpdateSystemDir   = "/var/lib/infisical/gateway-updates"
+)
+
+type autoUpdateState struct {
+	Schema int `json:"schema"`
+	// The binary the service manager starts. The gateway goes back to it when no downloaded release can run.
+	Installed *releaseBinary `json:"installed,omitempty"`
+	Active    *activeRelease `json:"active,omitempty"`
+	Trial     *trialRelease  `json:"trial,omitempty"`
+	Failed    *failedRelease `json:"failed,omitempty"`
+}
+
+type releaseBinary struct {
+	Version string `json:"version"`
+	Path    string `json:"path"`
+}
+
+// A downloaded release that reached Infisical, which runs in place of the installed binary.
+type activeRelease struct {
+	Version string `json:"version"`
+	Path    string `json:"path"`
+	// The installed binary this release replaced. When the service manager starts a different one, someone upgraded
+	// the gateway by hand, and their version runs instead.
+	InstalledVersion string `json:"installedVersion"`
+	// Starts since the release last reached Infisical, so one that keeps dying stops being started.
+	UnconfirmedStarts int `json:"unconfirmedStarts"`
+}
+
+// A release the gateway restarted into that hasn't reached Infisical yet.
+type trialRelease struct {
+	Version   string    `json:"version"`
+	Path      string    `json:"path"`
+	StartedAt time.Time `json:"startedAt"`
+}
+
+type failedRelease struct {
+	Version string    `json:"version"`
+	At      time.Time `json:"at"`
+	Reason  string    `json:"reason"`
+}
+
+// Root gateways keep releases under /var/lib/infisical like the PKCS#11 binary. Others prefer their home directory,
+// which the Helm chart keeps on a volume that outlives the pod, and fall back to /var/lib/infisical, which the chart
+// always mounts writable.
+func autoUpdateDirCandidates(gatewayName string) ([]string, error) {
+	if gatewayName == "" || gatewayName == "." || gatewayName == ".." || strings.ContainsAny(gatewayName, "/\\\x00") {
+		return nil, fmt.Errorf("the gateway name %q can't be used as a directory name", gatewayName)
+	}
+	system := filepath.Join(autoUpdateSystemDir, gatewayName)
+	if os.Geteuid() == 0 {
+		return []string{system}, nil
+	}
+	var candidates []string
+	if home, err := os.UserHomeDir(); err == nil && home != "/" {
+		candidates = append(candidates, filepath.Join(home, ".infisical", "gateway-updates", gatewayName))
+	}
+	return append(candidates, system), nil
+}
+
+func autoUpdateDir(gatewayName string) (string, error) {
+	candidates, err := autoUpdateDirCandidates(gatewayName)
+	if err != nil {
+		return "", err
+	}
+	for _, dir := range candidates {
+		if isWritableDir(dir) {
+			return dir, nil
+		}
+	}
+	return "", fmt.Errorf("there is nowhere writable to keep downloaded releases (tried %s)", strings.Join(candidates, " and "))
+}
+
+func isWritableDir(dir string) bool {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false
+	}
+	probe, err := os.CreateTemp(dir, ".probe-*")
+	if err != nil {
+		return false
+	}
+	probe.Close()           //nolint:errcheck
+	os.Remove(probe.Name()) //nolint:errcheck
+	return true
+}
+
+func (u *AutoUpdater) statePath() string {
+	return filepath.Join(u.dir, "state.json")
+}
+
+func (u *AutoUpdater) releasesDir() string {
+	return filepath.Join(u.dir, "versions")
+}
+
+func (u *AutoUpdater) releaseBinaryPath(version string) string {
+	return filepath.Join(u.releasesDir(), version, releaseBinaryName)
+}
+
+func (u *AutoUpdater) downloadsDir() string {
+	return filepath.Join(u.dir, "downloads")
+}
+
+func (u *AutoUpdater) loadState() (*autoUpdateState, error) {
+	u.stateMu.Lock()
+	defer u.stateMu.Unlock()
+	return u.readState()
+}
+
+func (u *AutoUpdater) updateState(change func(*autoUpdateState)) error {
+	u.stateMu.Lock()
+	defer u.stateMu.Unlock()
+	state, err := u.readState()
+	if err != nil {
+		log.Warn().Err(err).Str("path", u.statePath()).Msg("Auto-update state is unreadable, starting over")
+		state = &autoUpdateState{}
+	}
+	change(state)
+	return u.writeState(state)
+}
+
+func (u *AutoUpdater) readState() (*autoUpdateState, error) {
+	data, err := os.ReadFile(u.statePath())
+	if errors.Is(err, os.ErrNotExist) {
+		return &autoUpdateState{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var state autoUpdateState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil, err
+	}
+	return &state, nil
+}
+
+// Replaces the file by rename so a crash mid-write leaves the previous state rather than a torn one.
+func (u *AutoUpdater) writeState(state *autoUpdateState) error {
+	state.Schema = autoUpdateStateSchema
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(u.dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(u.dir, ".state-*.json")
+	if err != nil {
+		return err
+	}
+	_, writeErr := tmp.Write(data)
+	if err := errors.Join(writeErr, tmp.Sync(), tmp.Close()); err != nil {
+		os.Remove(tmp.Name()) //nolint:errcheck
+		return err
+	}
+	return os.Rename(tmp.Name(), u.statePath())
+}
+
+// Removes every downloaded release the state no longer points at.
+func (u *AutoUpdater) pruneReleases(state *autoUpdateState) {
+	keep := map[string]bool{}
+	if state.Active != nil {
+		keep[state.Active.Version] = true
+	}
+	if state.Trial != nil {
+		keep[state.Trial.Version] = true
+	}
+	entries, err := os.ReadDir(u.releasesDir())
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if keep[entry.Name()] {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(u.releasesDir(), entry.Name())); err != nil {
+			log.Warn().Err(err).Str("version", entry.Name()).Msg("Couldn't remove a release auto-update no longer needs")
+		}
+	}
+}

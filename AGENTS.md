@@ -45,6 +45,17 @@ A hook (`packages/agentvault/hook.go`) is the customer's server, which the proxy
 - Fail closed once asked: anything but an `allow` or `deny` within 3 seconds refuses, and a hook the proxy can't use is a hook that always fails, never no hook.
 - Never log the hook URL beyond `scheme://host`.
 
+### Gateway auto-update
+
+A gateway installs the release Infisical names in its heartbeat response and restarts into it by exec'ing the new binary with its own arguments (`packages/gateway-v2/autoupdate*.go`). Every later release has to start from what an earlier one runs, so:
+
+- Keep `--auto-update` on `infisical gateway start` and visible in its `--help`. The updater runs `<new binary> gateway start --help` and refuses a release whose help doesn't list the flag, so hiding it stops every gateway from updating.
+- Keep `gatewayv2.PrepareAutoUpdate` the first call in `gateway start`'s `PreRunE`. On a fresh start it may exec the release auto-update installed, and work done before it runs on the wrong version (the PKCS#11 launcher would fetch a mismatched `infisical-pkcs11`).
+- Code that has to run once per service start, not once per exec, checks `INFISICAL_GATEWAY_AUTO_UPDATE_EXEC`, which the updater sets on every process it execs.
+- The statuses in `api.GatewayAutoUpdateReport` (`idle`, `pending`, `failed`, `disabled`) are a contract with the platform, which drops a report with any other value. Add one only after the platform accepts it.
+- Don't rename the `cli_<version>_linux_<arch>.tar.gz` archives or `checksums.txt` in `.goreleaser.yaml`, or move `infisical` out of the archive root: gateways in the field build those names themselves.
+- A failed exec ends in `os.Exit(1)`, relying on the service manager to start the previous version, so keep `Restart=on-failure` and `pipefail` in `packages/templates/infisical-service.tmpl`.
+
 ## Issue and PR guidelines
 
 - Never create a GitHub issue.

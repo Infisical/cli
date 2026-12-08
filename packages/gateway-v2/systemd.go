@@ -76,7 +76,7 @@ func resolveInstallPaths(name string) (installResult, error) {
 	}, nil
 }
 
-func InstallGatewaySystemdService(token string, domain string, name string, relayName string, listenAddress string, bindAddress string, serviceLogFile string, pkcs11ModulePath string) (string, error) {
+func InstallGatewaySystemdService(token string, domain string, name string, relayName string, listenAddress string, bindAddress string, serviceLogFile string, pkcs11ModulePath string, autoUpdate bool) (string, error) {
 	if runtime.GOOS != "linux" {
 		log.Info().Msg("Skipping systemd service installation - not on Linux")
 		return "", nil
@@ -116,6 +116,9 @@ func InstallGatewaySystemdService(token string, domain string, name string, rela
 	if pkcs11ModulePath != "" {
 		configContent += fmt.Sprintf("%s=%s\n", INFISICAL_PKCS11_MODULE_ENV_NAME, pkcs11ModulePath)
 	}
+	if !autoUpdate {
+		configContent += fmt.Sprintf("%s=false\n", AUTO_UPDATE_ENV_NAME)
+	}
 
 	if err := os.WriteFile(paths.configPath, []byte(configContent), 0600); err != nil {
 		return "", fmt.Errorf("failed to write environment file: %v", err)
@@ -148,7 +151,7 @@ func InstallGatewaySystemdService(token string, domain string, name string, rela
 // InstallEnrolledGatewaySystemdService installs the systemd service for a gateway that was
 // enrolled via the enrollment token flow. It writes the long-lived gateway access token
 // (not a machine identity token) into the environment file.
-func InstallEnrolledGatewaySystemdService(accessToken string, domain string, name string, relayName string, listenAddress string, bindAddress string, serviceLogFile string, pkcs11ModulePath string) (string, error) {
+func InstallEnrolledGatewaySystemdService(accessToken string, domain string, name string, relayName string, listenAddress string, bindAddress string, serviceLogFile string, pkcs11ModulePath string, autoUpdate bool) (string, error) {
 	if runtime.GOOS != "linux" {
 		log.Info().Msg("Skipping systemd service installation - not on Linux")
 		return "", nil
@@ -187,6 +190,9 @@ func InstallEnrolledGatewaySystemdService(accessToken string, domain string, nam
 	if pkcs11ModulePath != "" {
 		configContent += fmt.Sprintf("%s=%s\n", INFISICAL_PKCS11_MODULE_ENV_NAME, pkcs11ModulePath)
 	}
+	if !autoUpdate {
+		configContent += fmt.Sprintf("%s=false\n", AUTO_UPDATE_ENV_NAME)
+	}
 
 	if err := os.WriteFile(paths.configPath, []byte(configContent), 0600); err != nil {
 		return "", fmt.Errorf("failed to write environment file: %v", err)
@@ -221,21 +227,21 @@ func InstallEnrolledGatewaySystemdService(accessToken string, domain string, nam
 // fresh STS-signed login on each service start using whatever AWS credentials it can resolve
 // (instance role, env vars, shared profile). We just persist the gateway id, domain, and name
 // so `gateway start` can re-authenticate.
-func InstallAwsAuthGatewaySystemdService(gatewayID string, domain string, name string, relayName string, listenAddress string, bindAddress string, serviceLogFile string, pkcs11ModulePath string) (string, error) {
-	return installResourceAuthGatewaySystemdService(EnrollMethodAws, gatewayID, nil, domain, name, relayName, listenAddress, bindAddress, serviceLogFile, pkcs11ModulePath)
+func InstallAwsAuthGatewaySystemdService(gatewayID string, domain string, name string, relayName string, listenAddress string, bindAddress string, serviceLogFile string, pkcs11ModulePath string, autoUpdate bool) (string, error) {
+	return installResourceAuthGatewaySystemdService(EnrollMethodAws, gatewayID, nil, domain, name, relayName, listenAddress, bindAddress, serviceLogFile, pkcs11ModulePath, autoUpdate)
 }
 
 // InstallGcpAuthGatewaySystemdService is the GCP equivalent: the gateway mints a fresh identity
 // token on each service start, so only the gateway id and the token type are persisted.
-func InstallGcpAuthGatewaySystemdService(gatewayID string, gcpAuthType string, serviceAccountKeyPath string, domain string, name string, relayName string, listenAddress string, bindAddress string, serviceLogFile string, pkcs11ModulePath string) (string, error) {
+func InstallGcpAuthGatewaySystemdService(gatewayID string, gcpAuthType string, serviceAccountKeyPath string, domain string, name string, relayName string, listenAddress string, bindAddress string, serviceLogFile string, pkcs11ModulePath string, autoUpdate bool) (string, error) {
 	extraEnv := [][2]string{{GCP_AUTH_TYPE_ENV_NAME, gcpAuthType}}
 	if serviceAccountKeyPath != "" {
 		extraEnv = append(extraEnv, [2]string{util.INFISICAL_GCP_IAM_SERVICE_ACCOUNT_KEY_FILE_PATH_NAME, serviceAccountKeyPath})
 	}
-	return installResourceAuthGatewaySystemdService(EnrollMethodGcp, gatewayID, extraEnv, domain, name, relayName, listenAddress, bindAddress, serviceLogFile, pkcs11ModulePath)
+	return installResourceAuthGatewaySystemdService(EnrollMethodGcp, gatewayID, extraEnv, domain, name, relayName, listenAddress, bindAddress, serviceLogFile, pkcs11ModulePath, autoUpdate)
 }
 
-func installResourceAuthGatewaySystemdService(enrollMethod string, gatewayID string, extraEnv [][2]string, domain string, name string, relayName string, listenAddress string, bindAddress string, serviceLogFile string, pkcs11ModulePath string) (string, error) {
+func installResourceAuthGatewaySystemdService(enrollMethod string, gatewayID string, extraEnv [][2]string, domain string, name string, relayName string, listenAddress string, bindAddress string, serviceLogFile string, pkcs11ModulePath string, autoUpdate bool) (string, error) {
 	if runtime.GOOS != "linux" {
 		log.Info().Msg("Skipping systemd service installation - not on Linux")
 		return "", nil
@@ -277,6 +283,9 @@ func installResourceAuthGatewaySystemdService(enrollMethod string, gatewayID str
 	}
 	if pkcs11ModulePath != "" {
 		configContent += fmt.Sprintf("%s=%s\n", INFISICAL_PKCS11_MODULE_ENV_NAME, pkcs11ModulePath)
+	}
+	if !autoUpdate {
+		configContent += fmt.Sprintf("%s=false\n", AUTO_UPDATE_ENV_NAME)
 	}
 
 	if err := os.WriteFile(paths.configPath, []byte(configContent), 0600); err != nil {

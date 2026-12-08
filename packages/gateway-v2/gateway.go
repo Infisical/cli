@@ -60,7 +60,7 @@ const (
 const heartbeatInterval = 3 * time.Minute
 
 // Kept off the heartbeat because that handler probes back through the relay and writes to the
-// platform's database, which is far too costly at this cadence.
+// platform's database, which is far too costly at this cadence. autoUpdateDrainNotice assumes it.
 const metricsReportInterval = 10 * time.Second
 
 // Below the interval, so a stalled endpoint cannot hold the loop past the next tick or block shutdown.
@@ -115,6 +115,7 @@ type GatewayConfig struct {
 	// RelaySelector, when non-nil, is called to re-select a relay during failover.
 	// nil means relay was explicitly selected and failover is disabled.
 	RelaySelector func(httpClient *resty.Client) (string, error)
+	AutoUpdater   *AutoUpdater
 }
 
 type pamSessionEntry struct {
@@ -171,6 +172,8 @@ type Gateway struct {
 	directActiveChannels atomic.Int64
 	// Bumped per relay connection, so a handler cannot release a count it did not acquire.
 	channelGeneration atomic.Int64
+
+	updateRestart chan *UpdateRestart
 }
 
 // mongoProxyEntry holds a session-level MongoDB proxy with a ready signal.
@@ -208,7 +211,7 @@ func NewGateway(config *GatewayConfig) (*Gateway, error) {
 		return nil, fmt.Errorf("failed to load PKCS#11 module: %w", err)
 	}
 
-	return &Gateway{
+	gateway := &Gateway{
 		httpClient:            httpClient,
 		config:                config,
 		relayName:             config.RelayName,
@@ -220,7 +223,29 @@ func NewGateway(config *GatewayConfig) (*Gateway, error) {
 		mongoProxies:          make(map[string]*mongoProxyEntry),
 		pkcs11Module:          pkcs11Module,
 		pkcs11BodyBudget:      newPkcs11BodyBudget(),
-	}, nil
+		updateRestart:         make(chan *UpdateRestart, 1),
+	}
+	if config.AutoUpdater != nil {
+		config.AutoUpdater.attach(gateway)
+	}
+	return gateway, nil
+}
+
+// Counts PAM sessions too: one can outlive a moment between its connections.
+func (g *Gateway) openConnections() int64 {
+	g.pamSessionsMu.Lock()
+	sessions := int64(len(g.pamSessions))
+	g.pamSessionsMu.Unlock()
+	return max(g.activeChannels.Load()+g.directActiveChannels.Load(), sessions)
+}
+
+func (g *Gateway) requestUpdateRestart(restart *UpdateRestart) bool {
+	select {
+	case g.updateRestart <- restart:
+		return true
+	default:
+		return false
+	}
 }
 
 // RegisterPAMSession registers an active PAM proxy connection for cancellation support
@@ -463,7 +488,10 @@ func (g *Gateway) reapIdleSessions() {
 func (g *Gateway) sendMetricsReport(ctx context.Context, count int64) error {
 	reqCtx, cancel := context.WithTimeout(ctx, metricsReportTimeout)
 	defer cancel()
-	return api.CallGatewayMetricsReportV2(reqCtx, g.httpClient, api.GatewayMetricsReportRequest{ActiveChannels: count})
+	return api.CallGatewayMetricsReportV2(reqCtx, g.httpClient, api.GatewayMetricsReportRequest{
+		ActiveChannels: count,
+		Draining:       g.config.AutoUpdater.Draining(),
+	})
 }
 
 // A gateway that stops reporting takes its whole pool off load-aware selection.
@@ -524,8 +552,12 @@ func (g *Gateway) registerHeartBeat(ctx context.Context, errCh chan error) {
 		capabilities[CapabilityCertificateScan] = true
 		capabilities[CapabilityWindowsCertificateScan] = true
 		capabilities[CapabilityAdcsKerberos] = true
-		req := api.GatewayHeartbeatRequest{Capabilities: capabilities}
-		if err := api.CallGatewayHeartBeatV2(g.httpClient, req); err != nil {
+		if g.config.AutoUpdater != nil {
+			capabilities[CapabilityAutoUpdate] = true
+		}
+		req := api.GatewayHeartbeatRequest{Capabilities: capabilities, AutoUpdate: g.config.AutoUpdater.Report()}
+		resp, err := api.CallGatewayHeartBeatV2(g.httpClient, req)
+		if err != nil {
 			log.Warn().Msgf("Heartbeat failed: %v", err)
 			select {
 			case errCh <- err:
@@ -533,10 +565,10 @@ func (g *Gateway) registerHeartBeat(ctx context.Context, errCh chan error) {
 				log.Warn().Msg("Error channel full, skipping heartbeat error report")
 			}
 			return err
-		} else {
-			log.Info().Msg("Gateway is reachable by Infisical")
-			return nil
 		}
+		log.Info().Msg("Gateway is reachable by Infisical")
+		g.config.AutoUpdater.HandleHeartbeat(resp.AutoUpdate)
+		return nil
 	}
 
 	go func() {
@@ -594,6 +626,8 @@ func (g *Gateway) Start(ctx context.Context) error {
 		}
 	}
 
+	go g.config.AutoUpdater.run(ctx)
+
 	if g.config.ListenAddress != "" && g.certs().DirectAddress == "" {
 		return fmt.Errorf(
 			"this Infisical instance did not accept --listen-address, so it does not support direct gateway connections. Upgrade the instance, or start the gateway with --target-relay-name instead")
@@ -634,6 +668,8 @@ func (g *Gateway) Start(ctx context.Context) error {
 			return nil
 		case err := <-listenerFatal:
 			return err
+		case restart := <-g.updateRestart:
+			return restart
 		}
 	}
 
@@ -650,6 +686,8 @@ func (g *Gateway) Start(ctx context.Context) error {
 		return err
 	case err := <-relayLoopErr:
 		return err
+	case restart := <-g.updateRestart:
+		return restart
 	}
 }
 

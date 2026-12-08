@@ -92,6 +92,17 @@ var gatewayCmd = &cobra.Command{
 	Args:                  cobra.NoArgs,
 }
 
+var gatewayAutoUpdater *gatewayv2.AutoUpdater
+
+// Positional arg > --name flag (deprecated) > env var
+func gatewayStartName(cmd *cobra.Command, args []string) string {
+	if len(args) > 0 {
+		return args[0]
+	}
+	name, _ := util.GetCmdFlagOrEnv(cmd, "name", []string{gatewayv2.GATEWAY_NAME_ENV_NAME})
+	return name
+}
+
 var gatewayStartCmd = &cobra.Command{
 	Use:   "start [name]",
 	Short: "Start the Infisical gateway",
@@ -101,6 +112,12 @@ var gatewayStartCmd = &cobra.Command{
 	DisableFlagsInUseLine: true,
 	Args:                  cobra.MaximumNArgs(1),
 	PreRunE: func(cmd *cobra.Command, args []string) error {
+		// Before the PKCS#11 launcher, so a release auto-update installed fetches its own PKCS#11 binary.
+		gatewayAutoUpdater = gatewayv2.PrepareAutoUpdate(gatewayv2.AutoUpdateOptions{
+			GatewayName: gatewayStartName(cmd, args),
+			Enabled:     util.GetBoolFlagOrEnv(cmd, "auto-update", gatewayv2.AUTO_UPDATE_ENV_NAME),
+		})
+
 		pkcs11ModulePath, _ := util.GetCmdFlagOrEnv(cmd, "pkcs11-module", []string{gatewayv2.INFISICAL_PKCS11_MODULE_ENV_NAME})
 		if pkcs11ModulePath == "" {
 			return nil
@@ -135,13 +152,7 @@ var gatewayStartCmd = &cobra.Command{
 		var enrolledAccessToken string // set during fresh enrollment, used directly to avoid env var interference
 
 		// Resolve gateway name early so config files can be scoped per gateway.
-		// Positional arg > --name flag (deprecated) > env var
-		var gatewayName string
-		if len(args) > 0 {
-			gatewayName = args[0]
-		} else {
-			gatewayName, _ = util.GetCmdFlagOrEnv(cmd, "name", []string{gatewayv2.GATEWAY_NAME_ENV_NAME})
-		}
+		gatewayName := gatewayStartName(cmd, args)
 		if gatewayName == "" {
 			util.HandleError(errors.New("gateway name is required (provide as positional argument)"))
 		}
@@ -444,6 +455,7 @@ var gatewayStartCmd = &cobra.Command{
 			ListenAddress:    listenAddress,
 			BindAddress:      bindAddress,
 			RelaySelector:    relaySelector,
+			AutoUpdater:      gatewayAutoUpdater,
 		})
 
 		if err != nil {
@@ -504,6 +516,11 @@ var gatewayStartCmd = &cobra.Command{
 		}
 
 		err = gatewayInstance.Start(ctx)
+		var restart *gatewayv2.UpdateRestart
+		if errors.As(err, &restart) {
+			gatewayInstance.Stop()
+			restart.Exec()
+		}
 		if err != nil {
 			util.HandleError(err, "unable to start gateway instance")
 		}
@@ -570,6 +587,7 @@ var gatewaySystemdInstallCmd = &cobra.Command{
 		if pkcs11ModulePath != "" && !filepath.IsAbs(pkcs11ModulePath) {
 			util.HandleError(fmt.Errorf("--pkcs11-module must be an absolute path (got %q)", pkcs11ModulePath))
 		}
+		autoUpdate := util.GetBoolFlagOrEnv(cmd, "auto-update", gatewayv2.AUTO_UPDATE_ENV_NAME)
 		listenAddress, _ := util.GetCmdFlagOrEnv(cmd, "listen-address", []string{gatewayv2.LISTEN_ADDRESS_ENV_NAME})
 		bindAddress, _ := util.GetCmdFlagOrEnv(cmd, "bind", []string{gatewayv2.BIND_ADDRESS_ENV_NAME})
 		resolveRelayName := func(accessToken string) (string, error) {
@@ -608,7 +626,7 @@ var gatewaySystemdInstallCmd = &cobra.Command{
 			}
 
 			// Install systemd service using the long-lived access token
-			svcName, installErr := gatewayv2.InstallEnrolledGatewaySystemdService(enrollResp.AccessToken, domain, gatewayName, relayName, listenAddress, bindAddress, serviceLogFile, pkcs11ModulePath)
+			svcName, installErr := gatewayv2.InstallEnrolledGatewaySystemdService(enrollResp.AccessToken, domain, gatewayName, relayName, listenAddress, bindAddress, serviceLogFile, pkcs11ModulePath, autoUpdate)
 			if installErr != nil {
 				util.HandleError(installErr, "Unable to install systemd service")
 			}
@@ -624,7 +642,7 @@ var gatewaySystemdInstallCmd = &cobra.Command{
 
 			relayName, _ := resolveRelayName("")
 
-			svcName, installErr := gatewayv2.InstallAwsAuthGatewaySystemdService(gatewayID, domain, gatewayName, relayName, listenAddress, bindAddress, serviceLogFile, pkcs11ModulePath)
+			svcName, installErr := gatewayv2.InstallAwsAuthGatewaySystemdService(gatewayID, domain, gatewayName, relayName, listenAddress, bindAddress, serviceLogFile, pkcs11ModulePath, autoUpdate)
 			if installErr != nil {
 				util.HandleError(installErr, "Unable to install systemd service")
 			}
@@ -666,7 +684,7 @@ var gatewaySystemdInstallCmd = &cobra.Command{
 
 			relayName, _ := resolveRelayName("")
 
-			svcName, installErr := gatewayv2.InstallGcpAuthGatewaySystemdService(gatewayID, gcpAuthType, serviceAccountKeyPath, domain, gatewayName, relayName, listenAddress, bindAddress, serviceLogFile, pkcs11ModulePath)
+			svcName, installErr := gatewayv2.InstallGcpAuthGatewaySystemdService(gatewayID, gcpAuthType, serviceAccountKeyPath, domain, gatewayName, relayName, listenAddress, bindAddress, serviceLogFile, pkcs11ModulePath, autoUpdate)
 			if installErr != nil {
 				util.HandleError(installErr, "Unable to install systemd service")
 			}
@@ -687,7 +705,7 @@ var gatewaySystemdInstallCmd = &cobra.Command{
 				util.HandleError(relayErr, "unable to get relay name")
 			}
 
-			svcName, installErr := gatewayv2.InstallGatewaySystemdService(token.Token, domain, gatewayName, relayName, listenAddress, bindAddress, serviceLogFile, pkcs11ModulePath)
+			svcName, installErr := gatewayv2.InstallGatewaySystemdService(token.Token, domain, gatewayName, relayName, listenAddress, bindAddress, serviceLogFile, pkcs11ModulePath, autoUpdate)
 			if installErr != nil {
 				util.HandleError(installErr, "Unable to install systemd service")
 			}
@@ -760,6 +778,7 @@ func init() {
 	gatewayStartCmd.Flags().String("pkcs11-module", "", "absolute path to a PKCS#11 driver (e.g. /opt/fortanix/pkcs11/fortanix_pkcs11.so). When set, the gateway loads the driver and serves HSM operations through it.")
 	gatewayStartCmd.Flags().String("listen-address", "", "stable host:port advertised for direct gateway connections")
 	gatewayStartCmd.Flags().String("bind", "", "local host:port to bind for a direct gateway (defaults to all interfaces on the configured direct port)")
+	gatewayStartCmd.Flags().Bool("auto-update", true, "install new gateway releases when Infisical asks for them. Set to false, or set INFISICAL_GATEWAY_AUTO_UPDATE=false, to keep the version installed on this host")
 
 	// Systemd install command flags
 	gatewaySystemdInstallCmd.Flags().String("token", "", "enrollment token or access token for authenticating with Infisical")
@@ -776,6 +795,7 @@ func init() {
 	gatewaySystemdInstallCmd.Flags().String("pkcs11-module", "", "absolute path to a PKCS#11 driver (e.g. /opt/fortanix/pkcs11/fortanix_pkcs11.so). When set, the systemd service starts the gateway with the PKCS#11 driver loaded for HSM operations.")
 	gatewaySystemdInstallCmd.Flags().String("listen-address", "", "stable host:port advertised for direct gateway connections")
 	gatewaySystemdInstallCmd.Flags().String("bind", "", "local host:port to bind for a direct gateway (defaults to all interfaces on the configured direct port)")
+	gatewaySystemdInstallCmd.Flags().Bool("auto-update", true, "let the service install new gateway releases when Infisical asks for them. Set to false to keep the version installed on this host")
 
 	// Wire up command hierarchy
 	gatewaySystemdCmd.AddCommand(gatewaySystemdInstallCmd)

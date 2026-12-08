@@ -384,6 +384,7 @@
   "infisical gateway": {},
   "infisical gateway start": {
     "auth-method": "|string|",
+    "auto-update": "|bool|true",
     "bind": "|string|",
     "client-id": "|string|",
     "client-secret": "|string|",
@@ -406,6 +407,7 @@
   },
   "infisical gateway systemd": {},
   "infisical gateway systemd install": {
+    "auto-update": "|bool|true",
     "bind": "|string|",
     "domain": "|string|",
     "enroll-method": "|string|",
