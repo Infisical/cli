@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -64,10 +65,7 @@ func (p *PostgresProxy) columnMasked(field pgproto3.FieldDescription) bool {
 		// A system column such as ctid, which no rule can name.
 		return rules.Hides(nil)
 	}
-	if rules.ShowOnly() && isReadableCatalog(table) {
-		return false
-	}
-	return rules.Hides([]string{table.schema, table.name, column})
+	return columnHidden(rules, table, column)
 }
 
 // A whole-row reference, such as SELECT u FROM users u, holds every column of the table, so it's masked if any
@@ -75,12 +73,10 @@ func (p *PostgresProxy) columnMasked(field pgproto3.FieldDescription) bool {
 func wholeRowMasked(rules *masking.ColumnRules, table *pgTable) bool {
 	if table.wholeRow == nil {
 		hidden := false
-		if !rules.ShowOnly() || !isReadableCatalog(table) {
-			for _, column := range table.columns {
-				if rules.Hides([]string{table.schema, table.name, column}) {
-					hidden = true
-					break
-				}
+		for _, column := range table.columns {
+			if columnHidden(rules, table, column) {
+				hidden = true
+				break
 			}
 		}
 		table.wholeRow = &hidden
@@ -88,32 +84,56 @@ func wholeRowMasked(rules *masking.ColumnRules, table *pgTable) bool {
 	return *table.wholeRow
 }
 
-// Clients read the system catalogs to describe tables, but these relations hold sample values of user columns,
-// other sessions' query text, or stored passwords, such as the one a user mapping keeps for a foreign server.
-var pgSensitiveCatalogRelations = map[string]map[string]bool{
+func columnHidden(rules *masking.ColumnRules, table *pgTable, column string) bool {
+	if rules.ShowOnly() && isReadableCatalog(table, column) {
+		return false
+	}
+	return rules.Hides([]string{table.schema, table.name, column})
+}
+
+// Clients read the system catalogs to describe tables, but these columns hold sample values of user columns,
+// other sessions' query text, or credentials, such as the passwords and API keys that foreign data wrappers keep
+// in their options. A relation mapped to nil is sensitive as a whole.
+var pgSensitiveCatalogColumns = map[string]map[string][]string{
 	"pg_catalog": {
-		"pg_stats":              true,
-		"pg_stats_ext":          true,
-		"pg_stats_ext_exprs":    true,
-		"pg_statistic":          true,
-		"pg_statistic_ext_data": true,
-		"pg_stat_activity":      true,
-		"pg_user_mapping":       true,
-		"pg_user_mappings":      true,
-		"pg_authid":             true,
-		"pg_shadow":             true,
-		"pg_subscription":       true,
-		"pg_largeobject":        true,
+		"pg_stats":                nil,
+		"pg_stats_ext":            nil,
+		"pg_stats_ext_exprs":      nil,
+		"pg_statistic":            nil,
+		"pg_statistic_ext_data":   nil,
+		"pg_authid":               nil,
+		"pg_shadow":               nil,
+		"pg_largeobject":          nil,
+		"pg_stat_activity":        {"query"},
+		"pg_subscription":         {"subconninfo"},
+		"pg_user_mapping":         {"umoptions"},
+		"pg_user_mappings":        {"umoptions"},
+		"pg_foreign_data_wrapper": {"fdwoptions"},
+		"pg_foreign_server":       {"srvoptions"},
+		"pg_foreign_table":        {"ftoptions"},
+		"pg_attribute":            {"attfdwoptions"},
 	},
 	"information_schema": {
-		"user_mapping_options": true,
-		"_pg_user_mappings":    true,
+		"_pg_user_mappings":            {"umoptions"},
+		"_pg_foreign_data_wrappers":    {"fdwoptions"},
+		"_pg_foreign_servers":          {"srvoptions"},
+		"_pg_foreign_tables":           {"ftoptions"},
+		"_pg_foreign_table_columns":    {"attfdwoptions"},
+		"user_mapping_options":         {"option_value"},
+		"foreign_data_wrapper_options": {"option_value"},
+		"foreign_server_options":       {"option_value"},
+		"foreign_table_options":        {"option_value"},
+		"column_options":               {"option_value"},
 	},
 }
 
-func isReadableCatalog(table *pgTable) bool {
-	sensitive, ok := pgSensitiveCatalogRelations[table.schema]
-	return ok && !sensitive[table.name]
+func isReadableCatalog(table *pgTable, column string) bool {
+	relations, ok := pgSensitiveCatalogColumns[table.schema]
+	if !ok {
+		return false
+	}
+	columns, sensitive := relations[table.name]
+	return !sensitive || (columns != nil && !slices.Contains(columns, column))
 }
 
 func (p *PostgresProxy) resolveTable(oid uint32) (*pgTable, error) {

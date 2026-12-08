@@ -682,3 +682,27 @@ func TestColumnMaskingShowOnlyMasksCatalogsThatHoldDataOrPasswords(t *testing.T)
 		t.Error("pg_class was masked, which client tools read to list tables")
 	}
 }
+
+func TestColumnMaskingShowOnlyMasksForeignDataWrapperOptions(t *testing.T) {
+	const foreignServerOID, serverOptionsOID = 12010, 12011
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0)
+	catalog := p.catalog.(*stubCatalog)
+	catalog.tables[foreignServerOID] = &pgTable{schema: "pg_catalog", name: "pg_foreign_server",
+		columns: map[int16]string{1: "srvname", 2: "srvoptions"}}
+	catalog.tables[serverOptionsOID] = &pgTable{schema: "information_schema", name: "foreign_server_options",
+		columns: map[int16]string{1: "option_name", 2: "option_value"}}
+
+	if !p.columnMasked(sourcedField("srvoptions", foreignServerOID, 2, pgtype.TextArrayOID)) {
+		t.Error("pg_foreign_server.srvoptions was shown with no columns listed")
+	}
+	if !p.columnMasked(sourcedField("option_value", serverOptionsOID, 2, pgtype.TextOID)) {
+		t.Error("information_schema.foreign_server_options.option_value was shown with no columns listed")
+	}
+	if !p.columnMasked(sourcedField("s", foreignServerOID, 0, 12012)) {
+		t.Error("a whole pg_foreign_server row was shown with the server's options in it")
+	}
+	if p.columnMasked(sourcedField("srvname", foreignServerOID, 1, pgtype.NameOID)) ||
+		p.columnMasked(sourcedField("option_name", serverOptionsOID, 1, pgtype.NameOID)) {
+		t.Error("a foreign server's name was masked, which client tools read to list servers")
+	}
+}
