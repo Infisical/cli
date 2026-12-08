@@ -752,7 +752,7 @@ const budgetChunk = 32 << 10
 func readWithBudget(r io.Reader, limit int, budget bufferBudget, mustDeliver bool) ([]byte, func(), error) {
 	var buf bytes.Buffer
 	held := 0
-	release := func() { budget.give(held) }
+	release := func() { budget.give(held); held = 0 }
 	chunk := make([]byte, budgetChunk)
 	for {
 		n, err := r.Read(chunk)

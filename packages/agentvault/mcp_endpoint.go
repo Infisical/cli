@@ -51,6 +51,9 @@ const mcpSessionUploadBytes = 64 << 20
 // everyone else's.
 const mcpSessionListBytes = 64 << 20
 
+// Requests that may wait on token checks at once, as many as the endpoint has connections.
+const mcpMaxTokenWaits = 256
+
 // How long a request's body may take to arrive, counted from when the request does. A variable so tests can
 // shorten it.
 var mcpBodyReadTimeout = 60 * time.Second
@@ -158,6 +161,8 @@ type mcpEndpoint struct {
 	listSlots   chan struct{}
 	// Open listens across every session, which hold a connection each for up to mcpListenMaxLife.
 	listenSlots chan struct{}
+	// Requests waiting on a token check, which share one lookup per token and so aren't bounded by the budget.
+	tokenWaits atomic.Int64
 	// The longest one tool call may run, mcpCallMaxDuration outside tests.
 	callMax   time.Duration
 	closing   chan struct{}
@@ -328,7 +333,15 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 	}
 
 	rc = &mcpRequestCtx{e: e, cfg: cfg, token: token, acceptsSSE: acceptsEventStream(r.Header)}
+	// While Infisical is slow, requests with one token all wait on its single lookup, so their number is capped.
+	if e.tokenWaits.Add(1) > mcpMaxTokenWaits {
+		e.tokenWaits.Add(-1)
+		entry.decision, entry.status, entry.reason = decisionError, http.StatusServiceUnavailable, mcpSignInBudgetSpent
+		e.writeUnavailable(w, "Too many sign-ins are being checked right now. Try again in a moment.", "1")
+		return
+	}
 	found, err := e.ps.mcpCache.lookup(token, func() bool { return e.budget.admit(claims.TokenVersionID) })
+	e.tokenWaits.Add(-1)
 	freeLimit := false
 	switch {
 	// Tool call slots and server connections are keyed by the session, so sign-ins without one would share them.
@@ -372,6 +385,7 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 	}
 	body, release, fail := e.readBody(w, r, uploader)
 	defer release()
+	rc.releaseBody = release
 	if fail != nil {
 		entry.status, entry.reason = fail.status, fail.message
 		writeMCPHTTPError(w, nil, fail)
@@ -473,7 +487,9 @@ type mcpRequestCtx struct {
 	freeLimit  bool
 	// The refusal behind freeLimit, whose message names the limit and when it resets.
 	freeLimitErr error
-	log          *mcpRequestLog
+	// Gives back the request body's share of the buffer budget; safe to call more than once.
+	releaseBody func()
+	log         *mcpRequestLog
 
 	mu               sync.Mutex
 	upstreamRequests int
@@ -785,6 +801,11 @@ func (e *mcpEndpoint) serveListen(w http.ResponseWriter, r *http.Request, rc *mc
 		rc.log.status = http.StatusTooManyRequests
 		writeMCPJSON(w, http.StatusTooManyRequests, jsonrpcErrorBody(rc.msg.id, jsonrpcInternalError, "Too many subscriptions are open on this proxy. Try again later.", nil))
 		return
+	}
+	// The stream can stay open for mcpListenMaxLife and needs only the request's id, so the body is let go first.
+	rc.msg = &inboundMCP{id: append(json.RawMessage(nil), rc.msg.id...), method: rc.msg.method}
+	if rc.releaseBody != nil {
+		rc.releaseBody()
 	}
 	meta := map[string]json.RawMessage{mcpMetaSubscriptionID: rc.msg.id}
 	stream := newMCPEventStream(w)

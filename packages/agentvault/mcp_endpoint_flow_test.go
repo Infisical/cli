@@ -1519,6 +1519,53 @@ func TestMCPEndpointCapsListensAcrossSessions(t *testing.T) {
 	}
 }
 
+func TestMCPListenGivesBackItsBodyBeforeStreaming(t *testing.T) {
+	te := newMCPTestEndpoint(t, nil)
+	body, header := modernCall(1, "subscriptions/listen", map[string]any{"pad": strings.Repeat("x", 1<<20)})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, te.server.URL+"/mcp", strings.NewReader(body))
+	req.Header = header.Clone()
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+te.token())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("listen = %d", resp.StatusCode)
+	}
+	waitForMCP(t, "the listen's body to be given back while it streams", func() bool {
+		te.ps.mcp.uploads.mu.Lock()
+		defer te.ps.mcp.uploads.mu.Unlock()
+		return te.ps.mcp.buffered.used.Load() == 0 && len(te.ps.mcp.uploads.used) == 0
+	})
+	cancel()
+	resp.Body.Close()
+	waitForMCP(t, "the budget to stay balanced after the stream ends", func() bool { return te.ps.mcp.buffered.used.Load() == 0 })
+}
+
+func TestMCPEndpointCapsRequestsWaitingOnTokenChecks(t *testing.T) {
+	te := newMCPTestEndpoint(t, nil)
+	body, header := modernCall(1, "tools/list", nil)
+	te.ps.mcp.tokenWaits.Store(mcpMaxTokenWaits)
+	if reply := te.post(t, te.token(), body, header); reply.status != http.StatusServiceUnavailable || !strings.Contains(reply.body, "Too many sign-ins are being checked") {
+		t.Fatalf("a request past the waiting cap = %d %s", reply.status, reply.body)
+	}
+	if got := te.ps.mcp.tokenWaits.Load(); got != mcpMaxTokenWaits {
+		t.Fatalf("a refused request left %d waiting, want %d", got, mcpMaxTokenWaits)
+	}
+	te.ps.mcp.tokenWaits.Store(0)
+	if reply := te.post(t, te.token(), body, header); reply.status != http.StatusOK {
+		t.Fatalf("a request under the cap = %d %s", reply.status, reply.body)
+	}
+	if got := te.ps.mcp.tokenWaits.Load(); got != 0 {
+		t.Fatalf("a finished request left %d waiting", got)
+	}
+}
+
 func TestMCPServerURLWithAnInternationalHostIsSentAsPunycode(t *testing.T) {
 	for raw, want := range map[string]string{
 		"https://bücher.example/mcp":      "xn--bcher-kva.example",
