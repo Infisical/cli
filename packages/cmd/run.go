@@ -473,9 +473,20 @@ func fetchSecrets(request models.GetMultiPathSecretsParameters, projectConfigDir
 	return allSecrets, nil
 }
 
+// Windows treats Api_Key and API_KEY as one variable.
+var envNamesIgnoreCase = util.IsWindows
+
+func envNameKey(name string) string {
+	if envNamesIgnoreCase {
+		return strings.ToUpper(name)
+	}
+	return name
+}
+
 func formatSecretsForShell(secrets []models.SingleEnvironmentVariable, preferLocalEnv bool) models.InjectableEnvironmentResult {
 	secretsByKey := getSecretsByKeys(secrets)
 	environmentVariables := make(map[string]string)
+	localNames := make(map[string]bool)
 
 	// add all existing environment vars
 	for _, s := range os.Environ() {
@@ -483,6 +494,7 @@ func formatSecretsForShell(secrets []models.SingleEnvironmentVariable, preferLoc
 		key := kv[0]
 		value := kv[1]
 		environmentVariables[key] = value
+		localNames[envNameKey(key)] = true
 	}
 
 	// check to see if there are any reserved key words in secrets to inject
@@ -493,7 +505,7 @@ func formatSecretsForShell(secrets []models.SingleEnvironmentVariable, preferLoc
 	injectedSecrets := make([]models.SingleEnvironmentVariable, 0, len(secretsByKey))
 	var keptLocal []string
 	for k, v := range secretsByKey {
-		if _, isLocal := environmentVariables[k]; preferLocalEnv && isLocal {
+		if preferLocalEnv && localNames[envNameKey(k)] {
 			keptLocal = append(keptLocal, k)
 			continue
 		}

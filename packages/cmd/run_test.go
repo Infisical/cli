@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"fmt"
 	"os"
+	"runtime"
 	"testing"
 
 	"github.com/Infisical/infisical-merge/packages/models"
@@ -13,6 +15,15 @@ func secretsFrom(kv map[string]string) []models.SingleEnvironmentVariable {
 		secrets = append(secrets, models.SingleEnvironmentVariable{Key: k, Value: v})
 	}
 	return secrets
+}
+
+func lookupEnv(env []string, name string) string {
+	for k, v := range envToMap(env) {
+		if envNameKey(k) == envNameKey(name) {
+			return v
+		}
+	}
+	return ""
 }
 
 // unsetEnv removes key for the test; t.Setenv first so the original value comes back afterwards.
@@ -84,7 +95,7 @@ func TestFormatSecretsForShellKeepsReservedNamesFiltered(t *testing.T) {
 	for _, preferLocalEnv := range []bool{false, true} {
 		result := formatSecretsForShell(secretsFrom(map[string]string{"PATH": "/from/infisical"}), preferLocalEnv)
 
-		if got := envToMap(result.Variables)["PATH"]; got != localPath {
+		if got := lookupEnv(result.Variables, "PATH"); got != localPath {
 			t.Errorf("preferLocalEnv=%v: PATH = %q, want the local %q", preferLocalEnv, got, localPath)
 		}
 		if result.SecretsCount != 0 {
@@ -111,5 +122,35 @@ func TestFormatSecretsForShellETagIgnoresHiddenSecrets(t *testing.T) {
 	}
 	if etag("v1", "v2") == base {
 		t.Error("changing an injected secret left the ETag unchanged")
+	}
+}
+
+func TestFormatSecretsForShellIgnoresNameCaseWhereTheOSDoes(t *testing.T) {
+	const (
+		localName  = "Infisical_Test_Run_Mixed_Case"
+		secretName = "INFISICAL_TEST_RUN_MIXED_CASE"
+	)
+	t.Setenv(localName, "local")
+	unsetEnv(t, secretName)
+
+	for _, ignoreCase := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ignoreCase=%v", ignoreCase), func(t *testing.T) {
+			if runtime.GOOS == "windows" && !ignoreCase {
+				t.Skip("Windows variable names are always case-insensitive")
+			}
+			original := envNamesIgnoreCase
+			envNamesIgnoreCase = ignoreCase
+			t.Cleanup(func() { envNamesIgnoreCase = original })
+
+			result := formatSecretsForShell(secretsFrom(map[string]string{secretName: "from-infisical"}), true)
+
+			_, injected := envToMap(result.Variables)[secretName]
+			if injected != !ignoreCase {
+				t.Errorf("%s injected = %v, want %v", secretName, injected, !ignoreCase)
+			}
+			if got := envToMap(result.Variables)[localName]; got != "local" {
+				t.Errorf("%s = %q, want %q", localName, got, "local")
+			}
+		})
 	}
 }
