@@ -67,12 +67,22 @@ type fakeKubernetesAPI struct {
 	listBody string
 	// Answers every request with 101 Switching Protocols and leaves the connection open.
 	upgrade bool
+	// TLS connections the scanner opened.
+	connections int
 }
 
 func newFakeKubernetesAPI(t *testing.T, secrets ...fakeSecret) *fakeKubernetesAPI {
 	t.Helper()
 	f := &fakeKubernetesAPI{secrets: secrets, pageSize: 2, listStatus: map[string]int{}, failFromPage: map[string]int{}, hangFromPage: map[string]int{}}
-	f.server = httptest.NewTLSServer(http.HandlerFunc(f.serve))
+	f.server = httptest.NewUnstartedServer(http.HandlerFunc(f.serve))
+	f.server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			f.mu.Lock()
+			f.connections++
+			f.mu.Unlock()
+		}
+	}
+	f.server.StartTLS()
 	t.Cleanup(f.server.Close)
 	return f
 }
@@ -420,6 +430,20 @@ func TestKubernetesScanListsOnlyRequestedNamespaces(t *testing.T) {
 	}
 	if got := api.seen(); !slices.Equal(got, wantRequests) {
 		t.Fatalf("unexpected requests:\n got %v\nwant %v", got, wantRequests)
+	}
+}
+
+func TestKubernetesScanOpensAConnectionPerRequest(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "a-tls"), certs.tlsSecret("web", "b-tls"), certs.tlsSecret("web", "c-tls"))
+
+	if _, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"web"}, defaultKubernetesScanLimits); err != nil {
+		t.Fatal(err)
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if requests := len(api.requests); api.connections != requests {
+		t.Fatalf("expected no idle connection to be reused, got %d connections for %d requests", api.connections, requests)
 	}
 }
 

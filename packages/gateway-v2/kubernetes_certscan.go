@@ -155,6 +155,9 @@ func scanKubernetesCertificates(ctx context.Context, target kubernetesAPITarget,
 		DialContext:         (&net.Dialer{Timeout: kubernetesDialTimeout}).DialContext,
 		TLSClientConfig:     target.tlsConfig,
 		TLSHandshakeTimeout: kubernetesDialTimeout,
+		// Go logs bytes that arrive on an idle kept-alive connection straight to stderr, where the redactor never sees
+		// them, so every request gets its own connection.
+		DisableKeepAlives: true,
 	}
 	defer transport.CloseIdleConnections()
 	s := &kubernetesScanner{
@@ -357,8 +360,6 @@ func (s *kubernetesScanner) listPage(ctx context.Context, namespace, path string
 	if err != nil {
 		return "", s.pageFailure(ctx, namespace, s.pageErrorText(err), readEarlierPages), nil
 	}
-	// Reading to the end of the body is what lets the next page reuse this connection.
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxKubernetesObjectBytes))
 	return next, "", nil
 }
 
