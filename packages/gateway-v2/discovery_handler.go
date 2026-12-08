@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -80,11 +81,14 @@ func serveRPCOverTLS(
 	defer cancel()
 	opCtx = context.WithValue(opCtx, rpcTargetContextKey{},
 		rpcTarget{forwardConfig.TargetHost, forwardConfig.TargetPort, forwardConfig.TargetPorts})
+	after := &afterResponse{}
+	defer after.run()
+	opCtx = context.WithValue(opCtx, afterResponseContextKey{}, after)
 	req = req.WithContext(opCtx)
 
 	rw := newBufferedResponseWriter()
 	dispatchRPC(mux, rw, req, logLabel)
-	if err := rw.writeTo(conn); err != nil {
+	if err := writeResponseWithin(conn, rw, rpcResponseWriteTimeout); err != nil {
 		return fmt.Errorf("failed to write response: %w", err)
 	}
 	log.Debug().Str("path", req.URL.Path).Int("status", rw.status).Msg(logLabel + ": response written")
@@ -101,6 +105,53 @@ func dispatchRPC(handler http.Handler, rw *bufferedResponseWriter, req *http.Req
 		}
 	}()
 	handler.ServeHTTP(rw, req)
+}
+
+// Generous for the largest response over a slow relay, but a caller that stops reading can't hold the response, or
+// what is released after it, forever.
+const rpcResponseWriteTimeout = 2 * time.Minute
+
+func writeResponseWithin(conn *tls.Conn, rw *bufferedResponseWriter, timeout time.Duration) error {
+	// Closing the connection is what unblocks the write on any transport, relay included.
+	return runWithin(func() error { return rw.writeTo(conn) }, conn.Close, timeout)
+}
+
+// runWithin runs work and, if it is still running after timeout, calls abort and waits for work to return.
+func runWithin(work func() error, abort func() error, timeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() { done <- work() }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		_ = abort()
+		<-done
+		return errors.New("timed out writing the response")
+	}
+}
+
+type afterResponseContextKey struct{}
+
+// afterResponse holds what a handler releases only once its response is written, such as a scan slot, so the
+// response still counts against the limit while it waits in memory.
+type afterResponse struct{ releases []func() }
+
+func (a *afterResponse) run() {
+	for _, release := range a.releases {
+		release()
+	}
+}
+
+// releaseAfterResponse returns what a handler defers: nothing when serveRPCOverTLS runs release after writing the
+// response, and release itself when the handler was called some other way.
+func releaseAfterResponse(ctx context.Context, release func()) func() {
+	if after, ok := ctx.Value(afterResponseContextKey{}).(*afterResponse); ok {
+		after.releases = append(after.releases, release)
+		return func() {}
+	}
+	return release
 }
 
 func serveDiscoveryOverTLS(ctx context.Context, conn *tls.Conn, reader *bufio.Reader, forwardConfig *ForwardConfig) error {

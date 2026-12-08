@@ -27,6 +27,10 @@ const (
 
 	kubernetesAuthMethodGateway = "gateway"
 	kubernetesAuthMethodToken   = "token"
+
+	// The address the platform binds a scan with the gateway's own service account to.
+	kubernetesInClusterAPIHost = "kubernetes.default.svc.cluster.local"
+	kubernetesInClusterAPIPort = 443
 )
 
 // A scan holds its certificate pool until the response is sent, so it gets as few slots as a Windows store scan.
@@ -36,10 +40,12 @@ var kubernetesNamespacePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9
 
 var kubernetesAPIHostnamePattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
 
-// kubernetesAPIAddress joins host and port only once the host is an IP address or a DNS name, so a host such as
-// "user@other.example" can never be read as user info that points the request, and the token, at another server.
+// kubernetesAPIAddress joins host and port only once the host is an IP address or a DNS name, which may end in the
+// root dot, so a host such as "user@other.example" can never be read as user info that points the request, and the
+// token, at another server.
 func kubernetesAPIAddress(host string, port int) (string, bool) {
-	validHost := net.ParseIP(host) != nil || (len(host) <= 253 && kubernetesAPIHostnamePattern.MatchString(host))
+	name := strings.TrimSuffix(host, ".")
+	validHost := net.ParseIP(host) != nil || (len(name) <= 253 && kubernetesAPIHostnamePattern.MatchString(name))
 	if !validHost || port < 1 || port > 65535 {
 		return "", false
 	}
@@ -129,6 +135,13 @@ func handleDiscoveryScanKubernetesCertificates(w http.ResponseWriter, r *http.Re
 
 	var apiTarget kubernetesAPITarget
 	if req.AuthMethod == kubernetesAuthMethodGateway {
+		// The pod's credentials are used only for a request the platform signed for the in-cluster API, so a
+		// certificate signed for another target can't read this cluster's secrets.
+		target, _ := r.Context().Value(rpcTargetContextKey{}).(rpcTarget)
+		if !strings.EqualFold(strings.TrimSuffix(target.host, "."), kubernetesInClusterAPIHost) || target.port != kubernetesInClusterAPIPort {
+			writeRPCError(w, http.StatusBadRequest, "The request is not bound to the gateway's own Kubernetes cluster")
+			return
+		}
 		// Read on every scan: the projected service account token rotates.
 		config, err := loadKubernetesInClusterConfig()
 		if err != nil {
@@ -168,7 +181,7 @@ func handleDiscoveryScanKubernetesCertificates(w http.ResponseWriter, r *http.Re
 	defer cancelWait()
 	select {
 	case kubernetesCertScanSlots <- struct{}{}:
-		defer func() { <-kubernetesCertScanSlots }()
+		defer releaseAfterResponse(r.Context(), func() { <-kubernetesCertScanSlots })()
 	case <-waitCtx.Done():
 		log.Warn().Int("concurrency", kubernetesCertScanConcurrency).Msg("certscan: no free scan slot, rejecting Kubernetes certificate scan")
 		writeRPCError(w, http.StatusServiceUnavailable, "The gateway is busy with other certificate scans. Try again shortly.")

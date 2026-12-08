@@ -921,6 +921,8 @@ func TestKubernetesAPIAddressAcceptsOnlyAHostAndPort(t *testing.T) {
 		{"10.43.0.1", 443, "10.43.0.1:443"},
 		{"fd00::1", 6443, "[fd00::1]:6443"},
 		{"k8s.example.com", 6443, "k8s.example.com:6443"},
+		{"k8s.example.com.", 6443, "k8s.example.com.:6443"},
+		{"k8s..example.com", 6443, ""},
 		{"user@other.example.com", 6443, ""},
 		{"k8s.example.com/path", 6443, ""},
 		{"k8s.example.com:1", 6443, ""},
@@ -1035,14 +1037,63 @@ func TestKubernetesScanRPCGatewayMethodUsesThePodServiceAccount(t *testing.T) {
 	}
 	t.Cleanup(func() { loadKubernetesInClusterConfig = previous })
 
-	// A token in the body and the cert-bound target are both ignored for this method.
+	// A token in the body is ignored for this method, and the request must be bound to the in-cluster API.
 	body := map[string]any{"authMethod": "gateway", "token": "ignored-token", "maxSecrets": 100}
-	got := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: "203.0.113.1", port: 6443})
+	got := callKubernetesScanRPC(t, http.MethodPost, body, rpcTarget{host: kubernetesInClusterAPIHost, port: kubernetesInClusterAPIPort})
 	if got.status != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", got.status, got.raw)
 	}
 	if len(got.result.Secrets) != 1 || got.result.Secrets[0].Name != "web-tls" {
 		t.Fatalf("unexpected result: %s", got.raw)
+	}
+}
+
+func TestKubernetesScanRPCGatewayMethodNeedsTheInClusterTarget(t *testing.T) {
+	previous := loadKubernetesInClusterConfig
+	loaded := false
+	loadKubernetesInClusterConfig = func() (kubernetesInClusterConfig, error) {
+		loaded = true
+		return kubernetesInClusterConfig{}, errors.New("not expected")
+	}
+	t.Cleanup(func() { loadKubernetesInClusterConfig = previous })
+
+	for _, target := range []rpcTarget{{host: "203.0.113.1", port: 6443}, {host: kubernetesInClusterAPIHost, port: 6443}, {}} {
+		got := callKubernetesScanRPC(t, http.MethodPost, map[string]any{"authMethod": "gateway", "maxSecrets": 100}, target)
+		if got.status != http.StatusBadRequest || loaded {
+			t.Fatalf("expected a 400 before the pod's credentials are read for target %+v, got %d", target, got.status)
+		}
+	}
+}
+
+func TestReleaseAfterResponse(t *testing.T) {
+	released := 0
+	release := func() { released++ }
+
+	releaseAfterResponse(context.Background(), release)()
+	if released != 1 {
+		t.Fatalf("called outside an RPC connection, the release runs when the handler returns, got %d", released)
+	}
+
+	after := &afterResponse{}
+	ctx := context.WithValue(context.Background(), afterResponseContextKey{}, after)
+	releaseAfterResponse(ctx, release)()
+	if released != 1 {
+		t.Fatal("called on an RPC connection, the release waits for the response to be written")
+	}
+	after.run()
+	if released != 2 {
+		t.Fatalf("expected the release to run after the response, got %d", released)
+	}
+}
+
+func TestRunWithinAbortsAWriteThatStalls(t *testing.T) {
+	unblock := make(chan struct{})
+	err := runWithin(func() error { <-unblock; return nil }, func() error { close(unblock); return nil }, 50*time.Millisecond)
+	if err == nil {
+		t.Fatal("expected a stalled write to time out")
+	}
+	if err := runWithin(func() error { return nil }, func() error { t.Fatal("a finished write is not aborted"); return nil }, time.Second); err != nil {
+		t.Fatal(err)
 	}
 }
 
