@@ -594,12 +594,19 @@ func hookHeaders(header http.Header) map[string][]string {
 	return out
 }
 
-// hookHeadersFor leaves out the upstream session id on the MCP endpoint's requests: the proxy holds it, not the
-// app, and a server that takes no credential would accept it alone.
+// hookHeadersFor leaves out what the proxy itself puts on the MCP endpoint's requests: the upstream session id, which
+// a server that takes no credential would accept alone, and the Mcp-Param headers, which carry body values with
+// their substitutions already applied. The body the hook sees still has the placeholders.
 func hookHeadersFor(t tunnel, header http.Header) map[string][]string {
 	out := hookHeaders(header)
 	if t.via == viaMCPEndpoint {
 		delete(out, strings.ToLower(mcpSessionIDHeader))
+		prefix := strings.ToLower(mcpParamHeaderPrefix)
+		for name := range out {
+			if strings.HasPrefix(name, prefix) {
+				delete(out, name)
+			}
+		}
 	}
 	return out
 }

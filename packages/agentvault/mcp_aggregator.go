@@ -658,8 +658,8 @@ func (t *mcpTool) paramHeaders(arguments json.RawMessage, subs []substitution) m
 		var encoded string
 		switch v := value.(type) {
 		case string:
-			v = substituteBodyValue(v, subs)
-			if len(v) > mcpMaxParamHeaderBytes {
+			v, fits := substituteBodyValue(v, subs)
+			if !fits || len(v) > mcpMaxParamHeaderBytes {
 				return nil
 			}
 			encoded = encodeMCPHeaderValue(v)
@@ -688,14 +688,18 @@ func (t *mcpTool) paramHeaders(arguments json.RawMessage, subs []substitution) m
 
 // substituteBodyValue applies the service's body substitutions to a value the header mirrors from the body, so the
 // header carries what the body will once forward substitutes it. It runs before encoding, which would otherwise hide
-// the placeholder.
-func substituteBodyValue(value string, subs []substitution) string {
+// the placeholder, and refuses a value the substitutions would grow past the header cap before building it.
+func substituteBodyValue(value string, subs []substitution) (string, bool) {
 	for _, sub := range subs {
 		if sub.surfaces[surfaceBody] && sub.placeholder != "" {
-			value = strings.ReplaceAll(value, sub.placeholder, string(sub.value))
+			replaced, ok := replaceWithinLimit(value, sub.placeholder, string(sub.value), mcpMaxParamHeaderBytes)
+			if !ok {
+				return "", false
+			}
+			value = replaced
 		}
 	}
-	return value
+	return value, true
 }
 
 // safeJSONInteger returns the value of a JSON number that is a whole number within ±mcpMaxSafeInteger, however it

@@ -2707,12 +2707,24 @@ func TestMCPParamHeadersOverTheCapSendNone(t *testing.T) {
 // The endpoint enforces a service's allowlist itself, so its exchanges are not rewritten on the way back, while an
 // agent's still are.
 func TestHookPayloadLeavesOutTheEndpointsSessionID(t *testing.T) {
-	header := http.Header{mcpSessionIDHeader: {"s-1"}, "Accept": {"application/json"}}
-	if got := hookHeadersFor(tunnel{via: viaMCPEndpoint}, header); got["mcp-session-id"] != nil || got["accept"] == nil {
+	header := http.Header{mcpSessionIDHeader: {"s-1"}, "Accept": {"application/json"}, mcpParamHeaderPrefix + "Team": {"eng"}}
+	got := hookHeadersFor(tunnel{via: viaMCPEndpoint}, header)
+	if got["mcp-session-id"] != nil || got["mcp-param-team"] != nil || got["accept"] == nil {
 		t.Fatalf("endpoint hook headers = %v", got)
 	}
-	if got := hookHeadersFor(tunnel{}, header); got["mcp-session-id"] == nil {
-		t.Fatalf("an agent's own session id was dropped: %v", got)
+	if got := hookHeadersFor(tunnel{}, header); got["mcp-session-id"] == nil || got["mcp-param-team"] == nil {
+		t.Fatalf("an agent's own headers were dropped: %v", got)
+	}
+}
+
+func TestMCPParamHeaderSubstitutionStopsAtTheCap(t *testing.T) {
+	tool := &mcpTool{headers: []mcpParamHeader{{name: "Team", path: []string{"team"}}}}
+	sub := substitution{placeholder: "{{K}}", surfaces: map[string]bool{surfaceBody: true}, value: []byte(strings.Repeat("s", 1<<10))}
+	if got := tool.paramHeaders(json.RawMessage(`{"team":"`+strings.Repeat("{{K}}", 16)+`"}`), []substitution{sub}); got != nil {
+		t.Fatalf("a value its substitutions grow past the cap = %d headers", len(got))
+	}
+	if got := tool.paramHeaders(json.RawMessage(`{"team":"{{K}}"}`), []substitution{sub}); got["Team"] != string(sub.value) {
+		t.Fatalf("a value within the cap = %v", got)
 	}
 }
 
