@@ -431,7 +431,9 @@ func readMCPStream(ctx context.Context, body io.Reader, id string, limit int, bu
 		_, _ = src.Discard(3)
 	}
 	var data, line []byte
-	held := 0
+	// lineHeld is the part of held the current line was charged, given back once the line is handled except for
+	// what it adds to data, so lines the proxy ignores never pile up in the budget.
+	held, lineHeld := 0, 0
 	// A CRLF a read split in two arrives as a line ending in CR and then a lone LF, which is not a blank line.
 	afterCR := false
 	defer func() { budget.give(held) }()
@@ -443,13 +445,14 @@ func readMCPStream(ctx context.Context, body io.Reader, id string, limit int, bu
 			return mustDeliver
 		}
 		held += n
+		lineHeld += n
 		return true
 	}
 	dispatch := func() (map[string]json.RawMessage, bool) {
 		defer func() {
 			// Dropped rather than truncated, so a large event's array isn't kept for the rest of the stream uncounted.
 			budget.give(held)
-			held, data = 0, nil
+			held, lineHeld, data = 0, 0, nil
 		}()
 		if len(data) == 0 {
 			return nil, false
@@ -484,13 +487,18 @@ func readMCPStream(ctx context.Context, body io.Reader, id string, limit int, bu
 				}
 			default:
 				if value, ok := sseDataValue(line); ok {
+					kept := len(data)
 					if len(data) > 0 {
 						data = append(data, '\n')
 					}
 					data = append(data, value...)
+					lineHeld -= min(lineHeld, len(data)-kept)
 				}
 			}
 			line = nil
+			budget.give(lineHeld)
+			held -= lineHeld
+			lineHeld = 0
 		}
 		if err == io.EOF {
 			if reply, done := dispatch(); done {
@@ -682,10 +690,12 @@ func validMCPSessionID(id string) bool {
 // it there. Sent in the background, after the client has gone.
 func (rc *mcpRequestCtx) cancelLegacy(svc *resolvedService, up *mcpServerConn, id string) {
 	_, session, version := up.state()
+	// Only what send needs, so the call's arguments aren't kept alive after the request has given them back.
+	cancelRC := &mcpRequestCtx{e: rc.e, token: rc.token, found: rc.found}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), mcpCancelTimeout)
 		defer cancel()
-		rc.send(ctx, svc, mcpOutbound{
+		cancelRC.send(ctx, svc, mcpOutbound{
 			httpMethod: http.MethodPost,
 			method:     "notifications/cancelled",
 			era:        mcpEraLegacy,

@@ -1509,6 +1509,36 @@ func TestReadMCPStreamGivesBackALargeIgnoredEvent(t *testing.T) {
 	}
 }
 
+func TestReadMCPStreamCountsOnlyTheEventItHolds(t *testing.T) {
+	src, sink := io.Pipe()
+	budget := newByteBudget(4 << 20)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := readMCPStream(ctx, src, "av-1", 8<<20, budget, false, nil)
+		done <- err
+	}()
+	// More comment lines than the whole budget, with no blank line to end an event: each is let go once read.
+	comment := ": " + strings.Repeat("c", 1<<10) + "\n"
+	for i := 0; i < 6<<10; i++ {
+		if _, err := io.WriteString(sink, comment); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitForMCP(t, "the comment lines to be given back", func() bool { return budget.used.Load() < 4<<10 })
+	// A data line stays counted for as long as its event is held.
+	if _, err := io.WriteString(sink, "data: "+strings.Repeat("d", 1<<20)+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	waitForMCP(t, "the held event to stay counted", func() bool { return budget.used.Load() >= 1<<20 })
+	cancel()
+	_ = sink.Close()
+	<-done
+	if n := budget.used.Load(); n != 0 {
+		t.Fatalf("budget holds %d after the stream ended", n)
+	}
+}
+
 func TestMCPListingWaitsForAHangingServerOnlyItsOwnBudget(t *testing.T) {
 	saved := mcpListPerUpstream
 	mcpListPerUpstream = 300 * time.Millisecond
