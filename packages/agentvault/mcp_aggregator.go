@@ -32,6 +32,10 @@ const (
 	mcpToolsWarnAbove            = 256
 	mcpHealthyTTLMillis          = 300000
 	mcpMaxSafeInteger      int64 = 1<<53 - 1
+	// Larger header values than these are ones most servers refuse anyway, and would only let an argument such as a
+	// file's contents be copied into the retry's headers.
+	mcpMaxParamHeaderBytes  = 8 << 10
+	mcpMaxParamHeadersBytes = 32 << 10
 )
 
 const (
@@ -600,7 +604,8 @@ func stripMCPHeaders(node any) any {
 
 // paramHeaders computes the Mcp-Param-* headers a 2026-07-28 server expects for a call's arguments. A value that
 // is missing, null or of another type is left out, as the specification says, and so is every one when the
-// arguments aren't valid JSON. Keys match exactly and a repeated key's last value wins, as in the JSON the server
+// arguments aren't valid JSON, or when a value is over mcpMaxParamHeaderBytes or all of them over
+// mcpMaxParamHeadersBytes. Keys match exactly and a repeated key's last value wins, as in the JSON the server
 // decodes. Each object on the headers' paths is scanned once, for the members some header goes through, and
 // values are slices of the arguments, so a large sibling, such as a file's contents, is never decoded or copied.
 func (t *mcpTool) paramHeaders(arguments json.RawMessage) map[string]string {
@@ -619,6 +624,7 @@ func (t *mcpTool) paramHeaders(arguments json.RawMessage) map[string]string {
 	}
 	objects := map[string]map[string]json.RawMessage{}
 	out := map[string]string{}
+	total := 0
 	for _, h := range t.headers {
 		raw := arguments
 		for i, step := range h.path {
@@ -635,24 +641,75 @@ func (t *mcpTool) paramHeaders(arguments json.RawMessage) map[string]string {
 		if raw == nil {
 			continue
 		}
+		// Each escape decodes to at least one byte, so a string this long is over the cap before it's decoded.
+		if raw[0] == '"' && len(raw) > 6*mcpMaxParamHeaderBytes+2 {
+			return nil
+		}
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.UseNumber()
 		value, err := dec.Token()
 		if err != nil {
 			continue
 		}
+		var encoded string
 		switch v := value.(type) {
 		case string:
-			out[h.name] = encodeMCPHeaderValue(v)
-		case bool:
-			out[h.name] = strconv.FormatBool(v)
-		case json.Number:
-			if n, err := v.Int64(); err == nil && n <= mcpMaxSafeInteger && n >= -mcpMaxSafeInteger {
-				out[h.name] = strconv.FormatInt(n, 10)
+			if len(v) > mcpMaxParamHeaderBytes {
+				return nil
 			}
+			encoded = encodeMCPHeaderValue(v)
+		case bool:
+			encoded = strconv.FormatBool(v)
+		case json.Number:
+			n, ok := safeJSONInteger(v.String())
+			if !ok {
+				continue
+			}
+			encoded = strconv.FormatInt(n, 10)
+		default:
+			continue
 		}
+		// Too large a value leaves out every header, not just its own, so the call isn't sent again with only some of
+		// them and the server refuses it as it did the first time.
+		if total += len(encoded); len(encoded) > mcpMaxParamHeaderBytes || total > mcpMaxParamHeadersBytes {
+			return nil
+		}
+		out[h.name] = encoded
 	}
 	return out
+}
+
+// safeJSONInteger returns the value of a JSON number that is a whole number within ±mcpMaxSafeInteger, however it
+// is spelled, so 1.0 and 1e2 count and 2.5 doesn't. It works on the digits rather than a float, which would round
+// a fraction near the limit to a whole number.
+func safeJSONInteger(number string) (int64, bool) {
+	mantissa, exponent := number, int64(0)
+	if i := strings.IndexAny(number, "eE"); i >= 0 {
+		e, err := strconv.ParseInt(number[i+1:], 10, 32)
+		if err != nil {
+			return 0, false
+		}
+		mantissa, exponent = number[:i], e
+	}
+	negative := strings.HasPrefix(mantissa, "-")
+	whole, fraction, _ := strings.Cut(strings.TrimPrefix(mantissa, "-"), ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	significant := strings.TrimRight(digits, "0")
+	exponent += int64(len(digits)-len(significant)) - int64(len(fraction))
+	if significant == "" {
+		return 0, true
+	}
+	if exponent < 0 || int64(len(significant))+exponent > 16 {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(significant+strings.Repeat("0", int(exponent)), 10, 64)
+	if err != nil || n > mcpMaxSafeInteger {
+		return 0, false
+	}
+	if negative {
+		n = -n
+	}
+	return n, true
 }
 
 // A JSON array keeps keys that hold "/" or "." apart from paths that split there.

@@ -2647,6 +2647,104 @@ func TestMCPParamHeadersMatchKeysExactly(t *testing.T) {
 	}
 }
 
+func TestMCPParamHeadersTakeWholeNumbersHoweverSpelled(t *testing.T) {
+	tool, _ := parseUpstreamTool(&resolvedService{name: "linear"}, json.RawMessage(`{"name":"t","inputSchema":{"type":"object","properties":{
+		"r":{"type":"integer","x-mcp-header":"R"}}}}`))
+	if tool == nil || len(tool.headers) != 1 {
+		t.Fatal("the tool's headers were not collected")
+	}
+	for number, want := range map[string]string{
+		"42": "42", "-7": "-7", "3.0": "3", "1e2": "100", "1E+2": "100", "-0.0": "0", "0": "0", "250e-2": "",
+		"2.5": "", "1e-2": "", "1e20": "", "1e400": "", "1e-400": "", "9007199254740991": "9007199254740991",
+		"-9007199254740991": "-9007199254740991", "9007199254740992": "", "9007199254740990.9": "",
+		"90071992547409910e-1": "9007199254740991", "0.000e99999": "0",
+	} {
+		got, sent := tool.paramHeaders(json.RawMessage(`{"r":` + number + `}`))["R"]
+		if got != want || sent != (want != "") {
+			t.Errorf("%s: header %q (sent %v), want %q", number, got, sent, want)
+		}
+	}
+}
+
+func TestMCPParamHeadersOverTheCapSendNone(t *testing.T) {
+	tool, _ := parseUpstreamTool(&resolvedService{name: "linear"}, json.RawMessage(`{"name":"t","inputSchema":{"type":"object","properties":{
+		"a":{"type":"string","x-mcp-header":"A"},"b":{"type":"string","x-mcp-header":"B"},
+		"c":{"type":"string","x-mcp-header":"C"},"d":{"type":"string","x-mcp-header":"D"},
+		"e":{"type":"string","x-mcp-header":"E"},"r":{"type":"integer","x-mcp-header":"R"}}}}`))
+	if tool == nil || len(tool.headers) != 6 {
+		t.Fatal("the tool's headers were not collected")
+	}
+	args := func(values map[string]string) json.RawMessage {
+		values["r"] = "42"
+		raw, _ := json.Marshal(values)
+		return json.RawMessage(strings.Replace(string(raw), `"42"`, "42", 1))
+	}
+	if got := tool.paramHeaders(args(map[string]string{"a": "eng"})); got["A"] != "eng" || got["R"] != "42" {
+		t.Fatalf("small headers = %v", got)
+	}
+	big := strings.Repeat("x", 20<<10)
+	if got := tool.paramHeaders(args(map[string]string{"a": "eng", "b": big})); got != nil {
+		t.Fatalf("a 20 KiB value gave headers %v", got)
+	}
+	// Escapes that decode to far less than they spell, and a value that only grows past the cap once encoded.
+	escaped := strings.Repeat(`\u0041`, 4<<10)
+	raw := json.RawMessage(`{"a":"` + escaped + `","r":42}`)
+	if got := tool.paramHeaders(raw); got["A"] != strings.Repeat("A", 4<<10) || got["R"] != "42" {
+		t.Fatalf("escaped value: %d bytes, R %q", len(got["A"]), got["R"])
+	}
+	if got := tool.paramHeaders(args(map[string]string{"a": strings.Repeat("\n", 7<<10)})); got != nil {
+		t.Fatalf("a value over the cap once encoded gave %d headers", len(got))
+	}
+	under := strings.Repeat("x", 7<<10)
+	if got := tool.paramHeaders(args(map[string]string{"a": under, "b": under, "c": under, "d": under})); len(got) != 5 {
+		t.Fatalf("four values under the total gave %d headers", len(got))
+	}
+	if got := tool.paramHeaders(args(map[string]string{"a": under, "b": under, "c": under, "d": under, "e": under})); got != nil {
+		t.Fatalf("five values over the total gave %d headers", len(got))
+	}
+}
+
+// The endpoint enforces a service's allowlist itself, so its exchanges are not rewritten on the way back, while an
+// agent's still are.
+func TestMCPEndpointRepliesSkipTheToolsFilter(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	up.streamProgress = true
+	up.progressPadding = strings.Repeat("p", 4<<20)
+	svc := mcpEndpointService(up)
+	svc.allowedTools = map[string]bool{"search": true}
+	te := newMCPTestEndpoint(t, up, svc)
+
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__search", "arguments": map[string]any{}})
+	if reply := te.post(t, te.token(), body, header); !strings.Contains(reply.body, `"done"`) {
+		t.Fatalf("call with a large streamed reply = %.300s", reply.body)
+	}
+	list, listHeader := modernCall(2, "tools/list", nil)
+	if got := strings.Join(toolNames(t, te.post(t, te.token(), list, listHeader)), ","); got != "linear__search" {
+		t.Fatalf("tools = %s", got)
+	}
+
+	target := svc.mcp.url
+	for _, via := range []string{viaMCPEndpoint, ""} {
+		callBody, callHeader := modernCall(3, "tools/call", map[string]any{"name": "search", "arguments": map[string]any{}})
+		req := httptest.NewRequest(http.MethodPost, target.String(), strings.NewReader(callBody))
+		req.Header = callHeader
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		resp, _, _, err := te.ps.forward(req, tunnel{
+			scheme: "https", hostname: normalizeHostname(target.Hostname()), port: target.Port(),
+			sessionToken: te.token(), sessions: te.ps.mcpCache, pinnedServiceID: svc.id, via: via,
+		})
+		if err != nil {
+			t.Fatalf("via %q: %v", via, err)
+		}
+		_, filtered := resp.Body.(*sseToolsFilter)
+		_ = resp.Body.Close()
+		if filtered != (via == "") {
+			t.Fatalf("via %q: reply filtered %v", via, filtered)
+		}
+	}
+}
+
 func TestMCPToolCallReplyIsReadPastAFullBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

@@ -1198,9 +1198,17 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 	}
 	// Read before the filter, which replaces the body and with it the marker, so a reconnect reply would be lost.
 	outcome.upstreamAuth = upstreamAuthReplyOf(resp)
-	if outcome.upstreamAuth == nil && matched != nil && matched.kind == serviceKindMCP && (matched.allowedTools != nil || watchHookStream) {
-		if stream := hideUnlistedTools(resp, matched.allowedTools); stream != nil {
-			ps.sseStreams.watch(stream, sessionToken, matched.id, *req.URL)
+	if outcome.upstreamAuth == nil && matched != nil && matched.kind == serviceKindMCP {
+		allowedTools := matched.allowedTools
+		// The MCP endpoint applies the allowlist itself, to its listing and to each call, so filtering here would
+		// only cost it the rewrite of every reply.
+		if t.via == viaMCPEndpoint {
+			allowedTools = nil
+		}
+		if allowedTools != nil || watchHookStream {
+			if stream := hideUnlistedTools(resp, allowedTools); stream != nil {
+				ps.sseStreams.watch(stream, sessionToken, matched.id, *req.URL)
+			}
 		}
 	}
 	return resp, matched, outcome, nil
