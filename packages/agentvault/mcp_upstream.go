@@ -200,7 +200,9 @@ func (m mcpOutbound) body() []byte {
 // What came back for one upstream request, as forward judged it and as the server answered.
 type mcpExchange struct {
 	// The JSON-RPC method sent, so a caller handed back the proxy's own initialize can tell it from its request.
-	method  string
+	method string
+	// The JSON-RPC id sent, empty for a notification.
+	id      string
 	verdict forwardVerdict
 	outcome forwardOutcome
 	// forward's error, or the reply's when it couldn't be read.
@@ -225,9 +227,15 @@ func (x mcpExchange) reachedServer() bool {
 func (x mcpExchange) eraShapedFailure() bool {
 	switch x.status {
 	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
-		return x.reachedServer() && !x.modernError
+		return x.reachedServer() && !x.modernError && !x.answeredRequest()
 	}
 	return false
+}
+
+// answeredRequest is whether the reply answers the request's own id: the server took the request, so its status is
+// about the request, not the era or the session. A legacy server refuses a request it can't place with a null id.
+func (x mcpExchange) answeredRequest() bool {
+	return x.id != "" && x.reply != nil && replyFor(x.reply, x.id)
 }
 
 // A 2xx JSON-RPC error proves nothing: a legacy server can answer an uninitialized request that way too.
@@ -256,14 +264,14 @@ func (x mcpExchange) replyError() (int, string, bool) {
 
 // sessionLost is whether a legacy server refused the request's session rather than the request: a 404, or a 400
 // whose JSON-RPC error has a null id, which is how the TypeScript and Python SDKs refuse a session at the transport.
-// A 400 answering the request's own id is about the request, so it is never re-sent.
+// A 400 or 404 answering the request's own id is about the request, so it is never re-sent.
 func (x mcpExchange) sessionLost() bool {
 	if !x.reachedServer() {
 		return false
 	}
 	switch x.status {
 	case http.StatusNotFound:
-		return true
+		return !x.answeredRequest()
 	case http.StatusBadRequest:
 		return x.reply != nil && nullIDError(x.reply)
 	}
@@ -342,7 +350,7 @@ func (rc *mcpRequestCtx) send(ctx context.Context, svc *resolvedService, msg mcp
 	e.ps.recordForward(t, matched, outcome, verdict, record, nil)
 	rc.noteUpstream(verdict)
 
-	x := mcpExchange{method: msg.method, verdict: verdict, outcome: outcome, err: err, forwardErr: err, status: verdict.status}
+	x := mcpExchange{method: msg.method, id: msg.id, verdict: verdict, outcome: outcome, err: err, forwardErr: err, status: verdict.status}
 	if err != nil {
 		return x
 	}
@@ -439,8 +447,9 @@ func readMCPStream(ctx context.Context, body io.Reader, id string, limit int, bu
 	}
 	dispatch := func() (map[string]json.RawMessage, bool) {
 		defer func() {
+			// Dropped rather than truncated, so a large event's array isn't kept for the rest of the stream uncounted.
 			budget.give(held)
-			held, data = 0, data[:0]
+			held, data = 0, nil
 		}()
 		if len(data) == 0 {
 			return nil, false
@@ -481,7 +490,7 @@ func readMCPStream(ctx context.Context, body io.Reader, id string, limit int, bu
 					data = append(data, value...)
 				}
 			}
-			line = line[:0]
+			line = nil
 		}
 		if err == io.EOF {
 			if reply, done := dispatch(); done {

@@ -369,6 +369,24 @@ func (l cacheLookup) sessionLogClient() *sessionLogClient {
 	return &sessionLogClient{ID: c.ID, Name: c.Name, Host: c.Host, Key: c.Key}
 }
 
+// cached is whether lookup would answer sessionToken from memory, without asking Infisical. It changes nothing.
+func (c *sessionCache) cached(sessionToken string) bool {
+	key := sessionKey(sessionToken)
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.entries[key]; ok {
+		if entry.expiresAt != nil && now.After(*entry.expiresAt) {
+			return true
+		}
+		if now.Sub(entry.fetchedAt) <= c.grace() {
+			return true
+		}
+	}
+	refused, ok := c.refused[key]
+	return ok && now.Before(refused.until)
+}
+
 func (c *sessionCache) lookup(sessionToken string, admit func() bool) (cacheLookup, error) {
 	key := sessionKey(sessionToken)
 

@@ -333,15 +333,19 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 	}
 
 	rc = &mcpRequestCtx{e: e, cfg: cfg, token: token, acceptsSSE: acceptsEventStream(r.Header)}
-	// While Infisical is slow, requests with one token all wait on its single lookup, so their number is capped.
-	if e.tokenWaits.Add(1) > mcpMaxTokenWaits {
+	// While Infisical is slow, requests with one token all wait on its single lookup, so their number is capped. A
+	// token answered from memory waits on nothing, so it neither counts nor is turned away.
+	waits := !e.ps.mcpCache.cached(token)
+	if waits && e.tokenWaits.Add(1) > mcpMaxTokenWaits {
 		e.tokenWaits.Add(-1)
 		entry.decision, entry.status, entry.reason = decisionError, http.StatusServiceUnavailable, mcpSignInBudgetSpent
 		e.writeUnavailable(w, "Too many sign-ins are being checked right now. Try again in a moment.", "1")
 		return
 	}
 	found, err := e.ps.mcpCache.lookup(token, func() bool { return e.budget.admit(claims.TokenVersionID) })
-	e.tokenWaits.Add(-1)
+	if waits {
+		e.tokenWaits.Add(-1)
+	}
 	freeLimit := false
 	switch {
 	// Tool call slots and server connections are keyed by the session, so sign-ins without one would share them.

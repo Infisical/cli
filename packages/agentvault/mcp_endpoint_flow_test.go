@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -249,6 +250,10 @@ func TestMCPEraHintIsLearnedOnlyFromTheServersOwnAnswers(t *testing.T) {
 		return mcpExchange{status: status, modernError: modernError, verdict: forwardVerdict{decision: decisionBrokered, status: status},
 			reply: map[string]json.RawMessage{"result": json.RawMessage(`{}`)}}
 	}
+	answered := func(status int) mcpExchange {
+		return mcpExchange{id: "av-1", status: status, verdict: forwardVerdict{decision: decisionBrokered, status: status},
+			reply: map[string]json.RawMessage{"id": json.RawMessage(`"av-1"`), "error": json.RawMessage(`{"code":-32000,"message":"x"}`)}}
+	}
 	for _, tc := range []struct {
 		name         string
 		x            mcpExchange
@@ -268,6 +273,11 @@ func TestMCPEraHintIsLearnedOnlyFromTheServersOwnAnswers(t *testing.T) {
 		{"timeout", mcpExchange{err: errors.New("timeout"), forwardErr: errors.New("timeout"), status: 502}, false, false},
 		{"proxy refusal", mcpExchange{status: 400, verdict: forwardVerdict{refusal: &mcpToolRefusal{status: 400}, status: 400}}, false, false},
 		{"refused credential", mcpExchange{status: 400, outcome: forwardOutcome{upstreamAuth: &upstreamAuthReply{kind: upstreamAuthRejected}}}, false, false},
+		{"400 answering the request", answered(400), false, false},
+		{"404 answering the request", answered(404), false, false},
+		{"405 answering the request", answered(405), false, false},
+		{"400 with a null id", mcpExchange{id: "av-1", status: 400, verdict: forwardVerdict{decision: decisionBrokered, status: 400},
+			reply: map[string]json.RawMessage{"id": json.RawMessage(`null`), "error": json.RawMessage(`{"code":-32000,"message":"x"}`)}}, false, true},
 	} {
 		if got := tc.x.learnsModern(); got != tc.modern {
 			t.Errorf("%s: learnsModern = %v", tc.name, got)
@@ -1396,8 +1406,12 @@ func TestMCPLegacyCallIsResentOnlyWhenItsSessionIsLost(t *testing.T) {
 			if answer == "request" {
 				id = json.RawMessage(strconv.Quote(body["id"].(string)))
 			}
+			status := http.StatusBadRequest
+			if answer == "request404" {
+				id, status = json.RawMessage(strconv.Quote(body["id"].(string))), http.StatusNotFound
+			}
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
+			w.WriteHeader(status)
 			_, _ = w.Write(jsonrpcErrorBody(id, jsonrpcInvalidParams, "Bad Request", nil))
 			return
 		}
@@ -1420,11 +1434,78 @@ func TestMCPLegacyCallIsResentOnlyWhenItsSessionIsLost(t *testing.T) {
 	}
 
 	mu.Lock()
+	refusal = "request404"
+	mu.Unlock()
+	reply = te.post(t, te.token(), legacyCall(4, "tools/call", map[string]any{"name": "linear__create_issue"}), header)
+	if strings.Contains(reply.body, "done") || tail(2) != "tools/call,tools/call" {
+		t.Fatalf("a 404 about the request was resent: %s, upstream saw %v", reply.body, up.methods())
+	}
+
+	mu.Lock()
 	refusal = "null"
 	mu.Unlock()
-	reply = te.post(t, te.token(), legacyCall(3, "tools/call", map[string]any{"name": "linear__create_issue"}), header)
+	reply = te.post(t, te.token(), legacyCall(5, "tools/call", map[string]any{"name": "linear__create_issue"}), header)
 	if !strings.Contains(reply.body, "done") || tail(4) != "tools/call,initialize,notifications/initialized,tools/call" {
 		t.Fatalf("a 400 refusing the session: %s, upstream saw %v", reply.body, up.methods())
+	}
+}
+
+func TestMCPReplyToTheRequestIsNotTakenForALegacyServer(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusNotFound} {
+		up := newFakeMCPServer(t, true)
+		calls := atomic.Int32{}
+		serve := up.server.Config.Handler
+		up.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			if body["method"] != "tools/call" {
+				serve.ServeHTTP(w, r)
+				return
+			}
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			_, _ = w.Write(jsonrpcErrorBody(json.RawMessage(strconv.Quote(body["id"].(string))), jsonrpcInvalidParams, "no such issue", nil))
+		})
+		svc := mcpEndpointService(up)
+		te := newMCPTestEndpoint(t, up, svc)
+		callBody, callHeader := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue"})
+		reply := te.post(t, te.token(), callBody, callHeader)
+		if !strings.Contains(reply.body, "no such issue") {
+			t.Errorf("%d: reply = %s", status, reply.body)
+		}
+		if n := calls.Load(); n != 1 {
+			t.Errorf("%d answering the call was sent %d times", status, n)
+		}
+		for _, m := range up.methods() {
+			if m == "initialize" {
+				t.Errorf("%d answering the call fell back to a legacy initialize", status)
+			}
+		}
+	}
+}
+
+func TestReadMCPStreamGivesBackALargeIgnoredEvent(t *testing.T) {
+	big := "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"pad\":\"" + strings.Repeat("x", 1<<20) + "\"}}\n\n"
+	src, sink := io.Pipe()
+	budget := newByteBudget(4 << 20)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := readMCPStream(ctx, src, "av-1", 8<<20, budget, false, nil)
+		done <- err
+	}()
+	if _, err := io.WriteString(sink, big); err != nil {
+		t.Fatal(err)
+	}
+	waitForMCP(t, "the ignored event's bytes to be given back while the stream stays open", func() bool { return budget.used.Load() == 0 })
+	cancel()
+	_ = sink.Close()
+	<-done
+	if n := budget.used.Load(); n != 0 {
+		t.Fatalf("budget holds %d after the stream ended", n)
 	}
 }
 
@@ -1563,6 +1644,26 @@ func TestMCPEndpointCapsRequestsWaitingOnTokenChecks(t *testing.T) {
 	}
 	if got := te.ps.mcp.tokenWaits.Load(); got != 0 {
 		t.Fatalf("a finished request left %d waiting", got)
+	}
+}
+
+func TestMCPEndpointWaitingCapSparesSignInsAlreadyChecked(t *testing.T) {
+	te := newMCPTestEndpoint(t, nil)
+	body, header := modernCall(1, "tools/list", nil)
+	known := te.token()
+	if reply := te.post(t, known, body, header); reply.status != http.StatusOK {
+		t.Fatalf("first request = %d %s", reply.status, reply.body)
+	}
+	te.ps.mcp.tokenWaits.Store(mcpMaxTokenWaits)
+	if reply := te.post(t, known, body, header); reply.status != http.StatusOK {
+		t.Fatalf("a checked sign-in past the waiting cap = %d %s", reply.status, reply.body)
+	}
+	unknown := testAccessToken(te.cfg.PublicURL+"/mcp", time.Now().Add(2*time.Hour), "signin-2")
+	if reply := te.post(t, unknown, body, header); reply.status != http.StatusServiceUnavailable || !strings.Contains(reply.body, "Too many sign-ins are being checked") {
+		t.Fatalf("an unchecked sign-in past the waiting cap = %d %s", reply.status, reply.body)
+	}
+	if got := te.ps.mcp.tokenWaits.Load(); got != mcpMaxTokenWaits {
+		t.Fatalf("requests left %d waiting, want %d", got, mcpMaxTokenWaits)
 	}
 }
 
