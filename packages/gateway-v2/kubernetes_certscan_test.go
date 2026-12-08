@@ -919,7 +919,7 @@ func callKubernetesScanRPC(t *testing.T, method string, body map[string]any, tar
 	req := httptest.NewRequest(method, "/v1/scan-kubernetes-certificates", bytes.NewReader(payload))
 	req = req.WithContext(context.WithValue(req.Context(), rpcTargetContextKey{}, target))
 	rw := newBufferedResponseWriter()
-	dispatchRPC(discoveryMux(), rw, req, "discovery")
+	dispatchRPC(discoveryRoutes().mux, rw, req, "discovery")
 
 	out := kubernetesScanRPCResult{status: rw.status, raw: rw.body.Bytes()}
 	if rw.status == http.StatusOK {
@@ -1188,8 +1188,33 @@ func TestReadBodyWithinAbortsARequestThatStalls(t *testing.T) {
 	if body, _ := readBodyWithin(strings.NewReader(strings.Repeat("x", 4096)), 64, func() error { return nil }, time.Second); len(body) != 64 {
 		t.Fatalf("expected the route's limit to cap the body, got %d bytes", len(body))
 	}
-	if body, _ := readBodyWithin(strings.NewReader("x"), discoveryBodyLimits["/v1/unknown"], func() error { return nil }, time.Second); len(body) != 0 {
+	if body, _ := readBodyWithin(strings.NewReader("x"), discoveryRoutes().maxBodyBytes["/v1/unknown"], func() error { return nil }, time.Second); len(body) != 0 {
 		t.Fatalf("a route with no limit reads no body, got %d bytes", len(body))
+	}
+}
+
+func TestRPCRoutesRegisterEachHandlerWithItsBodyLimit(t *testing.T) {
+	for _, tc := range []struct {
+		routes *rpcRoutes
+		path   string
+		limit  int64
+	}{
+		{discoveryRoutes(), "/v1/exec", maxSshExecRequestBytes},
+		{discoveryRoutes(), "/v1/sweep", maxSweepRequestBytes},
+		{discoveryRoutes(), "/v1/scan-certificates", maxCertScanRequestBytes},
+		{discoveryRoutes(), "/v1/scan-kubernetes-certificates", maxKubernetesCertScanRequestBytes},
+		{sqlRoutes(), "/v1/rotate-credential", maxSQLRequestBytes},
+		{connectionTestRoutes(), "/v1/test-connection", maxTestConnRequestBytes},
+	} {
+		if got := tc.routes.maxBodyBytes[tc.path]; got != tc.limit {
+			t.Errorf("%s: expected a body limit of %d, got %d", tc.path, tc.limit, got)
+		}
+		if _, pattern := tc.routes.mux.Handler(httptest.NewRequest(http.MethodPost, tc.path, nil)); pattern != tc.path {
+			t.Errorf("%s: expected a handler, got pattern %q", tc.path, pattern)
+		}
+	}
+	if len(discoveryRoutes().maxBodyBytes) != 4 || len(sqlRoutes().maxBodyBytes) != 1 || len(connectionTestRoutes().maxBodyBytes) != 1 {
+		t.Fatal("expected one body limit per route")
 	}
 }
 
