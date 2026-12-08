@@ -116,12 +116,29 @@ type releaseSource struct {
 	client  *http.Client
 }
 
-func defaultReleaseSource() releaseSource {
-	base := releaseURLBase
-	if override := strings.TrimSpace(os.Getenv(envGatewayReleaseURLBase)); override != "" {
-		base = strings.TrimRight(override, "/")
+// The checksums come from the same server as the archives, so only TLS keeps someone on the network from swapping
+// both. A mirror has to use https, and a redirect can't leave it.
+func defaultReleaseSource() (releaseSource, error) {
+	source := releaseSource{baseURL: releaseURLBase, client: &http.Client{CheckRedirect: refuseInsecureRedirect}}
+	override := strings.TrimSpace(os.Getenv(envGatewayReleaseURLBase))
+	if override == "" {
+		return source, nil
 	}
-	return releaseSource{baseURL: base, client: &http.Client{}}
+	if parsed, err := url.Parse(override); err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+		return source, fmt.Errorf("%s has to be an https URL", envGatewayReleaseURLBase)
+	}
+	source.baseURL = strings.TrimRight(override, "/")
+	return source, nil
+}
+
+func refuseInsecureRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return errors.New("the release server redirected to a URL that isn't https")
+	}
+	return nil
 }
 
 func (s releaseSource) assetURL(version, name string) string {

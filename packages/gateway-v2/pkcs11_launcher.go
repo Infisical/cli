@@ -28,7 +28,7 @@ const (
 	pkcs11SystemBinDir        = "/var/lib/infisical/bin"
 )
 
-var pkcs11HTTPClient = &http.Client{Timeout: 90 * time.Second}
+var pkcs11HTTPClient = &http.Client{Timeout: 90 * time.Second, CheckRedirect: refuseInsecureRedirect}
 
 func pkcs11TarballName(version, goos, goarch string) string {
 	return fmt.Sprintf("infisical-pkcs11_%s_%s_%s.tar.gz", version, goos, goarch)
@@ -74,9 +74,12 @@ func ensurePkcs11Binary(version, goos, goarch string) (string, error) {
 		return "", fmt.Errorf("failed to create %s for the infisical-pkcs11 binary, set HOME to a writable directory: %w", binDir, err)
 	}
 
-	base := defaultReleaseSource().baseURL
+	source, sourceErr := defaultReleaseSource()
+	base := source.baseURL
 	if override := os.Getenv(envReleaseURLBaseOverride); override != "" {
 		base = strings.TrimRight(override, "/")
+	} else if sourceErr != nil {
+		return "", sourceErr
 	}
 	tarName := pkcs11TarballName(version, goos, goarch)
 	sumsURL := fmt.Sprintf("%s/v%s/checksums.txt", base, version)

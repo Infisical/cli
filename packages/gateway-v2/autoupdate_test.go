@@ -289,6 +289,41 @@ func TestReleaseErrorsLeaveOutMirrorCredentials(t *testing.T) {
 	}
 }
 
+func TestReleaseMirrorHasToUseHTTPS(t *testing.T) {
+	t.Setenv(envGatewayReleaseURLBase, "")
+	if source, err := defaultReleaseSource(); err != nil || source.baseURL != releaseURLBase {
+		t.Fatalf("defaultReleaseSource() = %q, %v", source.baseURL, err)
+	}
+
+	t.Setenv(envGatewayReleaseURLBase, "https://mirror.example.com/infisical-cli/")
+	if source, err := defaultReleaseSource(); err != nil || source.baseURL != "https://mirror.example.com/infisical-cli" {
+		t.Fatalf("defaultReleaseSource() = %q, %v", source.baseURL, err)
+	}
+
+	for _, base := range []string{"http://mirror.example.com/infisical-cli", "mirror.example.com", "https://"} {
+		t.Setenv(envGatewayReleaseURLBase, base)
+		if _, err := defaultReleaseSource(); err == nil {
+			t.Fatalf("defaultReleaseSource() accepted %q", base)
+		}
+	}
+}
+
+func TestReleaseDownloadsDontFollowRedirectsOffHTTPS(t *testing.T) {
+	plain := newFakeReleaseServer(t, map[string]fakeRelease{"0.45.20": {binary: binaryWithAutoUpdate}})
+	redirecting := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+r.URL.Path, http.StatusFound)
+	}))
+	t.Cleanup(redirecting.Close)
+	client := redirecting.Client()
+	client.CheckRedirect = refuseInsecureRedirect
+
+	source := releaseSource{baseURL: redirecting.URL, client: client}
+	_, err := source.expectedChecksum(context.Background(), "0.45.20", "cli_0.45.20_linux_amd64.tar.gz")
+	if err == nil || !strings.Contains(err.Error(), "isn't https") {
+		t.Fatalf("expected the redirect to be refused, got %v", err)
+	}
+}
+
 func TestHeartbeatResponseWithoutTarget(t *testing.T) {
 	var resp api.GatewayHeartbeatResponse
 	if err := json.Unmarshal([]byte(`{"message":"ok","autoUpdate":{"targetVersion":null,"pinned":false}}`), &resp); err != nil {

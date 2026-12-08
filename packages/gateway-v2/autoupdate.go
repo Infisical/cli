@@ -151,7 +151,8 @@ func newAutoUpdater(current string, platform releasePlatform, source releaseSour
 // PrepareAutoUpdate runs before the gateway starts. When the service manager started the installed binary and the
 // gateway had updated itself, it execs that release instead and doesn't return.
 func PrepareAutoUpdate(options AutoUpdateOptions) *AutoUpdater {
-	u := newAutoUpdater(util.CLI_VERSION, currentReleasePlatform(), defaultReleaseSource())
+	source, sourceErr := defaultReleaseSource()
+	u := newAutoUpdater(util.CLI_VERSION, currentReleasePlatform(), source)
 	if reason := u.unsupportedReason(); reason != "" {
 		u.disabled = reason
 		return u
@@ -162,6 +163,10 @@ func PrepareAutoUpdate(options AutoUpdateOptions) *AutoUpdater {
 		if !startedByExec {
 			discardReleases(options.GatewayName)
 		}
+		return u
+	}
+	if sourceErr != nil {
+		u.disabled = fmt.Sprintf("Auto-update can't run: %v.", sourceErr)
 		return u
 	}
 
