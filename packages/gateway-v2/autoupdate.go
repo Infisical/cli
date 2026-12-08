@@ -32,7 +32,6 @@ const (
 const (
 	autoUpdateTrialTimeout         = 10 * time.Minute
 	autoUpdateStopGrace            = 30 * time.Second
-	autoUpdateMaxDrainWait         = 6 * time.Hour
 	autoUpdateDrainPollInterval    = 5 * time.Second
 	autoUpdateMaxJitter            = 10 * time.Minute
 	autoUpdateMinRetryDelay        = 15 * time.Minute
@@ -46,6 +45,9 @@ const (
 // Counts from the first load report that tells Infisical the gateway is draining, so connections Infisical routed here
 // just before that report can arrive.
 const autoUpdateDrainNotice = 30 * time.Second
+
+// PAM sessions last at most 24 hours, so every session open when the wait starts has ended before it runs out.
+const autoUpdateMaxDrainWait = 25 * time.Hour
 
 // How long a directive holds without another heartbeat (one every 3 minutes) reaching Infisical, so a gateway cut off
 // from Infisical doesn't go on with an update an admin has called off since.
