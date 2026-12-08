@@ -473,12 +473,13 @@ func fetchSecrets(request models.GetMultiPathSecretsParameters, projectConfigDir
 	return allSecrets, nil
 }
 
-// Windows treats Api_Key and API_KEY as one variable.
+// Windows treats Api_Key and API_KEY as one variable. Lowercase, not uppercase, because that is
+// how os/exec folds names when it removes duplicates, and the two differ for some Unicode letters.
 var envNamesIgnoreCase = util.IsWindows
 
 func envNameKey(name string) string {
 	if envNamesIgnoreCase {
-		return strings.ToUpper(name)
+		return strings.ToLower(name)
 	}
 	return name
 }
@@ -495,6 +496,15 @@ func formatSecretsForShell(secrets []models.SingleEnvironmentVariable, preferLoc
 		value := kv[1]
 		environmentVariables[key] = value
 		localNames[envNameKey(key)] = true
+	}
+
+	// os/exec splits an entry at its first '=', so a name like "PATH=/x:" would reach the process
+	// as PATH and get past both the reserved names and --prefer-local-env.
+	for k := range secretsByKey {
+		if strings.Contains(k, "=") {
+			log.Warn().Msgf("skipping secret %q: an environment variable name cannot contain '='", k)
+			delete(secretsByKey, k)
+		}
 	}
 
 	// check to see if there are any reserved key words in secrets to inject

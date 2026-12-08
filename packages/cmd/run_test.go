@@ -104,6 +104,22 @@ func TestFormatSecretsForShellKeepsReservedNamesFiltered(t *testing.T) {
 	}
 }
 
+func TestFormatSecretsForShellSkipsNamesWithEquals(t *testing.T) {
+	const name = "INFISICAL_TEST_RUN_EQUALS"
+	t.Setenv(name, "local")
+
+	for _, preferLocalEnv := range []bool{false, true} {
+		result := formatSecretsForShell(secretsFrom(map[string]string{name + "=x": "from-infisical"}), preferLocalEnv)
+
+		if got := lookupEnv(result.Variables, name); got != "local" {
+			t.Errorf("preferLocalEnv=%v: %s = %q, want %q", preferLocalEnv, name, got, "local")
+		}
+		if result.SecretsCount != 0 {
+			t.Errorf("preferLocalEnv=%v: SecretsCount = %d, want 0", preferLocalEnv, result.SecretsCount)
+		}
+	}
+}
+
 func TestFormatSecretsForShellETagIgnoresHiddenSecrets(t *testing.T) {
 	const (
 		hidden   = "INFISICAL_TEST_RUN_HIDDEN"
@@ -130,8 +146,8 @@ func TestFormatSecretsForShellIgnoresNameCaseWhereTheOSDoes(t *testing.T) {
 		localName  = "Infisical_Test_Run_Mixed_Case"
 		secretName = "INFISICAL_TEST_RUN_MIXED_CASE"
 	)
-	t.Setenv(localName, "local")
 	unsetEnv(t, secretName)
+	t.Setenv(localName, "local")
 
 	for _, ignoreCase := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ignoreCase=%v", ignoreCase), func(t *testing.T) {
