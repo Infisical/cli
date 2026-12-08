@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/rs/zerolog/log"
@@ -54,6 +55,9 @@ func (p *PostgresProxy) columnMasked(field pgproto3.FieldDescription) bool {
 	if table == nil {
 		return rules.Hides(nil)
 	}
+	if attnum == 0 {
+		return wholeRowMasked(rules, table)
+	}
 	column, ok := table.columns[attnum]
 	if !ok {
 		// A system column such as ctid, which no rule can name.
@@ -63,6 +67,20 @@ func (p *PostgresProxy) columnMasked(field pgproto3.FieldDescription) bool {
 		return false
 	}
 	return rules.Hides([]string{table.schema, table.name, column})
+}
+
+// A whole-row reference, such as SELECT u FROM users u, holds every column of the table, so it's masked if any
+// of them would be.
+func wholeRowMasked(rules *masking.ColumnRules, table *pgTable) bool {
+	if rules.ShowOnly() && isReadableCatalog(table) {
+		return false
+	}
+	for _, column := range table.columns {
+		if rules.Hides([]string{table.schema, table.name, column}) {
+			return true
+		}
+	}
+	return false
 }
 
 // Clients read the system catalogs to describe tables, but these views hold sample values of user columns.
@@ -117,7 +135,7 @@ const pgTableColumnsQuery = `SELECT n.nspname, c.relname, a.attnum, a.attname
 FROM pg_catalog.pg_attribute a
 JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-WHERE a.attrelid = $1 AND a.attnum > 0`
+WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped`
 
 func (c *pgSideCatalog) lookupTable(oid uint32) (*pgTable, error) {
 	c.mu.Lock()

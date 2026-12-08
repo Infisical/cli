@@ -630,3 +630,21 @@ func TestMaxRowsForgetsClosedPortals(t *testing.T) {
 		t.Fatalf("closed portals left %d row counts and %d bindings tracked", len(p.portalRows), len(p.boundPortals))
 	}
 }
+
+func TestColumnMaskingCoversWholeRowReferences(t *testing.T) {
+	const usersRowOID = 16402
+	wholeRow := sourcedField("u", usersOID, 0, usersRowOID)
+
+	if !newColumnProxy(t, masking.ColumnModeMaskListed, 0, "public.users.ssn").columnMasked(wholeRow) {
+		t.Fatal("a whole row was shown with a masked column in it")
+	}
+	if newColumnProxy(t, masking.ColumnModeMaskListed, 0, "public.orders.total").columnMasked(wholeRow) {
+		t.Fatal("a whole row with no masked column in it was masked")
+	}
+	if !newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id").columnMasked(wholeRow) {
+		t.Fatal("a whole row was shown with unlisted columns in it")
+	}
+	if newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.*").columnMasked(wholeRow) {
+		t.Fatal("a whole row of listed columns was masked")
+	}
+}
