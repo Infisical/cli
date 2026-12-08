@@ -1873,6 +1873,9 @@ func TestMCPHeaderAnnotationsAreBoundedInDepthAndNumber(t *testing.T) {
 		"past the annotation cap": {flat(mcpMaxHeadersPerTool + 1), false},
 		"at the name cap":         {named(mcpMaxHeaderPathName), true},
 		"past the name cap":       {named(300), false},
+		// Without annotations the schema isn't decoded, however many objects it holds; with one, it isn't past the cap.
+		"many objects, no annotation": {`{"type":"object","examples":[` + strings.TrimSuffix(strings.Repeat("{},", 200000), ",") + `]}`, true},
+		"past the object cap":         {`{"type":"object","properties":{"p":{"type":"string","x-mcp-header":"H"}},"examples":[` + strings.TrimSuffix(strings.Repeat("{},", mcpMaxSchemaContainers), ",") + `]}`, false},
 	} {
 		tool, _ := parseUpstreamTool(svc, json.RawMessage(`{"name":"t","inputSchema":`+tc.schema+`}`))
 		if (tool != nil) != tc.kept {

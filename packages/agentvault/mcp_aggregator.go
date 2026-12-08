@@ -406,7 +406,14 @@ func parseUpstreamTool(svc *resolvedService, raw json.RawMessage) (*mcpTool, boo
 		return nil, true
 	}
 	tool := &mcpTool{name: name, object: object}
-	if schemaRaw, ok := object["inputSchema"]; ok {
+	// Decoding a schema makes a value for every object in it, so only one that may carry annotations is decoded, and
+	// only when it's small enough. A key spelled with escapes can't be ruled out by its bytes, so those decode too.
+	if schemaRaw, ok := object["inputSchema"]; ok && (bytes.Contains(schemaRaw, []byte("x-mcp-header")) || bytes.Contains(schemaRaw, []byte(`\u`))) {
+		if jsonContainers(schemaRaw) > mcpMaxSchemaContainers {
+			log.Warn().Str("service", svc.name).Str("tool", truncateLogged(name, mcpMaxLoggedTool)).
+				Msg("agent-vault: left out a tool whose x-mcp-header annotations are invalid")
+			return nil, false
+		}
 		dec := json.NewDecoder(bytes.NewReader(schemaRaw))
 		dec.UseNumber()
 		var schema any
@@ -443,6 +450,25 @@ const (
 	mcpMaxHeaderPathName  = 256
 	mcpMaxHeadersPerTool  = 64
 )
+
+// The most objects and arrays a schema with annotations may hold before it's decoded. Real ones hold a few dozen.
+const mcpMaxSchemaContainers = 10000
+
+// jsonContainers counts the objects and arrays in raw, stepping over strings.
+func jsonContainers(raw []byte) int {
+	n := 0
+	for i := 0; i < len(raw); {
+		switch raw[i] {
+		case '"':
+			i = rawStringEnd(raw, i)
+			continue
+		case '{', '[':
+			n++
+		}
+		i++
+	}
+	return n
+}
 
 // collectMCPHeaders finds every x-mcp-header annotation and checks it against the 2026-07-28 rules: reachable from
 // the root through properties alone, on a string, integer or boolean, a header token, and unique ignoring case. A
