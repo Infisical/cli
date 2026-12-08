@@ -47,6 +47,10 @@ const (
 // One sign-in's share of mcpBufferedBytes for request bodies, so slow uploads from one app can't refuse everyone.
 const mcpSessionUploadBytes = 64 << 20
 
+// One sign-in's share of mcpBufferedBytes for the listings it holds, so slow readers of large catalogs can't refuse
+// everyone else's.
+const mcpSessionListBytes = 64 << 20
+
 // How long a request's body may take to arrive, counted from when the request does. A variable so tests can
 // shorten it.
 var mcpBodyReadTimeout = 60 * time.Second
@@ -144,6 +148,7 @@ type mcpEndpoint struct {
 	upstreams *mcpUpstreamPool
 	buffered  *byteBudget
 	uploads   *sessionBytes
+	listed    *sessionBytes
 	calls     *sessionSlots
 	listens   *sessionSlots
 	// tools/list requests each sign-in has running. Each fans out to every service, so a few at once are plenty.
@@ -166,6 +171,7 @@ func newMCPEndpoint(ps *proxyServer) *mcpEndpoint {
 		upstreams:   newMCPUpstreamPool(),
 		buffered:    newByteBudget(mcpBufferedBytes),
 		uploads:     newSessionBytes(mcpSessionUploadBytes),
+		listed:      newSessionBytes(mcpSessionListBytes),
 		calls:       newSessionSlots(mcpMaxCallsInFlight),
 		listens:     newSessionSlots(mcpMaxListens),
 		listings:    newSessionSlots(mcpListingsPerSession),

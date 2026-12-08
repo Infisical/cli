@@ -2630,6 +2630,41 @@ func TestMCPToolsListCountsItsToolsAgainstTheBudget(t *testing.T) {
 	check("a listing past the budget", budget.limit-3<<19, http.StatusServiceUnavailable, mcpBusyText)
 }
 
+func TestMCPToolsListTakesFromItsSignInsShare(t *testing.T) {
+	up := newOneToolServer(t, 1<<20)
+	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
+	shares, budget := te.ps.mcp.listed, te.ps.mcp.buffered
+	body, header := modernCall(1, "tools/list", nil)
+	list := func() mcpTestReply {
+		t.Helper()
+		return te.post(t, te.token(), body, header)
+	}
+
+	// Another sign-in holding its whole share leaves this one's listing alone.
+	if !shares.take("another-session", mcpSessionListBytes) {
+		t.Fatal("couldn't fill another sign-in's share")
+	}
+	if reply := list(); reply.status != http.StatusOK {
+		t.Fatalf("a listing next to a full share answered %d: %.200s", reply.status, reply.body)
+	}
+	shares.give("another-session", mcpSessionListBytes)
+
+	// This sign-in's own share spent makes its listing busy, with the shared budget untouched and given back.
+	if !shares.take(mcpTestSession, mcpSessionListBytes-1<<10) {
+		t.Fatal("couldn't fill this sign-in's share")
+	}
+	if reply := list(); reply.status != http.StatusServiceUnavailable || !strings.Contains(reply.body, mcpBusyText) {
+		t.Fatalf("a listing past its sign-in's share answered %d: %.200s", reply.status, reply.body)
+	}
+	waitForMCP(t, "the budget to be given back", func() bool { return budget.used.Load() == 0 })
+	shares.give(mcpTestSession, mcpSessionListBytes-1<<10)
+	waitForMCP(t, "the shares to empty", func() bool {
+		shares.mu.Lock()
+		defer shares.mu.Unlock()
+		return len(shares.used) == 0
+	})
+}
+
 func TestMCPListingEndsAtAnOverlongCursor(t *testing.T) {
 	for _, tc := range []struct {
 		cursor int

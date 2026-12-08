@@ -307,6 +307,11 @@ func (rc *mcpRequestCtx) listService(ctx context.Context, svc *resolvedService) 
 
 // signIn names the sign-in the request counts against: its Agent Vault session, or the token for one Infisical
 // gave no session id.
+// listingShare takes a listing's bytes from the sign-in's share and the endpoint's budget together.
+func (rc *mcpRequestCtx) listingShare() *sessionShare {
+	return &sessionShare{shared: rc.e.buffered, shares: rc.e.listed, session: rc.signIn()}
+}
+
 func (rc *mcpRequestCtx) signIn() string {
 	if rc.found.sessionID != "" {
 		return rc.found.sessionID
@@ -798,6 +803,7 @@ func (rc *mcpRequestCtx) listAll(ctx context.Context, services []*resolvedServic
 	out = make([]serviceListing, len(services))
 	var next, taken atomic.Int64
 	var full atomic.Bool
+	share := rc.listingShare()
 	var wg sync.WaitGroup
 	for range min(mcpListFanOut, len(services)) {
 		wg.Add(1)
@@ -814,7 +820,7 @@ func (rc *mcpRequestCtx) listAll(ctx context.Context, services []*resolvedServic
 				}
 				l := rc.listService(ctx, services[i])
 				if l.toolBytes > 0 {
-					if rc.e.buffered.take(l.toolBytes) {
+					if share.take(l.toolBytes) {
 						taken.Add(int64(l.toolBytes))
 					} else {
 						full.Store(true)
@@ -853,7 +859,8 @@ func (e *mcpEndpoint) serveToolsList(w http.ResponseWriter, r *http.Request, rc 
 	defer e.listings.release(signIn)
 	usable, _ := endpointServices(rc.found.services)
 	listings, held, busy := rc.listAll(r.Context(), usable)
-	defer e.buffered.give(held)
+	share := rc.listingShare()
+	defer share.give(held)
 
 	tools := []any{}
 	degraded := false
@@ -899,11 +906,11 @@ func (e *mcpEndpoint) serveToolsList(w http.ResponseWriter, r *http.Request, rc 
 	}
 	// A client that reads slowly holds the answer until the write deadline, so it counts until it's written.
 	body := jsonrpcResultBody(rc.msg.id, result)
-	if !e.buffered.take(len(body)) {
+	if !share.take(len(body)) {
 		writeBusy()
 		return
 	}
-	defer e.buffered.give(len(body))
+	defer share.give(len(body))
 	rc.log.decision = decisionBrokered
 	writeMCPJSON(w, http.StatusOK, body)
 }
