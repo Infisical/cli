@@ -1,22 +1,36 @@
 package handlers
 
 import (
+	"encoding/binary"
+	"fmt"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type catalogColumn struct {
+	schema, table string
+	attnum        int16
+	name          string
+}
+
 type catalogServer struct {
 	conns   atomic.Int32
 	queries atomic.Int32
+	columns []catalogColumn
+
+	mu      sync.Mutex
+	startup map[string]string
 }
 
-// startCatalogServer counts the side catalog's connections and queries. It answers every query with no rows, as
-// for a table created in an uncommitted transaction, or with refuse, closes each connection at once.
-func startCatalogServer(t *testing.T, refuse bool) (*catalogServer, string) {
+// startCatalogServer counts the side catalog's connections and queries. It answers every query with columns, or
+// with no rows as for a table created in an uncommitted transaction, or with refuse, closes each connection at once.
+func startCatalogServer(t *testing.T, refuse bool, columns ...catalogColumn) (*catalogServer, string) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -24,7 +38,7 @@ func startCatalogServer(t *testing.T, refuse bool) (*catalogServer, string) {
 	}
 	t.Cleanup(func() { listener.Close() })
 
-	server := &catalogServer{}
+	server := &catalogServer{columns: columns}
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -51,8 +65,14 @@ func (s *catalogServer) serve(conn net.Conn) {
 	if _, err := conn.Write([]byte("N")); err != nil {
 		return
 	}
-	if _, err := backend.ReceiveStartupMessage(); err != nil {
+	startup, err := backend.ReceiveStartupMessage()
+	if err != nil {
 		return
+	}
+	if msg, ok := startup.(*pgproto3.StartupMessage); ok {
+		s.mu.Lock()
+		s.startup = msg.Parameters
+		s.mu.Unlock()
 	}
 	backend.Send(&pgproto3.AuthenticationOk{})
 	backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
@@ -83,13 +103,25 @@ func (s *catalogServer) serve(conn net.Conn) {
 			s.queries.Add(1)
 			backend.Send(&pgproto3.BindComplete{})
 		case *pgproto3.Execute:
-			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("SELECT 0")})
+			for _, column := range s.columns {
+				attnum := binary.BigEndian.AppendUint16(nil, uint16(column.attnum))
+				backend.Send(&pgproto3.DataRow{Values: [][]byte{
+					[]byte(column.schema), []byte(column.table), attnum, []byte(column.name),
+				}})
+			}
+			backend.Send(&pgproto3.CommandComplete{CommandTag: fmt.Appendf(nil, "SELECT %d", len(s.columns))})
 		case *pgproto3.Sync:
 			backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
 		case *pgproto3.Terminate:
 			return
 		}
 	}
+}
+
+func (s *catalogServer) startupParam(name string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.startup[name]
 }
 
 func TestCatalogConnectsNoMoreOnceTheSessionEnds(t *testing.T) {
@@ -143,5 +175,22 @@ func TestCatalogTriesToConnectOncePerStatement(t *testing.T) {
 	_, _ = p.resolveTable(usersOID)
 	if conns := server.conns.Load(); conns != 2 {
 		t.Fatalf("tried to connect %d times in all, want once more for the next statement", conns)
+	}
+}
+
+func TestCatalogReadsNamesAsUTF8AndMasksOnesThatArent(t *testing.T) {
+	server, addr := startCatalogServer(t, false, catalogColumn{"public", "clientes", 1, "n\xfamero_fiscal"})
+	rules, err := masking.NewColumnRules(masking.ColumnModeMaskListed, []string{"public.clientes.número_fiscal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewPostgresProxy(PostgresProxyConfig{TargetAddr: addr, ColumnRules: rules})
+	defer p.closeCatalog()
+
+	if !p.columnMasked(sourcedField("n", usersOID, 1, pgtype.TextOID)) {
+		t.Fatal("a column whose name came back in another encoding was shown")
+	}
+	if encoding := server.startupParam("client_encoding"); encoding != "UTF8" {
+		t.Fatalf("the catalog connection asked for client_encoding %q, want UTF8", encoding)
 	}
 }

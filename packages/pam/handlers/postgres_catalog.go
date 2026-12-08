@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -166,6 +167,10 @@ func (c *pgSideCatalog) readTable(oid uint32) (*pgTable, error) {
 		if err := rows.Scan(&schema, &relname, &attnum, &attname); err != nil {
 			return nil, fmt.Errorf("catalog row: %w", err)
 		}
+		// A SQL_ASCII database sends names unconverted, and no rule can match one that isn't UTF-8.
+		if !utf8.ValidString(schema) || !utf8.ValidString(relname) || !utf8.ValidString(attname) {
+			return nil, fmt.Errorf("catalog row: table %d has a name that isn't UTF-8", oid)
+		}
 		if table == nil {
 			table = &pgTable{schema: schema, name: relname, columns: map[int16]string{}}
 		}
@@ -201,7 +206,11 @@ func (c *pgSideCatalog) connect(ctx context.Context) (*pgx.Conn, error) {
 	// connectToServer has already negotiated TLS, so pgconn must not send its own SSLRequest.
 	config.TLSConfig = nil
 	config.Fallbacks = nil
-	config.RuntimeParams = map[string]string{"application_name": "infisical-pam-catalog"}
+	config.RuntimeParams = map[string]string{
+		"application_name": "infisical-pam-catalog",
+		// Rules are UTF-8, and names otherwise come back in the database's encoding.
+		"client_encoding": "UTF8",
+	}
 	config.LookupFunc = func(context.Context, string) ([]string, error) { return []string{host}, nil }
 	config.DialFunc = func(dialCtx context.Context, _, _ string) (net.Conn, error) {
 		return c.proxy.connectToServerContext(dialCtx)
