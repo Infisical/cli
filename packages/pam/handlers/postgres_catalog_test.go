@@ -194,3 +194,16 @@ func TestCatalogReadsNamesAsUTF8AndMasksOnesThatArent(t *testing.T) {
 		t.Fatalf("the catalog connection asked for client_encoding %q, want UTF8", encoding)
 	}
 }
+
+func TestCatalogResolvesOperatorsOnlyInPgCatalog(t *testing.T) {
+	server, addr := startCatalogServer(t, false)
+	p := NewPostgresProxy(PostgresProxyConfig{TargetAddr: addr})
+	defer p.closeCatalog()
+
+	if _, err := p.resolveTable(usersOID); err != nil {
+		t.Fatal(err)
+	}
+	if path := server.startupParam("search_path"); path != "pg_catalog" {
+		t.Fatalf("the catalog connection asked for search_path %q, want pg_catalog", path)
+	}
+}

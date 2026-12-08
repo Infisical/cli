@@ -210,6 +210,8 @@ func (c *pgSideCatalog) connect(ctx context.Context) (*pgx.Conn, error) {
 		"application_name": "infisical-pam-catalog",
 		// Rules are UTF-8, and names otherwise come back in the database's encoding.
 		"client_encoding": "UTF8",
+		// The query's operators resolve through search_path, which a role can point at a schema the user writes to.
+		"search_path": "pg_catalog",
 	}
 	config.LookupFunc = func(context.Context, string) ([]string, error) { return []string{host}, nil }
 	config.DialFunc = func(dialCtx context.Context, _, _ string) (net.Conn, error) {
