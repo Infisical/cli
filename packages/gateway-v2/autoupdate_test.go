@@ -433,6 +433,43 @@ func TestAutoUpdateStopsWaitingWhenTheTargetChanges(t *testing.T) {
 	}
 }
 
+func TestAutoUpdateWaitDoesntStartOverWhenTheTargetChanges(t *testing.T) {
+	server := newFakeReleaseServer(t, map[string]fakeRelease{
+		"0.45.20": {binary: binaryWithAutoUpdate},
+		"0.45.21": {binary: binaryWithAutoUpdate},
+	})
+	u := newTestAutoUpdater(t, "0.45.19", server.URL)
+	start := time.Now()
+	var elapsed atomic.Int64
+	u.now = func() time.Time { return start.Add(time.Duration(elapsed.Load())) }
+	u.maxDrainWait = 5 * time.Minute
+	u.host.open.Store(1)
+	u.HandleHeartbeat(directive("0.45.20", false))
+
+	done := make(chan struct{})
+	go func() {
+		u.reconcile(context.Background())
+		close(done)
+	}()
+	u.waitForReport(t, "Waiting for 1 open connection to close before restarting into version 0.45.20.")
+	elapsed.Store(int64(3 * time.Minute))
+	u.HandleHeartbeat(directive("0.45.21", false))
+	receive(t, done)
+
+	done = make(chan struct{})
+	go func() {
+		u.reconcile(context.Background())
+		close(done)
+	}()
+	u.waitForReport(t, "Waiting for 1 open connection to close before restarting into version 0.45.21.")
+	// Five minutes in all, counting the three spent waiting to restart into 0.45.20.
+	elapsed.Store(int64(5 * time.Minute))
+	if restart := receive(t, u.host.restarts); restart.Version != "0.45.21" {
+		t.Fatalf("unexpected restart: %+v", restart)
+	}
+	receive(t, done)
+}
+
 func TestAutoUpdateGivesNoticeBeforeRestarting(t *testing.T) {
 	server := newFakeReleaseServer(t, map[string]fakeRelease{"0.45.20": {binary: binaryWithAutoUpdate}})
 	u := newTestAutoUpdater(t, "0.45.19", server.URL)

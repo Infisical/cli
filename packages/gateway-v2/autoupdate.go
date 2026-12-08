@@ -116,6 +116,9 @@ type updateAttempt struct {
 	version   string
 	notBefore time.Time
 	failures  int
+	// How long the gateway has waited for connections to close. A new target doesn't reset it, or a gateway that's
+	// never idle could keep waiting for as long as new releases come out.
+	drained time.Duration
 }
 
 // UpdateRestart is what Start returns when auto-update needs the gateway to restart into another release. The caller
@@ -639,7 +642,7 @@ func (u *AutoUpdater) reconcile(ctx context.Context) {
 
 	// Gateways in a pool hear about a release within one heartbeat of each other, and shouldn't all restart at once.
 	if u.attempt.version != target {
-		u.attempt = updateAttempt{version: target, notBefore: u.now().Add(u.jitter())}
+		u.attempt = updateAttempt{version: target, notBefore: u.now().Add(u.jitter()), drained: u.attempt.drained}
 		u.setReport(autoUpdateStatusPending, target, fmt.Sprintf("Updating to version %s.", target))
 	}
 	if wait := u.attempt.notBefore.Sub(u.now()); wait > 0 {
@@ -651,7 +654,12 @@ func (u *AutoUpdater) reconcile(ctx context.Context) {
 	binPath, err := u.prepareRelease(ctx, target)
 	if err == nil {
 		u.setDraining(true)
-		if u.waitForIdle(ctx, target) {
+		drainStarted := u.now()
+		// Leaves time for Infisical to hear about this drain and for the notice to run out, even when an earlier target
+		// used up the wait.
+		idle := u.waitForIdle(ctx, target, max(u.maxDrainWait-u.attempt.drained, 2*u.drainNotice))
+		u.attempt.drained += u.now().Sub(drainStarted)
+		if idle {
 			err = u.updateState(func(state *autoUpdateState) {
 				state.Trial = &trialRelease{Version: target, Path: binPath, StartedAt: u.now()}
 			})
@@ -764,12 +772,12 @@ func (u *AutoUpdater) downloadRelease(ctx context.Context, version, binPath stri
 	return nil
 }
 
-// Waits until restarting cuts nobody off, or maxDrainWait passes. Gives up when Infisical stops asking for target.
+// Waits until restarting cuts nobody off, or maxWait passes. Gives up when Infisical stops asking for target.
 // Idle doesn't count until drainNotice has passed since Infisical heard that the gateway is draining, so Infisical has
 // stopped routing work here first.
-func (u *AutoUpdater) waitForIdle(ctx context.Context, target string) bool {
+func (u *AutoUpdater) waitForIdle(ctx context.Context, target string, maxWait time.Duration) bool {
 	u.getHost().requestLoadReport()
-	deadline := u.now().Add(u.maxDrainWait)
+	deadline := u.now().Add(maxWait)
 	ticker := time.NewTicker(u.drainPoll)
 	defer ticker.Stop()
 	for {
@@ -785,7 +793,7 @@ func (u *AutoUpdater) waitForIdle(ctx context.Context, target string) bool {
 			if open > 0 {
 				log.Warn().Str("version", target).Int64("openConnections", open).Msgf("Connections stayed open for %s, so the gateway restarts into the new release anyway", humanDuration(u.maxDrainWait))
 			} else {
-				log.Warn().Str("version", target).Msgf("No load report reached Infisical for %s, so the gateway restarts into the new release without telling Infisical it's draining", humanDuration(u.maxDrainWait))
+				log.Warn().Str("version", target).Msgf("No load report reached Infisical for %s, so the gateway restarts into the new release without telling Infisical it's draining", humanDuration(maxWait))
 			}
 			return true
 		}
