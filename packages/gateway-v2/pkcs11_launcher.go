@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -26,6 +27,9 @@ import (
 const (
 	envReleaseURLBaseOverride = "INFISICAL_PKCS11_RELEASE_URL_BASE"
 	pkcs11SystemBinDir        = "/var/lib/infisical/bin"
+	pkcs11BinaryName          = "infisical-pkcs11"
+	// The two most recently used: the one a gateway runs and the one it goes back to if an update fails.
+	pkcs11BinariesKept = 2
 )
 
 var pkcs11HTTPClient = &http.Client{Timeout: 90 * time.Second, CheckRedirect: refuseInsecureRedirect}
@@ -61,13 +65,13 @@ func pkcs11BinDir() string {
 
 func ensurePkcs11Binary(version, goos, goarch string) (string, error) {
 	binDir := pkcs11BinDir()
-	binPath := filepath.Join(binDir, "infisical-pkcs11")
-	verPath := binPath + ".version"
+	// One file per version: gateways that run as the same user share binDir and can run different versions.
+	binPath := filepath.Join(binDir, pkcs11BinaryName+"-"+version)
 
-	if cached, err := os.ReadFile(verPath); err == nil && strings.TrimSpace(string(cached)) == version {
-		if _, err := os.Stat(binPath); err == nil {
-			return binPath, nil
-		}
+	if isExecutableFile(binPath) {
+		now := time.Now()
+		_ = os.Chtimes(binPath, now, now)
+		return binPath, nil
 	}
 
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -101,9 +105,7 @@ func ensurePkcs11Binary(version, goos, goarch string) (string, error) {
 	if err := extractPkcs11FromTarball(tarBytes, binPath); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(verPath, []byte(version), 0o644); err != nil {
-		return "", err
-	}
+	prunePkcs11Binaries(binDir)
 	log.Info().Str("path", binPath).Msg("infisical-pkcs11 installed")
 	return binPath, nil
 }
@@ -162,18 +164,62 @@ func extractPkcs11FromTarball(tarGz []byte, outPath string) error {
 		if err != nil {
 			return err
 		}
-		if hdr.Typeflag != tar.TypeReg || filepath.Base(hdr.Name) != "infisical-pkcs11" {
+		if hdr.Typeflag != tar.TypeReg || filepath.Base(hdr.Name) != pkcs11BinaryName {
 			continue
 		}
-		out, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+		// Renamed into place rather than written there: another gateway that runs as this user may already run
+		// outPath, and Linux refuses writes to a running binary.
+		tmp, err := os.CreateTemp(filepath.Dir(outPath), "."+pkcs11BinaryName+"-*")
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(out, tr); err != nil {
-			out.Close() //nolint:errcheck
+		_, copyErr := io.Copy(tmp, tr)
+		if err := errors.Join(copyErr, tmp.Chmod(0o755), tmp.Close()); err != nil {
+			os.Remove(tmp.Name()) //nolint:errcheck
 			return err
 		}
-		return out.Close()
+		if err := os.Rename(tmp.Name(), outPath); err != nil {
+			os.Remove(tmp.Name()) //nolint:errcheck
+			return err
+		}
+		return nil
 	}
 	return fmt.Errorf("infisical-pkcs11 binary not found in tarball")
+}
+
+// Removing a binary a gateway still runs is safe: the gateway keeps running, and downloads it again if it starts on
+// that version.
+func prunePkcs11Binaries(binDir string) {
+	entries, err := os.ReadDir(binDir)
+	if err != nil {
+		return
+	}
+	var binaries []os.FileInfo
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		name := entry.Name()
+		switch {
+		// Where releases before per-version binaries kept theirs.
+		case name == pkcs11BinaryName, name == pkcs11BinaryName+".version":
+			removePkcs11File(filepath.Join(binDir, name))
+		// Left by an install that stopped partway.
+		case strings.HasPrefix(name, "."+pkcs11BinaryName+"-") && time.Since(info.ModTime()) > time.Hour:
+			removePkcs11File(filepath.Join(binDir, name))
+		case strings.HasPrefix(name, pkcs11BinaryName+"-"):
+			binaries = append(binaries, info)
+		}
+	}
+	sort.Slice(binaries, func(i, j int) bool { return binaries[i].ModTime().After(binaries[j].ModTime()) })
+	for _, info := range binaries[min(len(binaries), pkcs11BinariesKept):] {
+		removePkcs11File(filepath.Join(binDir, info.Name()))
+	}
+}
+
+func removePkcs11File(path string) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Warn().Err(err).Str("path", path).Msg("Couldn't remove an infisical-pkcs11 binary that's no longer used")
+	}
 }
