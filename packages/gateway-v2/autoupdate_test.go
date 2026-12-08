@@ -819,6 +819,38 @@ func TestAutoUpdateDir(t *testing.T) {
 	}
 }
 
+func TestOptOutOnlyRemovesUpdateDirsItCanTrust(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root always uses the system directory")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	updates := filepath.Join(home, ".infisical", "gateway-updates")
+	elsewhere := t.TempDir()
+	kept := filepath.Join(elsewhere, "my-gateway", "keep")
+	writeExecutable(t, kept, "keep")
+	if err := os.MkdirAll(filepath.Dir(updates), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, updates); err != nil {
+		t.Fatal(err)
+	}
+
+	discardReleases("my-gateway")
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatalf("removed a directory the update directory's symlink points at: %v", err)
+	}
+
+	if err := os.Remove(updates); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, filepath.Join(updates, "my-gateway", "versions", "0.45.20", "infisical"), binaryWithAutoUpdate)
+	discardReleases("my-gateway")
+	if _, err := os.Stat(filepath.Join(updates, "my-gateway")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("kept the releases after the host opted out: %v", err)
+	}
+}
+
 func TestAutoUpdateDirRefusesADirectoryOtherUsersCanChange(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root always uses the system directory")

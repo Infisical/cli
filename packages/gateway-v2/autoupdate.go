@@ -247,10 +247,10 @@ func discardReleases(gatewayName string) {
 		return
 	}
 	for _, dir := range candidates {
-		if _, err := os.Stat(dir); err != nil {
+		if _, err := os.Lstat(dir); err != nil {
 			continue
 		}
-		if err := os.RemoveAll(dir); err != nil {
+		if err := removePrivateDir(dir); err != nil {
 			log.Warn().Err(err).Str("path", dir).Msg("Couldn't remove the releases auto-update downloaded")
 			continue
 		}

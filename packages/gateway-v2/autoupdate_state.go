@@ -103,16 +103,56 @@ func checkPrivateDir(dir string) error {
 		if err != nil {
 			return err
 		}
-		switch {
-		case !info.IsDir():
-			return fmt.Errorf("%s isn't a directory", path)
-		case ownedByAnotherUser(info):
-			return fmt.Errorf("%s belongs to another user", path)
-		case info.Mode().Perm()&0o002 != 0:
-			return fmt.Errorf("every user can write to %s", path)
+		if err := checkPrivate(path, info); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func checkPrivate(path string, info os.FileInfo) error {
+	switch {
+	case !info.IsDir():
+		return fmt.Errorf("%s isn't a directory", path)
+	case ownedByAnotherUser(info):
+		return fmt.Errorf("%s belongs to another user", path)
+	case info.Mode().Perm()&0o002 != 0:
+		return fmt.Errorf("every user can write to %s", path)
+	}
+	return nil
+}
+
+// Removes dir through a handle on the parent it checked, so another user who swaps the parent for a symlink can't
+// point the removal somewhere else.
+func removePrivateDir(dir string) error {
+	parentPath, name := filepath.Dir(dir), filepath.Base(dir)
+	checked, err := os.Lstat(parentPath)
+	if err != nil {
+		return err
+	}
+	if err := checkPrivate(parentPath, checked); err != nil {
+		return err
+	}
+	parent, err := os.OpenRoot(parentPath)
+	if err != nil {
+		return err
+	}
+	defer parent.Close() //nolint:errcheck
+	opened, err := parent.Stat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(checked, opened) {
+		return fmt.Errorf("%s changed while it was being checked", parentPath)
+	}
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if err := checkPrivate(dir, info); err != nil {
+		return err
+	}
+	return parent.RemoveAll(name)
 }
 
 func isWritableDir(dir string) bool {
