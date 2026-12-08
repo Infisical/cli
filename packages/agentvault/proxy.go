@@ -392,6 +392,8 @@ type tunnel struct {
 	pinnedServiceID string
 	// What the session log records as the way the request reached the proxy. Empty for the forward proxy.
 	via string
+	// The JSON-RPC method the MCP endpoint is sending, so forward knows a tool call from a listing.
+	mcpMethod string
 }
 
 func (ps *proxyServer) sessionsFor(t tunnel) *sessionCache {
@@ -1200,9 +1202,10 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 	outcome.upstreamAuth = upstreamAuthReplyOf(resp)
 	if outcome.upstreamAuth == nil && matched != nil && matched.kind == serviceKindMCP {
 		allowedTools := matched.allowedTools
-		// The MCP endpoint applies the allowlist itself, to its listing and to each call, so filtering here would
-		// only cost it the rewrite of every reply.
-		if t.via == viaMCPEndpoint {
+		// The MCP endpoint checks each call against the allowlist itself, so filtering a call's reply would only cost
+		// the rewrite of every event. A listing is still filtered here, with the rules current at the time it's sent,
+		// since the endpoint's own filter uses the ones from when the request arrived.
+		if t.via == viaMCPEndpoint && t.mcpMethod == mcpMethodToolsCall {
 			allowedTools = nil
 		}
 		if allowedTools != nil || watchHookStream {

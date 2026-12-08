@@ -671,7 +671,9 @@ func (t *mcpTool) paramHeaders(arguments json.RawMessage) map[string]string {
 		}
 		// Too large a value leaves out every header, not just its own, so the call isn't sent again with only some of
 		// them and the server refuses it as it did the first time.
-		if total += len(encoded); len(encoded) > mcpMaxParamHeaderBytes || total > mcpMaxParamHeadersBytes {
+		// The name comes from the server's tool definition, so it counts as much as the value does.
+		size := len(mcpParamHeaderPrefix) + len(h.name) + len(encoded)
+		if total += size; size > mcpMaxParamHeaderBytes || total > mcpMaxParamHeadersBytes {
 			return nil
 		}
 		out[h.name] = encoded

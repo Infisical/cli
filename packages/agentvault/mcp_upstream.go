@@ -338,6 +338,7 @@ func (rc *mcpRequestCtx) send(ctx context.Context, svc *resolvedService, msg mcp
 		sessions:        e.ps.mcpCache,
 		pinnedServiceID: svc.id,
 		via:             viaMCPEndpoint,
+		mcpMethod:       msg.method,
 	}
 	record := forwardRecord{
 		method:    msg.httpMethod,

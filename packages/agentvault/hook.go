@@ -594,6 +594,16 @@ func hookHeaders(header http.Header) map[string][]string {
 	return out
 }
 
+// hookHeadersFor leaves out the upstream session id on the MCP endpoint's requests: the proxy holds it, not the
+// app, and a server that takes no credential would accept it alone.
+func hookHeadersFor(t tunnel, header http.Header) map[string][]string {
+	out := hookHeaders(header)
+	if t.via == viaMCPEndpoint {
+		delete(out, strings.ToLower(mcpSessionIDHeader))
+	}
+	return out
+}
+
 // The messages in a body the proxy read whole, so a refusal can answer each one. A body declared in a charset other
 // than UTF-8 is left unparsed, for the reason requestMediaType gives: the server may decode a different tool name.
 func hookMCPOf(prefix []byte, truncated bool, header http.Header) (*hookPayloadMCP, []jsonrpcMessage) {
@@ -647,7 +657,7 @@ func (ps *proxyServer) askHook(req *http.Request, t tunnel, svc *resolvedService
 		Port:          t.port,
 		Path:          requestPath(req),
 		Query:         req.URL.RawQuery,
-		Headers:       hookHeaders(req.Header),
+		Headers:       hookHeadersFor(t, req.Header),
 		Body:          body,
 		BodyEncoding:  encoding,
 		BodyTruncated: truncated,

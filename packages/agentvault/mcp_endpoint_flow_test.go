@@ -2706,6 +2706,28 @@ func TestMCPParamHeadersOverTheCapSendNone(t *testing.T) {
 
 // The endpoint enforces a service's allowlist itself, so its exchanges are not rewritten on the way back, while an
 // agent's still are.
+func TestHookPayloadLeavesOutTheEndpointsSessionID(t *testing.T) {
+	header := http.Header{mcpSessionIDHeader: {"s-1"}, "Accept": {"application/json"}}
+	if got := hookHeadersFor(tunnel{via: viaMCPEndpoint}, header); got["mcp-session-id"] != nil || got["accept"] == nil {
+		t.Fatalf("endpoint hook headers = %v", got)
+	}
+	if got := hookHeadersFor(tunnel{}, header); got["mcp-session-id"] == nil {
+		t.Fatalf("an agent's own session id was dropped: %v", got)
+	}
+}
+
+func TestMCPParamHeaderCapsCountTheName(t *testing.T) {
+	long := strings.Repeat("H", mcpMaxParamHeaderBytes)
+	tool := &mcpTool{headers: []mcpParamHeader{{name: long, path: []string{"a"}}}}
+	if got := tool.paramHeaders(json.RawMessage(`{"a":"x"}`)); got != nil {
+		t.Fatalf("a header whose name alone passes the cap = %v", got)
+	}
+	tool.headers[0].name = "Team"
+	if got := tool.paramHeaders(json.RawMessage(`{"a":"x"}`)); got["Team"] != "x" {
+		t.Fatalf("a short header = %v", got)
+	}
+}
+
 func TestMCPEndpointRepliesSkipTheToolsFilter(t *testing.T) {
 	up := newFakeMCPServer(t, true)
 	up.streamProgress = true
@@ -2723,8 +2745,13 @@ func TestMCPEndpointRepliesSkipTheToolsFilter(t *testing.T) {
 		t.Fatalf("tools = %s", got)
 	}
 
+	// Only the endpoint's tool calls skip the filter: its listings still go through it, with the current rules.
 	target := svc.mcp.url
-	for _, via := range []string{viaMCPEndpoint, ""} {
+	for _, tc := range []struct {
+		via, method  string
+		wantFiltered bool
+	}{{viaMCPEndpoint, mcpMethodToolsCall, false}, {viaMCPEndpoint, "tools/list", true}, {"", "", true}} {
+		via := tc.via
 		callBody, callHeader := modernCall(3, "tools/call", map[string]any{"name": "search", "arguments": map[string]any{}})
 		req := httptest.NewRequest(http.MethodPost, target.String(), strings.NewReader(callBody))
 		req.Header = callHeader
@@ -2732,15 +2759,15 @@ func TestMCPEndpointRepliesSkipTheToolsFilter(t *testing.T) {
 		req.Header.Set("Accept", "application/json, text/event-stream")
 		resp, _, _, err := te.ps.forward(req, tunnel{
 			scheme: "https", hostname: normalizeHostname(target.Hostname()), port: target.Port(),
-			sessionToken: te.token(), sessions: te.ps.mcpCache, pinnedServiceID: svc.id, via: via,
+			sessionToken: te.token(), sessions: te.ps.mcpCache, pinnedServiceID: svc.id, via: via, mcpMethod: tc.method,
 		})
 		if err != nil {
 			t.Fatalf("via %q: %v", via, err)
 		}
 		_, filtered := resp.Body.(*sseToolsFilter)
 		_ = resp.Body.Close()
-		if filtered != (via == "") {
-			t.Fatalf("via %q: reply filtered %v", via, filtered)
+		if filtered != tc.wantFiltered {
+			t.Fatalf("via %q, method %q: reply filtered %v", via, tc.method, filtered)
 		}
 	}
 }
