@@ -88,23 +88,32 @@ func wholeRowMasked(rules *masking.ColumnRules, table *pgTable) bool {
 	return *table.wholeRow
 }
 
-// Clients read the system catalogs to describe tables, but these views hold sample values of user columns.
-var pgStatisticsRelations = map[string]bool{
-	"pg_stats":              true,
-	"pg_stats_ext":          true,
-	"pg_stats_ext_exprs":    true,
-	"pg_statistic":          true,
-	"pg_statistic_ext_data": true,
+// Clients read the system catalogs to describe tables, but these relations hold sample values of user columns,
+// other sessions' query text, or stored passwords, such as the one a user mapping keeps for a foreign server.
+var pgSensitiveCatalogRelations = map[string]map[string]bool{
+	"pg_catalog": {
+		"pg_stats":              true,
+		"pg_stats_ext":          true,
+		"pg_stats_ext_exprs":    true,
+		"pg_statistic":          true,
+		"pg_statistic_ext_data": true,
+		"pg_stat_activity":      true,
+		"pg_user_mapping":       true,
+		"pg_user_mappings":      true,
+		"pg_authid":             true,
+		"pg_shadow":             true,
+		"pg_subscription":       true,
+		"pg_largeobject":        true,
+	},
+	"information_schema": {
+		"user_mapping_options": true,
+		"_pg_user_mappings":    true,
+	},
 }
 
 func isReadableCatalog(table *pgTable) bool {
-	switch table.schema {
-	case "pg_catalog":
-		return !pgStatisticsRelations[table.name]
-	case "information_schema":
-		return true
-	}
-	return false
+	sensitive, ok := pgSensitiveCatalogRelations[table.schema]
+	return ok && !sensitive[table.name]
 }
 
 func (p *PostgresProxy) resolveTable(oid uint32) (*pgTable, error) {

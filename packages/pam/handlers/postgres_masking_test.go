@@ -663,3 +663,22 @@ func TestColumnMaskingChecksAWholeRowOnceForARepeatedReference(t *testing.T) {
 		t.Fatal("a repeated whole-row reference checked every column again")
 	}
 }
+
+func TestColumnMaskingShowOnlyMasksCatalogsThatHoldDataOrPasswords(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0)
+	catalog := p.catalog.(*stubCatalog)
+	sensitive := map[uint32]*pgTable{
+		12001: {schema: "pg_catalog", name: "pg_user_mappings", columns: map[int16]string{1: "umoptions"}},
+		12002: {schema: "pg_catalog", name: "pg_stat_activity", columns: map[int16]string{1: "query"}},
+		12003: {schema: "information_schema", name: "user_mapping_options", columns: map[int16]string{1: "option_value"}},
+	}
+	for oid, table := range sensitive {
+		catalog.tables[oid] = table
+		if !p.columnMasked(sourcedField("c", oid, 1, pgtype.TextOID)) {
+			t.Errorf("%s.%s was shown with no columns listed", table.schema, table.name)
+		}
+	}
+	if p.columnMasked(sourcedField("relname", pgClassOID, 1, pgtype.NameOID)) {
+		t.Error("pg_class was masked, which client tools read to list tables")
+	}
+}
