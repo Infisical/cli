@@ -311,6 +311,10 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 			m.Result = nil
 		}
 	case *pgproto3.NotificationResponse:
+		// A payload has no source column, even when a trigger sends a whole row in it.
+		if p.config.ColumnRules.ShowOnly() && m.Payload != "" {
+			m.Payload = masking.Placeholder
+		}
 		p.maskStrings(&m.Channel, &m.Payload)
 	case *pgproto3.ParameterStatus:
 		// The one reported parameter a query can set to arbitrary text, through set_config.

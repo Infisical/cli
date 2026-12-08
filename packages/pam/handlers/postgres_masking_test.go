@@ -589,3 +589,13 @@ func TestSyncSentDuringCopyInKeepsDescribesInStep(t *testing.T) {
 		})
 	assertTypes(t, forwarded, "BindComplete", "DataRow", "NoticeResponse", "CommandComplete", "ReadyForQuery")
 }
+
+func TestShowOnlyMasksNotificationPayloads(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.email")
+	_, forwarded := relay(p, nil, []pgproto3.BackendMessage{
+		&pgproto3.NotificationResponse{Channel: "rows", Payload: `{"ssn":"123-45-6789"}`},
+	})
+	if payload := forwarded[0].(*pgproto3.NotificationResponse).Payload; payload != masking.Placeholder {
+		t.Fatalf("payload came through as %s", payload)
+	}
+}
