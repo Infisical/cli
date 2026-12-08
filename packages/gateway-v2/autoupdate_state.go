@@ -60,7 +60,7 @@ type failedRelease struct {
 // always mounts writable.
 func autoUpdateDirCandidates(gatewayName string) ([]string, error) {
 	if gatewayName == "" || gatewayName == "." || gatewayName == ".." || strings.ContainsAny(gatewayName, "/\\\x00") {
-		return nil, fmt.Errorf("the gateway name %q can't be used as a directory name", gatewayName)
+		return nil, errors.New("the gateway name can't be used as a directory name")
 	}
 	system := filepath.Join(autoUpdateSystemDir, gatewayName)
 	if os.Geteuid() == 0 {

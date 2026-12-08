@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -127,21 +128,40 @@ func (s releaseSource) assetURL(version, name string) string {
 	return fmt.Sprintf("%s/v%s/%s", s.baseURL, version, name)
 }
 
-func (s releaseSource) open(ctx context.Context, url string) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func (s releaseSource) open(ctx context.Context, assetURL string) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, redactURLError(err)
 	}
 	req.Header.Set("User-Agent", api.USER_AGENT)
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, redactURLError(err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close() //nolint:errcheck
-		return nil, fmt.Errorf("%s returned HTTP %d", url, resp.StatusCode)
+		return nil, fmt.Errorf("%s returned HTTP %d", redactURL(assetURL), resp.StatusCode)
 	}
 	return resp.Body, nil
+}
+
+// A release mirror's URL can carry credentials, and download errors end up in logs and in the update status Infisical
+// shows anyone who can list gateways.
+func redactURL(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "the release server"
+	}
+	parsed.User = nil
+	return parsed.String()
+}
+
+func redactURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return &url.Error{Op: urlErr.Op, URL: redactURL(urlErr.URL), Err: urlErr.Err}
+	}
+	return err
 }
 
 func (s releaseSource) expectedChecksum(ctx context.Context, version, archive string) (string, error) {

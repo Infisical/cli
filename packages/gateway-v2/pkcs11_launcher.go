@@ -108,11 +108,11 @@ func ensurePkcs11Binary(version, goos, goarch string) (string, error) {
 func downloadAndHash(url string) ([]byte, string, error) {
 	resp, err := pkcs11HTTPClient.Get(url)
 	if err != nil {
-		return nil, "", err
+		return nil, "", redactURLError(err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("download %s: HTTP %d", url, resp.StatusCode)
+		return nil, "", fmt.Errorf("download %s: HTTP %d", redactURL(url), resp.StatusCode)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -125,11 +125,11 @@ func downloadAndHash(url string) ([]byte, string, error) {
 func fetchChecksum(url, filename string) (string, error) {
 	resp, err := pkcs11HTTPClient.Get(url)
 	if err != nil {
-		return "", err
+		return "", redactURLError(err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("fetch %s: HTTP %d", url, resp.StatusCode)
+		return "", fmt.Errorf("fetch %s: HTTP %d", redactURL(url), resp.StatusCode)
 	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -141,7 +141,7 @@ func fetchChecksum(url, filename string) (string, error) {
 			return strings.ToLower(fields[0]), nil
 		}
 	}
-	return "", fmt.Errorf("checksum for %s not found in %s", filename, url)
+	return "", fmt.Errorf("checksum for %s not found in %s", filename, redactURL(url))
 }
 
 func extractPkcs11FromTarball(tarGz []byte, outPath string) error {

@@ -557,7 +557,7 @@ func (u *AutoUpdater) reconcile(ctx context.Context) {
 	directive := u.currentDirective()
 	target, ok := updateTarget(u.current, directive)
 	if !ok {
-		u.setReport(autoUpdateStatusFailed, "", fmt.Sprintf("Infisical asked for version %q, which isn't a release version.", directive.TargetVersion))
+		u.setReport(autoUpdateStatusFailed, "", "Infisical asked for a version that isn't a release version.")
 		return
 	}
 	if target == "" {

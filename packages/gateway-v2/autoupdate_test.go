@@ -266,6 +266,29 @@ func TestFindChecksum(t *testing.T) {
 	}
 }
 
+func TestReleaseErrorsLeaveOutMirrorCredentials(t *testing.T) {
+	server := newFakeReleaseServer(t, map[string]fakeRelease{})
+	sources := map[string]releaseSource{
+		"missing file":       {baseURL: strings.Replace(server.URL, "http://", "http://mirror-user:mirror-pass@", 1), client: http.DefaultClient},
+		"unreachable server": {baseURL: "http://mirror-user:mirror-pass@127.0.0.1:1", client: http.DefaultClient},
+		"malformed URL":      {baseURL: "http://mirror-user:mirror-pass@127.0.0.1:port", client: http.DefaultClient},
+	}
+	for name, source := range sources {
+		_, err := source.expectedChecksum(context.Background(), "0.45.20", "cli_0.45.20_linux_amd64.tar.gz")
+		if err == nil {
+			t.Fatalf("%s: expected an error", name)
+		}
+		if strings.Contains(err.Error(), "mirror-user") || strings.Contains(err.Error(), "mirror-pass") {
+			t.Fatalf("%s: error names the mirror's credentials: %v", name, err)
+		}
+	}
+
+	_, err := sources["missing file"].expectedChecksum(context.Background(), "0.45.20", "cli_0.45.20_linux_amd64.tar.gz")
+	if want := "/v0.45.20/checksums.txt returned HTTP 404"; !strings.Contains(err.Error(), want) {
+		t.Fatalf("error %q should still say which file failed (%q)", err, want)
+	}
+}
+
 func TestHeartbeatResponseWithoutTarget(t *testing.T) {
 	var resp api.GatewayHeartbeatResponse
 	if err := json.Unmarshal([]byte(`{"message":"ok","autoUpdate":{"targetVersion":null,"pinned":false}}`), &resp); err != nil {
