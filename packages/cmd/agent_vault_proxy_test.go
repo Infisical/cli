@@ -393,7 +393,7 @@ func TestAgentVaultProxyMCPEndpointValidation(t *testing.T) {
 		{"certificate with tls off", nil, []string{"--mcp-port", "8443", "--mcp-tls-cert", "x", "--mcp-tls-key", "y", "--mcp-tls-enabled=false"}, "--mcp-tls-cert and --mcp-tls-key don't apply with --mcp-tls-enabled=false; leave them out to serve plain HTTP, or drop --mcp-tls-enabled to serve TLS"},
 		{"tls switch without port", nil, []string{"--mcp-tls-enabled=false"}, "--mcp-tls-enabled only applies with --mcp-port"},
 		{"tls switch from env without port", map[string]string{"INFISICAL_AGENT_VAULT_MCP_TLS_ENABLED": "false"}, nil, "INFISICAL_AGENT_VAULT_MCP_TLS_ENABLED only applies with --mcp-port"},
-		{"unreadable tls switch", map[string]string{"INFISICAL_AGENT_VAULT_MCP_TLS_ENABLED": "no"}, []string{"--mcp-port", "8443"}, `INFISICAL_AGENT_VAULT_MCP_TLS_ENABLED must be true, false, 1 or 0, got "no"`},
+		{"unreadable tls switch", map[string]string{"INFISICAL_AGENT_VAULT_MCP_TLS_ENABLED": "no"}, []string{"--mcp-port", "8443"}, `INFISICAL_AGENT_VAULT_MCP_TLS_ENABLED must be true, false, 1 or 0`},
 	} {
 		_, err := readProxyInputs(t, tc.env, tc.args...)
 		if err == nil || err.Error() != tc.want {

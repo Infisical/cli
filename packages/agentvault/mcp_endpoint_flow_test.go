@@ -621,10 +621,10 @@ func TestMCPToolsWithInvalidHeaderAnnotationsAreDropped(t *testing.T) {
 	if tool == nil || len(tool.headers) != 1 {
 		t.Fatal("a nested properties chain is valid")
 	}
-	if got := tool.paramHeaders(json.RawMessage(`{"o":{"r":42}}`)); got["R"] != "42" {
+	if got := tool.paramHeaders(json.RawMessage(`{"o":{"r":42}}`), nil); got["R"] != "42" {
 		t.Fatalf("param headers = %v", got)
 	}
-	if got := tool.paramHeaders(json.RawMessage(`{"o":{"r":null}}`)); len(got) != 0 {
+	if got := tool.paramHeaders(json.RawMessage(`{"o":{"r":null}}`), nil); len(got) != 0 {
 		t.Fatalf("a null value must leave the header out: %v", got)
 	}
 	if tool, badName := parseUpstreamTool(svc, json.RawMessage(`{"name":"has space"}`)); tool != nil || !badName {
@@ -2587,7 +2587,7 @@ func TestMCPParamHeadersSkipLargeSiblings(t *testing.T) {
 	}
 	huge := "[" + strings.Repeat("1,", 512<<10) + "1]"
 	arguments := json.RawMessage(`{"files":` + huge + `,"team":"eng","o":{"blob":` + huge + `,"r":42}}`)
-	if got := tool.paramHeaders(arguments); got["Team"] != "eng" || got["R"] != "42" {
+	if got := tool.paramHeaders(arguments, nil); got["Team"] != "eng" || got["R"] != "42" {
 		t.Fatalf("param headers = %v", got)
 	}
 	for args, want := range map[string]string{
@@ -2595,7 +2595,7 @@ func TestMCPParamHeadersSkipLargeSiblings(t *testing.T) {
 		`{"team":{"a":1},"o":{"r":42}}`:    "Team= R=42",
 		`{"team":"eng","o":{"r":1,"r":2}}`: "Team=eng R=2",
 	} {
-		got := tool.paramHeaders(json.RawMessage(args))
+		got := tool.paramHeaders(json.RawMessage(args), nil)
 		if summary := "Team=" + got["Team"] + " R=" + got["R"]; summary != want {
 			t.Errorf("%s: %s, want %s", args, summary, want)
 		}
@@ -2607,7 +2607,7 @@ func TestMCPParamHeadersSkipLargeSiblings(t *testing.T) {
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)
-		tool.paramHeaders(arguments)
+		tool.paramHeaders(arguments, nil)
 		runtime.ReadMemStats(&after)
 		allocated = min(allocated, after.TotalAlloc-before.TotalAlloc)
 	}
@@ -2630,7 +2630,7 @@ func TestMCPParamHeadersMatchKeysExactly(t *testing.T) {
 		`{"team":"old","team":"new"}`:    "Team=new Inner= Outer=",
 		`{"r":7,"":{"r":1},"":{"r":42}}`: "Team= Inner=42 Outer=7",
 	} {
-		got := tool.paramHeaders(json.RawMessage(args))
+		got := tool.paramHeaders(json.RawMessage(args), nil)
 		if summary := "Team=" + got["Team"] + " Inner=" + got["Inner"] + " Outer=" + got["Outer"]; summary != want {
 			t.Errorf("%s: %s, want %s", args, summary, want)
 		}
@@ -2642,7 +2642,7 @@ func TestMCPParamHeadersMatchKeysExactly(t *testing.T) {
 		fmt.Fprintf(&b, `"k%d":%d,`, i, i)
 	}
 	b.WriteString(`"team":"eng"}`)
-	if got := tool.paramHeaders(json.RawMessage(b.String())); got["Team"] != "eng" {
+	if got := tool.paramHeaders(json.RawMessage(b.String()), nil); got["Team"] != "eng" {
 		t.Fatalf("param headers for an object of 2001 members = %v", got)
 	}
 }
@@ -2659,7 +2659,7 @@ func TestMCPParamHeadersTakeWholeNumbersHoweverSpelled(t *testing.T) {
 		"-9007199254740991": "-9007199254740991", "9007199254740992": "", "9007199254740990.9": "",
 		"90071992547409910e-1": "9007199254740991", "0.000e99999": "0",
 	} {
-		got, sent := tool.paramHeaders(json.RawMessage(`{"r":` + number + `}`))["R"]
+		got, sent := tool.paramHeaders(json.RawMessage(`{"r":`+number+`}`), nil)["R"]
 		if got != want || sent != (want != "") {
 			t.Errorf("%s: header %q (sent %v), want %q", number, got, sent, want)
 		}
@@ -2679,27 +2679,27 @@ func TestMCPParamHeadersOverTheCapSendNone(t *testing.T) {
 		raw, _ := json.Marshal(values)
 		return json.RawMessage(strings.Replace(string(raw), `"42"`, "42", 1))
 	}
-	if got := tool.paramHeaders(args(map[string]string{"a": "eng"})); got["A"] != "eng" || got["R"] != "42" {
+	if got := tool.paramHeaders(args(map[string]string{"a": "eng"}), nil); got["A"] != "eng" || got["R"] != "42" {
 		t.Fatalf("small headers = %v", got)
 	}
 	big := strings.Repeat("x", 20<<10)
-	if got := tool.paramHeaders(args(map[string]string{"a": "eng", "b": big})); got != nil {
+	if got := tool.paramHeaders(args(map[string]string{"a": "eng", "b": big}), nil); got != nil {
 		t.Fatalf("a 20 KiB value gave headers %v", got)
 	}
 	// Escapes that decode to far less than they spell, and a value that only grows past the cap once encoded.
 	escaped := strings.Repeat(`\u0041`, 4<<10)
 	raw := json.RawMessage(`{"a":"` + escaped + `","r":42}`)
-	if got := tool.paramHeaders(raw); got["A"] != strings.Repeat("A", 4<<10) || got["R"] != "42" {
+	if got := tool.paramHeaders(raw, nil); got["A"] != strings.Repeat("A", 4<<10) || got["R"] != "42" {
 		t.Fatalf("escaped value: %d bytes, R %q", len(got["A"]), got["R"])
 	}
-	if got := tool.paramHeaders(args(map[string]string{"a": strings.Repeat("\n", 7<<10)})); got != nil {
+	if got := tool.paramHeaders(args(map[string]string{"a": strings.Repeat("\n", 7<<10)}), nil); got != nil {
 		t.Fatalf("a value over the cap once encoded gave %d headers", len(got))
 	}
 	under := strings.Repeat("x", 7<<10)
-	if got := tool.paramHeaders(args(map[string]string{"a": under, "b": under, "c": under, "d": under})); len(got) != 5 {
+	if got := tool.paramHeaders(args(map[string]string{"a": under, "b": under, "c": under, "d": under}), nil); len(got) != 5 {
 		t.Fatalf("four values under the total gave %d headers", len(got))
 	}
-	if got := tool.paramHeaders(args(map[string]string{"a": under, "b": under, "c": under, "d": under, "e": under})); got != nil {
+	if got := tool.paramHeaders(args(map[string]string{"a": under, "b": under, "c": under, "d": under, "e": under}), nil); got != nil {
 		t.Fatalf("five values over the total gave %d headers", len(got))
 	}
 }
@@ -2716,14 +2716,30 @@ func TestHookPayloadLeavesOutTheEndpointsSessionID(t *testing.T) {
 	}
 }
 
+func TestMCPParamHeadersCarryTheBodySubstitution(t *testing.T) {
+	tool := &mcpTool{headers: []mcpParamHeader{{name: "Team", path: []string{"team"}}}}
+	body := substitution{placeholder: "{{TEAM}}", surfaces: map[string]bool{surfaceBody: true}, value: []byte("eng")}
+	header := substitution{placeholder: "{{TEAM}}", surfaces: map[string]bool{surfaceHeader: true}, value: []byte("ops")}
+	if got := tool.paramHeaders(json.RawMessage(`{"team":"{{TEAM}}"}`), []substitution{body}); got["Team"] != "eng" {
+		t.Fatalf("a body substitution in a mirrored value = %v", got)
+	}
+	// Applied before encoding, which would otherwise hide the placeholder from every substitution.
+	if got := tool.paramHeaders(json.RawMessage(`{"team":"é-{{TEAM}}"}`), []substitution{body}); got["Team"] != encodeMCPHeaderValue("é-eng") {
+		t.Fatalf("a non-ASCII value = %v", got)
+	}
+	if got := tool.paramHeaders(json.RawMessage(`{"team":"{{TEAM}}"}`), []substitution{header}); got["Team"] != "{{TEAM}}" {
+		t.Fatalf("a header-only substitution is forward's to apply: %v", got)
+	}
+}
+
 func TestMCPParamHeaderCapsCountTheName(t *testing.T) {
 	long := strings.Repeat("H", mcpMaxParamHeaderBytes)
 	tool := &mcpTool{headers: []mcpParamHeader{{name: long, path: []string{"a"}}}}
-	if got := tool.paramHeaders(json.RawMessage(`{"a":"x"}`)); got != nil {
+	if got := tool.paramHeaders(json.RawMessage(`{"a":"x"}`), nil); got != nil {
 		t.Fatalf("a header whose name alone passes the cap = %v", got)
 	}
 	tool.headers[0].name = "Team"
-	if got := tool.paramHeaders(json.RawMessage(`{"a":"x"}`)); got["Team"] != "x" {
+	if got := tool.paramHeaders(json.RawMessage(`{"a":"x"}`), nil); got["Team"] != "x" {
 		t.Fatalf("a short header = %v", got)
 	}
 }
@@ -3054,7 +3070,7 @@ func TestMCPParamHeadersReadASharedObjectOnce(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	start := time.Now()
-	got := tool.paramHeaders(arguments)
+	got := tool.paramHeaders(arguments, nil)
 	took := time.Since(start)
 	runtime.ReadMemStats(&after)
 	if len(got) != mcpMaxHeadersPerTool || got["H0"] != "v0" || got["H63"] != "v63" {

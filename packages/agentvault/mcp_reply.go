@@ -111,7 +111,7 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 		if code, _, ok := x.replyError(); ok && code == mcpHeaderMismatch && x.reachedServer() {
 			if era, _, _ := up.state(); era == mcpEraModern {
 				if listed := rc.listService(ctx, svc); listed.outcome == listOK {
-					if headers := listed.tools.byNameOrNil(toolName).paramHeaders(arguments); len(headers) > 0 {
+					if headers := listed.tools.byNameOrNil(toolName).paramHeaders(arguments, svc.substitutions); len(headers) > 0 {
 						msg.id = up.newID()
 						msg.paramHdrs = headers
 						x = rc.request(ctx, svc, up, msg, mcpMaxCallReply, onProgress)

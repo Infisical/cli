@@ -612,7 +612,7 @@ func stripMCPHeaders(node any) any {
 // mcpMaxParamHeadersBytes. Keys match exactly and a repeated key's last value wins, as in the JSON the server
 // decodes. Each object on the headers' paths is scanned once, for the members some header goes through, and
 // values are slices of the arguments, so a large sibling, such as a file's contents, is never decoded or copied.
-func (t *mcpTool) paramHeaders(arguments json.RawMessage) map[string]string {
+func (t *mcpTool) paramHeaders(arguments json.RawMessage, subs []substitution) map[string]string {
 	if t == nil || len(t.headers) == 0 || len(arguments) == 0 || !json.Valid(arguments) {
 		return nil
 	}
@@ -658,6 +658,7 @@ func (t *mcpTool) paramHeaders(arguments json.RawMessage) map[string]string {
 		var encoded string
 		switch v := value.(type) {
 		case string:
+			v = substituteBodyValue(v, subs)
 			if len(v) > mcpMaxParamHeaderBytes {
 				return nil
 			}
@@ -683,6 +684,18 @@ func (t *mcpTool) paramHeaders(arguments json.RawMessage) map[string]string {
 		out[h.name] = encoded
 	}
 	return out
+}
+
+// substituteBodyValue applies the service's body substitutions to a value the header mirrors from the body, so the
+// header carries what the body will once forward substitutes it. It runs before encoding, which would otherwise hide
+// the placeholder.
+func substituteBodyValue(value string, subs []substitution) string {
+	for _, sub := range subs {
+		if sub.surfaces[surfaceBody] && sub.placeholder != "" {
+			value = strings.ReplaceAll(value, sub.placeholder, string(sub.value))
+		}
+	}
+	return value
 }
 
 // safeJSONInteger returns the value of a JSON number that is a whole number within ±mcpMaxSafeInteger, however it

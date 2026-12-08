@@ -454,7 +454,7 @@ func agentVaultBoolFlagOrEnv(cmd *cobra.Command, flag, env string, def bool) (va
 	case "false", "0":
 		return false, env, true, nil
 	default:
-		return false, env, true, fmt.Errorf("%s must be true, false, 1 or 0, got %q", env, raw)
+		return false, env, true, fmt.Errorf("%s must be true, false, 1 or 0", env)
 	}
 }
 
