@@ -55,6 +55,8 @@ func serveRPCOverTLS(
 	reader *bufio.Reader,
 	forwardConfig *ForwardConfig,
 	mux *http.ServeMux,
+	// The body each route reads at most; a route not listed reads none.
+	maxBodyBytes map[string]int64,
 	requestDeadline time.Duration,
 	logLabel string,
 ) error {
@@ -80,7 +82,7 @@ func serveRPCOverTLS(
 
 	// Read here, within a time limit, because cancelling the request's context can't interrupt a read on the
 	// connection. Handlers then read the body from memory with their own, smaller, size limits.
-	body, err := readBodyWithin(req.Body, conn.Close, rpcRequestReadTimeout)
+	body, err := readBodyWithin(req.Body, maxBodyBytes[req.URL.Path], conn.Close, rpcRequestReadTimeout)
 	if err != nil {
 		return fmt.Errorf("failed to read HTTP request body: %w", err)
 	}
@@ -121,15 +123,13 @@ const (
 	// or what is released after it, forever.
 	rpcResponseWriteTimeout = 2 * time.Minute
 	rpcRequestReadTimeout   = 2 * time.Minute
-	// The largest body any RPC handler reads (a certificate scan).
-	maxRPCRequestBytes = maxCertScanRequestBytes
 )
 
-func readBodyWithin(body io.Reader, abort func() error, timeout time.Duration) ([]byte, error) {
+func readBodyWithin(body io.Reader, limit int64, abort func() error, timeout time.Duration) ([]byte, error) {
 	var read []byte
 	err := runWithin(func() error {
 		var err error
-		read, err = io.ReadAll(io.LimitReader(body, maxRPCRequestBytes))
+		read, err = io.ReadAll(io.LimitReader(body, limit))
 		return err
 	}, abort, timeout)
 	return read, err
@@ -179,7 +179,14 @@ func releaseAfterResponse(ctx context.Context, release func()) func() {
 }
 
 func serveDiscoveryOverTLS(ctx context.Context, conn *tls.Conn, reader *bufio.Reader, forwardConfig *ForwardConfig) error {
-	return serveRPCOverTLS(ctx, conn, reader, forwardConfig, discoveryMux(), discoveryRequestDeadline, "discovery")
+	return serveRPCOverTLS(ctx, conn, reader, forwardConfig, discoveryMux(), discoveryBodyLimits, discoveryRequestDeadline, "discovery")
+}
+
+var discoveryBodyLimits = map[string]int64{
+	"/v1/exec":                         maxSshExecRequestBytes,
+	"/v1/sweep":                        maxSweepRequestBytes,
+	"/v1/scan-certificates":            maxCertScanRequestBytes,
+	"/v1/scan-kubernetes-certificates": maxKubernetesCertScanRequestBytes,
 }
 
 var discoveryMux = sync.OnceValue(func() *http.ServeMux {

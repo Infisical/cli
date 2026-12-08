@@ -471,12 +471,31 @@ func TestKubernetesScanStopsAScopeWhoseContinueTokenRepeats(t *testing.T) {
 	}
 }
 
+func TestKubernetesScanCountsRetriesAgainstTheRequestLimit(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("a", "one"))
+	api.throttled = 1
+	api.retryAfter = "0"
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"a"},
+		kubernetesScanLimits{maxSecrets: 100, poolBudget: kubernetesScanPoolBudget, maxRequests: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"a=partial"}) || response.TruncatedReason != certscan.TruncatedResponseSize {
+		t.Fatalf("expected the retry to hit the request limit, got %v and %q", got, response.TruncatedReason)
+	}
+	if got := len(api.seen()); got != 2 {
+		t.Fatalf("expected the identity request and one list request, got %d", got)
+	}
+}
+
 func TestKubernetesScanStopsAtThePageLimit(t *testing.T) {
 	certs := newTestCertificates(t)
 	api := newFakeKubernetesAPI(t, certs.tlsSecret("a", "one"), certs.tlsSecret("a", "two"), certs.tlsSecret("a", "three"), certs.tlsSecret("b", "four"))
 
 	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"a", "b"},
-		kubernetesScanLimits{maxSecrets: 100, poolBudget: kubernetesScanPoolBudget, maxPages: 1})
+		kubernetesScanLimits{maxSecrets: 100, poolBudget: kubernetesScanPoolBudget, maxRequests: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -510,13 +529,19 @@ func TestKubernetesScanRefusesAProtocolUpgrade(t *testing.T) {
 }
 
 func TestKubernetesRequestErrorTextIsBounded(t *testing.T) {
+	s := &kubernetesScanner{token: fakeKubernetesToken}
 	location := &url.Error{Op: "Get", URL: "https://k8s.example.com", Err: fmt.Errorf("failed to parse Location header %q: invalid", strings.Repeat("x", 1<<20))}
-	if got := kubernetesRequestErrorText(location); strings.Contains(got, "xxx") {
+	if got := s.requestErrorText(location); strings.Contains(got, "xxx") {
 		t.Fatalf("a Location header must not be repeated, got %d bytes", len(got))
 	}
 	long := &url.Error{Op: "Get", URL: "https://k8s.example.com", Err: errors.New(strings.Repeat("y", 10000))}
-	if got := kubernetesRequestErrorText(long); len(got) > maxKubernetesStatusMessage+3 {
+	if got := s.requestErrorText(long); len(got) > maxKubernetesStatusMessage+3 {
 		t.Fatalf("expected the error text to be cut, got %d bytes", len(got))
+	}
+	// The token starts just before the cut, so cutting first would leave its start in the text.
+	reflected := errors.New(strings.Repeat("z", maxKubernetesStatusMessage-5) + fakeKubernetesToken)
+	if got := s.requestErrorText(reflected); strings.Contains(got, fakeKubernetesToken[:5]) {
+		t.Fatalf("expected the token to be redacted before the text was cut, got %q", got[len(got)-20:])
 	}
 }
 
@@ -1100,14 +1125,20 @@ func TestRunWithinAbortsAWriteThatStalls(t *testing.T) {
 func TestReadBodyWithinAbortsARequestThatStalls(t *testing.T) {
 	reader, writer := io.Pipe()
 	go func() { _, _ = writer.Write([]byte(`{"authMethod":`)) }()
-	_, err := readBodyWithin(reader, func() error { return writer.CloseWithError(errors.New("connection closed")) }, 50*time.Millisecond)
+	_, err := readBodyWithin(reader, 1024, func() error { return writer.CloseWithError(errors.New("connection closed")) }, 50*time.Millisecond)
 	if err == nil {
 		t.Fatal("expected a body that stops arriving to time out")
 	}
 
-	body, err := readBodyWithin(strings.NewReader(`{"authMethod":"token"}`), func() error { t.Fatal("a complete body is not aborted"); return nil }, time.Second)
+	body, err := readBodyWithin(strings.NewReader(`{"authMethod":"token"}`), 1024, func() error { t.Fatal("a complete body is not aborted"); return nil }, time.Second)
 	if err != nil || string(body) != `{"authMethod":"token"}` {
 		t.Fatalf("expected the whole body, got %q and %v", body, err)
+	}
+	if body, _ := readBodyWithin(strings.NewReader(strings.Repeat("x", 4096)), 64, func() error { return nil }, time.Second); len(body) != 64 {
+		t.Fatalf("expected the route's limit to cap the body, got %d bytes", len(body))
+	}
+	if body, _ := readBodyWithin(strings.NewReader("x"), discoveryBodyLimits["/v1/unknown"], func() error { return nil }, time.Second); len(body) != 0 {
+		t.Fatalf("a route with no limit reads no body, got %d bytes", len(body))
 	}
 }
 

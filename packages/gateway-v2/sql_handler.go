@@ -24,7 +24,7 @@ const (
 )
 
 func serveSQLOverTLS(ctx context.Context, conn *tls.Conn, reader *bufio.Reader, forwardConfig *ForwardConfig) error {
-	return serveRPCOverTLS(ctx, conn, reader, forwardConfig, sqlMux(), sqlReqDeadline, "sql")
+	return serveRPCOverTLS(ctx, conn, reader, forwardConfig, sqlMux(), map[string]int64{"/v1/rotate-credential": maxSQLRequestBytes}, sqlReqDeadline, "sql")
 }
 
 var sqlMux = sync.OnceValue(func() *http.ServeMux {

@@ -51,9 +51,9 @@ const (
 	maxKubernetesScanInputBytes = 1024 * 1024 * 1024
 	// A Kubernetes continue token is well under 1 KiB, and each one is percent-encoded into the next request.
 	maxKubernetesContinueBytes = 16 * 1024
-	// List requests one scan may send. The secret limit takes about 20 full pages; a page can come back with few or no
-	// secrets, but not hundreds of times over.
-	maxKubernetesScanPages = 1000
+	// List requests one scan may send, retries included. The secret limit takes about 20 full pages; a page can come
+	// back with few or no secrets, but not hundreds of times over.
+	maxKubernetesScanRequests = 1000
 )
 
 const (
@@ -68,6 +68,7 @@ var (
 	errKubernetesForeignSecret  = errors.New("the response holds a secret without a name or from outside the listed namespace")
 	errKubernetesItemTooLarge   = fmt.Errorf("the response holds an item over %d bytes", maxKubernetesListItemBytes)
 	errKubernetesInputLimit     = errors.New("the scan read as much from the API server as one scan may")
+	errKubernetesRequestLimit   = errors.New("the scan sent as many list requests as one scan may")
 	errKubernetesUpgrade        = errors.New("the Kubernetes API server switched protocols, which it never does for these requests")
 	errKubernetesTokenRejected  = &probeError{kind: failureKindAuth, err: errors.New("the Kubernetes API server rejected the token (HTTP 401)")}
 )
@@ -118,8 +119,8 @@ type kubernetesScanLimits struct {
 	poolBudget int
 	// Zero means maxKubernetesScanInputBytes.
 	inputBytes int64
-	// Zero means maxKubernetesScanPages.
-	maxPages int
+	// Zero means maxKubernetesScanRequests.
+	maxRequests int
 }
 
 // Declares only what the scan returns, so decoding never copies tls.key, or any other data key, out of the
@@ -144,9 +145,9 @@ type kubernetesScanner struct {
 	listed    int
 	truncated certscan.TruncatedReason
 	// Set when a scope failed after some of its pages were read. Unlike truncated, it does not stop the next scopes.
-	incomplete bool
-	inputLeft  int64
-	pagesLeft  int
+	incomplete   bool
+	inputLeft    int64
+	requestsLeft int
 }
 
 func scanKubernetesCertificates(ctx context.Context, target kubernetesAPITarget, namespaces []string, limits kubernetesScanLimits) (certscan.KubernetesScanResponse, error) {
@@ -172,9 +173,9 @@ func scanKubernetesCertificates(ctx context.Context, target kubernetesAPITarget,
 	if s.inputLeft <= 0 {
 		s.inputLeft = maxKubernetesScanInputBytes
 	}
-	s.pagesLeft = limits.maxPages
-	if s.pagesLeft <= 0 {
-		s.pagesLeft = maxKubernetesScanPages
+	s.requestsLeft = limits.maxRequests
+	if s.requestsLeft <= 0 {
+		s.requestsLeft = maxKubernetesScanRequests
 	}
 
 	clusterID, err := s.readClusterID(ctx, target.address)
@@ -242,7 +243,7 @@ func (s *kubernetesScanner) readClusterID(ctx context.Context, address string) (
 		if ctx.Err() != nil {
 			return "", errKubernetesScanTimedOut
 		}
-		return "", connectFailure(fmt.Errorf("could not reach the Kubernetes API server at %s: %s", address, kubernetesRequestErrorText(err)))
+		return "", connectFailure(fmt.Errorf("could not reach the Kubernetes API server at %s: %s", address, s.requestErrorText(err)))
 	}
 	defer resp.Body.Close()
 
@@ -270,7 +271,7 @@ func (s *kubernetesScanner) readClusterID(ctx context.Context, address string) (
 			return "", errKubernetesScanTimedOut
 		}
 		if isNetworkError(err) {
-			return "", connectFailure(fmt.Errorf("lost the connection to the Kubernetes API server at %s: %s", address, kubernetesRequestErrorText(err)))
+			return "", connectFailure(fmt.Errorf("lost the connection to the Kubernetes API server at %s: %s", address, s.requestErrorText(err)))
 		}
 		return "", errors.New("the Kubernetes API server returned a kube-system namespace that could not be read")
 	}
@@ -314,19 +315,18 @@ func (s *kubernetesScanner) listPage(ctx context.Context, namespace, path string
 		s.truncated = certscan.TruncatedTimeLimit
 		return "", certscan.KubernetesScopePartial, nil
 	}
-	// Reported as the response size limit, like the input limit: both say the scan took more than one scan may.
-	if s.pagesLeft <= 0 {
-		s.truncated = certscan.TruncatedResponseSize
-		return "", certscan.KubernetesScopePartial, nil
-	}
-	s.pagesLeft--
 	reqCtx, cancel := context.WithTimeout(ctx, kubernetesListPageTimeout)
 	defer cancel()
 	readEarlierPages := query.Get("continue") != ""
 
 	resp, err := s.getPage(reqCtx, path, query)
+	// Reported as the response size limit, like the input limit: both say the scan took more than one scan may.
+	if errors.Is(err, errKubernetesRequestLimit) {
+		s.truncated = certscan.TruncatedResponseSize
+		return "", certscan.KubernetesScopePartial, nil
+	}
 	if err != nil {
-		return "", s.pageFailure(ctx, namespace, kubernetesRequestErrorText(err), readEarlierPages), nil
+		return "", s.pageFailure(ctx, namespace, s.requestErrorText(err), readEarlierPages), nil
 	}
 	defer resp.Body.Close()
 
@@ -355,7 +355,7 @@ func (s *kubernetesScanner) listPage(ctx context.Context, namespace, path string
 		return "", certscan.KubernetesScopePartial, nil
 	}
 	if err != nil {
-		return "", s.pageFailure(ctx, namespace, kubernetesPageErrorText(err), readEarlierPages), nil
+		return "", s.pageFailure(ctx, namespace, s.pageErrorText(err), readEarlierPages), nil
 	}
 	// Reading to the end of the body is what lets the next page reuse this connection.
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxKubernetesObjectBytes))
@@ -380,6 +380,10 @@ func (s *kubernetesScanner) pageFailure(ctx context.Context, namespace, reason s
 // in seconds. It never waits past ctx's deadline, which includes the scan's.
 func (s *kubernetesScanner) getPage(ctx context.Context, path string, query url.Values) (*http.Response, error) {
 	for attempt := 0; ; attempt++ {
+		if s.requestsLeft <= 0 {
+			return nil, errKubernetesRequestLimit
+		}
+		s.requestsLeft--
 		resp, err := s.get(ctx, path, query)
 		if err != nil || attempt == maxKubernetesPageRetries {
 			return resp, err
@@ -561,8 +565,8 @@ func (w *readWindow) Read(p []byte) (int, error) {
 }
 
 // Go's transport errors can quote what the server sent, such as a malformed Location header, so the text is bounded
-// and a header is never repeated.
-func kubernetesRequestErrorText(err error) string {
+// and a header is never repeated. The token is redacted before the text is cut, so a cut can't leave part of it.
+func (s *kubernetesScanner) requestErrorText(err error) string {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "the request timed out"
 	}
@@ -570,7 +574,7 @@ func kubernetesRequestErrorText(err error) string {
 	if errors.As(err, &urlErr) {
 		err = urlErr.Err
 	}
-	text := err.Error()
+	text := s.redact(err.Error())
 	if strings.Contains(text, "Location header") {
 		return "the API server sent a redirect whose Location header could not be read"
 	}
@@ -581,7 +585,7 @@ func kubernetesRequestErrorText(err error) string {
 }
 
 // A JSON syntax error quotes the character it stopped at, which could come out of a secret, so only its position is kept.
-func kubernetesPageErrorText(err error) string {
+func (s *kubernetesScanner) pageErrorText(err error) string {
 	var syntaxErr *json.SyntaxError
 	if errors.As(err, &syntaxErr) {
 		return fmt.Sprintf("malformed JSON at byte %d", syntaxErr.Offset)
@@ -590,7 +594,7 @@ func kubernetesPageErrorText(err error) string {
 	if errors.As(err, &typeErr) {
 		return fmt.Sprintf("unexpected JSON type at byte %d", typeErr.Offset)
 	}
-	return kubernetesRequestErrorText(err)
+	return s.requestErrorText(err)
 }
 
 // apiError returns summary alone. The message of the Status object an API error response carries is the API server's

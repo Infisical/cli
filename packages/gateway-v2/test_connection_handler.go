@@ -46,7 +46,7 @@ const (
 )
 
 func serveConnectionTestOverTLS(ctx context.Context, conn *tls.Conn, reader *bufio.Reader, forwardConfig *ForwardConfig) error {
-	return serveRPCOverTLS(ctx, conn, reader, forwardConfig, connectionTestMux(), connectionTestReqDeadline, "connection-test")
+	return serveRPCOverTLS(ctx, conn, reader, forwardConfig, connectionTestMux(), map[string]int64{"/v1/test-connection": maxTestConnRequestBytes}, connectionTestReqDeadline, "connection-test")
 }
 
 var connectionTestMux = sync.OnceValue(func() *http.ServeMux {
