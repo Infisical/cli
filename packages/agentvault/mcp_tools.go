@@ -436,7 +436,8 @@ func streamableHTTPClient(req *http.Request) bool {
 // proxy can also send refusals on it. A nil allowlist hides nothing and only watches an event stream, for a
 // hooked service whose refusals have to reach it.
 func hideUnlistedTools(resp *http.Response, allowed map[string]bool) *sseToolsFilter {
-	if resp.Body == nil || resp.Body == http.NoBody {
+	// A 101's body is the raw connection, which no request deadline covers, so reading it could block for good.
+	if resp.StatusCode == http.StatusSwitchingProtocols || resp.Body == nil || resp.Body == http.NoBody {
 		return nil
 	}
 	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {

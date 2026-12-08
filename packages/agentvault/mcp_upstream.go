@@ -793,6 +793,12 @@ func readWithBudget(r io.Reader, limit int, budget bufferBudget, mustDeliver boo
 	var buf bytes.Buffer
 	held := 0
 	release := func() { budget.give(held); held = 0 }
+	// The read buffer is held from the first read, before any byte arrives, so it counts like the bytes do.
+	if budget.take(budgetChunk) {
+		held = budgetChunk
+	} else if !mustDeliver {
+		return nil, release, errMCPBusy
+	}
 	chunk := make([]byte, budgetChunk)
 	for {
 		n, err := r.Read(chunk)

@@ -1544,32 +1544,55 @@ func TestMCPListingRefusesAServerThatSwitchesProtocols(t *testing.T) {
 	mcpListPerUpstream = 300 * time.Millisecond
 	t.Cleanup(func() { mcpListPerUpstream = saved })
 
-	healthy := newFakeMCPServer(t, true)
-	upgrading := newFakeMCPServer(t, true)
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	upgrading.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, buf, err := http.NewResponseController(w).Hijack()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\nContent-Type: text/event-stream\r\n\r\n")
-		_ = buf.Flush()
-		<-release
-	})
-	odd := mcpEndpointService(upgrading)
-	odd.id, odd.name = "svc-odd", "odd"
-	te := newMCPTestEndpoint(t, healthy, mcpEndpointService(healthy), odd)
+	// With an allowed-tools list a JSON body goes through the tool filter inside forward, which must not read it.
+	for _, tc := range []struct {
+		contentType string
+		allowed     map[string]bool
+	}{{"text/event-stream", nil}, {"application/json", map[string]bool{"search": true}}} {
+		healthy := newFakeMCPServer(t, true)
+		upgrading := newFakeMCPServer(t, true)
+		release := make(chan struct{})
+		upgrading.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			conn, buf, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\nContent-Type: " + tc.contentType + "\r\n\r\n")
+			_ = buf.Flush()
+			<-release
+		})
+		odd := mcpEndpointService(upgrading)
+		odd.id, odd.name, odd.allowedTools = "svc-odd", "odd", tc.allowed
+		te := newMCPTestEndpoint(t, healthy, mcpEndpointService(healthy), odd)
 
-	body, header := modernCall(1, "tools/list", nil)
-	start := time.Now()
-	reply := te.post(t, te.token(), body, header)
-	if took := time.Since(start); took > 2*time.Second {
-		t.Fatalf("the listing waited %v on a server that switched protocols", took)
+		body, header := modernCall(1, "tools/list", nil)
+		start := time.Now()
+		reply := te.post(t, te.token(), body, header)
+		close(release)
+		if took := time.Since(start); took > 2*time.Second {
+			t.Fatalf("%s: the listing waited %v on a server that switched protocols", tc.contentType, took)
+		}
+		if got := strings.Join(toolNames(t, reply), ","); got != "linear__create_issue,linear__search" {
+			t.Fatalf("%s: tools = %s", tc.contentType, got)
+		}
 	}
-	if got := strings.Join(toolNames(t, reply), ","); got != "linear__create_issue,linear__search" {
-		t.Fatalf("tools = %s", got)
+}
+
+func TestReadWithBudgetCountsItsReadBuffer(t *testing.T) {
+	budget := newByteBudget(budgetChunk - 1)
+	if _, _, err := readWithBudget(strings.NewReader("{}"), 1<<20, budget, false); !errors.Is(err, errMCPBusy) {
+		t.Fatalf("a read without room for its buffer = %v, want busy", err)
+	}
+	budget = newByteBudget(budgetChunk + 2)
+	body, release, err := readWithBudget(strings.NewReader("{}"), 1<<20, budget, false)
+	if err != nil || string(body) != "{}" || budget.used.Load() != budgetChunk+2 {
+		t.Fatalf("read = %q %v, budget %d", body, err, budget.used.Load())
+	}
+	release()
+	release()
+	if n := budget.used.Load(); n != 0 {
+		t.Fatalf("budget holds %d after release", n)
 	}
 }
 
@@ -1958,7 +1981,8 @@ func TestMCPEndpointSlowUploadsSpendOnlyTheirSessionsShare(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		pw, _ := startMCPUpload(t, te, busy, header, mcpMaxRequestBody)
 		pipes = append(pipes, pw)
-		go func() { _, _ = pw.Write(bytes.Repeat([]byte(" "), mcpMaxRequestBody-1)) }()
+		// Each upload also holds its read buffer, so the two together fill the share to within two bytes.
+		go func() { _, _ = pw.Write(bytes.Repeat([]byte(" "), mcpMaxRequestBody-1-budgetChunk)) }()
 	}
 	waitForMCP(t, "the slow uploads to fill their session's share", func() bool {
 		held, _ := uploadBytesHeld(te, "session-busy")
