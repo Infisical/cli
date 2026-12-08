@@ -537,6 +537,26 @@ func TestFreshStartRunsTheReleaseAutoUpdateInstalled(t *testing.T) {
 	}
 }
 
+func TestFreshStartOnlyRunsReleasesItDownloaded(t *testing.T) {
+	u := newTestAutoUpdater(t, "0.45.19", "")
+	elsewhere := filepath.Join(t.TempDir(), "infisical")
+	writeExecutable(t, elsewhere, binaryWithAutoUpdate)
+	u.placeRelease(t, "0.45.20")
+	states := []*activeRelease{
+		{Version: "0.45.20", Path: elsewhere, InstalledVersion: "0.45.19"},
+		{Version: "../../elsewhere", Path: elsewhere, InstalledVersion: "0.45.19"},
+	}
+	for _, active := range states {
+		u.writeState(t, &autoUpdateState{Active: active})
+		if run, err := u.prepareFreshStart(); err != nil || run != nil {
+			t.Fatalf("prepareFreshStart() = %+v, %v for %+v", run, err, active)
+		}
+		if state := u.state(t); state.Active != nil {
+			t.Fatalf("kept a release at a path the updater doesn't use: %+v", state.Active)
+		}
+	}
+}
+
 func TestFreshStartRunsAnInstalledBinaryUpgradedByHand(t *testing.T) {
 	u := newTestAutoUpdater(t, "0.45.21", "")
 	activePath := u.placeRelease(t, "0.45.20")
@@ -693,5 +713,35 @@ func TestAutoUpdateDir(t *testing.T) {
 		if _, err := autoUpdateDirCandidates(name); err == nil {
 			t.Fatalf("autoUpdateDirCandidates(%q) should fail", name)
 		}
+	}
+}
+
+func TestAutoUpdateDirRefusesADirectoryOtherUsersCanChange(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root always uses the system directory")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	updates := filepath.Join(home, ".infisical", "gateway-updates")
+
+	if err := os.MkdirAll(filepath.Join(updates, "my-gateway"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(updates, "my-gateway"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := autoUpdateDir("my-gateway"); err == nil || !strings.Contains(err.Error(), "every user can write to") {
+		t.Fatalf("autoUpdateDir() accepted a directory every user can write to: %v", err)
+	}
+
+	elsewhere := t.TempDir()
+	if err := os.RemoveAll(updates); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, updates); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := autoUpdateDir("my-gateway"); err == nil || !strings.Contains(err.Error(), "isn't a directory") {
+		t.Fatalf("autoUpdateDir() followed a link: %v", err)
 	}
 }

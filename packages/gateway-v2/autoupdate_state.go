@@ -78,12 +78,41 @@ func autoUpdateDir(gatewayName string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	var untrusted []string
 	for _, dir := range candidates {
-		if isWritableDir(dir) {
-			return dir, nil
+		if !isWritableDir(dir) {
+			continue
 		}
+		if err := checkPrivateDir(dir); err != nil {
+			untrusted = append(untrusted, err.Error())
+			continue
+		}
+		return dir, nil
+	}
+	if len(untrusted) > 0 {
+		return "", errors.New(strings.Join(untrusted, ", and "))
 	}
 	return "", fmt.Errorf("there is nowhere writable to keep downloaded releases (tried %s)", strings.Join(candidates, " and "))
+}
+
+// The gateway runs binaries from this directory, as root under systemd, so another user who could change it could run
+// code as the gateway. Group write is allowed because Kubernetes gives a pod's volumes to its fsGroup.
+func checkPrivateDir(dir string) error {
+	for _, path := range []string{filepath.Dir(dir), dir} {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		switch {
+		case !info.IsDir():
+			return fmt.Errorf("%s isn't a directory", path)
+		case ownedByAnotherUser(info):
+			return fmt.Errorf("%s belongs to another user", path)
+		case info.Mode().Perm()&0o002 != 0:
+			return fmt.Errorf("every user can write to %s", path)
+		}
+	}
+	return nil
 }
 
 func isWritableDir(dir string) bool {
@@ -109,6 +138,13 @@ func (u *AutoUpdater) releasesDir() string {
 
 func (u *AutoUpdater) releaseBinaryPath(version string) string {
 	return filepath.Join(u.releasesDir(), version, releaseBinaryName)
+}
+
+// Runs only a release this updater downloaded, from where it keeps that version, so a path in state.json can't point
+// anywhere else.
+func (u *AutoUpdater) isDownloadedRelease(version, path string) bool {
+	_, ok := parseReleaseVersion(version)
+	return ok && path == u.releaseBinaryPath(version) && isExecutableFile(path)
 }
 
 func (u *AutoUpdater) downloadsDir() string {

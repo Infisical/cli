@@ -252,7 +252,7 @@ func (u *AutoUpdater) prepareFreshStart() (*activeRelease, error) {
 			case active.InstalledVersion != u.current:
 				log.Info().Str("installedVersion", u.current).Str("autoUpdateVersion", active.Version).Msg("The installed gateway binary changed since auto-update last ran, so it runs instead of the release auto-update installed")
 				state.Active = nil
-			case active.Version == u.current || !isExecutableFile(active.Path):
+			case active.Version == u.current || !u.isDownloadedRelease(active.Version, active.Path):
 				state.Active = nil
 			case active.UnconfirmedStarts >= autoUpdateMaxUnconfirmedStarts:
 				state.Failed = &failedRelease{
@@ -339,7 +339,7 @@ func (u *AutoUpdater) rollBackTrial(reason string) {
 
 	var previous *releaseBinary
 	err := u.updateState(func(state *autoUpdateState) {
-		previous = rollbackTarget(state, u.current)
+		previous = u.rollbackTarget(state)
 		wentBackTo := "the installed version"
 		if previous != nil {
 			wentBackTo = "version " + previous.Version
@@ -366,8 +366,8 @@ func (u *AutoUpdater) rollBackTrial(reason string) {
 	restart.Exec()
 }
 
-func rollbackTarget(state *autoUpdateState, failing string) *releaseBinary {
-	if active := state.Active; active != nil && active.Version != failing && isExecutableFile(active.Path) {
+func (u *AutoUpdater) rollbackTarget(state *autoUpdateState) *releaseBinary {
+	if active := state.Active; active != nil && active.Version != u.current && u.isDownloadedRelease(active.Version, active.Path) {
 		return &releaseBinary{Version: active.Version, Path: active.Path}
 	}
 	if installed := state.Installed; installed != nil && isExecutableFile(installed.Path) {
