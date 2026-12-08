@@ -515,3 +515,16 @@ func TestKubernetesSecretChainsSkipPEMBlocksWithHeaders(t *testing.T) {
 		t.Fatalf("file scans still read blocks with headers, got %d certificates", len(read.certs))
 	}
 }
+
+func TestKubernetesSecretChainsFindPEMBlocksWhereGoDoes(t *testing.T) {
+	p := newTestPKI(t)
+	decoy := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.inter.Raw})
+	real := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: p.leaf.Raw})
+	data := slices.Concat([]byte("comment "), decoy, real)
+
+	got := readPEMCertificates(data, false, newCertificateParseBudget()).certs
+	want := readPEMCertificates(data, false, nil).certs
+	if len(got) != 1 || len(want) != 1 || !got[0].Equal(p.leaf) || !want[0].Equal(p.leaf) {
+		t.Fatalf("a BEGIN marker inside a line is not a block, got %d certificates (pem.Decode found %d)", len(got), len(want))
+	}
+}

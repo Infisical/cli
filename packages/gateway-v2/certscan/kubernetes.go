@@ -175,47 +175,52 @@ func (b *certificateParseBudget) spend(cert *x509.Certificate) {
 }
 
 var (
-	pemBeginMarker = []byte("-----BEGIN ")
-	pemEndMarker   = []byte("-----END ")
+	pemBeginMarker     = []byte("-----BEGIN ")
+	pemLineBeginMarker = []byte("\n-----BEGIN ")
+	pemLineEndMarker   = []byte("\n-----END ")
 )
 
-// nextPEMBlock decodes the next PEM block that has no headers, and skips, without decoding, one that has them:
-// pem.Decode builds a map entry for every "Key: value" line, and no certificate in a Kubernetes secret carries any.
-// Each block is decoded on its own, so a malformed block can't make the decoder reach into the next one.
+// nextPEMBlock decodes the next PEM block that has no headers. It finds blocks where pem.Decode and Go's TLS loader
+// do, at a BEGIN line that starts the input or a line, so a BEGIN marker inside a line can't add a certificate the
+// cluster never serves. A block with headers is skipped without decoding, because pem.Decode builds a map entry for
+// every "Key: value" line, and no certificate in a Kubernetes secret has any. Each block is decoded on its own, so a
+// malformed block can't make the decoder reach into the next one.
 func (b *certificateParseBudget) nextPEMBlock(data []byte) (*pem.Block, []byte) {
 	for {
-		begin := bytes.Index(data, pemBeginMarker)
-		if begin < 0 {
-			return nil, nil
+		if !bytes.HasPrefix(data, pemBeginMarker) {
+			begin := bytes.Index(data, pemLineBeginMarker)
+			if begin < 0 {
+				return nil, nil
+			}
+			data = data[begin+1:]
 		}
-		data = data[begin:]
-		end := bytes.Index(data, pemEndMarker)
-		if end < 0 {
-			return nil, nil
+		block := data
+		if end := bytes.Index(data, pemLineEndMarker); end >= 0 {
+			if newline := bytes.IndexByte(data[end+1:], '\n'); newline >= 0 {
+				block = data[:end+1+newline+1]
+			}
 		}
-		stop := len(data)
-		if newline := bytes.IndexByte(data[end:], '\n'); newline >= 0 {
-			stop = end + newline + 1
-		}
-		block, rest := data[:stop], data[stop:]
-		data = rest
-
-		firstLineEnd := bytes.IndexByte(block, '\n')
-		if firstLineEnd < 0 {
-			continue
-		}
-		secondLine := block[firstLineEnd+1:]
-		if newline := bytes.IndexByte(secondLine, '\n'); newline >= 0 {
-			secondLine = secondLine[:newline]
-		}
-		if bytes.IndexByte(secondLine, ':') >= 0 {
+		if pemBlockHasHeaders(block) {
 			b.skipped++
-			continue
+		} else if decoded, _ := pem.Decode(block); decoded != nil {
+			return decoded, data[len(block):]
 		}
-		if decoded, _ := pem.Decode(block); decoded != nil {
-			return decoded, rest
-		}
+		// Like pem.Decode after a block it can't read, look for the next BEGIN line after this one.
+		data = data[len(pemBeginMarker):]
 	}
+}
+
+// pemBlockHasHeaders reports whether the line after a block's BEGIN line is a "Key: value" header.
+func pemBlockHasHeaders(block []byte) bool {
+	firstLineEnd := bytes.IndexByte(block, '\n')
+	if firstLineEnd < 0 {
+		return false
+	}
+	secondLine := block[firstLineEnd+1:]
+	if newline := bytes.IndexByte(secondLine, '\n'); newline >= 0 {
+		secondLine = secondLine[:newline]
+	}
+	return bytes.IndexByte(secondLine, ':') >= 0
 }
 
 type kubernetesChain struct {
