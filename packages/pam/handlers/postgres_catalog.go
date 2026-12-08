@@ -92,8 +92,8 @@ func columnHidden(rules *masking.ColumnRules, table *pgTable, column string) boo
 }
 
 // Clients read the system catalogs to describe tables, but these columns hold sample values of user columns,
-// other sessions' query text, or credentials, such as the passwords and API keys that foreign data wrappers keep
-// in their options. A relation mapped to nil is sensitive as a whole.
+// other sessions' query text, or secrets kept in settings, in foreign data wrapper options, or in code such as
+// function bodies, view definitions and trigger arguments. A relation mapped to nil is sensitive as a whole.
 var pgSensitiveCatalogColumns = map[string]map[string][]string{
 	"pg_catalog": {
 		"pg_stats":                nil,
@@ -112,6 +112,17 @@ var pgSensitiveCatalogColumns = map[string]map[string][]string{
 		"pg_foreign_server":       {"srvoptions"},
 		"pg_foreign_table":        {"ftoptions"},
 		"pg_attribute":            {"attfdwoptions"},
+		"pg_settings":             {"setting", "reset_val"},
+		"pg_file_settings":        {"setting"},
+		"pg_db_role_setting":      {"setconfig"},
+		"pg_roles":                {"rolconfig"},
+		"pg_user":                 {"useconfig"},
+		"pg_proc":                 {"prosrc", "prosqlbody", "proconfig"},
+		"pg_views":                {"definition"},
+		"pg_matviews":             {"definition"},
+		"pg_rules":                {"definition"},
+		"pg_rewrite":              {"ev_action", "ev_qual"},
+		"pg_trigger":              {"tgargs"},
 	},
 	"information_schema": {
 		"_pg_user_mappings":            {"umoptions"},
@@ -124,6 +135,9 @@ var pgSensitiveCatalogColumns = map[string]map[string][]string{
 		"foreign_server_options":       {"option_value"},
 		"foreign_table_options":        {"option_value"},
 		"column_options":               {"option_value"},
+		"routines":                     {"routine_definition"},
+		"views":                        {"view_definition"},
+		"triggers":                     {"action_statement"},
 	},
 }
 

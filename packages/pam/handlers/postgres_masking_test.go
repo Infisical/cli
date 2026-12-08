@@ -706,3 +706,24 @@ func TestColumnMaskingShowOnlyMasksForeignDataWrapperOptions(t *testing.T) {
 		t.Error("a foreign server's name was masked, which client tools read to list servers")
 	}
 }
+
+func TestColumnMaskingShowOnlyMasksStoredSettingsAndFunctionBodies(t *testing.T) {
+	const rolesOID, procOID = 12020, 12021
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0)
+	catalog := p.catalog.(*stubCatalog)
+	catalog.tables[rolesOID] = &pgTable{schema: "pg_catalog", name: "pg_roles",
+		columns: map[int16]string{1: "rolname", 2: "rolconfig"}}
+	catalog.tables[procOID] = &pgTable{schema: "pg_catalog", name: "pg_proc",
+		columns: map[int16]string{1: "proname", 2: "prosrc"}}
+
+	if !p.columnMasked(sourcedField("rolconfig", rolesOID, 2, pgtype.TextArrayOID)) {
+		t.Error("pg_roles.rolconfig was shown with no columns listed")
+	}
+	if !p.columnMasked(sourcedField("prosrc", procOID, 2, pgtype.TextOID)) {
+		t.Error("pg_proc.prosrc was shown with no columns listed")
+	}
+	if p.columnMasked(sourcedField("rolname", rolesOID, 1, pgtype.NameOID)) ||
+		p.columnMasked(sourcedField("proname", procOID, 1, pgtype.NameOID)) {
+		t.Error("a role or function name was masked, which client tools read to list them")
+	}
+}
