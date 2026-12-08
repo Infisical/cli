@@ -60,7 +60,7 @@ const (
 const heartbeatInterval = 3 * time.Minute
 
 // Kept off the heartbeat because that handler probes back through the relay and writes to the
-// platform's database, which is far too costly at this cadence. autoUpdateDrainNotice assumes it.
+// platform's database, which is far too costly at this cadence.
 const metricsReportInterval = 10 * time.Second
 
 // Below the interval, so a stalled endpoint cannot hold the loop past the next tick or block shutdown.
@@ -173,7 +173,8 @@ type Gateway struct {
 	// Bumped per relay connection, so a handler cannot release a count it did not acquire.
 	channelGeneration atomic.Int64
 
-	updateRestart chan *UpdateRestart
+	updateRestart    chan *UpdateRestart
+	metricsReportNow chan struct{}
 }
 
 // mongoProxyEntry holds a session-level MongoDB proxy with a ready signal.
@@ -224,6 +225,7 @@ func NewGateway(config *GatewayConfig) (*Gateway, error) {
 		pkcs11Module:          pkcs11Module,
 		pkcs11BodyBudget:      newPkcs11BodyBudget(),
 		updateRestart:         make(chan *UpdateRestart, 1),
+		metricsReportNow:      make(chan struct{}, 1),
 	}
 	if config.AutoUpdater != nil {
 		config.AutoUpdater.attach(gateway)
@@ -245,6 +247,13 @@ func (g *Gateway) requestUpdateRestart(restart *UpdateRestart) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func (g *Gateway) requestLoadReport() {
+	select {
+	case g.metricsReportNow <- struct{}{}:
+	default:
 	}
 }
 
@@ -488,10 +497,15 @@ func (g *Gateway) reapIdleSessions() {
 func (g *Gateway) sendMetricsReport(ctx context.Context, count int64) error {
 	reqCtx, cancel := context.WithTimeout(ctx, metricsReportTimeout)
 	defer cancel()
-	return api.CallGatewayMetricsReportV2(reqCtx, g.httpClient, api.GatewayMetricsReportRequest{
+	draining := g.config.AutoUpdater.Draining()
+	err := api.CallGatewayMetricsReportV2(reqCtx, g.httpClient, api.GatewayMetricsReportRequest{
 		ActiveChannels: count,
-		Draining:       g.config.AutoUpdater.Draining(),
+		Draining:       draining,
 	})
+	if err == nil && draining {
+		g.config.AutoUpdater.drainReported()
+	}
+	return err
 }
 
 // A gateway that stops reporting takes its whole pool off load-aware selection.
@@ -507,6 +521,7 @@ func (g *Gateway) startMetricsReport(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-time.After(delay):
+			case <-g.metricsReportNow:
 			}
 			delay = metricsReportInterval
 

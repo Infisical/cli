@@ -92,10 +92,21 @@ func buildTarGz(t *testing.T, files map[string]string) []byte {
 type fakeAutoUpdateHost struct {
 	open     atomic.Int64
 	restarts chan *UpdateRestart
+	updater  *AutoUpdater
+	// Load reports Infisical didn't accept. Otherwise each one reaches Infisical as soon as it's asked for.
+	reportsFail atomic.Bool
+	reports     atomic.Int32
 }
 
 func (h *fakeAutoUpdateHost) openConnections() int64 {
 	return h.open.Load()
+}
+
+func (h *fakeAutoUpdateHost) requestLoadReport() {
+	h.reports.Add(1)
+	if !h.reportsFail.Load() {
+		h.updater.drainReported()
+	}
 }
 
 func (h *fakeAutoUpdateHost) requestUpdateRestart(restart *UpdateRestart) bool {
@@ -125,7 +136,7 @@ func newTestAutoUpdater(t *testing.T, current string, baseURL string) *testAutoU
 
 	test := &testAutoUpdater{
 		AutoUpdater: u,
-		host:        &fakeAutoUpdateHost{restarts: make(chan *UpdateRestart, 1)},
+		host:        &fakeAutoUpdateHost{restarts: make(chan *UpdateRestart, 1), updater: u},
 		execs:       make(chan string, 4),
 		exits:       make(chan int, 4),
 	}
@@ -445,6 +456,35 @@ func TestAutoUpdateGivesNoticeBeforeRestarting(t *testing.T) {
 	if !u.Draining() {
 		t.Fatal("stopped draining before the restart")
 	}
+}
+
+func TestAutoUpdateNoticeStartsOnceInfisicalHearsOfTheDrain(t *testing.T) {
+	server := newFakeReleaseServer(t, map[string]fakeRelease{"0.45.20": {binary: binaryWithAutoUpdate}})
+	u := newTestAutoUpdater(t, "0.45.19", server.URL)
+	u.host.reportsFail.Store(true)
+	u.HandleHeartbeat(directive("0.45.20", false))
+
+	done := make(chan struct{})
+	go func() {
+		u.reconcile(context.Background())
+		close(done)
+	}()
+
+	u.waitForReport(t, "Preparing to restart into version 0.45.20.")
+	if u.host.reports.Load() == 0 {
+		t.Fatal("didn't send a load report when the drain started")
+	}
+	// Idle, but until a load report says it's draining, the gateway's pool can still route new connections here.
+	time.Sleep(20 * u.drainPoll)
+	select {
+	case restart := <-u.host.restarts:
+		t.Fatalf("restarted before Infisical heard about the drain: %+v", restart)
+	default:
+	}
+
+	u.drainReported()
+	receive(t, u.host.restarts)
+	receive(t, done)
 }
 
 func TestAutoUpdateRefusesReleaseOlderThanAutoUpdate(t *testing.T) {

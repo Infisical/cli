@@ -43,8 +43,8 @@ const (
 	autoUpdateMaxMessageBytes      = 500
 )
 
-// Gives Infisical time to hear from a load report (one every 10 seconds) that the gateway is draining, and connections
-// it routed here just before that time to arrive.
+// Counts from the first load report that tells Infisical the gateway is draining, so connections Infisical routed here
+// just before that report can arrive.
 const autoUpdateDrainNotice = 30 * time.Second
 
 const autoUpdateRetryAfterRestart = " The gateway tries it again after it restarts."
@@ -83,6 +83,7 @@ type AutoUpdater struct {
 	report     api.GatewayAutoUpdateReport
 	confirmed  bool
 	draining   bool
+	drainSeen  time.Time // when Infisical first accepted a load report that said the gateway is draining
 	restarting bool
 	trial      *trialRelease
 	trialOver  bool
@@ -98,6 +99,8 @@ type AutoUpdater struct {
 type autoUpdateHost interface {
 	openConnections() int64
 	requestUpdateRestart(*UpdateRestart) bool
+	// Sends a load report now, rather than at the next interval or after a backoff.
+	requestLoadReport()
 }
 
 type updateAttempt struct {
@@ -531,6 +534,25 @@ func (u *AutoUpdater) setDraining(draining bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.draining = draining
+	u.drainSeen = time.Time{}
+}
+
+// drainReported takes a load report that said the gateway is draining, once Infisical accepted it.
+func (u *AutoUpdater) drainReported() {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.draining && u.drainSeen.IsZero() {
+		u.drainSeen = u.now()
+	}
+}
+
+func (u *AutoUpdater) drainNoticeGiven() bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return !u.drainSeen.IsZero() && !u.now().Before(u.drainSeen.Add(u.drainNotice))
 }
 
 func (u *AutoUpdater) setRestarting() {
@@ -722,9 +744,10 @@ func (u *AutoUpdater) downloadRelease(ctx context.Context, version, binPath stri
 }
 
 // Waits until restarting cuts nobody off, or maxDrainWait passes. Gives up when Infisical stops asking for target.
-// Idle doesn't count until drainNotice has passed, so Infisical has stopped routing work here first.
+// Idle doesn't count until drainNotice has passed since Infisical heard that the gateway is draining, so Infisical has
+// stopped routing work here first.
 func (u *AutoUpdater) waitForIdle(ctx context.Context, target string) bool {
-	noticeGiven := u.now().Add(u.drainNotice)
+	u.getHost().requestLoadReport()
 	deadline := u.now().Add(u.maxDrainWait)
 	ticker := time.NewTicker(u.drainPoll)
 	defer ticker.Stop()
@@ -734,11 +757,15 @@ func (u *AutoUpdater) waitForIdle(ctx context.Context, target string) bool {
 			return false
 		}
 		open := u.getHost().openConnections()
-		if open == 0 && !u.now().Before(noticeGiven) {
+		if open == 0 && u.drainNoticeGiven() {
 			return true
 		}
 		if !u.now().Before(deadline) {
-			log.Warn().Str("version", target).Int64("openConnections", open).Msgf("Connections stayed open for %s, so the gateway restarts into the new release anyway", humanDuration(u.maxDrainWait))
+			if open > 0 {
+				log.Warn().Str("version", target).Int64("openConnections", open).Msgf("Connections stayed open for %s, so the gateway restarts into the new release anyway", humanDuration(u.maxDrainWait))
+			} else {
+				log.Warn().Str("version", target).Msgf("No load report reached Infisical for %s, so the gateway restarts into the new release without telling Infisical it's draining", humanDuration(u.maxDrainWait))
+			}
 			return true
 		}
 		if open == 0 {
