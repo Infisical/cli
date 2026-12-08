@@ -13,6 +13,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -59,6 +60,10 @@ type fakeKubernetesAPI struct {
 	// The next throttled list requests get a 429, with Retry-After set to retryAfter when it is not empty.
 	throttled  int
 	retryAfter string
+	// Replaces the continue token of a page that has a next page.
+	continueToken string
+	// Replaces the whole body of every list response when it is not empty.
+	listBody string
 }
 
 func newFakeKubernetesAPI(t *testing.T, secrets ...fakeSecret) *fakeKubernetesAPI {
@@ -157,6 +162,12 @@ func (f *fakeKubernetesAPI) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if f.listBody != "" {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, f.listBody)
+		return
+	}
+
 	var wanted string
 	if selector := r.URL.Query().Get("fieldSelector"); selector != "" {
 		wanted = strings.TrimPrefix(selector, "type=")
@@ -194,6 +205,9 @@ func (f *fakeKubernetesAPI) serve(w http.ResponseWriter, r *http.Request) {
 	next := ""
 	if end < len(matching) {
 		next = strconv.Itoa(end)
+		if f.continueToken != "" {
+			next = f.continueToken
+		}
 	}
 	itemsJSON, _ := json.Marshal(items)
 	metadataJSON, _ := json.Marshal(map[string]string{"resourceVersion": "42", "continue": next})
@@ -405,6 +419,45 @@ func TestKubernetesScanReadsAListWithItemsBeforeMetadata(t *testing.T) {
 	}
 	if len(response.Secrets) != 3 || response.Scopes[0].Status != certscan.KubernetesScopeOK {
 		t.Fatalf("expected both pages whatever the key order, got %v and %v", secretNames(response), scopeStatuses(response))
+	}
+}
+
+func TestKubernetesScanStopsAScopeAtAnOversizedContinueToken(t *testing.T) {
+	certs := newTestCertificates(t)
+	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "a-tls"), certs.tlsSecret("web", "b-tls"), certs.tlsSecret("web", "c-tls"))
+	api.continueToken = strings.Repeat("a", maxKubernetesContinueBytes+1)
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"web"}, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"web=partial"}) || response.TruncatedReason != certscan.TruncatedIncomplete {
+		t.Fatalf("expected a partial scope and an incomplete scan, got %v and %q", got, response.TruncatedReason)
+	}
+	if len(response.Secrets) != 2 || len(api.seen()) != 2 {
+		t.Fatalf("expected the first page and no request with the token, got %d secrets and requests %v", len(response.Secrets), api.seen())
+	}
+}
+
+func TestKubernetesScanRefusesAListThatIsNotASecretList(t *testing.T) {
+	for name, body := range map[string]string{
+		"items only":    `{"items":[]}`,
+		"no metadata":   `{"kind":"SecretList","apiVersion":"v1","items":[]}`,
+		"other kind":    `{"kind":"ConfigMapList","apiVersion":"v1","metadata":{},"items":[]}`,
+		"other version": `{"kind":"SecretList","apiVersion":"v2","metadata":{},"items":[]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			api := newFakeKubernetesAPI(t)
+			api.listBody = body
+
+			response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"web"}, defaultKubernetesScanLimits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := scopeStatuses(response); !slices.Equal(got, []string{"web=failed"}) {
+				t.Fatalf("a body that is not a SecretList must not read as a complete listing, got %v", got)
+			}
+		})
 	}
 }
 

@@ -48,6 +48,8 @@ const (
 	// to megabytes without adding to any response budget, and this is far above what thousands of real TLS secrets
 	// take.
 	maxKubernetesScanInputBytes = 1024 * 1024 * 1024
+	// A Kubernetes continue token is well under 1 KiB, and each one is percent-encoded into the next request.
+	maxKubernetesContinueBytes = 16 * 1024
 )
 
 const (
@@ -312,6 +314,10 @@ func (s *kubernetesScanner) listPage(ctx context.Context, namespace, path string
 	if errors.Is(err, errKubernetesScanStopped) {
 		return "", certscan.KubernetesScopePartial, nil
 	}
+	// This page's secrets were read, so the scope is partial rather than failed.
+	if err == nil && len(next) > maxKubernetesContinueBytes {
+		return "", s.pageFailure(ctx, namespace, fmt.Sprintf("the continue token is over %d bytes", maxKubernetesContinueBytes), true), nil
+	}
 	// Reported as the response size limit, whose advice for the user, to scan fewer namespaces at a time, is the same.
 	if errors.Is(err, errKubernetesInputLimit) {
 		s.truncated = certscan.TruncatedResponseSize
@@ -398,14 +404,24 @@ func (s *kubernetesScanner) readPage(ctx context.Context, body io.Reader, namesp
 	} else if token != json.Delim('{') {
 		return "", errKubernetesNotASecretList
 	}
-	next, sawItems := "", false
+	next, sawItems, sawMetadata := "", false, false
+	var kind, apiVersion string
 	for dec.More() {
 		key, err := dec.Token()
 		if err != nil {
 			return "", err
 		}
 		switch key {
+		case "kind":
+			if err := dec.Decode(&kind); err != nil {
+				return "", err
+			}
+		case "apiVersion":
+			if err := dec.Decode(&apiVersion); err != nil {
+				return "", err
+			}
 		case "metadata":
+			sawMetadata = true
 			var metadata struct {
 				Continue string `json:"continue"`
 			}
@@ -427,8 +443,9 @@ func (s *kubernetesScanner) readPage(ctx context.Context, body io.Reader, namesp
 	if _, err := dec.Token(); err != nil {
 		return "", err
 	}
-	// A body without items is not an empty list, and reporting it as one would let the scope read as complete.
-	if !sawItems {
+	// Anything but a SecretList, even one with an empty items array, is not an empty list, and reporting it as one
+	// would let the scope read as complete.
+	if !sawItems || !sawMetadata || kind != "SecretList" || apiVersion != "v1" {
 		return "", errKubernetesNotASecretList
 	}
 	return next, nil
