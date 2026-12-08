@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,7 +67,7 @@ func servePkcs11Releases(t *testing.T, versions ...string) *atomic.Int32 {
 		files["/v"+version+"/checksums.txt"] = []byte(hex.EncodeToString(sum[:]) + "  " + name + "\n")
 	}
 	var downloads atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, ok := files[r.URL.Path]
 		if !ok {
 			http.NotFound(w, r)
@@ -78,6 +79,9 @@ func servePkcs11Releases(t *testing.T, versions ...string) *atomic.Int32 {
 		_, _ = w.Write(body)
 	}))
 	t.Cleanup(server.Close)
+	client := pkcs11HTTPClient
+	pkcs11HTTPClient = server.Client()
+	t.Cleanup(func() { pkcs11HTTPClient = client })
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -129,6 +133,14 @@ func TestPkcs11BinaryInstallLeavesOtherVersionsAlone(t *testing.T) {
 	}
 	if info, err := os.Stat(running); err != nil || !info.ModTime().After(old) {
 		t.Fatalf("reusing the 0.45.20 binary didn't mark it as used (%v)", err)
+	}
+}
+
+func TestPkcs11ReleaseMirrorHasToUseHTTPS(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv(envReleaseURLBaseOverride, "http://mirror.example.com/infisical-cli")
+	if _, err := ensurePkcs11Binary("0.45.20", "linux", "amd64"); err == nil || !strings.Contains(err.Error(), envReleaseURLBaseOverride) {
+		t.Fatalf("ensurePkcs11Binary() accepted an http mirror: %v", err)
 	}
 }
 

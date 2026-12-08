@@ -120,15 +120,24 @@ type releaseSource struct {
 // both. A mirror has to use https, and a redirect can't leave it.
 func defaultReleaseSource() (releaseSource, error) {
 	source := releaseSource{baseURL: releaseURLBase, client: &http.Client{CheckRedirect: refuseInsecureRedirect}}
-	override := strings.TrimSpace(os.Getenv(envGatewayReleaseURLBase))
+	override, err := releaseURLBaseFromEnv(envGatewayReleaseURLBase)
+	if err != nil || override == "" {
+		return source, err
+	}
+	source.baseURL = override
+	return source, nil
+}
+
+// "" when envName isn't set. Plain http would let anyone on the path swap a release and its checksum.
+func releaseURLBaseFromEnv(envName string) (string, error) {
+	override := strings.TrimSpace(os.Getenv(envName))
 	if override == "" {
-		return source, nil
+		return "", nil
 	}
 	if parsed, err := url.Parse(override); err != nil || parsed.Scheme != "https" || parsed.Host == "" {
-		return source, fmt.Errorf("%s has to be an https URL", envGatewayReleaseURLBase)
+		return "", fmt.Errorf("%s has to be an https URL", envName)
 	}
-	source.baseURL = strings.TrimRight(override, "/")
-	return source, nil
+	return strings.TrimRight(override, "/"), nil
 }
 
 func refuseInsecureRedirect(req *http.Request, via []*http.Request) error {

@@ -78,12 +78,16 @@ func ensurePkcs11Binary(version, goos, goarch string) (string, error) {
 		return "", fmt.Errorf("failed to create %s for the infisical-pkcs11 binary, set HOME to a writable directory: %w", binDir, err)
 	}
 
-	source, sourceErr := defaultReleaseSource()
-	base := source.baseURL
-	if override := os.Getenv(envReleaseURLBaseOverride); override != "" {
-		base = strings.TrimRight(override, "/")
-	} else if sourceErr != nil {
-		return "", sourceErr
+	base, err := releaseURLBaseFromEnv(envReleaseURLBaseOverride)
+	if err != nil {
+		return "", err
+	}
+	if base == "" {
+		source, err := defaultReleaseSource()
+		if err != nil {
+			return "", err
+		}
+		base = source.baseURL
 	}
 	tarName := pkcs11TarballName(version, goos, goarch)
 	sumsURL := fmt.Sprintf("%s/v%s/checksums.txt", base, version)
