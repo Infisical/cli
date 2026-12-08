@@ -47,6 +47,10 @@ const (
 // just before that report can arrive.
 const autoUpdateDrainNotice = 30 * time.Second
 
+// How long a directive holds without another heartbeat (one every 3 minutes) reaching Infisical, so a gateway cut off
+// from Infisical doesn't go on with an update an admin has called off since.
+const autoUpdateDirectiveLifetime = 10 * time.Minute
+
 const autoUpdateRetryAfterRestart = " The gateway tries it again after it restarts."
 
 type AutoUpdateOptions struct {
@@ -80,6 +84,7 @@ type AutoUpdater struct {
 	mu         sync.Mutex
 	host       autoUpdateHost
 	directive  *api.GatewayAutoUpdateDirective
+	heardAt    time.Time // when a heartbeat last brought the directive
 	report     api.GatewayAutoUpdateReport
 	confirmed  bool
 	draining   bool
@@ -425,6 +430,7 @@ func (u *AutoUpdater) HandleHeartbeat(directive *api.GatewayAutoUpdateDirective)
 	}
 	u.mu.Lock()
 	u.directive = directive
+	u.heardAt = u.now()
 	confirmed := u.confirmed
 	u.mu.Unlock()
 
@@ -521,6 +527,9 @@ func (u *AutoUpdater) getHost() autoUpdateHost {
 func (u *AutoUpdater) currentDirective() *api.GatewayAutoUpdateDirective {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.now().Sub(u.heardAt) > autoUpdateDirectiveLifetime {
+		return nil
+	}
 	return u.directive
 }
 

@@ -458,6 +458,29 @@ func TestAutoUpdateGivesNoticeBeforeRestarting(t *testing.T) {
 	}
 }
 
+func TestAutoUpdateOnlyFollowsADirectiveInfisicalStillSends(t *testing.T) {
+	server := newFakeReleaseServer(t, map[string]fakeRelease{"0.45.20": {binary: binaryWithAutoUpdate}})
+	u := newTestAutoUpdater(t, "0.45.19", server.URL)
+	u.HandleHeartbeat(directive("0.45.20", true))
+
+	// Heartbeats have failed since, so Infisical can't say whether an admin called the update off.
+	later := time.Now().Add(autoUpdateDirectiveLifetime + time.Minute)
+	u.now = func() time.Time { return later }
+	u.reconcile(context.Background())
+
+	if requests := server.archiveRequests.Load(); requests != 0 {
+		t.Fatalf("downloaded the release %d times on a directive Infisical stopped sending", requests)
+	}
+	if report := u.Report(); report.Status != autoUpdateStatusIdle {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	select {
+	case restart := <-u.host.restarts:
+		t.Fatalf("restarted on a directive Infisical stopped sending: %+v", restart)
+	default:
+	}
+}
+
 func TestAutoUpdateNoticeStartsOnceInfisicalHearsOfTheDrain(t *testing.T) {
 	server := newFakeReleaseServer(t, map[string]fakeRelease{"0.45.20": {binary: binaryWithAutoUpdate}})
 	u := newTestAutoUpdater(t, "0.45.19", server.URL)
