@@ -386,6 +386,10 @@ func (rc *mcpRequestCtx) fetchTools(ctx context.Context, svc *resolvedService) s
 				if badName {
 					badNames++
 				}
+				// The rules may have narrowed since the request arrived, and appendTools only knows those.
+				if tool != nil && x.allowedTools != nil && !x.allowedTools[tool.name] {
+					tool = nil
+				}
 				if tool != nil && tools.byName[tool.name] == nil {
 					if toolBytes+len(raw) > mcpMaxListPageBytes {
 						overBytes = true

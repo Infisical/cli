@@ -217,6 +217,9 @@ type mcpExchange struct {
 	session     string
 	// Whether any of the reply came as an event stream.
 	streamed bool
+	// The allowlist of the service forward matched, with the rules current when the message was sent. Nil when the
+	// service has none or forward matched none.
+	allowedTools map[string]bool
 }
 
 // reachedServer is whether the server itself answered, rather than the proxy, a hook, or a refused credential. Only
@@ -339,6 +342,7 @@ func (rc *mcpRequestCtx) send(ctx context.Context, svc *resolvedService, msg mcp
 		pinnedServiceID: svc.id,
 		via:             viaMCPEndpoint,
 		mcpMethod:       msg.method,
+		mcpTool:         msg.name,
 	}
 	record := forwardRecord{
 		method:    msg.httpMethod,
@@ -358,6 +362,9 @@ func (rc *mcpRequestCtx) send(ctx context.Context, svc *resolvedService, msg mcp
 	rc.noteUpstream(verdict)
 
 	x := mcpExchange{method: msg.method, id: msg.id, verdict: verdict, outcome: outcome, err: err, forwardErr: err, status: verdict.status}
+	if matched != nil {
+		x.allowedTools = matched.allowedTools
+	}
 	if err != nil {
 		return x
 	}

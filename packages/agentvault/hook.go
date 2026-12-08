@@ -648,6 +648,11 @@ func (ps *proxyServer) askHook(req *http.Request, t tunnel, svc *resolvedService
 		}
 	}
 	body, encoding := hookBodyText(prefix, truncated, req.Header)
+	// The MCP endpoint's query comes from the service's configured URL, not the app, and may hold a key.
+	query := req.URL.RawQuery
+	if t.via == viaMCPEndpoint {
+		query = ""
+	}
 	payload := ps.newHookPayload(svc, found)
 	payload.MCP = mcp
 	payload.Request = &hookPayloadRequest{
@@ -656,7 +661,7 @@ func (ps *proxyServer) askHook(req *http.Request, t tunnel, svc *resolvedService
 		Host:          strings.ToLower(t.hostname),
 		Port:          t.port,
 		Path:          requestPath(req),
-		Query:         req.URL.RawQuery,
+		Query:         query,
 		Headers:       hookHeadersFor(t, req.Header),
 		Body:          body,
 		BodyEncoding:  encoding,

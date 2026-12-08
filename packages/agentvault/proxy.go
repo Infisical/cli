@@ -392,8 +392,10 @@ type tunnel struct {
 	pinnedServiceID string
 	// What the session log records as the way the request reached the proxy. Empty for the forward proxy.
 	via string
-	// The JSON-RPC method the MCP endpoint is sending, so forward knows a tool call from a listing.
+	// The JSON-RPC method and tool the MCP endpoint is sending, so the session log has them for a body too large to
+	// parse.
 	mcpMethod string
+	mcpTool   string
 }
 
 func (ps *proxyServer) sessionsFor(t tunnel) *sessionCache {
@@ -966,6 +968,10 @@ func (ps *proxyServer) recordForward(t tunnel, matched *resolvedService, outcome
 		Via:          t.via,
 		Client:       outcome.client,
 	}
+	// The endpoint validated what it sent, so a body too large to parse is still recorded with its method and tool.
+	if t.via == viaMCPEndpoint && rec.MCP != nil && !rec.MCP.Parsed && t.mcpMethod != "" {
+		rec.MCP = &mcpDetail{Calls: []mcpCall{{Method: t.mcpMethod, Tool: t.mcpTool}}, Parsed: true}
+	}
 	if meter != nil {
 		// The usage arrives at the end of the body, so this row is written once the body is through, dated
 		// when the request started like a database or SSH row.
@@ -1202,10 +1208,9 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 	outcome.upstreamAuth = upstreamAuthReplyOf(resp)
 	if outcome.upstreamAuth == nil && matched != nil && matched.kind == serviceKindMCP {
 		allowedTools := matched.allowedTools
-		// The MCP endpoint checks each call against the allowlist itself, so filtering a call's reply would only cost
-		// the rewrite of every event. A listing is still filtered here, with the rules current at the time it's sent,
-		// since the endpoint's own filter uses the ones from when the request arrived.
-		if t.via == viaMCPEndpoint && t.mcpMethod == mcpMethodToolsCall {
+		// The MCP endpoint checks each call against the allowlist itself, and drops a listing's unlisted tools as it
+		// reads them, so filtering here would only cost a rewrite that holds the whole listing in memory.
+		if t.via == viaMCPEndpoint {
 			allowedTools = nil
 		}
 		if allowedTools != nil || watchHookStream {

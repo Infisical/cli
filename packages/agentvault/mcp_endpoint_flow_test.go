@@ -2745,12 +2745,11 @@ func TestMCPEndpointRepliesSkipTheToolsFilter(t *testing.T) {
 		t.Fatalf("tools = %s", got)
 	}
 
-	// Only the endpoint's tool calls skip the filter: its listings still go through it, with the current rules.
 	target := svc.mcp.url
 	for _, tc := range []struct {
 		via, method  string
 		wantFiltered bool
-	}{{viaMCPEndpoint, mcpMethodToolsCall, false}, {viaMCPEndpoint, "tools/list", true}, {"", "", true}} {
+	}{{viaMCPEndpoint, mcpMethodToolsCall, false}, {viaMCPEndpoint, "tools/list", false}, {"", "", true}} {
 		via := tc.via
 		callBody, callHeader := modernCall(3, "tools/call", map[string]any{"name": "search", "arguments": map[string]any{}})
 		req := httptest.NewRequest(http.MethodPost, target.String(), strings.NewReader(callBody))
@@ -2769,6 +2768,85 @@ func TestMCPEndpointRepliesSkipTheToolsFilter(t *testing.T) {
 		if filtered != tc.wantFiltered {
 			t.Fatalf("via %q, method %q: reply filtered %v", via, tc.method, filtered)
 		}
+	}
+}
+
+// forward matches the service with the rules current when the listing is sent, which may be narrower than the ones
+// the request arrived with.
+func TestMCPEndpointListingDropsToolsTheCurrentRulesDisallow(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	svc := mcpEndpointService(up)
+	svc.allowedTools = map[string]bool{"search": true}
+	te := newMCPTestEndpoint(t, up, svc)
+	found, err := te.ps.mcpCache.lookup(te.token(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := &mcpRequestCtx{e: te.ps.mcp, token: te.token(), found: found, msg: &inboundMCP{method: "tools/list"}}
+	snapshot := *svc
+	snapshot.allowedTools = nil
+	listed := rc.fetchTools(context.Background(), &snapshot)
+	if listed.outcome != listOK {
+		t.Fatalf("outcome = %v", listed.outcome)
+	}
+	var names []string
+	for _, tool := range listed.tools.tools {
+		names = append(names, tool.name)
+	}
+	if got := strings.Join(names, ","); got != "search" {
+		t.Fatalf("tools = %s", got)
+	}
+}
+
+func TestMCPEndpointHookPayloadLeavesOutTheServiceURLsQuery(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	hook := newFakeHook(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"decision":"allow"}`))
+	})
+	svc := mcpEndpointService(up)
+	svc.mcp = toMCPServer(serviceKindMCP, &api.AgentVaultServiceMCP{ServerURL: up.server.URL + "/mcp?key=url-held-key", Transport: mcpTransportStreamableHTTP})
+	svc.hook = toServiceHook(&api.AgentVaultServiceHook{ID: "h1", URL: hook.server.URL, Secret: testHookSecret})
+	te := newMCPTestEndpoint(t, up, svc)
+
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue"})
+	te.post(t, te.token(), body, header)
+	hook.mu.Lock()
+	hits := append([]hookHit(nil), hook.hits...)
+	hook.mu.Unlock()
+	if len(hits) == 0 {
+		t.Fatal("the hook was not asked")
+	}
+	for _, hit := range hits {
+		if strings.Contains(string(hit.body), "url-held-key") {
+			t.Fatalf("hook body carries the service URL's query: %s", hit.body)
+		}
+	}
+}
+
+// A valid call too large for the forward path to parse is still logged with the tool the endpoint sent.
+func TestMCPEndpointLogsTheToolOfALargeCall(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	svc := mcpEndpointService(up)
+	te := newMCPTestEndpoint(t, up, svc)
+	recorder := newSessionLogRecorder("proxy-1", &fakeShipper{})
+	te.ps.sessionLogs = recorder
+	te.resolver.grant = &sessionLogGrant{sessionID: mcpTestSession, key: make([]byte, 32)}
+
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue", "arguments": map[string]any{"title": strings.Repeat("x", maxMCPInspectBody+1)}})
+	if reply := te.post(t, te.token(), body, header); reply.status != http.StatusOK {
+		t.Fatalf("status %d: %.300s", reply.status, reply.body)
+	}
+	recorder.mu.Lock()
+	records := recorder.spools[mcpTestSession].ring.drain(100)
+	recorder.mu.Unlock()
+	var call *mcpDetail
+	for i := range records {
+		if records[i].MCP != nil && len(records[i].MCP.Calls) == 1 && records[i].MCP.Calls[0].Method == mcpMethodToolsCall {
+			call = records[i].MCP
+		}
+	}
+	if call == nil || !call.Parsed || call.Calls[0].Tool != "create_issue" {
+		t.Fatalf("records = %+v", records)
 	}
 }
 
