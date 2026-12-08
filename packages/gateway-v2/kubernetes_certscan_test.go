@@ -1097,6 +1097,20 @@ func TestRunWithinAbortsAWriteThatStalls(t *testing.T) {
 	}
 }
 
+func TestReadBodyWithinAbortsARequestThatStalls(t *testing.T) {
+	reader, writer := io.Pipe()
+	go func() { _, _ = writer.Write([]byte(`{"authMethod":`)) }()
+	_, err := readBodyWithin(reader, func() error { return writer.CloseWithError(errors.New("connection closed")) }, 50*time.Millisecond)
+	if err == nil {
+		t.Fatal("expected a body that stops arriving to time out")
+	}
+
+	body, err := readBodyWithin(strings.NewReader(`{"authMethod":"token"}`), func() error { t.Fatal("a complete body is not aborted"); return nil }, time.Second)
+	if err != nil || string(body) != `{"authMethod":"token"}` {
+		t.Fatalf("expected the whole body, got %q and %v", body, err)
+	}
+}
+
 func TestKubernetesScanRPCReturnsEmptyListsNotNull(t *testing.T) {
 	api := newFakeKubernetesAPI(t)
 	host, port := api.hostPort(t)

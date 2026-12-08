@@ -2,6 +2,7 @@ package gatewayv2
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -77,6 +78,14 @@ func serveRPCOverTLS(
 	case req = <-reqCh:
 	}
 
+	// Read here, within a time limit, because cancelling the request's context can't interrupt a read on the
+	// connection. Handlers then read the body from memory with their own, smaller, size limits.
+	body, err := readBodyWithin(req.Body, conn.Close, rpcRequestReadTimeout)
+	if err != nil {
+		return fmt.Errorf("failed to read HTTP request body: %w", err)
+	}
+	req.Body = io.NopCloser(bytes.NewReader(body))
+
 	opCtx, cancel := context.WithTimeout(ctx, requestDeadline)
 	defer cancel()
 	opCtx = context.WithValue(opCtx, rpcTargetContextKey{},
@@ -107,16 +116,31 @@ func dispatchRPC(handler http.Handler, rw *bufferedResponseWriter, req *http.Req
 	handler.ServeHTTP(rw, req)
 }
 
-// Generous for the largest response over a slow relay, but a caller that stops reading can't hold the response, or
-// what is released after it, forever.
-const rpcResponseWriteTimeout = 2 * time.Minute
+const (
+	// Generous for the largest response over a slow relay, but a caller that stops reading can't hold the response,
+	// or what is released after it, forever.
+	rpcResponseWriteTimeout = 2 * time.Minute
+	rpcRequestReadTimeout   = 2 * time.Minute
+	// The largest body any RPC handler reads (a certificate scan).
+	maxRPCRequestBytes = maxCertScanRequestBytes
+)
+
+func readBodyWithin(body io.Reader, abort func() error, timeout time.Duration) ([]byte, error) {
+	var read []byte
+	err := runWithin(func() error {
+		var err error
+		read, err = io.ReadAll(io.LimitReader(body, maxRPCRequestBytes))
+		return err
+	}, abort, timeout)
+	return read, err
+}
 
 func writeResponseWithin(conn *tls.Conn, rw *bufferedResponseWriter, timeout time.Duration) error {
-	// Closing the connection is what unblocks the write on any transport, relay included.
 	return runWithin(func() error { return rw.writeTo(conn) }, conn.Close, timeout)
 }
 
 // runWithin runs work and, if it is still running after timeout, calls abort and waits for work to return.
+// Closing the connection is the abort that unblocks a read or write on any transport, relay included.
 func runWithin(work func() error, abort func() error, timeout time.Duration) error {
 	done := make(chan error, 1)
 	go func() { done <- work() }()
@@ -128,7 +152,7 @@ func runWithin(work func() error, abort func() error, timeout time.Duration) err
 	case <-timer.C:
 		_ = abort()
 		<-done
-		return errors.New("timed out writing the response")
+		return errors.New("timed out")
 	}
 }
 
