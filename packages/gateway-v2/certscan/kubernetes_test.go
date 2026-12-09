@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -437,6 +438,18 @@ func uriHeavyCert(t *testing.T, p testPKI, uris int) *x509.Certificate {
 		tmpl.URIs = append(tmpl.URIs, &url.URL{Scheme: "u", Opaque: big.NewInt(int64(i)).String()})
 	}
 	return mustCert(t, tmpl, p.inter, &key.PublicKey, p.interKey)
+}
+
+func TestKubernetesSkipWarningLeavesTheSecretsNameOut(t *testing.T) {
+	p := newTestPKI(t)
+	logs := captureScanLogs(t)
+	b := NewKubernetesResultBuilder(1 << 20)
+	if !b.AddSecret(context.Background(), "ns-from-server", "name-from-server", pemBundle(p.leaf), pemBundle(uriHeavyCert(t, p, 30000))) {
+		t.Fatal("expected the secret to fit the response")
+	}
+	if got := logs.String(); !strings.Contains(got, `"skipped":1`) || strings.Contains(got, "from-server") {
+		t.Fatalf("expected the skip count without the secret's name or namespace, got %s", got)
+	}
 }
 
 func TestKubernetesSecretChainsSkipACertificateBlockPastTheSizeLimit(t *testing.T) {

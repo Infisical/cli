@@ -88,8 +88,10 @@ func (b *KubernetesResultBuilder) AddSecret(ctx context.Context, namespace, name
 	budget := newCertificateParseBudget()
 	status, chains := kubernetesSecretChains(tlsCrt, caCrt, checker, budget)
 	b.signaturesLeft = checker.remaining
+	// The secret's name and namespace come from the API server's response, which can put anything in them, the scan's
+	// token included, so the warning leaves them out.
 	if budget.skipped > 0 {
-		log.Warn().Str("namespace", namespace).Str("secret", name).Int("skipped", budget.skipped).
+		log.Warn().Int("skipped", budget.skipped).
 			Msg("certscan: skipped certificates in a Kubernetes TLS secret that are over the parsing limits")
 	}
 
