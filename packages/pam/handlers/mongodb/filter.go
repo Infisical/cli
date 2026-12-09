@@ -19,6 +19,8 @@ type responseFilter struct {
 	rules    *masking.ColumnRules
 	maxRows  int
 	returned *cursorCounts
+	// computed holds the fields the command being answered computes. A connection gets one reply at a time.
+	computed *computedFields
 }
 
 // cursorCounts holds the documents already returned per open cursor, keyed by namespace and cursor id. A
@@ -30,10 +32,16 @@ type cursorCounts struct {
 	// tells it why there's none. true means documents were held back, false that the last batch ended right at the
 	// cap and only the server's next one shows whether any were.
 	capped map[string]bool
+	// computed holds the fields each cursor's command computes, which its later batches carry too.
+	computed map[string]*computedFields
 }
 
 func newCursorCounts() *cursorCounts {
-	return &cursorCounts{seen: make(map[string]int), capped: make(map[string]bool)}
+	return &cursorCounts{
+		seen:     make(map[string]int),
+		capped:   make(map[string]bool),
+		computed: make(map[string]*computedFields),
+	}
 }
 
 type cursorKill struct {
@@ -73,6 +81,11 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 			}
 			return filtered, kill, nil
 		}
+	}
+
+	f.computed = nil
+	if f.rules != nil && f.rules.ShowOnly() {
+		f.computed = commandComputedFields(cmd, command)
 	}
 
 	var kill *cursorKill
@@ -192,15 +205,18 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64, metada
 	isMetadata := metadata || writeResults || isMetadataNamespace(collection)
 	applyRules := f.rules != nil && !isMetadata
 
+	cursorID := id
+	if requestCursor >= 0 {
+		cursorID = requestCursor
+	}
+	key := fmt.Sprintf("%s\x00%d", ns, cursorID)
+	// open reports whether the client can still get documents from the cursor through the filter.
+	open := id != 0
+
 	var kill *cursorKill
 	// A change stream runs until the client closes it, so the cap would end the stream rather than limit a result.
 	// A resumable find also carries a postBatchResumeToken, so only a batch of change events skips the cap.
 	if f.maxRows > 0 && !isMetadata && !(changeStream && allChangeEvents(batch)) {
-		countedID := id
-		if requestCursor >= 0 {
-			countedID = requestCursor
-		}
-		key := fmt.Sprintf("%s\x00%d", ns, countedID)
 		f.returned.mu.Lock()
 		seen := f.returned.seen[key]
 		heldBack := false
@@ -214,6 +230,7 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64, metada
 		case seen < f.maxRows && id != 0:
 			f.returned.seen[key] = seen
 		case heldBack && idIndex >= 0:
+			open = false
 			if id == 0 {
 				// The server already finished the cursor, so the client gets one of its own to ask for more on.
 				id = rand.Int64N(math.MaxInt64) + 1
@@ -223,7 +240,20 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64, metada
 			}
 			f.returned.capped[fmt.Sprintf("%s\x00%d", ns, id)] = true
 		case id != 0:
+			open = false
 			f.returned.capped[key] = false
+		}
+		f.returned.mu.Unlock()
+	}
+
+	if applyRules && f.rules.ShowOnly() {
+		f.returned.mu.Lock()
+		if requestCursor >= 0 {
+			f.computed = f.returned.computed[key]
+		}
+		delete(f.returned.computed, key)
+		if open && f.computed != nil {
+			f.returned.computed[key] = f.computed
 		}
 		f.returned.mu.Unlock()
 	}
@@ -364,13 +394,23 @@ func (f *responseFilter) walkDotted(value any, database, collection, key string,
 const maxReadings = 16
 
 // decide combines the rules' answer for every reading of a field. In mask listed mode the field is masked if any
-// reading masks it, and in show only mode it's shown if any reading lists it. It returns the readings whose
-// subfields are still to be decided.
+// reading masks it, and in show only mode it's shown if any reading lists it and the command didn't compute it.
+// It returns the readings whose subfields are still to be decided.
 func (f *responseFilter) decide(database, collection string, readings [][]string) (masking.FieldVisibility, [][]string) {
 	showOnly := f.rules.ShowOnly()
 	var descend [][]string
 	for _, path := range readings {
-		switch f.rules.Field(database, collection, path) {
+		visibility := f.rules.Field(database, collection, path)
+		if showOnly {
+			computed, inside := f.computed.covers(path)
+			switch {
+			case computed:
+				continue
+			case inside && visibility == masking.FieldVisible:
+				visibility = masking.FieldDescend
+			}
+		}
+		switch visibility {
 		case masking.FieldDescend:
 			descend = append(descend, path)
 		case masking.FieldHidden:
@@ -528,6 +568,7 @@ func (f *responseFilter) forgetClosedCursors(cmd, dbName string, command bson.Ra
 		key := fmt.Sprintf("%s.%s\x00%d", dbName, collection, id)
 		delete(f.returned.seen, key)
 		delete(f.returned.capped, key)
+		delete(f.returned.computed, key)
 	}
 }
 

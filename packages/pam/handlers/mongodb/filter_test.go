@@ -840,3 +840,99 @@ func TestFilterWithholdsValuesValidationErrorsQuote(t *testing.T) {
 	require.Equal(t, "regular expression did not match", str(property, "details", "0", "reason"))
 	require.True(t, isNull(t, property, "details", "0", "consideredValue"))
 }
+
+func TestFilterShowOnlyMasksFieldsACommandComputes(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{
+		ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers._id", "crm.customers.name", "crm.customers.address", "crm.customers.contacts.kind"),
+	})
+	run := func(cmd string, command, doc bson.D) bson.Raw {
+		t.Helper()
+		reply, _, err := f.filterReply(cmd, "crm", marshal(t, command), cursorReply(t, "firstBatch", 0, doc))
+		require.NoError(t, err)
+		return batchOf(t, reply)[0]
+	}
+	aggregate := func(stage bson.D) bson.D {
+		return bson.D{{Key: "aggregate", Value: "customers"}, {Key: "pipeline", Value: bson.A{stage}}}
+	}
+	find := func(projection bson.D) bson.D {
+		return bson.D{{Key: "find", Value: "customers"}, {Key: "projection", Value: projection}}
+	}
+	ssn := "123-45-6789"
+	named := bson.D{{Key: "_id", Value: int32(1)}, {Key: "name", Value: ssn}}
+
+	renamed := run("aggregate", aggregate(bson.D{{Key: "$project", Value: bson.D{{Key: "name", Value: "$ssn"}}}}), named)
+	require.True(t, isNull(t, renamed, "name"), "a listed name doesn't show a value taken from another field")
+	require.EqualValues(t, 1, renamed.Lookup("_id").Int32())
+
+	kept := run("aggregate", aggregate(bson.D{{Key: "$project", Value: bson.D{{Key: "name", Value: int32(1)}}}}), customer(1))
+	require.Equal(t, "Ana", str(kept, "name"))
+
+	withZip := customer(1)
+	withZip[3].Value = append(withZip[3].Value.(bson.D), bson.E{Key: "zip", Value: ssn})
+	added := run("aggregate", aggregate(bson.D{{Key: "$addFields", Value: bson.D{{Key: "address.zip", Value: "$ssn"}}}}), withZip)
+	require.True(t, isNull(t, added, "address", "zip"))
+	require.Equal(t, "1 Main St", str(added, "address", "street"), "the listed field's own subfields still show")
+
+	grouped := run("aggregate", aggregate(bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$ssn"}}}}), bson.D{{Key: "_id", Value: ssn}})
+	require.True(t, isNull(t, grouped, "_id"))
+
+	lookup := bson.D{{Key: "from", Value: "secrets"}, {Key: "localField", Value: "_id"}, {Key: "foreignField", Value: "owner"}, {Key: "as", Value: "contacts"}}
+	joined := run("aggregate", aggregate(bson.D{{Key: "$lookup", Value: lookup}}),
+		bson.D{{Key: "_id", Value: int32(1)}, {Key: "contacts", Value: bson.A{bson.D{{Key: "kind", Value: "hunter2"}}}}})
+	require.True(t, isNull(t, joined, "contacts"), "joined documents come from another collection")
+
+	projected := run("find", find(bson.D{{Key: "name", Value: "$ssn"}}), named)
+	require.True(t, isNull(t, projected, "name"))
+
+	matched := run("find", find(bson.D{{Key: "contacts", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "kind", Value: "work"}}}}}}), customer(1))
+	require.Equal(t, "work", str(matched, "contacts", "0", "kind"))
+
+	modified, _, err := f.filterReply("findAndModify", "crm",
+		marshal(t, bson.D{{Key: "findAndModify", Value: "customers"}, {Key: "fields", Value: bson.D{{Key: "name", Value: "$ssn"}}}}),
+		marshal(t, bson.D{{Key: "value", Value: named}, {Key: "ok", Value: 1.0}}))
+	require.NoError(t, err)
+	require.True(t, isNull(t, modified, "value", "name"))
+}
+
+func TestFilterShowOnlyMasksComputedFieldsInLaterBatches(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers._id", "crm.customers.name")})
+	aggregate := marshal(t, bson.D{
+		{Key: "aggregate", Value: "customers"},
+		{Key: "pipeline", Value: bson.A{bson.D{{Key: "$set", Value: bson.D{{Key: "name", Value: "$ssn"}}}}}},
+	})
+	getMore := marshal(t, bson.D{{Key: "getMore", Value: int64(42)}, {Key: "collection", Value: "customers"}})
+	named := bson.D{{Key: "_id", Value: int32(1)}, {Key: "name", Value: "123-45-6789"}}
+
+	first, _, err := f.filterReply("aggregate", "crm", aggregate, cursorReply(t, "firstBatch", 42, named))
+	require.NoError(t, err)
+	require.True(t, isNull(t, batchOf(t, first)[0], "name"))
+
+	next, _, err := f.filterReply("getMore", "crm", getMore, cursorReply(t, "nextBatch", 42, named))
+	require.NoError(t, err)
+	require.True(t, isNull(t, batchOf(t, next)[0], "name"), "a getMore is filtered by its cursor's command")
+
+	last, _, err := f.filterReply("getMore", "crm", getMore, cursorReply(t, "nextBatch", 0, named))
+	require.NoError(t, err)
+	require.True(t, isNull(t, batchOf(t, last)[0], "name"))
+	require.Empty(t, f.returned.computed, "a finished cursor's fields are forgotten")
+}
+
+func TestFilterShowOnlyMasksFieldsAChangeStreamPipelineAdds(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers._id", "crm.customers.name")})
+	watch := marshal(t, bson.D{
+		{Key: "aggregate", Value: "customers"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$changeStream", Value: bson.D{}}},
+			bson.D{{Key: "$addFields", Value: bson.D{{Key: "name", Value: "$fullDocument.ssn"}}}},
+		}},
+	})
+	event := changeEvent("customers", bson.E{Key: "fullDocument", Value: customer(1)}, bson.E{Key: "name", Value: "123-45-6789"})
+
+	reply, _, err := f.filterReply("aggregate", "crm", watch, changeStreamReply(t, "crm.customers", event))
+
+	require.NoError(t, err)
+	out := batchOf(t, reply)[0]
+	require.True(t, isNull(t, out, "name"))
+	require.Equal(t, resumeToken, str(out, "_id", "_data"))
+	require.Equal(t, "insert", str(out, "operationType"))
+}
