@@ -1524,6 +1524,7 @@
   "infisical user": {},
   "infisical user get": {},
   "infisical user get token": {
+    "no-login": "|bool|false",
     "plain": "|bool|false"
   },
   "infisical user switch": {},
