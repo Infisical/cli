@@ -663,6 +663,37 @@ func TestKubernetesScanStopsReadingAListItemOverTheItemLimit(t *testing.T) {
 	}
 }
 
+func TestKubernetesGatewayAuthTestUsesThePodServiceAccount(t *testing.T) {
+	var gotToken, gotUser string
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotToken, gotUser = r.Header.Get("Authorization"), r.Header.Get("Impersonate-User")
+		w.WriteHeader(http.StatusCreated)
+	}))
+	t.Cleanup(api.Close)
+	host, port, _ := net.SplitHostPort(api.Listener.Addr().String())
+	caCertificate := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.Certificate().Raw}))
+
+	previous := loadKubernetesInClusterConfig
+	t.Cleanup(func() { loadKubernetesInClusterConfig = previous })
+	loadKubernetesInClusterConfig = func() (kubernetesInClusterConfig, error) {
+		return kubernetesInClusterConfig{host: host, port: port, token: fakeKubernetesToken, caCertificate: caCertificate}, nil
+	}
+	if err := doKubernetesGatewayAuthTest(context.Background(), "infisical", "scanner"); err != nil {
+		t.Fatal(err)
+	}
+	if gotToken != "Bearer "+fakeKubernetesToken || gotUser != "system:serviceaccount:infisical:scanner" {
+		t.Fatalf("expected the pod's token and the impersonated service account, got %q and %q", gotToken, gotUser)
+	}
+
+	loadKubernetesInClusterConfig = func() (kubernetesInClusterConfig, error) {
+		return kubernetesInClusterConfig{}, errors.New("the gateway is not running inside a Kubernetes cluster")
+	}
+	err := doKubernetesGatewayAuthTest(context.Background(), "infisical", "scanner")
+	if classifyTestConnFailure(err) != failureKindTransport || !strings.Contains(err.Error(), "not running inside a Kubernetes cluster") {
+		t.Fatalf("expected a transport failure with the reason, got %v", err)
+	}
+}
+
 func TestKubernetesScanRefusesAListThatIsNotASecretList(t *testing.T) {
 	for name, body := range map[string]string{
 		"items only":    `{"items":[]}`,
