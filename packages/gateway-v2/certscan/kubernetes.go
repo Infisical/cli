@@ -205,6 +205,11 @@ func (b *certificateParseBudget) nextPEMBlock(data []byte) (*pem.Block, []byte) 
 			continue
 		}
 		block := segment[begin:]
+		// pem.Decode checks the type line before any header, and skips a block whose type line doesn't end in "-----".
+		typeLine, _, _ := bytes.Cut(block[len(pemBeginMarker):], []byte{'\n'})
+		if !bytes.HasSuffix(bytes.TrimRight(bytes.TrimSuffix(typeLine, []byte{'\r'}), " \t"), []byte("-----")) {
+			continue
+		}
 		if body := pemHeadersEnd(block); body > 0 {
 			switch {
 			// pem.Decode gives up on the rest of the input when the header lines run past this END marker, as they do

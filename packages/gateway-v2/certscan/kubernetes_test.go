@@ -10,8 +10,11 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"math/rand/v2"
 	"net/url"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -587,6 +590,63 @@ func TestKubernetesSecretChainsReadHeadersWithoutAMapEntryEach(t *testing.T) {
 	if allocs > 10 {
 		t.Fatalf("expected no allocation per header line, got %.0f allocations", allocs)
 	}
+}
+
+// pemDifferentialPieces build inputs that exercise every branch of pem.Decode: valid and malformed BEGIN and END
+// lines, header lines, stray markers, carriage returns, and text that runs into a marker without a newline.
+var pemDifferentialPieces = []string{
+	"-----BEGIN CERTIFICATE-----\n", "-----BEGIN CERTIFICATE-----", "-----BEGIN CERTIFICATE----- \r\n",
+	"-----BEGIN CERTIFICATE\n", "-----BEGIN X-----\n", "-----BEGIN ",
+	"-----END CERTIFICATE-----\n", "\n-----END CERTIFICATE-----\n", "-----END CERTIFICATE-----", "-----END CERTIFICATE-----: c\n",
+	"-----END CERTIFICATE----- junk\n", "-----END CERTIFICATE----- \t\r\n", "-----END X-----\n", "\n-----END ", "-----END ",
+	"A: b\n", "Proc-Type: 4,ENCRYPTED\n", ":\n", "AAAA\n", "QUJD\n", "QUJDRA==\n", "!!\n", "QU JD\n",
+	"\n", "\r\n", " ", "\t", "comment ",
+}
+
+func pemBlocks(data []byte, next func([]byte) (*pem.Block, []byte)) []string {
+	var blocks []string
+	for len(blocks) < 64 {
+		var block *pem.Block
+		block, data = next(data)
+		if block == nil {
+			break
+		}
+		blocks = append(blocks, block.Type+":"+base64.StdEncoding.EncodeToString(block.Bytes))
+	}
+	return blocks
+}
+
+func TestKubernetesPEMScannerMatchesPEMDecode(t *testing.T) {
+	cases := 50000
+	if n, err := strconv.Atoi(os.Getenv("PEM_DIFFERENTIAL_CASES")); err == nil {
+		cases = n
+	}
+	rng := rand.New(rand.NewPCG(1, 2))
+	for i := 0; i < cases; i++ {
+		var data []byte
+		for n := 1 + rng.IntN(14); n > 0; n-- {
+			data = append(data, pemDifferentialPieces[rng.IntN(len(pemDifferentialPieces))]...)
+		}
+		budget := newCertificateParseBudget()
+		got := pemBlocks(data, budget.nextPEMBlock)
+		want := pemBlocks(data, pem.Decode)
+		if !slices.Equal(got, want) {
+			t.Fatalf("for %q the scanner found %v, pem.Decode found %v", data, got, want)
+		}
+	}
+}
+
+func FuzzKubernetesPEMScannerMatchesPEMDecode(f *testing.F) {
+	for _, piece := range pemDifferentialPieces {
+		f.Add([]byte(piece + "AAAA\n" + piece))
+	}
+	f.Add([]byte("-----BEGIN CERTIFICATE-----\nA: b\n\nQUJD\n-----END CERTIFICATE-----\n"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		budget := newCertificateParseBudget()
+		if got, want := pemBlocks(data, budget.nextPEMBlock), pemBlocks(data, pem.Decode); !slices.Equal(got, want) {
+			t.Fatalf("for %q the scanner found %v, pem.Decode found %v", data, got, want)
+		}
+	})
 }
 
 func TestKubernetesSecretChainsFindPEMBlocksWhereGoDoes(t *testing.T) {
