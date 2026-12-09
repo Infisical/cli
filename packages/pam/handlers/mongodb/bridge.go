@@ -718,7 +718,7 @@ func (b *bridge) filterServerReply(ctx context.Context, cmdName, dbName string, 
 	return packOpMsg(respHdr.RequestID, respHdr.ResponseTo, filtered), nil
 }
 
-// The client is told the cursor is exhausted, so it never closes it; the server would hold it until it times out.
+// The row cap held back the rest of the cursor, so the server needn't keep it until the client next asks for more.
 func (b *bridge) killServerCursor(ctx context.Context, kill *cursorKill, command bson.Raw) {
 	body, err := killCursorsCommand(kill, command)
 	if err != nil {

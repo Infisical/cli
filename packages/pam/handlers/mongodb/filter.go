@@ -3,6 +3,8 @@ package mongodb
 import (
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,10 +26,14 @@ type responseFilter struct {
 type cursorCounts struct {
 	mu   sync.Mutex
 	seen map[string]int
+	// capped holds the cursors the row cap stopped, which the client still sees as open so that asking for more
+	// tells it why there's none. true means documents were held back, false that the last batch ended right at the
+	// cap and only the server's next one shows whether any were.
+	capped map[string]bool
 }
 
 func newCursorCounts() *cursorCounts {
-	return &cursorCounts{seen: make(map[string]int)}
+	return &cursorCounts{seen: make(map[string]int), capped: make(map[string]bool)}
 }
 
 type cursorKill struct {
@@ -58,8 +64,18 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 		return nil, nil, fmt.Errorf("could not read the reply: %w", err)
 	}
 
-	var kill *cursorKill
 	cmd := strings.ToLower(cmdName)
+	if cmd == "getmore" {
+		if answer, kill, ok := f.answerCappedCursor(dbName, command, body); ok {
+			filtered, err := bson.Marshal(answer)
+			if err != nil {
+				return nil, nil, fmt.Errorf("could not rebuild the reply: %w", err)
+			}
+			return filtered, kill, nil
+		}
+	}
+
+	var kill *cursorKill
 	f.forgetClosedCursors(cmd, dbName, command, body)
 	for i, elem := range body {
 		switch {
@@ -187,21 +203,27 @@ func (f *responseFilter) filterCursor(cursor bson.D, requestCursor int64, metada
 		key := fmt.Sprintf("%s\x00%d", ns, countedID)
 		f.returned.mu.Lock()
 		seen := f.returned.seen[key]
+		heldBack := false
 		if remaining := max(f.maxRows-seen, 0); len(batch) > remaining {
 			batch = batch[:remaining]
+			heldBack = true
 		}
 		seen += len(batch)
+		delete(f.returned.seen, key)
 		switch {
-		case id == 0:
-			delete(f.returned.seen, key)
-		case seen >= f.maxRows:
-			delete(f.returned.seen, key)
-			kill = &cursorKill{database: database, collection: collection, id: id}
-			if idIndex >= 0 {
-				cursor[idIndex].Value = int64(0)
-			}
-		default:
+		case seen < f.maxRows && id != 0:
 			f.returned.seen[key] = seen
+		case heldBack && idIndex >= 0:
+			if id == 0 {
+				// The server already finished the cursor, so the client gets one of its own to ask for more on.
+				id = rand.Int64N(math.MaxInt64) + 1
+				cursor[idIndex].Value = id
+			} else {
+				kill = &cursorKill{database: database, collection: collection, id: id}
+			}
+			f.returned.capped[fmt.Sprintf("%s\x00%d", ns, id)] = true
+		case id != 0:
+			f.returned.capped[key] = false
 		}
 		f.returned.mu.Unlock()
 	}
@@ -503,8 +525,86 @@ func (f *responseFilter) forgetClosedCursors(cmd, dbName string, command bson.Ra
 	f.returned.mu.Lock()
 	defer f.returned.mu.Unlock()
 	for _, id := range ids {
-		delete(f.returned.seen, fmt.Sprintf("%s.%s\x00%d", dbName, collection, id))
+		key := fmt.Sprintf("%s.%s\x00%d", dbName, collection, id)
+		delete(f.returned.seen, key)
+		delete(f.returned.capped, key)
 	}
+}
+
+// answerCappedCursor answers a getMore for a cursor the row cap stopped with an error saying documents were held
+// back. After a batch that ended right at the cap, it does so only if the server's next batch has any.
+func (f *responseFilter) answerCappedCursor(dbName string, command bson.Raw, body bson.D) (bson.D, *cursorKill, bool) {
+	id, ok := command.Lookup("getMore").AsInt64OK()
+	if !ok {
+		return nil, nil, false
+	}
+	collection, _ := command.Lookup("collection").StringValueOK()
+	key := fmt.Sprintf("%s.%s\x00%d", dbName, collection, id)
+
+	f.returned.mu.Lock()
+	defer f.returned.mu.Unlock()
+	heldBack, capped := f.returned.capped[key]
+	if !capped {
+		return nil, nil, false
+	}
+	var kill *cursorKill
+	if !heldBack {
+		size, next, ok := cursorBatch(body)
+		switch {
+		case !ok:
+			delete(f.returned.capped, key)
+			return nil, nil, false
+		case size == 0:
+			if next == 0 {
+				delete(f.returned.capped, key)
+			}
+			return body, nil, true
+		case next != 0:
+			kill = &cursorKill{database: dbName, collection: collection, id: next}
+		}
+	}
+	delete(f.returned.capped, key)
+
+	noun := "documents"
+	if f.maxRows == 1 {
+		noun = "document"
+	}
+	return bson.D{
+		{Key: "ok", Value: 0.0},
+		{Key: "errmsg", Value: fmt.Sprintf("Infisical stopped this query at %d %s (Max Rows Returned)", f.maxRows, noun)},
+	}, kill, true
+}
+
+// cursorBatch returns the size of a reply's batch and the id its cursor continues under, or false for a reply
+// without a batch, such as an error.
+func cursorBatch(body bson.D) (int, int64, bool) {
+	for _, elem := range body {
+		cursor, ok := elem.Value.(bson.D)
+		if elem.Key != "cursor" || !ok {
+			continue
+		}
+		size, found := 0, false
+		var id int64
+		for _, field := range cursor {
+			switch field.Key {
+			case "firstBatch", "nextBatch":
+				batch, ok := field.Value.(bson.A)
+				if !ok {
+					return 0, 0, false
+				}
+				size, found = len(batch), true
+			case "id":
+				switch v := field.Value.(type) {
+				case int64:
+					id = v
+				case int32:
+					id = int64(v)
+				}
+			}
+		}
+		return size, id, found
+	}
+	return 0, 0, false
 }
 
 const cursorNotFoundCode = 43

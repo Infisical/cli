@@ -248,7 +248,7 @@ func TestFilterCapsRowsAcrossBatches(t *testing.T) {
 	next, kill, err := f.filterReply("getMore", "crm", getMore, cursorReply(t, "nextBatch", 42, customer(3), customer(4)))
 	require.NoError(t, err)
 	require.Len(t, batchOf(t, next), 1)
-	require.Zero(t, cursorID(t, next), "the client is told the cursor is done")
+	require.EqualValues(t, 42, cursorID(t, next), "the client can still ask for more and learn why there's none")
 	require.Equal(t, &cursorKill{database: "crm", collection: "customers", id: 42}, kill)
 	require.Empty(t, f.returned.seen)
 
@@ -256,6 +256,68 @@ func TestFilterCapsRowsAcrossBatches(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "customers", bson.Raw(command).Lookup("killCursors").StringValue())
 	require.Equal(t, "s", bson.Raw(command).Lookup("lsid", "id").StringValue())
+
+	// The server no longer has the cursor, but the client is told why.
+	gone := marshal(t, bson.D{{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(cursorNotFoundCode)}, {Key: "errmsg", Value: "cursor id 42 not found"}})
+	reply, kill, err := f.filterReply("getMore", "crm", getMore, gone)
+	require.NoError(t, err)
+	require.Nil(t, kill)
+	require.Equal(t, "Infisical stopped this query at 3 documents (Max Rows Returned)", str(reply, "errmsg"))
+	require.Empty(t, f.returned.capped)
+}
+
+func TestFilterReportsDocumentsHeldBackFromAFinishedCursor(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 1})
+
+	reply, kill, err := f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 0, customer(1), customer(2)))
+	require.NoError(t, err)
+	require.Nil(t, kill)
+	require.Len(t, batchOf(t, reply), 1)
+	id := cursorID(t, reply)
+	require.NotZero(t, id, "the client is left a cursor to ask for more on")
+
+	getMore := marshal(t, bson.D{{Key: "getMore", Value: id}, {Key: "collection", Value: "customers"}})
+	gone := marshal(t, bson.D{{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(cursorNotFoundCode)}})
+	reply, _, err = f.filterReply("getMore", "crm", getMore, gone)
+	require.NoError(t, err)
+	require.Equal(t, "Infisical stopped this query at 1 document (Max Rows Returned)", str(reply, "errmsg"))
+}
+
+func TestFilterChecksForMoreAfterABatchEndsAtTheCap(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 2})
+	getMore := marshal(t, bson.D{{Key: "getMore", Value: int64(42)}, {Key: "collection", Value: "customers"}})
+
+	reply, kill, err := f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 42, customer(1), customer(2)))
+	require.NoError(t, err)
+	require.Nil(t, kill, "the server's next batch says whether anything is held back")
+	require.EqualValues(t, 42, cursorID(t, reply))
+
+	reply, kill, err = f.filterReply("getMore", "crm", getMore, cursorReply(t, "nextBatch", 42, customer(3)))
+	require.NoError(t, err)
+	require.Equal(t, &cursorKill{database: "crm", collection: "customers", id: 42}, kill)
+	require.Equal(t, "Infisical stopped this query at 2 documents (Max Rows Returned)", str(reply, "errmsg"))
+
+	// A cursor that had nothing left ends as usual.
+	_, _, err = f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 42, customer(1), customer(2)))
+	require.NoError(t, err)
+	reply, kill, err = f.filterReply("getMore", "crm", getMore, cursorReply(t, "nextBatch", 0))
+	require.NoError(t, err)
+	require.Nil(t, kill)
+	require.Empty(t, batchOf(t, reply))
+	require.Zero(t, cursorID(t, reply))
+	require.Empty(t, f.returned.capped)
+}
+
+func TestFilterForgetsCappedCursorsTheClientCloses(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{MaxRows: 1})
+	_, _, err := f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 42, customer(1), customer(2)))
+	require.NoError(t, err)
+	require.Len(t, f.returned.capped, 1)
+
+	kill := marshal(t, bson.D{{Key: "killCursors", Value: "customers"}, {Key: "cursors", Value: bson.A{int64(42)}}})
+	_, _, err = f.filterReply("killCursors", "crm", kill, marshal(t, bson.D{{Key: "ok", Value: 1.0}, {Key: "cursorsNotFound", Value: bson.A{int64(42)}}}))
+	require.NoError(t, err)
+	require.Empty(t, f.returned.capped)
 }
 
 func TestFilterCapsAFinalGetMoreBatch(t *testing.T) {
