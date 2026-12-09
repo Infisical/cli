@@ -72,7 +72,7 @@ func walkIssuers(start int, pool []*x509.Certificate, used map[int]bool, checker
 	used[start] = true
 	visited := map[int]bool{start: true}
 	current := pool[start]
-	for !isSelfIssued(current) && len(chain) < maxChainLength {
+	for !endsChain(current, checker) && len(chain) < maxChainLength {
 		next := findIssuer(current, pool, visited, checker)
 		if next == -1 {
 			break
@@ -83,6 +83,15 @@ func walkIssuers(start int, pool []*x509.Certificate, used map[int]bool, checker
 		current = pool[next]
 	}
 	return chain
+}
+
+// With a checker, only a verified self-signature ends a chain, as in a certificate store, because a self-issued
+// certificate can be signed by a previous CA key during a rollover. Without one, a self-issued certificate ends it.
+func endsChain(c *x509.Certificate, checker *signatureChecker) bool {
+	if checker == nil {
+		return isSelfIssued(c)
+	}
+	return checker.isSelfSigned(c)
 }
 
 func buildChains(certs []*x509.Certificate) []Chain {

@@ -455,6 +455,32 @@ func TestKubernetesSkipWarningLeavesTheSecretsNameOut(t *testing.T) {
 	}
 }
 
+func TestKubernetesSecretChainsWalkPastACARolloverCertificate(t *testing.T) {
+	now := time.Now()
+	oldKey, newKey, leafKey := mustKey(t), mustKey(t), mustKey(t)
+	caTmpl := func(serial int64, keyID byte) *x509.Certificate {
+		return &x509.Certificate{
+			SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "Rolled Root CA"},
+			NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+			IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign, SubjectKeyId: []byte{keyID},
+		}
+	}
+	oldRoot := mustCert(t, caTmpl(10, 10), caTmpl(10, 10), &oldKey.PublicKey, oldKey)
+	// The new key's certificate keeps the CA's name but is signed by the old key: self-issued, not self-signed.
+	rollover := mustCert(t, caTmpl(11, 11), oldRoot, &newKey.PublicKey, oldKey)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(12), Subject: pkix.Name{CommonName: "rolled.example.com"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour), BasicConstraintsValid: true,
+	}
+	leaf := mustCert(t, leafTmpl, caTmpl(11, 11), &leafKey.PublicKey, newKey)
+
+	status, chains := kubernetesSecretChains(pemBundle(leaf, rollover), pemBundle(oldRoot), newSignatureChecker(maxSignatureChecks), newCertificateParseBudget())
+	if status != StatusOK || len(chains) != 1 {
+		t.Fatalf("expected one chain, got %s with %d chains", status, len(chains))
+	}
+	assertChain(t, chains[0], ChainKindLeaf, leaf, rollover, oldRoot)
+}
+
 func TestKubernetesSecretChainsSkipACertificateBlockPastTheSizeLimit(t *testing.T) {
 	p := newTestPKI(t)
 	oversized := uriHeavyCert(t, p, 30000)
