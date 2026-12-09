@@ -639,6 +639,30 @@ func TestKubernetesRequestErrorTextDescribesACertificateError(t *testing.T) {
 	}
 }
 
+func TestKubernetesScanStopsReadingAListItemOverTheItemLimit(t *testing.T) {
+	certs := newTestCertificates(t)
+	padded := func(name string, size int) fakeSecret {
+		secret := certs.tlsSecret("a", name)
+		secret.extraData = map[string]string{"padding": base64.StdEncoding.EncodeToString(make([]byte, size))}
+		return secret
+	}
+	// one and two share a page and each fits the limit, though together they pass it; big is over it by itself.
+	api := newFakeKubernetesAPI(t,
+		padded("one", maxKubernetesListItemBytes/2), padded("two", maxKubernetesListItemBytes/2),
+		padded("big", maxKubernetesListItemBytes), certs.tlsSecret("b", "three"))
+
+	response, err := scanKubernetesCertificates(context.Background(), api.target(fakeKubernetesToken), []string{"a", "b"}, defaultKubernetesScanLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := secretNames(response); !slices.Equal(got, []string{"a/one", "a/two", "b/three"}) {
+		t.Fatalf("expected every secret but the one over the limit, got %v", got)
+	}
+	if got := scopeStatuses(response); !slices.Equal(got, []string{"a=partial", "b=ok"}) {
+		t.Fatalf("expected the namespace with the large secret to be partial, got %v", got)
+	}
+}
+
 func TestKubernetesScanRefusesAListThatIsNotASecretList(t *testing.T) {
 	for name, body := range map[string]string{
 		"items only":    `{"items":[]}`,
