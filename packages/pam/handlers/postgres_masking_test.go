@@ -406,6 +406,16 @@ func TestColumnMaskingShowOnlyMasksComputedValues(t *testing.T) {
 	}
 }
 
+func TestColumnMaskingLeavesEmptyValuesEmpty(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
+	forwarded := simpleQuery(p,
+		&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{sourcedField("reloftype", 0, 0, pgtype.TextOID)}},
+		dataRow([]byte{}))
+	if value := forwarded[1].(*pgproto3.DataRow).Values[0]; value == nil || len(value) != 0 {
+		t.Fatalf("empty value forwarded as %q, want it left empty", value)
+	}
+}
+
 func TestColumnMaskingShowOnlyKeepsCatalogsButNotStatistics(t *testing.T) {
 	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
 	forwarded := simpleQuery(p,

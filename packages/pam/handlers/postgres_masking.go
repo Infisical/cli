@@ -251,6 +251,10 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 			}
 			isText := pgTextTypes[column.typeOID]
 			if column.masked {
+				if len(value) == 0 {
+					// An empty value holds nothing, and psql's \d reads one as "not a typed table".
+					continue
+				}
 				if isText && keepsValidJSON(column, []byte(masking.Placeholder)) {
 					m.Values[i] = []byte(masking.Placeholder)
 				} else {
