@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -604,6 +605,37 @@ func TestKubernetesRequestErrorTextIsBounded(t *testing.T) {
 	reflected := errors.New(strings.Repeat("z", maxKubernetesStatusMessage-5) + fakeKubernetesToken)
 	if got := s.requestErrorText(reflected); strings.Contains(got, fakeKubernetesToken[:5]) {
 		t.Fatalf("expected the token to be redacted before the text was cut, got %q", got[len(got)-20:])
+	}
+}
+
+func TestKubernetesRequestErrorTextDescribesACertificateError(t *testing.T) {
+	api := newFakeKubernetesAPI(t)
+	// A CA with the same name as the server's, but another key, makes Go quote both names in its error.
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impostorTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: api.server.Certificate().Subject,
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	impostorDER, err := x509.CreateCertificate(rand.Reader, impostorTmpl, impostorTmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impostor, _ := x509.ParseCertificate(impostorDER)
+	roots := x509.NewCertPool()
+	roots.AddCert(impostor)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}}
+
+	_, requestErr := client.Get(api.server.URL)
+	if requestErr == nil || !strings.ContainsRune(requestErr.Error(), '"') {
+		t.Fatalf("expected a certificate error that quotes the CA's name, got %v", requestErr)
+	}
+	s := &kubernetesScanner{token: fakeKubernetesToken}
+	if got := s.requestErrorText(requestErr); got != "the API server's certificate is not signed by a CA the gateway trusts" {
+		t.Fatalf("expected the certificate error to be described, got %q", got)
 	}
 }
 

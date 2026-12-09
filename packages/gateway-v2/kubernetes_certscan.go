@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -688,6 +689,11 @@ func (s *kubernetesScanner) requestErrorText(err error) string {
 	if errors.As(err, &urlErr) {
 		err = urlErr.Err
 	}
+	// A certificate check fails before any HTTP is read, but its error quotes names from the certificates, so it is
+	// described here instead of reading as a malformed response below.
+	if text, ok := certificateErrorText(err); ok {
+		return text
+	}
 	// Go quotes the part of a response it could not parse, such as a header line or value, which can hold a header
 	// the API server, or something on the way, sent. Nothing else in a request error is quoted once the URL is gone.
 	var protocolErr textproto.ProtocolError
@@ -702,6 +708,24 @@ func (s *kubernetesScanner) requestErrorText(err error) string {
 		text = text[:maxKubernetesStatusMessage] + "..."
 	}
 	return text
+}
+
+func certificateErrorText(err error) (string, bool) {
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	var verification *tls.CertificateVerificationError
+	switch {
+	case errors.As(err, &unknownAuthority):
+		return "the API server's certificate is not signed by a CA the gateway trusts", true
+	case errors.As(err, &hostname):
+		return "the API server's certificate is not valid for the address the gateway connected to", true
+	case errors.As(err, &invalid) && invalid.Reason == x509.Expired:
+		return "the API server's certificate has expired or is not valid yet", true
+	case errors.As(err, &invalid) || errors.As(err, &verification):
+		return "the API server's certificate could not be verified", true
+	}
+	return "", false
 }
 
 // A JSON syntax error quotes the character it stopped at, which could come out of a secret, so only its position is kept.
