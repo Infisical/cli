@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
@@ -23,9 +24,12 @@ var pgTextTypes = map[uint32]bool{
 }
 
 type pgColumnFormat struct {
+	name    string
 	typeOID uint32
 	binary  bool
 	masked  bool
+	// Whether a value of this column went out as NULL in place of the placeholder, since the current result began.
+	nulled bool
 }
 
 // The server answers Describes and Closes in request order, so a queue of these says whose answer each one is.
@@ -144,9 +148,10 @@ func (p *PostgresProxy) filterServerMessage(msg pgproto3.BackendMessage) []pgpro
 	if out == nil {
 		return nil
 	}
-	if notice := p.pendingNotice; notice != nil {
-		p.pendingNotice = nil
-		return []pgproto3.BackendMessage{notice, out}
+	if len(p.pendingNotices) > 0 {
+		forwarded := append(p.pendingNotices, out)
+		p.pendingNotices = nil
+		return forwarded
 	}
 	return []pgproto3.BackendMessage{out}
 }
@@ -196,6 +201,49 @@ func (p *PostgresProxy) rowCapNotice(message string) *pgproto3.NoticeResponse {
 	return &pgproto3.NoticeResponse{Severity: "NOTICE", Code: "01000", Message: message}
 }
 
+func (p *PostgresProxy) markNulled(column int) {
+	if column < len(p.rowColumns) {
+		p.rowColumns[column].nulled = true
+	}
+}
+
+func (p *PostgresProxy) forgetNulledValues() {
+	for i := range p.rowColumns {
+		p.rowColumns[i].nulled = false
+	}
+}
+
+// noticeNulledValues names the columns whose masked values went out as NULL, which a client can't tell apart from
+// a stored NULL.
+func (p *PostgresProxy) noticeNulledValues() {
+	var names []string
+	for _, column := range p.rowColumns {
+		if name := `"` + column.name + `"`; column.nulled && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	p.forgetNulledValues()
+	if len(names) == 0 {
+		return
+	}
+
+	const listed = 3
+	var list string
+	switch {
+	case len(names) == 1:
+		list = "column " + names[0]
+	case len(names) <= listed:
+		list = "columns " + strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+	default:
+		list = fmt.Sprintf("columns %s and %d more", strings.Join(names[:listed], ", "), len(names)-listed)
+	}
+	p.pendingNotices = append(p.pendingNotices, &pgproto3.NoticeResponse{
+		Severity: "NOTICE",
+		Code:     "01000",
+		Message:  fmt.Sprintf("Infisical: masked values in %s show as NULL (Output Masking)", list),
+	})
+}
+
 func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.BackendMessage {
 	if ready, ok := msg.(*pgproto3.ReadyForQuery); ok {
 		p.discarding = false
@@ -218,13 +266,14 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 	case *pgproto3.RowDescription:
 		p.rowColumns = p.rowColumns[:0]
 		for i, field := range m.Fields {
+			// Dynamic SQL behind a cursor can name a column after a value.
+			m.Fields[i].Name = p.maskBytes(field.Name)
 			p.rowColumns = append(p.rowColumns, pgColumnFormat{
+				name:    string(m.Fields[i].Name),
 				typeOID: field.DataTypeOID,
 				binary:  field.Format == pgtype.BinaryFormatCode,
 				masked:  p.columnMasked(field),
 			})
-			// Dynamic SQL behind a cursor can name a column after a value.
-			m.Fields[i].Name = p.maskBytes(field.Name)
 		}
 		entry, ok := p.popDescribe()
 		p.startRowCount(entry, ok)
@@ -259,6 +308,7 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 					m.Values[i] = []byte(masking.Placeholder)
 				} else {
 					m.Values[i] = nil
+					p.markNulled(i)
 				}
 				continue
 			}
@@ -275,6 +325,7 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 			} else {
 				// A placeholder would not decode as this column's type.
 				m.Values[i] = nil
+				p.markNulled(i)
 			}
 		}
 	case *pgproto3.PortalSuspended:
@@ -285,18 +336,20 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 			if p.config.MaxRows == 1 {
 				noun = "row"
 			}
-			p.pendingNotice = p.rowCapNotice(fmt.Sprintf(
-				"Infisical: returned %d %s and held back the rest (Max Rows Returned)", p.config.MaxRows, noun))
+			p.pendingNotices = append(p.pendingNotices, p.rowCapNotice(fmt.Sprintf(
+				"Infisical: returned %d %s and held back the rest (Max Rows Returned)", p.config.MaxRows, noun)))
 		}
+		p.noticeNulledValues()
 		p.saveRowCount()
 	case *pgproto3.CommandComplete:
 		if p.config.MaxRows > 0 && p.rowsSeen > p.config.MaxRows {
 			m.CommandTag = rewriteRowCount(m.CommandTag, p.config.MaxRows)
 			if !p.capNoticeSent {
-				p.pendingNotice = p.rowCapNotice(fmt.Sprintf(
-					"Infisical: returned %d of %d rows (Max Rows Returned)", p.config.MaxRows, p.rowsSeen))
+				p.pendingNotices = append(p.pendingNotices, p.rowCapNotice(fmt.Sprintf(
+					"Infisical: returned %d of %d rows (Max Rows Returned)", p.config.MaxRows, p.rowsSeen)))
 			}
 		}
+		p.noticeNulledValues()
 		p.endRowCount()
 	case *pgproto3.CloseComplete:
 		// A client can keep a transaction open for as long as it likes, so a closed portal's count goes now.
@@ -343,6 +396,7 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		// An error also ends a COPY, after which the server answers the next Sync.
 		p.endCopyIn()
 		// An error aborts the transaction, and its portals with it.
+		p.forgetNulledValues()
 		p.resetRowCount()
 		p.countedPortal = nil
 		clear(p.portalRows)

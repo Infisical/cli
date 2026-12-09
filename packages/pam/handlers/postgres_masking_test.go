@@ -406,6 +406,49 @@ func TestColumnMaskingShowOnlyMasksComputedValues(t *testing.T) {
 	}
 }
 
+func TestColumnMaskingSaysWhichColumnsShowAsNull(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
+	query := func(desc *pgproto3.RowDescription, rows ...*pgproto3.DataRow) []pgproto3.BackendMessage {
+		server := []pgproto3.BackendMessage{desc}
+		for _, row := range rows {
+			server = append(server, row)
+		}
+		server = append(server, &pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")}, &pgproto3.ReadyForQuery{TxStatus: 'I'})
+		_, forwarded := relay(p, []pgproto3.FrontendMessage{&pgproto3.Query{String: "SELECT"}}, server)
+		return forwarded
+	}
+	computed := func(names ...string) *pgproto3.RowDescription {
+		desc := &pgproto3.RowDescription{}
+		for _, name := range names {
+			desc.Fields = append(desc.Fields, sourcedField(name, 0, 0, pgtype.Int8OID))
+		}
+		return desc
+	}
+
+	forwarded := query(computed("count"), dataRow([]byte("42")))
+	assertTypes(t, forwarded, "RowDescription", "DataRow", "NoticeResponse", "CommandComplete", "ReadyForQuery")
+	if notice := forwarded[2].(*pgproto3.NoticeResponse).Message; notice != `Infisical: masked values in column "count" show as NULL (Output Masking)` {
+		t.Fatalf("notice %q", notice)
+	}
+
+	forwarded = query(computed("a", "b", "a"), dataRow([]byte("1"), []byte("2"), []byte("3")))
+	if notice := forwarded[2].(*pgproto3.NoticeResponse).Message; notice != `Infisical: masked values in columns "a" and "b" show as NULL (Output Masking)` {
+		t.Fatalf("notice %q", notice)
+	}
+
+	forwarded = query(computed("a", "b", "c", "d", "e"), dataRow([]byte("1"), []byte("2"), []byte("3"), []byte("4"), []byte("5")))
+	if notice := forwarded[2].(*pgproto3.NoticeResponse).Message; notice != `Infisical: masked values in columns "a", "b", "c" and 2 more show as NULL (Output Masking)` {
+		t.Fatalf("notice %q", notice)
+	}
+
+	// Text shows the placeholder and a stored NULL was never masked, so neither needs a notice.
+	forwarded = query(&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
+		sourcedField("email", usersOID, 3, pgtype.TextOID),
+		sourcedField("count", 0, 0, pgtype.Int8OID),
+	}}, dataRow([]byte("a@b.c"), nil))
+	assertTypes(t, forwarded, "RowDescription", "DataRow", "CommandComplete", "ReadyForQuery")
+}
+
 func TestColumnMaskingLeavesEmptyValuesEmpty(t *testing.T) {
 	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
 	forwarded := simpleQuery(p,

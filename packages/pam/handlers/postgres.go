@@ -57,7 +57,7 @@ type PostgresProxy struct {
 	closeAfterReply bool
 	rowsSeen        int
 	capNoticeSent   bool
-	pendingNotice   *pgproto3.NoticeResponse
+	pendingNotices  []pgproto3.BackendMessage
 	catalog         pgCatalog
 }
 
