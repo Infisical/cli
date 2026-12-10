@@ -347,7 +347,7 @@ func (m *responseMasker) maskJSONString(value string, nesting int) (string, bool
 	trimmed := strings.TrimLeft(value, " \t\r\n")
 	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
 		if nesting >= maxNestedJSONStrings {
-			if json.Valid([]byte(value)) {
+			if isJSONValues([]byte(value)) {
 				return "", false, fmt.Errorf("the JSON is nested inside strings more than %d times, %w", maxNestedJSONStrings, errResponseUnmaskable)
 			}
 		} else {
@@ -362,6 +362,19 @@ func (m *responseMasker) maskJSONString(value string, nesting int) (string, bool
 	}
 	masked, changed := m.maskText([]byte(value))
 	return string(masked), changed, nil
+}
+
+// Whether maskJSON would take data as JSON, newline-delimited JSON included.
+func isJSONValues(data []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))))
+	for values := 0; values == 0 || dec.More(); values++ {
+		var skipped json.RawMessage
+		if err := dec.Decode(&skipped); err != nil {
+			return false
+		}
+	}
+	_, err := dec.Token()
+	return err == io.EOF
 }
 
 func writeJSONString(out *bytes.Buffer, value string) {
@@ -382,7 +395,9 @@ type sseMasker struct {
 	midLine bool
 	// The previous line ended in a CR that was the last byte read, so an LF read next belongs to that line.
 	afterCR bool
-	err     error
+	// A stream may open with a byte order mark, which clients skip, so it would hide the first field's name.
+	skippedBOM bool
+	err        error
 }
 
 func (s *sseMasker) Read(p []byte) (int, error) {
@@ -402,6 +417,12 @@ func (s *sseMasker) Close() error {
 }
 
 func (s *sseMasker) fill() {
+	if !s.skippedBOM {
+		s.skippedBOM = true
+		if bom, _ := s.src.Peek(3); bytes.Equal(bom, []byte("\xef\xbb\xbf")) {
+			_, _ = s.src.Discard(3)
+		}
+	}
 	read, err := readSSELine(s.src)
 	line := append([]byte(nil), read...)
 	tailOfCRLF := s.afterCR && len(line) == 1 && line[0] == '\n'

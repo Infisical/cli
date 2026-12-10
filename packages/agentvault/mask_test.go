@@ -217,6 +217,29 @@ func TestMaskingRefusesJSONNestedInTooManyStrings(t *testing.T) {
 	}
 }
 
+func TestMaskingRefusesNewlineDelimitedJSONNestedInTooManyStrings(t *testing.T) {
+	m := testMasker(t, nil, []string{"serialNumber"})
+	doc := "{\"serialNumber\":\"C02X\"}\n{\"ok\":true}"
+	for range maxNestedJSONStrings + 1 {
+		encoded, _ := encodeJSON(doc)
+		doc = `{"text":` + string(encoded) + `}`
+	}
+	if _, err := maskedBody(t, m, "application/json", doc); !errors.Is(err, errResponseUnmaskable) {
+		t.Fatalf("got %v, want errResponseUnmaskable", err)
+	}
+}
+
+func TestMaskingAnEventStreamThatOpensWithAByteOrderMark(t *testing.T) {
+	m := testMasker(t, nil, []string{"serialNumber"})
+	got, err := maskedBody(t, m, "text/event-stream", "\xef\xbb\xbfdata: {\"serialNumber\":\"C02X\"}\n\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "data: {\"serialNumber\":\"[MASKED]\"}\n\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestMaskingEveryEventStreamField(t *testing.T) {
 	m := testMasker(t, []string{testIPv4Pattern}, nil)
 	got, err := maskedBody(t, m, "text/event-stream", "id: 10.0.0.1\nevent: from 10.0.0.2\ndata: ok\n\n")
