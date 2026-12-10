@@ -2,6 +2,7 @@ package certscan
 
 import (
 	"bytes"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"math/big"
@@ -232,6 +233,24 @@ func TestSignatureCheckerVerifiesSharedIssuersOnce(t *testing.T) {
 	}
 	if used := maxSignatureChecks - checker.remaining; used > len(certs)+3 {
 		t.Fatalf("expected about one check per leaf plus the shared issuers, used %d", used)
+	}
+}
+
+func TestSignedByRefusesAnRSAKeyPastTheSizeLimit(t *testing.T) {
+	p := newTestPKI(t)
+	// Go refuses MD5 before it looks at the key, so only the size check can tell these two keys apart.
+	child := *p.leaf
+	child.SignatureAlgorithm = x509.MD5WithRSA
+	rsaIssuer := func(bits int) *x509.Certificate {
+		n := new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), uint(bits-1)), big.NewInt(1))
+		return &x509.Certificate{Subject: p.inter.Subject, PublicKey: &rsa.PublicKey{N: n, E: 65537}}
+	}
+
+	if ok, checked := signedBy(&child, rsaIssuer(maxRSAKeyBits)); !ok || checked {
+		t.Fatalf("expected a key at the limit to match by name, got ok=%v checked=%v", ok, checked)
+	}
+	if ok, checked := signedBy(&child, rsaIssuer(maxRSAKeyBits+1)); ok || checked {
+		t.Fatalf("expected a key past the limit to sign nothing, got ok=%v checked=%v", ok, checked)
 	}
 }
 

@@ -524,6 +524,8 @@ func (g *Gateway) registerHeartBeat(ctx context.Context, errCh chan error) {
 		capabilities[CapabilityCertificateScan] = true
 		capabilities[CapabilityWindowsCertificateScan] = true
 		capabilities[CapabilityAdcsKerberos] = true
+		// Says this version serves the RPC, not that the gateway runs in a cluster.
+		capabilities[CapabilityKubernetesCertificateScan] = true
 		req := api.GatewayHeartbeatRequest{Capabilities: capabilities}
 		if err := api.CallGatewayHeartBeatV2(g.httpClient, req); err != nil {
 			log.Warn().Msgf("Heartbeat failed: %v", err)
