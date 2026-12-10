@@ -1349,6 +1349,21 @@ func TestKubernetesScanRPCGatewayMethodNeedsACluster(t *testing.T) {
 	}
 }
 
+func TestKubernetesScanRPCGatewayMethodInAClusterWithoutItsServiceAccount(t *testing.T) {
+	t.Setenv(KUBERNETES_SERVICE_HOST_ENV_NAME, "10.43.0.1")
+	t.Setenv(KUBERNETES_SERVICE_PORT_HTTPS_ENV_NAME, "443")
+	previous := loadKubernetesInClusterConfig
+	loadKubernetesInClusterConfig = func() (kubernetesInClusterConfig, error) {
+		return readKubernetesInClusterConfig(t.TempDir()+"/missing-token", t.TempDir()+"/missing-ca.crt")
+	}
+	t.Cleanup(func() { loadKubernetesInClusterConfig = previous })
+
+	got := callKubernetesScanRPC(t, http.MethodPost, map[string]any{"authMethod": "gateway", "maxSecrets": 100}, rpcTarget{host: kubernetesInClusterAPIHost, port: kubernetesInClusterAPIPort})
+	if got.status != http.StatusBadGateway || got.err.Error.Kind != string(failureKindServiceAccount) {
+		t.Fatalf("expected a 502 serviceAccount failure, got %d: %s", got.status, got.raw)
+	}
+}
+
 func TestKubernetesScanRPCGatewayMethodUsesThePodServiceAccount(t *testing.T) {
 	certs := newTestCertificates(t)
 	api := newFakeKubernetesAPI(t, certs.tlsSecret("web", "web-tls"))
@@ -1533,8 +1548,12 @@ func TestReadKubernetesInClusterConfig(t *testing.T) {
 		t.Fatal("a missing token file is not a usable service account")
 	}
 
+	if _, err := readKubernetesInClusterConfig(dir+"/missing", caPath); errors.Is(err, errKubernetesNotInCluster) {
+		t.Fatal("a gateway in a cluster without its token is still in the cluster")
+	}
+
 	t.Setenv(KUBERNETES_SERVICE_HOST_ENV_NAME, "")
-	if _, err := readKubernetesInClusterConfig(tokenPath, caPath); err == nil {
-		t.Fatal("without the service host the gateway is not in a cluster")
+	if _, err := readKubernetesInClusterConfig(tokenPath, caPath); !errors.Is(err, errKubernetesNotInCluster) {
+		t.Fatalf("without the service host the gateway is not in a cluster, got %v", err)
 	}
 }

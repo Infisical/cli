@@ -146,12 +146,16 @@ func handleDiscoveryScanKubernetesCertificates(w http.ResponseWriter, r *http.Re
 		config, err := loadKubernetesInClusterConfig()
 		if err != nil {
 			log.Warn().Err(err).Msg("certscan: the gateway cannot scan its own Kubernetes cluster")
-			writeRPCErrorWithKind(w, http.StatusBadGateway, err.Error(), string(failureKindNotInCluster))
+			kind := failureKindServiceAccount
+			if errors.Is(err, errKubernetesNotInCluster) {
+				kind = failureKindNotInCluster
+			}
+			writeRPCErrorWithKind(w, http.StatusBadGateway, err.Error(), string(kind))
 			return
 		}
 		tlsConfig, err := buildTestTLSConfig(config.host, config.caCertificate, nil)
 		if err != nil {
-			writeRPCErrorWithKind(w, http.StatusBadGateway, "the gateway's Kubernetes service account CA certificate could not be parsed", string(failureKindNotInCluster))
+			writeRPCErrorWithKind(w, http.StatusBadGateway, "the gateway's Kubernetes service account CA certificate could not be parsed", string(failureKindServiceAccount))
 			return
 		}
 		port, _ := strconv.Atoi(config.port)

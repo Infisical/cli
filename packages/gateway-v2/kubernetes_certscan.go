@@ -63,10 +63,12 @@ const (
 
 const (
 	failureKindNotInCluster    testConnFailureKind = "notInCluster"
+	failureKindServiceAccount  testConnFailureKind = "serviceAccount"
 	failureKindClusterIdentity testConnFailureKind = "clusterIdentity"
 )
 
 var (
+	errKubernetesNotInCluster   = errors.New("the gateway is not running inside a Kubernetes cluster")
 	errKubernetesScanTimedOut   = errors.New("the certificate scan did not finish in time")
 	errKubernetesScanStopped    = errors.New("the scan stopped at a limit")
 	errKubernetesNotASecretList = errors.New("the response is not a list of secrets")
@@ -92,8 +94,8 @@ var loadKubernetesInClusterConfig = func() (kubernetesInClusterConfig, error) {
 func readKubernetesInClusterConfig(tokenPath, caCertificatePath string) (kubernetesInClusterConfig, error) {
 	host, port := os.Getenv(KUBERNETES_SERVICE_HOST_ENV_NAME), os.Getenv(KUBERNETES_SERVICE_PORT_HTTPS_ENV_NAME)
 	if host == "" || port == "" {
-		return kubernetesInClusterConfig{}, fmt.Errorf("the gateway is not running inside a Kubernetes cluster (%s and %s are not set)",
-			KUBERNETES_SERVICE_HOST_ENV_NAME, KUBERNETES_SERVICE_PORT_HTTPS_ENV_NAME)
+		return kubernetesInClusterConfig{}, fmt.Errorf("%w (%s and %s are not set)",
+			errKubernetesNotInCluster, KUBERNETES_SERVICE_HOST_ENV_NAME, KUBERNETES_SERVICE_PORT_HTTPS_ENV_NAME)
 	}
 	token, err := os.ReadFile(tokenPath)
 	if err != nil {
