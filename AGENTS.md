@@ -45,6 +45,14 @@ A hook (`packages/agentvault/hook.go`) is the customer's server, which the proxy
 - Fail closed once asked: anything but an `allow` or `deny` within 3 seconds refuses, and a hook the proxy can't use is a hook that always fails, never no hook.
 - Never log the hook URL beyond `scheme://host`.
 
+### Agent Vault response masking
+
+Resolve sends a service's masking as `services[].responseMasking` (`patterns`, `jsonKeys`), and `forward()` runs every response of that service through `responseMasker.mask` (`packages/agentvault/mask.go`) last, after any other rewrite.
+
+- Fail closed. A response the proxy can't mask (over `maxMaskedBody`, an encoding Go didn't decode, an event stream event over `maxMaskedSSEEvent`) never reaches the agent, and a service whose rules can't be applied (`maskingUnavailable`) is refused like any policy block. Only declared binary content types (`isBinaryMediaType`) and bytes that aren't UTF-8 pass through.
+- Resolve sends `capabilities: ["response-masking"]`, and Infisical refuses a masked service to a proxy that doesn't. Keep it in the request; dropping it makes every masked service unusable.
+- A new path that returns upstream bytes to the agent has to go through the masker too.
+
 ## Issue and PR guidelines
 
 - Never create a GitHub issue.

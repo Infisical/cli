@@ -164,6 +164,10 @@ func (ps *proxyServer) handleNativeConnect(w http.ResponseWriter, r *http.Reques
 		}
 		ps.refuseNativeService(w, sessionToken, grant, svc, serviceRefusal(body))
 	}
+	if svc.maskingUnavailable {
+		refuse(errResponseMaskingUnavailable(svc).Error())
+		return
+	}
 	if svc.personalValuesMissing {
 		refuse(errPersonalValuesMissing(svc).Error())
 		return
