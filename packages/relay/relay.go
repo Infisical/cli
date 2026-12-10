@@ -533,6 +533,9 @@ func (r *Relay) handleTLSClient(conn net.Conn) {
 	// Clear deadline for actual data transfer
 	tlsConn.SetDeadline(time.Time{})
 
+	connState := tlsConn.ConnectionState()
+	log.Debug().Str("tlsVersion", tls.VersionName(connState.Version)).Str("keyExchange", connState.CurveID.String()).Msgf("TLS handshake completed from %s", conn.RemoteAddr())
+
 	r.handleClient(tlsConn)
 }
 
