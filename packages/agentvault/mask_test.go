@@ -152,6 +152,68 @@ func TestMaskingRefusesWhatItCannotMask(t *testing.T) {
 	}
 }
 
+func TestMaskingLeavesTheUpstreamEncodingOutOfTheError(t *testing.T) {
+	m := testMasker(t, []string{`x`}, nil)
+	resp := &http.Response{
+		Header: http.Header{"Content-Type": {"text/plain"}, "Content-Encoding": {"injected-text"}},
+		Body:   io.NopCloser(strings.NewReader("x")),
+	}
+	if err := m.mask(resp); err == nil || strings.Contains(err.Error(), "injected-text") {
+		t.Fatalf("got %v, want an error without the encoding", err)
+	}
+}
+
+func TestMaskingOverlappingPatternsHidesTheWholeMatch(t *testing.T) {
+	m := testMasker(t, []string{`SN-\d+`, `SN-\d+-[A-Z]+`}, nil)
+	got, err := maskedBody(t, m, "text/plain", "serial SN-4471-PRIVATE ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "serial [MASKED] ok"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestMaskingRefusesJSONTooDeepToWalk(t *testing.T) {
+	m := testMasker(t, nil, []string{"password"})
+	deep := strings.Repeat("[", maxMaskedJSONDepth+1) + `{"password":"hunter2"}` + strings.Repeat("]", maxMaskedJSONDepth+1)
+	if _, err := maskedBody(t, m, "application/json", deep); !errors.Is(err, errResponseUnmaskable) {
+		t.Fatalf("got %v, want errResponseUnmaskable", err)
+	}
+}
+
+func TestMaskingRefusesJSONNestedInTooManyStrings(t *testing.T) {
+	m := testMasker(t, nil, []string{"password"})
+	doc := `{"password":"hunter2"}`
+	for range maxNestedJSONStrings + 1 {
+		encoded, _ := encodeJSON(doc)
+		doc = `{"text":` + string(encoded) + `}`
+	}
+	if _, err := maskedBody(t, m, "application/json", doc); !errors.Is(err, errResponseUnmaskable) {
+		t.Fatalf("got %v, want errResponseUnmaskable", err)
+	}
+}
+
+func TestMaskingEveryEventStreamField(t *testing.T) {
+	m := testMasker(t, []string{testIPv4Pattern}, nil)
+	got, err := maskedBody(t, m, "text/event-stream", "id: 10.0.0.1\nevent: from 10.0.0.2\ndata: ok\n\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "id: [MASKED]\nevent: from [MASKED]\ndata: ok\n\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestMaskingEndsAStreamWhoseEventCannotBeMasked(t *testing.T) {
+	m := testMasker(t, nil, []string{"password"})
+	deep := strings.Repeat("[", maxMaskedJSONDepth+1) + `{"password":"hunter2"}` + strings.Repeat("]", maxMaskedJSONDepth+1)
+	_, err := maskedBody(t, m, "text/event-stream", "data: ok\n\ndata: "+deep+"\n\n")
+	if !errors.Is(err, errResponseUnmaskable) {
+		t.Fatalf("got %v, want errResponseUnmaskable", err)
+	}
+}
+
 func TestMaskingAnEventStreamEventByEvent(t *testing.T) {
 	m := testMasker(t, []string{testIPv4Pattern}, []string{"serial"})
 	stream := ": keepalive from 10.0.0.1\n\n" +

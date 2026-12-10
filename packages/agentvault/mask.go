@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -90,9 +91,9 @@ func (m *responseMasker) mask(resp *http.Response) error {
 		return nil
 	}
 	// The proxy drops the agent's Accept-Encoding for a masked service, so Go asks for gzip and decodes it. Anything
-	// still encoded is one the server sent unasked.
+	// still encoded is one the server sent unasked. The encoding is left out of the message, since the upstream wrote it.
 	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
-		return fmt.Errorf("the response is encoded with %s, %w", truncateLogged(encoding, 32), errResponseUnmaskable)
+		return fmt.Errorf("the response is compressed in a format the proxy can't decode, %w", errResponseUnmaskable)
 	}
 	// A Content-Type that doesn't parse is masked like one that's missing.
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -116,7 +117,11 @@ func (m *responseMasker) mask(resp *http.Response) error {
 	_ = resp.Body.Close()
 	// Bytes that aren't text can't hold anything a pattern matches, whatever the Content-Type said.
 	if utf8.Valid(body) {
-		if masked, changed := m.maskDocument(body, 0); changed {
+		masked, changed, err := m.maskDocument(body, 0)
+		if err != nil {
+			return err
+		}
+		if changed {
 			body = masked
 		}
 	}
@@ -146,37 +151,51 @@ func isBinaryMediaType(mediaType string) bool {
 }
 
 // JSON is masked value by value, so a pattern can't break its syntax, and is written back only when something
-// changed. Anything else is masked as text.
-func (m *responseMasker) maskDocument(text []byte, nesting int) ([]byte, bool) {
+// changed. Anything else is masked as text. JSON too deep to walk is refused rather than masked as text, where key
+// rules don't apply and escaped characters hide values from the patterns.
+func (m *responseMasker) maskDocument(text []byte, nesting int) ([]byte, bool, error) {
 	trimmed := bytes.TrimLeft(text, " \t\r\n\xef\xbb\xbf")
 	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
-		if masked, changed, ok := m.maskJSON(text, nesting); ok {
-			return masked, changed
+		masked, changed, err := m.maskJSON(text, nesting)
+		if err == nil {
+			return masked, changed, nil
+		}
+		if errors.Is(err, errResponseUnmaskable) {
+			return nil, false, err
 		}
 	}
-	return m.maskText(text)
+	masked, changed := m.maskText(text)
+	return masked, changed, nil
 }
 
-// Zero-length matches are skipped, since replacing one would insert the marker rather than hide anything.
+// Every pattern is matched against the original text and overlapping matches are replaced as one, so an earlier
+// replacement can't split a value a later pattern would have matched. Zero-length matches are skipped, since
+// replacing one would insert the marker rather than hide anything.
 func (m *responseMasker) maskText(text []byte) ([]byte, bool) {
-	changed := false
+	var matches [][]int
 	for _, re := range m.patterns {
-		var out []byte
-		last, replaced := 0, false
 		for _, loc := range re.FindAllIndex(text, -1) {
-			if loc[0] == loc[1] {
-				continue
+			if loc[0] != loc[1] {
+				matches = append(matches, loc)
 			}
-			out = append(out, text[last:loc[0]]...)
-			out = append(out, maskedValue...)
-			last, replaced = loc[1], true
-		}
-		if replaced {
-			text = append(out, text[last:]...)
-			changed = true
 		}
 	}
-	return text, changed
+	if len(matches) == 0 {
+		return text, false
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i][0] < matches[j][0] })
+	out := make([]byte, 0, len(text))
+	last := 0
+	for i := 0; i < len(matches); {
+		start, end := matches[i][0], matches[i][1]
+		for i++; i < len(matches) && matches[i][0] <= end; i++ {
+			end = max(end, matches[i][1])
+		}
+		out = append(out, text[last:start]...)
+		out = append(out, maskedValue...)
+		last = end
+	}
+	return append(out, text[last:]...), true
 }
 
 func (m *responseMasker) matchesAny(text string) bool {
@@ -190,33 +209,34 @@ func (m *responseMasker) matchesAny(text string) bool {
 	return false
 }
 
-// One JSON value, or several separated by whitespace as in newline-delimited JSON. ok is false when data is neither,
-// and it is then masked as text. Keys keep their order.
-func (m *responseMasker) maskJSON(data []byte, nesting int) (masked []byte, changed bool, ok bool) {
+// One JSON value, or several separated by whitespace as in newline-delimited JSON. An error wrapping
+// errResponseUnmaskable means the data can't be masked; any other error means it isn't JSON and is masked as text.
+// Keys keep their order.
+func (m *responseMasker) maskJSON(data []byte, nesting int) (masked []byte, changed bool, err error) {
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))))
 	dec.UseNumber()
 	var out bytes.Buffer
 	for values := 0; values == 0 || dec.More(); values++ {
 		valueChanged, err := m.copyJSONValue(dec, &out, nesting, 0)
 		if err != nil {
-			return nil, false, false
+			return nil, false, err
 		}
 		changed = changed || valueChanged
 		out.WriteByte('\n')
 	}
 	// More stops at a stray closing bracket as well as at the end, and only the end makes this JSON.
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, false, false
+		return nil, false, errors.New("not JSON")
 	}
 	if !changed {
-		return data, false, true
+		return data, false, nil
 	}
-	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), true, true
+	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), true, nil
 }
 
 func (m *responseMasker) copyJSONValue(dec *json.Decoder, out *bytes.Buffer, nesting, depth int) (bool, error) {
 	if depth > maxMaskedJSONDepth {
-		return false, errors.New("JSON nested too deeply to mask")
+		return false, fmt.Errorf("the JSON is nested more than %d levels deep, %w", maxMaskedJSONDepth, errResponseUnmaskable)
 	}
 	tok, err := dec.Token()
 	if err != nil {
@@ -232,7 +252,10 @@ func (m *responseMasker) copyJSONValue(dec *json.Decoder, out *bytes.Buffer, nes
 		}
 		return false, errors.New("unexpected JSON delimiter")
 	case string:
-		masked, changed := m.maskJSONString(v, nesting)
+		masked, changed, err := m.maskJSONString(v, nesting)
+		if err != nil {
+			return false, err
+		}
 		writeJSONString(out, masked)
 		return changed, nil
 	case json.Number:
@@ -314,18 +337,27 @@ func (m *responseMasker) copyJSONArray(dec *json.Decoder, out *bytes.Buffer, nes
 	return changed, nil
 }
 
-// A string holding JSON is opened, so keys inside an MCP tool result's text are found too.
-func (m *responseMasker) maskJSONString(value string, nesting int) (string, bool) {
-	if nesting < maxNestedJSONStrings {
-		trimmed := strings.TrimLeft(value, " \t\r\n")
-		if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
-			if masked, changed, ok := m.maskJSON([]byte(value), nesting+1); ok {
-				return string(masked), changed
+// A string holding JSON is opened, so keys inside an MCP tool result's text are found too. JSON nested in strings
+// deeper than the proxy opens is refused rather than masked as text.
+func (m *responseMasker) maskJSONString(value string, nesting int) (string, bool, error) {
+	trimmed := strings.TrimLeft(value, " \t\r\n")
+	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+		if nesting >= maxNestedJSONStrings {
+			if json.Valid([]byte(value)) {
+				return "", false, fmt.Errorf("the JSON is nested inside strings more than %d times, %w", maxNestedJSONStrings, errResponseUnmaskable)
+			}
+		} else {
+			masked, changed, err := m.maskJSON([]byte(value), nesting+1)
+			if err == nil {
+				return string(masked), changed, nil
+			}
+			if errors.Is(err, errResponseUnmaskable) {
+				return "", false, err
 			}
 		}
 	}
 	masked, changed := m.maskText([]byte(value))
-	return string(masked), changed
+	return string(masked), changed, nil
 }
 
 func writeJSONString(out *bytes.Buffer, value string) {
@@ -380,11 +412,16 @@ func (s *sseMasker) fill() {
 	case tailOfCRLF:
 		s.event = append(s.event, line...)
 	case endsEvent:
-		s.out = append(s.masker.maskSSEEvent(s.event), line...)
+		masked, maskErr := s.masker.maskSSEEvent(s.event)
 		s.event = nil
+		if maskErr != nil {
+			s.err = maskErr
+			return
+		}
+		s.out = append(masked, line...)
 	// A comment between events, usually a keepalive, is handed on at once, so an idle stream doesn't look dead.
 	case len(s.event) == 0 && startsLine && err == nil && bytes.HasPrefix(line, []byte(":")):
-		s.out = s.masker.maskSSEEvent(line)
+		s.out, _ = s.masker.maskSSEEvent(line)
 	default:
 		s.event = append(s.event, line...)
 		if len(s.event) > maxMaskedSSEEvent {
@@ -396,16 +433,22 @@ func (s *sseMasker) fill() {
 
 	if err != nil && err != bufio.ErrBufferFull {
 		if len(s.event) > 0 {
-			s.out = append(s.out, s.masker.maskSSEEvent(s.event)...)
+			masked, maskErr := s.masker.maskSSEEvent(s.event)
 			s.event = nil
+			if maskErr != nil {
+				s.err = maskErr
+				return
+			}
+			s.out = append(s.out, masked...)
 		}
 		s.err = err
 	}
 }
 
 // The event's data is masked as one document, as a client joins it, and written back where its first data line was,
-// one data line per line of the result. Comments are masked as text; every other field keeps its place.
-func (m *responseMasker) maskSSEEvent(event []byte) []byte {
+// one data line per line of the result. Comments are masked as text, and every other field's value too, keeping its
+// field name, since an id or event name can hold a value the rules hide.
+func (m *responseMasker) maskSSEEvent(event []byte) ([]byte, error) {
 	lines := splitSSELines(event)
 	var data [][]byte
 	for _, line := range lines {
@@ -416,7 +459,11 @@ func (m *responseMasker) maskSSEEvent(event []byte) []byte {
 	var maskedData []byte
 	dataChanged := false
 	if len(data) > 0 {
-		maskedData, dataChanged = m.maskDocument(bytes.Join(data, []byte("\n")), 0)
+		var err error
+		maskedData, dataChanged, err = m.maskDocument(bytes.Join(data, []byte("\n")), 0)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	out := make([]byte, 0, len(event))
@@ -444,8 +491,15 @@ func (m *responseMasker) maskSSEEvent(event []byte) []byte {
 			}
 			wroteData = true
 		default:
-			out = append(out, line...)
+			colon := bytes.IndexByte(content, ':')
+			if colon < 0 {
+				out = append(out, line...)
+				continue
+			}
+			masked, _ := m.maskText(content[colon+1:])
+			out = append(out, content[:colon+1]...)
+			out = append(append(out, masked...), ending...)
 		}
 	}
-	return out
+	return out, nil
 }
