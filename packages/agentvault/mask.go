@@ -13,7 +13,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/rs/zerolog/log"
@@ -90,6 +89,11 @@ func (m *responseMasker) mask(resp *http.Response) error {
 	if resp.Body == nil || resp.Body == http.NoBody {
 		return nil
 	}
+	// The proxy drops the agent's Range, so a partial response is one the server sent unasked, and part of a value
+	// matches no rule.
+	if resp.StatusCode == http.StatusPartialContent {
+		return fmt.Errorf("the response holds only part of the content, %w", errResponseUnmaskable)
+	}
 	// The proxy drops the agent's Accept-Encoding for a masked service, so Go asks for gzip and decodes it. Anything
 	// still encoded is one the server sent unasked. The encoding is left out of the message, since the upstream wrote it.
 	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
@@ -115,15 +119,14 @@ func (m *responseMasker) mask(resp *http.Response) error {
 		return fmt.Errorf("the response is larger than %d MiB, %w", maxMaskedBody>>20, errResponseUnmaskable)
 	}
 	_ = resp.Body.Close()
-	// Bytes that aren't text can't hold anything a pattern matches, whatever the Content-Type said.
-	if utf8.Valid(body) {
-		masked, changed, err := m.maskDocument(body, 0)
-		if err != nil {
-			return err
-		}
-		if changed {
-			body = masked
-		}
+	// A body that isn't valid UTF-8 is masked too: one stray byte can sit in a listing of ASCII values the rules hide,
+	// and Go reads an invalid sequence as U+FFFD, so the rules still find the text around it.
+	masked, changed, err := m.maskDocument(body, 0)
+	if err != nil {
+		return err
+	}
+	if changed {
+		body = masked
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
@@ -155,7 +158,8 @@ func isBinaryMediaType(mediaType string) bool {
 // rules don't apply and escaped characters hide values from the patterns.
 func (m *responseMasker) maskDocument(text []byte, nesting int) ([]byte, bool, error) {
 	trimmed := bytes.TrimLeft(text, " \t\r\n\xef\xbb\xbf")
-	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+	// A top-level string is decoded too, so an anchored pattern sees the value without its quotes.
+	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '"') {
 		masked, changed, err := m.maskJSON(text, nesting)
 		if err == nil {
 			return masked, changed, nil

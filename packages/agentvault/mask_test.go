@@ -133,8 +133,31 @@ func TestMaskingPassesBinaryThrough(t *testing.T) {
 		t.Fatalf("an svg is text, got %q", got)
 	}
 	got, _ = maskedBody(t, m, "", "\xff\xfe123")
-	if got != "\xff\xfe123" {
-		t.Fatalf("bytes that aren't UTF-8 pass through, got %q", got)
+	if got != "\xff\xfe[MASKED]" {
+		t.Fatalf("text with bytes that aren't UTF-8 is masked, got %q", got)
+	}
+}
+
+func TestMaskingATopLevelJSONString(t *testing.T) {
+	m := testMasker(t, []string{`^4\d{15}$`}, nil)
+	got, err := maskedBody(t, m, "application/json", `"4111111111111111"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `"[MASKED]"`; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestMaskingRefusesAPartialResponse(t *testing.T) {
+	m := testMasker(t, []string{`SN-\d+`}, nil)
+	resp := &http.Response{
+		StatusCode: http.StatusPartialContent,
+		Header:     http.Header{"Content-Type": {"text/plain"}},
+		Body:       io.NopCloser(strings.NewReader("SN-4")),
+	}
+	if err := m.mask(resp); !errors.Is(err, errResponseUnmaskable) {
+		t.Fatalf("got %v, want errResponseUnmaskable", err)
 	}
 }
 
@@ -273,11 +296,16 @@ func TestAServiceWhoseMaskingCannotBeAppliedIsRefused(t *testing.T) {
 }
 
 // Through the proxy, against an upstream that gzips what it sends when asked: the proxy has Go decode it and the
-// agent gets it masked, whatever encodings it said it accepts.
+// agent gets it masked, whatever encodings it said it accepts. The agent's Range is dropped, so it gets the whole body.
 func TestMaskingThroughTheTunnel(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		payload := `{"hostname":"edge","ip":"10.20.30.40","serialNumber":"C02X"}`
+		if r.Header.Get("Range") != "" {
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte(payload[:8]))
+			return
+		}
 		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			w.Header().Set("Content-Encoding", "gzip")
 			gz := gzip.NewWriter(w)
@@ -297,6 +325,7 @@ func TestMaskingThroughTheTunnel(t *testing.T) {
 
 	req, _ := http.NewRequest(http.MethodGet, "https://"+host+"/devices/1", nil)
 	req.Header.Set("Accept-Encoding", "br, gzip")
+	req.Header.Set("Range", "bytes=0-7")
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatal(err)
