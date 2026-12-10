@@ -98,11 +98,26 @@ var userGetTokenCmd = &cobra.Command{
 	Example:               "infisical user get token",
 	Args:                  cobra.ExactArgs(0),
 	PreRun: func(cmd *cobra.Command, args []string) {
+		noLogin, _ := cmd.Flags().GetBool("no-login")
+		if noLogin {
+			if !util.IsLoggedIn() {
+				util.PrintErrorMessageAndExit("You must be logged in to run this command. To login, run [infisical login]")
+			}
+			return
+		}
 		util.RequireLogin()
 	},
 	Run: func(cmd *cobra.Command, args []string) {
+		noLogin, err := cmd.Flags().GetBool("no-login")
+		if err != nil {
+			util.HandleError(err, "[infisical user get token]: Unable to get no-login flag")
+		}
+
 		loggedInUserDetails, err := util.GetCurrentLoggedInUserDetails(true)
 		if loggedInUserDetails.LoginExpired {
+			if noLogin {
+				util.PrintErrorMessageAndExit("Your login session has expired. Please run [infisical login]")
+			}
 			loggedInUserDetails = util.EstablishUserLoginSession()
 		}
 
@@ -264,6 +279,7 @@ func init() {
 	userCmd.AddCommand(updateCmd)
 
 	userGetTokenCmd.Flags().Bool("plain", false, "print token without formatting")
+	userGetTokenCmd.Flags().Bool("no-login", false, "fail instead of starting a login (and opening a browser) when the session is missing or expired")
 	userGetCmd.AddCommand(userGetTokenCmd)
 
 	userCmd.AddCommand(userGetCmd)
