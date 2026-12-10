@@ -16,7 +16,7 @@ on:
 
 permissions:
   contents: write
-  id-token: write # Required for NPM OIDC auth for releases
+  id-token: write # Required for NPM OIDC auth and keyless cosign signing
 
 jobs:
   validate-tag-branch:
@@ -233,13 +233,15 @@ jobs:
             mkdir -p "$target_dir"
             cp "/tmp/rdp-bridge-artifacts/rdp-bridge-$triple/libinfisical_rdp_bridge.a" "$target_dir/"
           done
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
       - name: GoReleaser (dry-run snapshot)
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         uses: goreleaser/goreleaser-action@5fdedb94abba051217030cc86d4523cf3f02243d # v4.6.0
         with:
           distribution: goreleaser-pro
           version: v1.26.2-pro
-          args: release --clean --snapshot --skip=publish
+          args: release --clean --snapshot --skip=publish --skip=sign
         env:
           GITHUB_TOKEN: ${{ secrets.GO_RELEASER_GITHUB_TOKEN }}
           POSTHOG_API_KEY_FOR_CLI: ${{ secrets.POSTHOG_API_KEY_FOR_CLI }}
@@ -328,6 +330,7 @@ jobs:
               [ "$count" -gt 0 ] || missing+=("linux_${arch}.${ext}")
             done
           done
+          [ -f dist/checksums.txt.sig ] || missing+=("checksums.txt.sig")
           if [ ${#missing[@]} -eq 0 ]; then
             echo "All 15 expected linux packages present in dist/."
             echo "publish=true" >> "$GITHUB_OUTPUT"
@@ -535,13 +538,16 @@ jobs:
             cp "/tmp/rdp-bridge-artifacts/rdp-bridge-$triple/libinfisical_rdp_bridge.a" "$target_dir/"
           done
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
       - name: GoReleaser Darwin (dry-run snapshot)
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         uses: goreleaser/goreleaser-action@5fdedb94abba051217030cc86d4523cf3f02243d # v4.6.0
         with:
           distribution: goreleaser-pro
           version: v1.26.2-pro
-          args: release --clean --config .goreleaser-darwin.yaml --snapshot --skip=publish
+          args: release --clean --config .goreleaser-darwin.yaml --snapshot --skip=publish --skip=sign
         env:
           GITHUB_TOKEN: ${{ secrets.GO_RELEASER_GITHUB_TOKEN }}
           POSTHOG_API_KEY_FOR_CLI: ${{ secrets.POSTHOG_API_KEY_FOR_CLI }}
@@ -628,13 +634,15 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
       - name: GoReleaser Windows (dry-run snapshot)
         if: github.event_name == 'workflow_dispatch' && inputs.dry_run
         uses: goreleaser/goreleaser-action@5fdedb94abba051217030cc86d4523cf3f02243d # v4.6.0
         with:
           distribution: goreleaser-pro
           version: v1.26.2-pro
-          args: release --clean --config .goreleaser-windows.yaml --skip-validate --snapshot --skip=publish
+          args: release --clean --config .goreleaser-windows.yaml --skip-validate --snapshot --skip=publish --skip=sign
         env:
           GITHUB_TOKEN: ${{ secrets.GO_RELEASER_GITHUB_TOKEN }}
           POSTHOG_API_KEY_FOR_CLI: ${{ secrets.POSTHOG_API_KEY_FOR_CLI }}
