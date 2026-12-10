@@ -616,16 +616,12 @@ func (f *responseFilter) answerCappedCursor(dbName string, command bson.Raw, bod
 	}, kill, true
 }
 
-// cursorBatch returns the size of a reply's batch and the id its cursor continues under, or false for a reply
-// without a batch, such as an error.
-func cursorBatch(body bson.D) (int, int64, bool) {
+func cursorBatch(body bson.D) (size int, nextID int64, found bool) {
 	for _, elem := range body {
 		cursor, ok := elem.Value.(bson.D)
 		if elem.Key != "cursor" || !ok {
 			continue
 		}
-		size, found := 0, false
-		var id int64
 		for _, field := range cursor {
 			switch field.Key {
 			case "firstBatch", "nextBatch":
@@ -637,13 +633,13 @@ func cursorBatch(body bson.D) (int, int64, bool) {
 			case "id":
 				switch v := field.Value.(type) {
 				case int64:
-					id = v
+					nextID = v
 				case int32:
-					id = int64(v)
+					nextID = int64(v)
 				}
 			}
 		}
-		return size, id, found
+		return size, nextID, found
 	}
 	return 0, 0, false
 }

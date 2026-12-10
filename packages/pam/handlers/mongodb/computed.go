@@ -16,8 +16,6 @@ type computedFields struct {
 	paths [][]string
 }
 
-// commandComputedFields reads the fields an aggregate, find or findAndModify computes, or returns nil when it
-// computes none.
 func commandComputedFields(cmd string, command bson.Raw) *computedFields {
 	computed := &computedFields{}
 	switch cmd {
