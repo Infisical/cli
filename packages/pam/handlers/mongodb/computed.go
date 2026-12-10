@@ -1,7 +1,6 @@
 package mongodb
 
 import (
-	"slices"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -12,8 +11,15 @@ import (
 // name, as it does any other value without a listed source.
 type computedFields struct {
 	// all marks output that no field can be traced through, such as a $group's.
-	all   bool
-	paths [][]string
+	all  bool
+	root pathNode
+}
+
+// pathNode holds the computed paths as a tree of their segments. A command can name any number of them, so a field
+// is matched by walking its own path rather than by comparing it with each one.
+type pathNode struct {
+	computed bool
+	children map[string]*pathNode
 }
 
 func commandComputedFields(cmd string, command bson.Raw) *computedFields {
@@ -26,7 +32,7 @@ func commandComputedFields(cmd string, command bson.Raw) *computedFields {
 	case "findandmodify":
 		computed.addProjection(command.Lookup("fields"), nil, true)
 	}
-	if !computed.all && len(computed.paths) == 0 {
+	if !computed.all && len(computed.root.children) == 0 {
 		return nil
 	}
 	return computed
@@ -84,7 +90,7 @@ func (c *computedFields) addPipeline(pipeline bson.RawValue) {
 	}
 	// A change stream's stages name fields by their path in the event, but the filter reads each document in it
 	// from that document's root, so it can't tell which of their fields a stage computed.
-	if changeStream && len(c.paths) > 0 {
+	if changeStream && len(c.root.children) > 0 {
 		c.all = true
 	}
 }
@@ -111,7 +117,7 @@ func (c *computedFields) addProjection(spec bson.RawValue, prefix []string, find
 		case isFieldDocument(value):
 			c.addProjection(value, path, find)
 		default:
-			c.paths = append(c.paths, path)
+			c.add(path)
 		}
 	}
 }
@@ -133,7 +139,7 @@ func (c *computedFields) addAssignments(spec bson.RawValue, prefix []string) {
 		if value := elem.Value(); isFieldDocument(value) {
 			c.addAssignments(value, path)
 		} else {
-			c.paths = append(c.paths, path)
+			c.add(path)
 		}
 	}
 }
@@ -155,8 +161,29 @@ func (c *computedFields) addKeys(spec bson.RawValue) {
 
 func (c *computedFields) addPath(path string) {
 	if path != "" {
-		c.paths = append(c.paths, strings.Split(path, "."))
+		c.add(strings.Split(path, "."))
 	}
+}
+
+func (c *computedFields) add(path []string) {
+	node := &c.root
+	for _, segment := range path {
+		if node.computed {
+			return
+		}
+		next := node.children[segment]
+		if next == nil {
+			if node.children == nil {
+				node.children = make(map[string]*pathNode)
+			}
+			next = &pathNode{}
+			node.children[segment] = next
+		}
+		node = next
+	}
+	// Everything under a computed field is computed too.
+	node.computed = true
+	node.children = nil
 }
 
 // covers reports whether the field at path is computed, or holds a computed field further in.
@@ -167,17 +194,16 @@ func (c *computedFields) covers(path []string) (computed, inside bool) {
 	if c.all {
 		return true, false
 	}
-	for _, computedPath := range c.paths {
-		n := min(len(computedPath), len(path))
-		if !slices.Equal(computedPath[:n], path[:n]) {
-			continue
+	node := &c.root
+	for _, segment := range path {
+		if node = node.children[segment]; node == nil {
+			return false, false
 		}
-		if len(computedPath) <= len(path) {
+		if node.computed {
 			return true, false
 		}
-		inside = true
 	}
-	return false, inside
+	return false, len(node.children) > 0
 }
 
 func appendPath(prefix []string, key string) []string {

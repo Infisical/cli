@@ -2,8 +2,10 @@ package mongodb
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
 	"github.com/stretchr/testify/require"
@@ -935,4 +937,30 @@ func TestFilterShowOnlyMasksFieldsAChangeStreamPipelineAdds(t *testing.T) {
 	require.True(t, isNull(t, out, "name"))
 	require.Equal(t, resumeToken, str(out, "_id", "_data"))
 	require.Equal(t, "insert", str(out, "operationType"))
+}
+
+func TestFilterMatchesManyComputedFieldsInLinearTime(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers._id")})
+	const fields = 100000
+	set := make(bson.D, 0, fields)
+	doc := make(bson.D, 0, fields)
+	for i := range fields {
+		key := "f" + strconv.Itoa(i)
+		set = append(set, bson.E{Key: key, Value: "$_id"})
+		doc = append(doc, bson.E{Key: key, Value: int32(1)})
+	}
+	command := marshal(t, bson.D{{Key: "aggregate", Value: "customers"}, {Key: "pipeline", Value: bson.A{bson.D{{Key: "$set", Value: set}}}}})
+	reply := cursorReply(t, "firstBatch", 0, doc)
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := f.filterReply("aggregate", "crm", command, reply)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a pipeline that computes many fields shouldn't make each field cost a pass over all of them")
+	}
 }
