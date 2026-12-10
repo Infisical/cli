@@ -229,6 +229,42 @@ func TestMaskingRefusesNewlineDelimitedJSONNestedInTooManyStrings(t *testing.T) 
 	}
 }
 
+func TestMaskingNewlineDelimitedJSONThatOpensWithAPrimitive(t *testing.T) {
+	m := testMasker(t, nil, []string{"serialNumber"})
+	for _, first := range []string{"null", "42", "true", `"x"`} {
+		got, err := maskedBody(t, m, "application/x-ndjson", first+"\n{\"serialNumber\":\"C02X\"}\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := first + "\n{\"serialNumber\":\"[MASKED]\"}"; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+}
+
+func TestMaskingNewlineDelimitedJSONThatOpensWithAPrimitiveInAString(t *testing.T) {
+	m := testMasker(t, nil, []string{"serialNumber"})
+	inner, _ := encodeJSON("null\n{\"serialNumber\":\"C02X\"}")
+	got, err := maskedBody(t, m, "application/json", `{"text":`+string(inner)+`}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got, "C02X") {
+		t.Fatalf("got %q, want the serial masked", got)
+	}
+}
+
+func TestMaskingTextOfNumbersAsText(t *testing.T) {
+	m := testMasker(t, []string{`\b\d{3} \d{3} \d{4}\b`}, nil)
+	got, err := maskedBody(t, m, "text/plain", "202 555 0123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "[MASKED]"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestMaskingAnEventStreamThatOpensWithAByteOrderMark(t *testing.T) {
 	m := testMasker(t, nil, []string{"serialNumber"})
 	got, err := maskedBody(t, m, "text/event-stream", "\xef\xbb\xbfdata: {\"serialNumber\":\"C02X\"}\n\n")

@@ -157,9 +157,8 @@ func isBinaryMediaType(mediaType string) bool {
 // changed. Anything else is masked as text. JSON too deep to walk is refused rather than masked as text, where key
 // rules don't apply and escaped characters hide values from the patterns.
 func (m *responseMasker) maskDocument(text []byte, nesting int) ([]byte, bool, error) {
-	trimmed := bytes.TrimLeft(text, " \t\r\n\xef\xbb\xbf")
 	// A top-level string is decoded too, so an anchored pattern sees the value without its quotes.
-	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '"') {
+	if startsLikeJSON(bytes.TrimLeft(text, " \t\r\n\xef\xbb\xbf")) {
 		masked, changed, err := m.maskJSON(text, nesting)
 		if err == nil {
 			return masked, changed, nil
@@ -213,6 +212,19 @@ func (m *responseMasker) matchesAny(text string) bool {
 	return false
 }
 
+// Any JSON value can open newline-delimited JSON, so a document starting with a number, true, false or null is tried
+// too. isJSONDocument decides whether it really is JSON.
+func startsLikeJSON(trimmed []byte) bool {
+	return len(trimmed) > 0 && bytes.IndexByte([]byte(`{["-0123456789tfn`), trimmed[0]) >= 0
+}
+
+// Plain text such as "202 555 0123" also parses as several JSON values, and masked value by value a pattern can no
+// longer match across them. So several values count as JSON only when one is an object or an array, and JSON held in
+// a string only when one is. A single top-level value always counts.
+func isJSONDocument(values int, hasContainer bool, nesting int) bool {
+	return hasContainer || (values == 1 && nesting == 0)
+}
+
 // One JSON value, or several separated by whitespace as in newline-delimited JSON. An error wrapping
 // errResponseUnmaskable means the data can't be masked; any other error means it isn't JSON and is masked as text.
 // Keys keep their order.
@@ -220,10 +232,15 @@ func (m *responseMasker) maskJSON(data []byte, nesting int) (masked []byte, chan
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))))
 	dec.UseNumber()
 	var out bytes.Buffer
-	for values := 0; values == 0 || dec.More(); values++ {
+	values, hasContainer := 0, false
+	for ; values == 0 || dec.More(); values++ {
+		start := out.Len()
 		valueChanged, err := m.copyJSONValue(dec, &out, nesting, 0)
 		if err != nil {
 			return nil, false, err
+		}
+		if first := out.Bytes()[start]; first == '{' || first == '[' {
+			hasContainer = true
 		}
 		changed = changed || valueChanged
 		out.WriteByte('\n')
@@ -231,6 +248,9 @@ func (m *responseMasker) maskJSON(data []byte, nesting int) (masked []byte, chan
 	// More stops at a stray closing bracket as well as at the end, and only the end makes this JSON.
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, false, errors.New("not JSON")
+	}
+	if !isJSONDocument(values, hasContainer, nesting) {
+		return nil, false, errors.New("not a JSON document")
 	}
 	if !changed {
 		return data, false, nil
@@ -344,10 +364,9 @@ func (m *responseMasker) copyJSONArray(dec *json.Decoder, out *bytes.Buffer, nes
 // A string holding JSON is opened, so keys inside an MCP tool result's text are found too. JSON nested in strings
 // deeper than the proxy opens is refused rather than masked as text.
 func (m *responseMasker) maskJSONString(value string, nesting int) (string, bool, error) {
-	trimmed := strings.TrimLeft(value, " \t\r\n")
-	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+	if startsLikeJSON([]byte(strings.TrimLeft(value, " \t\r\n"))) {
 		if nesting >= maxNestedJSONStrings {
-			if isJSONValues([]byte(value)) {
+			if isJSONValues([]byte(value), nesting+1) {
 				return "", false, fmt.Errorf("the JSON is nested inside strings more than %d times, %w", maxNestedJSONStrings, errResponseUnmaskable)
 			}
 		} else {
@@ -365,16 +384,22 @@ func (m *responseMasker) maskJSONString(value string, nesting int) (string, bool
 }
 
 // Whether maskJSON would take data as JSON, newline-delimited JSON included.
-func isJSONValues(data []byte) bool {
+func isJSONValues(data []byte, nesting int) bool {
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))))
-	for values := 0; values == 0 || dec.More(); values++ {
+	values, hasContainer := 0, false
+	for ; values == 0 || dec.More(); values++ {
 		var skipped json.RawMessage
 		if err := dec.Decode(&skipped); err != nil {
 			return false
 		}
+		if first := bytes.TrimLeft(skipped, " \t\r\n"); len(first) > 0 && (first[0] == '{' || first[0] == '[') {
+			hasContainer = true
+		}
 	}
-	_, err := dec.Token()
-	return err == io.EOF
+	if _, err := dec.Token(); err != io.EOF {
+		return false
+	}
+	return isJSONDocument(values, hasContainer, nesting)
 }
 
 func writeJSONString(out *bytes.Buffer, value string) {
