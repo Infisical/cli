@@ -786,6 +786,39 @@ func TestMCPEndpointFreeLimitIsAnsweredInJSONRPC(t *testing.T) {
 	}
 }
 
+func TestMCPEndpointBlockedOrgIsAnsweredInJSONRPCAndResumesOnceLifted(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	svc := mcpEndpointService(up)
+	te := newMCPTestEndpoint(t, up, svc)
+	token := te.token()
+	const message = "This organization has been blocked. Contact support."
+	te.resolver.set(nil, &api.APIError{StatusCode: http.StatusForbidden, Name: organizationBlockedName, ErrorMessage: message})
+
+	body, header := modernCall(1, "tools/list", nil)
+	reply := te.post(t, token, body, header)
+	errObj, _ := reply.json["error"].(map[string]any)
+	if reply.status != http.StatusOK || errObj == nil || errObj["message"] != message || errObj["code"] != float64(jsonrpcProxyRefused) {
+		t.Fatalf("blocked tools/list = %d %s", reply.status, reply.body)
+	}
+	callBody, callHeader := modernCall(2, "tools/call", map[string]any{"name": "linear__x"})
+	if reply := te.post(t, token, callBody, callHeader); reply.status != http.StatusOK ||
+		!strings.Contains(reply.body, message) || !strings.Contains(reply.body, `"isError":true`) {
+		t.Fatalf("blocked tools/call = %d %s", reply.status, reply.body)
+	}
+
+	te.resolver.set([]*resolvedService{svc}, nil)
+	te.ps.mcpCache.mu.Lock()
+	for key, entry := range te.ps.mcpCache.refused {
+		entry.until = time.Now().Add(-time.Second)
+		te.ps.mcpCache.refused[key] = entry
+	}
+	te.ps.mcpCache.mu.Unlock()
+	reply = te.post(t, token, body, header)
+	if reply.status != http.StatusOK || reply.json["result"] == nil {
+		t.Fatalf("after the block was lifted = %d %s", reply.status, reply.body)
+	}
+}
+
 func TestCheckedMCPConfig(t *testing.T) {
 	valid := MCPConfig{Enabled: true, PublicURL: "https://mcp.acme.com", AuthorizationServer: "https://app.infisical.com"}
 	if checkedMCPConfig(valid) != valid {

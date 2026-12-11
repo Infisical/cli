@@ -121,7 +121,7 @@ func credentialPending(svc *resolvedService) bool {
 
 func (rc *mcpRequestCtx) instructions() string {
 	text := "Agent Vault brokers the MCP servers your organization connected for you. Each tool is named <service>__<tool>."
-	if rc.freeLimit {
+	if rc.refused {
 		return text
 	}
 	_, notes := endpointServices(rc.found.services)
@@ -141,7 +141,7 @@ const (
 	listAdminBroken
 	listSessionEnded
 	listEndpointDisabled
-	listFreeLimit
+	listInfisicalRefused
 )
 
 // classifyExchange reads what one upstream exchange says about the service, apart from a usable reply.
@@ -151,8 +151,8 @@ func classifyExchange(x mcpExchange, svc *resolvedService) (mcpListOutcome, stri
 		return listEndpointDisabled, ""
 	case x.verdict.code == errorCodeSessionInvalid:
 		return listSessionEnded, ""
-	case x.verdict.code == errorCodeFreeLimitReached:
-		return listFreeLimit, x.verdict.body
+	case refusesInInfisical(x.verdict.code):
+		return listInfisicalRefused, x.verdict.body
 	case x.outcome.upstreamAuth != nil:
 		reply := x.outcome.upstreamAuth
 		if svc.memberProvided && reply.kind != upstreamAuthUnavailable {
@@ -931,9 +931,9 @@ func (e *mcpEndpoint) serveToolsList(w http.ResponseWriter, r *http.Request, rc 
 		writeMCPJSON(w, http.StatusOK, jsonrpcErrorBody(rc.msg.id, jsonrpcInvalidParams, "This server lists every tool on one page, so it takes no cursor.", nil))
 		return
 	}
-	if rc.freeLimit {
+	if rc.refused {
 		rc.log.decision = decisionBlocked
-		writeMCPJSON(w, http.StatusOK, jsonrpcErrorBody(rc.msg.id, jsonrpcProxyRefused, freeLimitReachedBody(rc.freeLimitErr), nil))
+		writeMCPJSON(w, http.StatusOK, jsonrpcErrorBody(rc.msg.id, jsonrpcProxyRefused, infisicalRefusalBody(rc.refusalErr), nil))
 		return
 	}
 	// A listing has no side effects, so the app can simply ask again.
@@ -959,7 +959,7 @@ func (e *mcpEndpoint) serveToolsList(w http.ResponseWriter, r *http.Request, rc 
 		case listSessionEnded, listEndpointDisabled:
 			rc.endSession(w, l.outcome)
 			return
-		case listFreeLimit:
+		case listInfisicalRefused:
 			rc.log.decision = decisionBlocked
 			writeMCPJSON(w, http.StatusOK, jsonrpcErrorBody(rc.msg.id, jsonrpcProxyRefused, l.message, nil))
 			return
@@ -1060,8 +1060,8 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 		writeMCPJSON(w, http.StatusOK, jsonrpcErrorBody(rc.msg.id, jsonrpcInvalidParams, "The tool's arguments must be an object.", nil))
 		return
 	}
-	if rc.freeLimit {
-		refuse(freeLimitReachedBody(rc.freeLimitErr))
+	if rc.refused {
+		refuse(infisicalRefusalBody(rc.refusalErr))
 		return
 	}
 	if svc == nil {
@@ -1092,7 +1092,7 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 		case listSessionEnded, listEndpointDisabled:
 			rc.endSession(w, l.outcome)
 			return
-		case listFreeLimit:
+		case listInfisicalRefused:
 			refuse(l.message)
 			return
 		case listReconnect:

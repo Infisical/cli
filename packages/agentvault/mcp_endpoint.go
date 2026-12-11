@@ -365,7 +365,7 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 	if waits {
 		e.tokenWaits.Add(-1)
 	}
-	freeLimit := false
+	refused := false
 	switch {
 	// Tool call slots and server connections are keyed by the session, so sign-ins without one would share them.
 	case err == nil && found.sessionID == "":
@@ -384,9 +384,9 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 		entry.status, entry.reason = http.StatusUnauthorized, "Infisical refused the token"
 		writeBearerChallenge(w, cfg, http.StatusUnauthorized, "invalid_token", "The access token isn't valid any more. Sign in again.")
 		return
-	case isFreeLimitReached(err):
-		freeLimit = true
-		rc.freeLimitErr = err
+	case isInfisicalRefusal(err):
+		refused = true
+		rc.refusalErr = err
 	case errors.Is(err, errResolveBudget):
 		entry.decision, entry.status, entry.reason = decisionError, http.StatusServiceUnavailable, mcpSignInBudgetSpent
 		e.writeUnavailable(w, "Too many sign-ins are being checked right now. Try again in a moment.", "1")
@@ -437,7 +437,7 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 		return
 	}
 	rc.msg, rc.era, rc.version = msg, era, version
-	rc.freeLimit = freeLimit
+	rc.refused = refused
 	rc.log = entry
 
 	e.dispatch(w, r, rc)
@@ -507,9 +507,10 @@ type mcpRequestCtx struct {
 	// The version the request speaks; for a legacy initialize, the one the proxy answers with.
 	version    string
 	acceptsSSE bool
-	freeLimit  bool
-	// The refusal behind freeLimit, whose message names the limit and when it resets.
-	freeLimitErr error
+	// Infisical refused the session's org or user (the free limit or a block), so every message is answered with
+	// refusalErr's message.
+	refused    bool
+	refusalErr error
 	// Gives back the request body's share of the buffer budget; safe to call more than once.
 	releaseBody func()
 	log         *mcpRequestLog

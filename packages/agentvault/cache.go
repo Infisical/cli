@@ -308,11 +308,40 @@ func isFreeLimitReached(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.Name == freeLimitReachedName
 }
 
-// The server's message names the limit and the day it resets, so the agent gets it when there is one.
-func freeLimitReachedBody(err error) string {
+// The names Infisical Cloud puts on a refusal because it blocked the user or the whole org. Like the free limit, not a
+// verdict on the session: once the block is lifted the session brokers again.
+const (
+	accountBlockedName      = "AccountBlocked"
+	organizationBlockedName = "OrganizationBlocked"
+)
+
+func isBlockedInInfisical(err error) bool {
+	var apiErr *api.APIError
+	return errors.As(err, &apiErr) && (apiErr.Name == accountBlockedName || apiErr.Name == organizationBlockedName)
+}
+
+// Infisical refusing the session's org or user rather than the session itself. Its credentials drop at once, the
+// refusal is remembered only briefly so lifting it takes effect within seconds, and the agent or app gets the
+// server's own message.
+func isInfisicalRefusal(err error) bool {
+	return isFreeLimitReached(err) || isBlockedInInfisical(err)
+}
+
+func infisicalRefusalCode(err error) string {
+	if isBlockedInInfisical(err) {
+		return errorCodeBlockedInInfisical
+	}
+	return errorCodeFreeLimitReached
+}
+
+// The server's message says why and, for the free limit, the day it resets, so the agent gets it when there is one.
+func infisicalRefusalBody(err error) string {
 	var apiErr *api.APIError
 	if errors.As(err, &apiErr) && apiErr.ErrorMessage != "" {
 		return apiErr.ErrorMessage
+	}
+	if isBlockedInInfisical(err) {
+		return blockedInInfisicalRefusal
 	}
 	return freeLimitReachedRefusal
 }
@@ -426,7 +455,7 @@ func (c *sessionCache) lookup(sessionToken string, admit func() bool) (cacheLook
 		if err != nil {
 			// A rejected proxy token is remembered too: the poll loop exits after two such heartbeats, but
 			// until then every agent request would otherwise cost a resolve.
-			if c.gone(err) || isProxyTokenRejected(err) || isFreeLimitReached(err) {
+			if c.gone(err) || isProxyTokenRejected(err) || isInfisicalRefusal(err) {
 				c.mu.Lock()
 				c.rememberRefusalLocked(key, err)
 				c.forgetLocked(key, true)
@@ -627,7 +656,7 @@ func (c *sessionCache) handleRefreshFailure(key string, err error) {
 	entry, ok := c.entries[key]
 	if !ok {
 		// A pinned session whose entry is gone is still polled, and a verdict on it still ends its connections.
-		if c.pinnedLocked(key) && (isProxyTokenRejected(err) || c.gone(err) || isFreeLimitReached(err)) {
+		if c.pinnedLocked(key) && (isProxyTokenRejected(err) || c.gone(err) || isInfisicalRefusal(err)) {
 			c.forgetLocked(key, true)
 		}
 		return
@@ -645,9 +674,13 @@ func (c *sessionCache) handleRefreshFailure(key string, err error) {
 		c.forgetLocked(key, true)
 		return
 	}
-	// Dropped at once, not after the grace window: a credential must not outlive the org's free requests.
-	if isFreeLimitReached(err) {
-		log.Warn().Str("sessionId", entry.sessionID).Msg("agent-vault: this organization used its free Agent Vault requests for this month, dropping the session's credentials")
+	// Dropped at once, not after the grace window: a credential must not outlive the org's free requests or a block.
+	if isInfisicalRefusal(err) {
+		msg := "agent-vault: this organization used its free Agent Vault requests for this month, dropping the session's credentials"
+		if isBlockedInInfisical(err) {
+			msg = "agent-vault: this account or organization is blocked in Infisical, dropping the session's credentials"
+		}
+		log.Warn().Str("sessionId", entry.sessionID).Msg(msg)
 		c.rememberRefusalLocked(key, err)
 		c.forgetLocked(key, true)
 		return
@@ -716,7 +749,7 @@ func refreshEndedSession(err error) bool {
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
 		return false
 	}
-	return isProxyTokenRejected(err) || isSessionGone(err) || isFreeLimitReached(err)
+	return isProxyTokenRejected(err) || isSessionGone(err) || isInfisicalRefusal(err)
 }
 
 func credentialHash(cred *credential) string {

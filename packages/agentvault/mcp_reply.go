@@ -219,7 +219,7 @@ func (rc *mcpRequestCtx) callReply(svc *resolvedService, x mcpExchange) ([]byte,
 	switch outcome {
 	case listSessionEnded, listEndpointDisabled:
 		return nil, outcome
-	case listFreeLimit:
+	case listInfisicalRefused:
 		return toolError(decisionBlocked, message)
 	case listReconnect:
 		return toolError(decisionBlocked, firstNonEmpty(message, reconnectText(svc)))

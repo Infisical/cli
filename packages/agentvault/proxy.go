@@ -279,8 +279,12 @@ func classifyGateRefusal(err error) gateRefusal {
 		return gateRefusal{log.Error().Err(err), decisionError, http.StatusServiceUnavailable, errorCodeProxyRevoked, proxyRevokedBody,
 			"agent-vault: refused, Infisical rejected this proxy's token"}
 	}
+	if isBlockedInInfisical(err) {
+		return gateRefusal{log.Warn(), decisionBlocked, http.StatusForbidden, errorCodeBlockedInInfisical, infisicalRefusalBody(err),
+			"agent-vault: refused, this account or organization is blocked in Infisical"}
+	}
 	if isFreeLimitReached(err) {
-		return gateRefusal{log.Warn(), decisionBlocked, http.StatusForbidden, errorCodeFreeLimitReached, freeLimitReachedBody(err),
+		return gateRefusal{log.Warn(), decisionBlocked, http.StatusForbidden, errorCodeFreeLimitReached, infisicalRefusalBody(err),
 			"agent-vault: refused, this organization used its free Agent Vault requests for this month"}
 	}
 	if isSessionGone(err) {
@@ -771,7 +775,7 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 		event = log.Error()
 	}
 	// An agent on a refused session is refused again on every request, so these lines are limited like the gate's.
-	if !t.viaSocks5 && (refusesSession(code) || code == errorCodeFreeLimitReached) {
+	if !t.viaSocks5 && (refusesSession(code) || refusesInInfisical(code)) {
 		if emit, suppressed := ps.refusalLogs.admit("http request "+code, time.Now()); !emit {
 			event.Discard()
 			event = log.Debug()
@@ -918,8 +922,8 @@ func classifyForward(resp *http.Response, outcome forwardOutcome, err error) for
 		return forwardVerdict{decisionBlocked, http.StatusForbidden, errorCodePrivateDestination, errPrivateDestination.Error(), nil}
 	case isProxyTokenRejected(err):
 		return forwardVerdict{decisionError, http.StatusServiceUnavailable, errorCodeProxyRevoked, proxyRevokedBody, nil}
-	case isFreeLimitReached(err):
-		return forwardVerdict{decisionBlocked, http.StatusForbidden, errorCodeFreeLimitReached, freeLimitReachedBody(err), nil}
+	case isInfisicalRefusal(err):
+		return forwardVerdict{decisionBlocked, http.StatusForbidden, infisicalRefusalCode(err), infisicalRefusalBody(err), nil}
 	case isSessionGone(err), isMCPEndpointDisabled(err):
 		return forwardVerdict{decisionBlocked, http.StatusForbidden, errorCodeSessionInvalid, sessionInvalidRefusal, nil}
 	case errors.Is(err, errSessionResolve):
