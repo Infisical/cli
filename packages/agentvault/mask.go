@@ -256,13 +256,15 @@ func (m *responseMasker) maskJSON(data []byte, nesting int) ([]byte, bool, error
 	body := bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
-	type jsonValue struct {
-		gap, masked []byte
-	}
-	var values []jsonValue
+	// Everything goes into one output buffer, through one buffer reused for each value, so a body of many short lines
+	// holds no more than about twice its size.
+	var out, value bytes.Buffer
+	out.Grow(len(data))
+	out.Write(data[:len(data)-len(body)])
+	values, firstIsString := 0, false
 	changed, hasContainer, spansLines, prevEnd := false, false, false, 0
-	for len(values) == 0 || dec.More() {
-		var value bytes.Buffer
+	for values == 0 || dec.More() {
+		value.Reset()
 		valueChanged, err := m.copyJSONValue(dec, &value, nesting, 0, m.jsonRPC && nesting == 0)
 		if err != nil {
 			return nil, false, err
@@ -272,36 +274,34 @@ func (m *responseMasker) maskJSON(data []byte, nesting int) ([]byte, bool, error
 		end := int(dec.InputOffset())
 		sent := body[prevEnd:end]
 		gap := sent[:len(sent)-len(bytes.TrimLeft(sent, " \t\r\n"))]
-		if len(values) > 0 && !bytes.ContainsRune(gap, '\n') {
+		if values > 0 && !bytes.ContainsRune(gap, '\n') {
 			return nil, false, errors.New("several JSON values on one line")
 		}
 		// A JSON string can't hold a line break, so one inside a value is pretty-printing.
 		spansLines = spansLines || bytes.ContainsRune(sent[len(gap):], '\n')
-		if first := value.Bytes()[0]; first == '{' || first == '[' {
-			hasContainer = true
+		first := value.Bytes()[0]
+		hasContainer = hasContainer || first == '{' || first == '['
+		if values == 0 {
+			firstIsString = first == '"'
 		}
-		values = append(values, jsonValue{gap: gap, masked: value.Bytes()})
+		out.Write(gap)
+		out.Write(value.Bytes())
 		changed = changed || valueChanged
+		values++
 		prevEnd = end
 	}
 	// More stops at a stray closing bracket as well as at the end, and only the end makes this JSON.
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, false, errors.New("not JSON")
 	}
-	if len(values) > 1 && spansLines {
+	if values > 1 && spansLines {
 		return nil, false, errors.New("several JSON values, not one to a line")
 	}
-	if nesting > 0 && !hasContainer && !(len(values) == 1 && values[0].masked[0] == '"') {
+	if nesting > 0 && !hasContainer && !(values == 1 && firstIsString) {
 		return nil, false, errors.New("JSON in a string that is neither an object, an array nor a string")
 	}
 	if !changed {
 		return data, false, nil
-	}
-	var out bytes.Buffer
-	out.Write(data[:len(data)-len(body)])
-	for _, value := range values {
-		out.Write(value.gap)
-		out.Write(value.masked)
 	}
 	out.Write(body[prevEnd:])
 	return out.Bytes(), true, nil
