@@ -116,10 +116,11 @@ that URL at this port.
 After each start the MCP gateway saves its settings under --data-dir, when that directory is writable, and
 uses them only if Infisical can't be reached on a later start with the same token.
 
-Every flag can also be set with an environment variable: INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN,
-INFISICAL_AGENT_VAULT_MCP_GATEWAY_PORT, INFISICAL_AGENT_VAULT_MCP_GATEWAY_LISTEN_HOST,
-INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_CERT, INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_KEY,
-INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_ENABLED and INFISICAL_AGENT_VAULT_MCP_GATEWAY_DATA_DIR.`,
+Every flag except --log-format and --log-file can also be set with an environment variable:
+INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN, INFISICAL_AGENT_VAULT_MCP_GATEWAY_PORT,
+INFISICAL_AGENT_VAULT_MCP_GATEWAY_LISTEN_HOST, INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_CERT,
+INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_KEY, INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_ENABLED and
+INFISICAL_AGENT_VAULT_MCP_GATEWAY_DATA_DIR.`,
 	Example: `  INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN=eyJhb... infisical agent-vault mcp-gateway --domain https://app.infisical.com --tls-cert mcp.pem --tls-key mcp-key.pem
   INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN=eyJhb... infisical agent-vault mcp-gateway --domain https://app.infisical.com --tls-enabled=false
   INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN=eyJhb... infisical agent-vault mcp-gateway --port 8080 --listen-host 127.0.0.1 --tls-enabled=false`,
@@ -328,8 +329,11 @@ func readAgentVaultMCPGatewayInputs(cmd *cobra.Command) (agentVaultMCPGatewayInp
 		return in, fmt.Errorf("%s is empty; pass an address such as 127.0.0.1, or leave it out to listen on all interfaces", source)
 	}
 
-	if (tlsCert == "") != (tlsKey == "") {
-		return in, errors.New("--tls-cert and --tls-key go together")
+	switch {
+	case tlsCert != "" && tlsKey == "":
+		return in, fmt.Errorf("%s and --tls-key go together", tlsCertSource)
+	case tlsCert == "" && tlsKey != "":
+		return in, fmt.Errorf("--tls-cert and %s go together", tlsKeySource)
 	}
 	// Apps send sign-in tokens to this port, so plain HTTP is something the operator asks for, not what a
 	// forgotten certificate turns into.

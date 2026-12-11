@@ -114,7 +114,7 @@ func checkedMCPConfig(cfg MCPConfig) MCPConfig {
 	key := cfg.PublicURL + "\x00" + cfg.AuthorizationServer
 	if last, _ := lastInvalidMCPConfig.Load().(string); last != key {
 		lastInvalidMCPConfig.Store(key)
-		log.Error().Msgf("agent-vault: the MCP gateway's settings in Infisical can't be served because %s, so it answers 404 until they change", problem)
+		log.Error().Msgf("agent-vault: the MCP gateway's settings in Infisical can't be served because %s, so it keeps serving with its previous settings until they're fixed", problem)
 	}
 	return MCPConfig{}
 }

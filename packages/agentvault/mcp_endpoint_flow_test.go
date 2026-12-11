@@ -121,21 +121,6 @@ func TestMCPGatewayAnswersATypeMismatchAsUnavailable(t *testing.T) {
 	}
 }
 
-func TestMCPGatewayWithoutUsableSettingsAnswersNotFound(t *testing.T) {
-	te := newMCPTestEndpoint(t, nil)
-	te.ps.setConfig(ProxyConfig{TrafficPolicy: TrafficPolicyAnyHost, PollInterval: 60})
-	for _, path := range []string{"/mcp", "/.well-known/oauth-protected-resource"} {
-		resp, err := http.Get(te.server.URL + path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("%s without usable settings = %d", path, resp.StatusCode)
-		}
-	}
-}
-
 // mcpConnEra is the era the session's connection to the service learned, "" before it learned one.
 func mcpConnEra(te *mcpTestEndpoint, svc *resolvedService) string {
 	te.ps.mcp.upstreams.mu.Lock()
@@ -2031,7 +2016,7 @@ func TestMCPEndpointSlowUploadsSpendOnlyTheirSessionsShare(t *testing.T) {
 	})
 }
 
-func TestMCPEndpointTurnedOffDuringAnUploadSendsNothing(t *testing.T) {
+func TestMCPEndpointPublicURLChangedDuringAnUploadSendsNothing(t *testing.T) {
 	up := newFakeMCPServer(t, true)
 	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
 	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue"})
@@ -2045,16 +2030,18 @@ func TestMCPEndpointTurnedOffDuringAnUploadSendsNothing(t *testing.T) {
 		return held > 0
 	})
 
-	te.ps.setConfig(ProxyConfig{TrafficPolicy: TrafficPolicyAnyHost, PollInterval: 60})
+	moved := te.cfg
+	moved.PublicURL = "https://moved.example.com"
+	te.ps.setConfig(ProxyConfig{PollInterval: 60, MCP: moved})
 	if _, err := pw.Write([]byte(body[half:])); err != nil {
 		t.Fatal(err)
 	}
 	_ = pw.Close()
 	if got := <-status; got != http.StatusNotFound {
-		t.Fatalf("a call whose endpoint was turned off during its upload answered %d", got)
+		t.Fatalf("a call whose public URL changed during its upload answered %d", got)
 	}
 	if len(up.seen()) != 0 {
-		t.Fatalf("a call whose endpoint was turned off reached the server: %v", up.methods())
+		t.Fatalf("a call whose public URL changed during its upload reached the server: %v", up.methods())
 	}
 }
 
@@ -2537,10 +2524,6 @@ func TestMCPEndpointAnswersOutsideTheMCPPathWithAWriteDeadline(t *testing.T) {
 	check("discovery", prmPath)
 	check("discovery for the MCP path", prmPath+mcpEndpointPath)
 	check("an unknown path", "/nothing")
-
-	te.ps.setConfig(ProxyConfig{TrafficPolicy: TrafficPolicyAnyHost, PollInterval: 60})
-	check("without usable settings", mcpEndpointPath)
-	check("discovery without usable settings", prmPath)
 }
 
 func TestMCPToolReplyCountsAgainstTheBudgetUntilWritten(t *testing.T) {

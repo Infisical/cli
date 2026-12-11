@@ -78,6 +78,81 @@ func TestTokenTypeMismatchStopsTheStartWithTheRightCommand(t *testing.T) {
 	}
 }
 
+func TestBootstrapSendsTheTypeTheCommandExpects(t *testing.T) {
+	certPEM, _, pkcs8 := caPairPEM(t)
+	for _, tc := range []struct {
+		gateway bool
+		res     api.AgentVaultProxyBootstrapResponse
+		want    string
+	}{
+		{false, bootstrapResponse(&api.AgentVaultProxyRootCa{Certificate: certPEM, PrivateKey: pkcs8}), api.AgentVaultProxyTypeProxy},
+		{true, mcpGatewayBootstrapResponse(), api.AgentVaultProxyTypeMCPGateway},
+	} {
+		var sent string
+		fakeBootstrap(t, func(w http.ResponseWriter, _ int32, req api.AgentVaultProxyBootstrapRequest) {
+			sent = req.Type
+			_ = json.NewEncoder(w).Encode(tc.res)
+		})
+		if _, _, err := loadFromProxyToken("pxt", nil, tc.gateway); err != nil {
+			t.Fatalf("gateway %v: %v", tc.gateway, err)
+		}
+		if sent != tc.want {
+			t.Fatalf("gateway %v: sent type %q, want %q", tc.gateway, sent, tc.want)
+		}
+	}
+}
+
+func TestBootstrapTypeMismatchStopsAtOnceAndKeepsTheSavedSettings(t *testing.T) {
+	shortBootstrapRetries(t)
+	certPEM, _, pkcs8 := caPairPEM(t)
+	for _, tc := range []struct {
+		name    string
+		opts    func(dataDir string) Options
+		res     api.AgentVaultProxyBootstrapResponse
+		message string
+		want    error
+	}{
+		{"gateway token on the proxy", func(dataDir string) Options { return Options{DataDir: dataDir} },
+			bootstrapResponse(&api.AgentVaultProxyRootCa{Certificate: certPEM, PrivateKey: pkcs8}),
+			"This token belongs to an MCP gateway. Run `infisical agent-vault mcp-gateway` with it.", errTokenIsMCPGateway},
+		{"proxy token on the gateway", gatewayOptions, mcpGatewayBootstrapResponse(),
+			"This token belongs to a proxy. Run `infisical agent-vault proxy` with it.", errTokenIsProxy},
+	} {
+		dataDir := t.TempDir()
+		fakeBootstrap(t, func(w http.ResponseWriter, _ int32, _ api.AgentVaultProxyBootstrapRequest) {
+			_ = json.NewEncoder(w).Encode(tc.res)
+		})
+		if _, err := prepareStart(tc.opts(dataDir), "pxt"); err != nil {
+			t.Fatalf("%s: first start: %v", tc.name, err)
+		}
+		settings := filepath.Join(newTokenCache(dataDir, "pxt").dir, tokenCacheSettings)
+
+		attempts := fakeBootstrap(t, func(w http.ResponseWriter, _ int32, _ api.AgentVaultProxyBootstrapRequest) {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{"statusCode": 403, "error": proxyTypeMismatchName, "message": tc.message})
+		})
+		err := Start(tc.opts(dataDir), "pxt")
+		if !errors.Is(err, tc.want) || err.Error() != tc.message {
+			t.Fatalf("%s: got %v, want %v", tc.name, err, tc.want)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("%s: a type mismatch was retried %d times", tc.name, attempts.Load())
+		}
+		if _, err := os.Stat(settings); err != nil {
+			t.Fatalf("%s: a type mismatch removed the saved settings: %v", tc.name, err)
+		}
+	}
+}
+
+func TestMCPGatewayUnreachableSaysMCPGateway(t *testing.T) {
+	shortBootstrapRetries(t)
+	infisicalAnswers(t, http.StatusBadGateway)
+	if err := Start(gatewayOptions(t.TempDir()), "pxt"); !errors.Is(err, errMCPGatewayBootstrapUnreachable) ||
+		err.Error() != "can't reach Infisical to load this MCP gateway's settings; not serving" {
+		t.Fatalf("got %v", err)
+	}
+}
+
 func TestMCPGatewayStartNeedsAToken(t *testing.T) {
 	if _, err := prepareStart(gatewayOptions(t.TempDir()), ""); !errors.Is(err, errMCPGatewayTokenRequired) {
 		t.Fatalf("got %v", err)
@@ -121,8 +196,9 @@ func TestMCPGatewayRefusesSettingsWithoutAPublicURL(t *testing.T) {
 	fakeBootstrap(t, func(w http.ResponseWriter, _ int32, _ api.AgentVaultProxyBootstrapRequest) {
 		_ = json.NewEncoder(w).Encode(res)
 	})
-	if _, _, err := loadFromProxyToken("pxt", nil, true); err == nil {
-		t.Fatal("an MCP gateway started without a public URL")
+	_, _, err := loadFromProxyToken("pxt", nil, true)
+	if err == nil || err.Error() != "Infisical sent no usable MCP gateway settings. Check that SITE_URL is set to an https:// address on the Infisical server, and that --domain points at that Infisical" {
+		t.Fatalf("an MCP gateway without a public URL got %v", err)
 	}
 }
 

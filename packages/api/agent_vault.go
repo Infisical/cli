@@ -39,6 +39,9 @@ type AgentVaultProxyRootCa struct {
 
 type AgentVaultProxyBootstrapRequest struct {
 	ServedCaCertificate string `json:"servedCaCertificate,omitempty"`
+	// The type the command expects, AgentVaultProxyTypeProxy or AgentVaultProxyTypeMCPGateway, so Infisical refuses
+	// another type's token before it does any certificate work.
+	Type string `json:"type,omitempty"`
 }
 
 const (

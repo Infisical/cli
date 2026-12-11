@@ -428,6 +428,8 @@ func TestAgentVaultMCPGatewayValidation(t *testing.T) {
 		{"host with port", nil, []string{"--listen-host", "127.0.0.1:1", "--tls-enabled=false"}, `--listen-host takes a host only, got "127.0.0.1:1". Set the port with its own flag`},
 		{"cert without key", nil, []string{"--tls-cert", "x"}, "--tls-cert and --tls-key go together"},
 		{"cert without key and tls off", nil, []string{"--tls-key", "x", "--tls-enabled=false"}, "--tls-cert and --tls-key go together"},
+		{"cert from env without key", map[string]string{"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_CERT": "x"}, nil, "INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_CERT and --tls-key go together"},
+		{"key from env without cert", map[string]string{"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_KEY": "x"}, nil, "--tls-cert and INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_KEY go together"},
 		{"no certificate", nil, nil, "--tls-cert and --tls-key are required, or pass --tls-enabled=false to serve plain HTTP behind a TLS terminator"},
 		{"no certificate, tls on from env", map[string]string{"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_ENABLED": "true"}, nil, "--tls-cert and --tls-key are required, or pass --tls-enabled=false to serve plain HTTP behind a TLS terminator"},
 		{"certificate with tls off", nil, []string{"--tls-cert", "x", "--tls-key", "y", "--tls-enabled=false"}, "--tls-cert and --tls-key don't apply with --tls-enabled=false; leave them out to serve plain HTTP, or drop --tls-enabled to serve TLS"},
