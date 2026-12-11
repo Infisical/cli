@@ -107,16 +107,36 @@ func TestMaskingANumberThatMatches(t *testing.T) {
 func TestMaskingNewlineDelimitedJSON(t *testing.T) {
 	m := testMasker(t, nil, []string{"ip"})
 	got, _ := maskedBody(t, m, "application/x-ndjson", "{\"ip\":\"1.2.3.4\"}\n{\"ip\":\"5.6.7.8\"}\n")
-	if want := "{\"ip\":\"[MASKED]\"}\n{\"ip\":\"[MASKED]\"}"; got != want {
+	if want := "{\"ip\":\"[MASKED]\"}\n{\"ip\":\"[MASKED]\"}\n"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
 
 func TestMaskingJSONThatDoesNotParseAsText(t *testing.T) {
-	m := testMasker(t, []string{testIPv4Pattern}, []string{"ip"})
+	m := testMasker(t, []string{testIPv4Pattern}, nil)
 	got, _ := maskedBody(t, m, "application/json", `{"ip": "10.0.0.1",`)
 	if want := `{"ip": "[MASKED]",`; got != want {
 		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+// Key rules don't apply to text, so text holding a ruled key is refused, such as JSON with NaN, which Python writes
+// and reads but Go refuses.
+func TestMaskingRefusesTextHoldingARuledKey(t *testing.T) {
+	m := testMasker(t, nil, []string{"serial"})
+	for _, body := range []string{
+		`{"ip": "10.0.0.1", "Serial" : "C02X",`,
+		`{"serial":"C02X","score":NaN}`,
+		"{\"serial\":\"C02X\",}",
+		`{"text":"{\"serial\":\"C02X\",\"score\":NaN}"}`,
+	} {
+		if _, err := maskedBody(t, m, "application/json", body); !errors.Is(err, errResponseUnmaskable) {
+			t.Fatalf("%q: got %v, want errResponseUnmaskable", body, err)
+		}
+	}
+	got, err := maskedBody(t, m, "text/plain", "the serial is on the box")
+	if err != nil || got != "the serial is on the box" {
+		t.Fatalf("text naming the key without JSON: got %q, %v", got, err)
 	}
 }
 
@@ -236,7 +256,7 @@ func TestMaskingNewlineDelimitedJSONThatOpensWithAPrimitive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if want := first + "\n{\"serialNumber\":\"[MASKED]\"}"; got != want {
+		if want := first + "\n{\"serialNumber\":\"[MASKED]\"}\n"; got != want {
 			t.Fatalf("got %q, want %q", got, want)
 		}
 	}
@@ -254,13 +274,121 @@ func TestMaskingNewlineDelimitedJSONThatOpensWithAPrimitiveInAString(t *testing.
 	}
 }
 
-func TestMaskingTextOfNumbersAsText(t *testing.T) {
-	m := testMasker(t, []string{`\b\d{3} \d{3} \d{4}\b`}, nil)
-	got, err := maskedBody(t, m, "text/plain", "202 555 0123")
+func TestMaskingNewlineDelimitedJSONOfStringsDecodesEscapes(t *testing.T) {
+	m := testMasker(t, []string{`SN-\d+`}, nil)
+	got, err := maskedBody(t, m, "application/x-ndjson", "\"SN-\\u0034\"\n\"ok\"")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "[MASKED]"; got != want {
+	if want := "\"[MASKED]\"\n\"ok\""; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestMaskingJSONInAStringInEveryShape(t *testing.T) {
+	m := testMasker(t, []string{`^4\d{15}$`}, nil)
+	cases := map[string]string{
+		"4111111111111111":     `[MASKED]`,
+		"[4111111111111111]":   `["[MASKED]"]`,
+		`"4111111111111111"`:   `"[MASKED]"`,
+		"\"4\\u0031\"\n\"ok\"": "\"4\\u0031\"\n\"ok\"",
+	}
+	for inner, wantInner := range cases {
+		encoded, _ := encodeJSON(inner)
+		got, err := maskedBody(t, m, "application/json", `{"text":`+string(encoded)+`}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantEncoded, _ := encodeJSON(wantInner)
+		if want := `{"text":` + string(wantEncoded) + `}`; got != want {
+			t.Fatalf("%q: got %q, want %q", inner, got, want)
+		}
+	}
+}
+
+func TestMaskingTrueFalseAndNull(t *testing.T) {
+	m := testMasker(t, []string{`^(?:true|false|null)$`}, nil)
+	for _, literal := range []string{"true", "false", "null"} {
+		got, err := maskedBody(t, m, "text/plain", literal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(got, literal) {
+			t.Fatalf("a body of %s: got %q, want it masked", literal, got)
+		}
+		got, err = maskedBody(t, m, "application/json", `{"a":`+literal+`}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := `{"a":"[MASKED]"}`; got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+}
+
+// Several JSON values on one line are text, so a pattern still matches across them.
+func TestMaskingTextOfNumbersAsText(t *testing.T) {
+	m := testMasker(t, []string{`\b\d{3} \d{3} \d{4}\b`}, []string{"serial"})
+	cases := map[string]string{
+		"202 555 0123":               "[MASKED]",
+		"202 555 0123 {}":            "[MASKED] {}",
+		"{} 202 555 0123":            "{} [MASKED]",
+		"202 555 0123\n{\"ok\":1}\n": "[MASKED]\n{\"ok\":1}\n",
+	}
+	for body, want := range cases {
+		got, err := maskedBody(t, m, "text/plain", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("%q: got %q, want %q", body, got, want)
+		}
+	}
+	// Text, but with a ruled key the text masking would skip.
+	if _, err := maskedBody(t, m, "text/plain", "202 555 0123 {\"serial\":\"C02X\"}"); !errors.Is(err, errResponseUnmaskable) {
+		t.Fatalf("got %v, want errResponseUnmaskable", err)
+	}
+}
+
+func TestMaskingPrettyPrintedJSON(t *testing.T) {
+	m := testMasker(t, []string{testIPv4Pattern}, []string{"email"})
+	body := "{\n  \"userId\": 1042,\n  \"profile\": {\n    \"email\": \"alex@example.com\",\n    \"ip\": \"10.0.0.1\"\n  },\n  \"lastLogin\": null\n}\n"
+	got, err := maskedBody(t, m, "application/json", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"userId":1042,"profile":{"email":"[MASKED]","ip":"[MASKED]"},"lastLogin":null}` + "\n"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	// Several pretty-printed values aren't one to a line, so they are text, and the ruled key refuses them.
+	if _, err := maskedBody(t, m, "application/json", body+body); !errors.Is(err, errResponseUnmaskable) {
+		t.Fatalf("got %v, want errResponseUnmaskable", err)
+	}
+}
+
+func TestMaskingLeavesTheJSONRPCEnvelopeAlone(t *testing.T) {
+	m := testMasker(t, []string{`\d+`, `\d\.\d`}, []string{"id"})
+	m.jsonRPC = true
+	body := `{"jsonrpc":"2.0","id":7,"result":{"id":42,"count":3}}`
+	got, err := maskedBody(t, m, "application/json", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"jsonrpc":"2.0","id":7,"result":{"id":"[MASKED]","count":"[MASKED]"}}`; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	batch := `[{"jsonrpc":"2.0","id":"a1","method":"notify","params":{"n":5}}]`
+	got, err = maskedBody(t, m, "application/json", batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `[{"jsonrpc":"2.0","id":"a1","method":"notify","params":{"n":"[MASKED]"}}]`; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	// Outside an MCP service, id is a field like any other.
+	m.jsonRPC = false
+	got, _ = maskedBody(t, m, "application/json", body)
+	if want := `{"jsonrpc":"[MASKED]","id":"[MASKED]","result":{"id":"[MASKED]","count":"[MASKED]"}}`; got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }

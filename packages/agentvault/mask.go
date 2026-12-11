@@ -18,6 +18,12 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// What masking promises: values as an API normally sends them are hidden, whether in raw text or in JSON values after
+// decoding, and a response the proxy can't read (too large, compressed in a way Go doesn't decode, JSON too deep, or
+// a JSON key rule it can't apply) is refused rather than passed on. It doesn't decode other encodings (HTML entities,
+// URL encoding, base64), join a value split across fields or lines, or stop an upstream or an agent working to get
+// around it, such as by asking the API for another format. It is a guardrail, not a security boundary.
+
 // Sent in resolve's capabilities. Infisical refuses a masked service to a proxy that doesn't send it, so a proxy
 // that can't mask never forwards a masked service's responses.
 const capabilityResponseMasking = "response-masking"
@@ -39,6 +45,10 @@ type responseMasker struct {
 	patterns []*regexp.Regexp
 	// Lowercased, since keys are matched without case.
 	jsonKeys map[string]bool
+	// Any of jsonKeys written as a JSON key, in any case. Nil without key rules.
+	ruledKey *regexp.Regexp
+	// The service is an MCP server, so its JSON is JSON-RPC, whose envelope is left as sent.
+	jsonRPC bool
 }
 
 // Nil when the service masks nothing. A pattern that doesn't compile is an error rather than a rule left out, so the
@@ -55,8 +65,13 @@ func newResponseMasker(wire *api.AgentVaultResponseMasking) (*responseMasker, er
 		}
 		m.patterns = append(m.patterns, re)
 	}
+	quoted := make([]string, 0, len(wire.JSONKeys))
 	for _, key := range wire.JSONKeys {
 		m.jsonKeys[strings.ToLower(key)] = true
+		quoted = append(quoted, regexp.QuoteMeta(key))
+	}
+	if len(quoted) > 0 {
+		m.ruledKey = regexp.MustCompile(`(?i)"(?:` + strings.Join(quoted, "|") + `)"\s*:`)
 	}
 	return m, nil
 }
@@ -75,6 +90,9 @@ func toResponseMasker(wire api.AgentVaultService, kind string) (*responseMasker,
 	if err != nil {
 		log.Warn().Err(err).Str("service", wire.Name).Msg("agent-vault: the service's response masking can't be applied, refusing it")
 		return nil, true
+	}
+	if masker != nil {
+		masker.jsonRPC = kind == serviceKindMCP
 	}
 	return masker, false
 }
@@ -153,11 +171,9 @@ func isBinaryMediaType(mediaType string) bool {
 	return false
 }
 
-// JSON is masked value by value, so a pattern can't break its syntax, and is written back only when something
-// changed. Anything else is masked as text. JSON too deep to walk is refused rather than masked as text, where key
-// rules don't apply and escaped characters hide values from the patterns.
+// JSON (see maskJSON for what counts) is masked value by value, so a pattern can't break its syntax, and is written
+// back only when something changed. Anything else is masked as text.
 func (m *responseMasker) maskDocument(text []byte, nesting int) ([]byte, bool, error) {
-	// A top-level string is decoded too, so an anchored pattern sees the value without its quotes.
 	if startsLikeJSON(bytes.TrimLeft(text, " \t\r\n\xef\xbb\xbf")) {
 		masked, changed, err := m.maskJSON(text, nesting)
 		if err == nil {
@@ -166,6 +182,15 @@ func (m *responseMasker) maskDocument(text []byte, nesting int) ([]byte, bool, e
 		if errors.Is(err, errResponseUnmaskable) {
 			return nil, false, err
 		}
+	}
+	return m.maskAsText(text)
+}
+
+// Key rules don't apply to text, so text holding a ruled key written as a JSON key is refused: it is most likely JSON
+// that wasn't taken as JSON, such as JSON with NaN, which Go refuses and Python writes and reads.
+func (m *responseMasker) maskAsText(text []byte) ([]byte, bool, error) {
+	if m.ruledKey != nil && m.ruledKey.Match(text) {
+		return nil, false, fmt.Errorf("it holds a masked JSON key but isn't JSON the proxy can read, %w", errResponseUnmaskable)
 	}
 	masked, changed := m.maskText(text)
 	return masked, changed, nil
@@ -213,52 +238,78 @@ func (m *responseMasker) matchesAny(text string) bool {
 }
 
 // Any JSON value can open newline-delimited JSON, so a document starting with a number, true, false or null is tried
-// too. isJSONDocument decides whether it really is JSON.
+// too.
 func startsLikeJSON(trimmed []byte) bool {
 	return len(trimmed) > 0 && bytes.IndexByte([]byte(`{["-0123456789tfn`), trimmed[0]) >= 0
 }
 
-// Plain text such as "202 555 0123" also parses as several JSON values, and masked value by value a pattern can no
-// longer match across them. So several values count as JSON only when one is an object or an array, and JSON held in
-// a string only when one is. A single top-level value always counts.
-func isJSONDocument(values int, hasContainer bool, nesting int) bool {
-	return hasContainer || (values == 1 && nesting == 0)
-}
-
-// One JSON value, or several separated by whitespace as in newline-delimited JSON. An error wrapping
-// errResponseUnmaskable means the data can't be masked; any other error means it isn't JSON and is masked as text.
-// Keys keep their order.
-func (m *responseMasker) maskJSON(data []byte, nesting int) (masked []byte, changed bool, err error) {
-	dec := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))))
+// The data is JSON only when it is one JSON value, or several with one on each line as in newline-delimited JSON,
+// whatever the Content-Type says, since streaming APIs send that as application/json. Plain text such as
+// "202 555 0123" or "202 555 0123 {}" also parses as several values, and masked one value at a time a pattern can't
+// match across them, so several values on one line make it text. JSON held in a string counts only with an object or
+// an array in it, or as a single string, which a server writes when it encodes a string result as JSON. A lone number,
+// true, false or null in a string is masked exactly as text.
+//
+// An error wrapping errResponseUnmaskable means the data can't be masked; any other error means it isn't JSON and is
+// masked as text. Keys keep their order, and the whitespace between values is kept as sent.
+func (m *responseMasker) maskJSON(data []byte, nesting int) ([]byte, bool, error) {
+	body := bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
-	var out bytes.Buffer
-	values, hasContainer := 0, false
-	for ; values == 0 || dec.More(); values++ {
-		start := out.Len()
-		valueChanged, err := m.copyJSONValue(dec, &out, nesting, 0)
+	type jsonValue struct {
+		gap, masked []byte
+	}
+	var values []jsonValue
+	changed, hasContainer, spansLines, prevEnd := false, false, false, 0
+	for len(values) == 0 || dec.More() {
+		var value bytes.Buffer
+		valueChanged, err := m.copyJSONValue(dec, &value, nesting, 0, m.jsonRPC && nesting == 0)
 		if err != nil {
 			return nil, false, err
 		}
-		if first := out.Bytes()[start]; first == '{' || first == '[' {
+		// The offset is the end of the value just read, so what lies between the previous end and it is the gap and
+		// then the value as sent.
+		end := int(dec.InputOffset())
+		sent := body[prevEnd:end]
+		gap := sent[:len(sent)-len(bytes.TrimLeft(sent, " \t\r\n"))]
+		if len(values) > 0 && !bytes.ContainsRune(gap, '\n') {
+			return nil, false, errors.New("several JSON values on one line")
+		}
+		// A JSON string can't hold a line break, so one inside a value is pretty-printing.
+		spansLines = spansLines || bytes.ContainsRune(sent[len(gap):], '\n')
+		if first := value.Bytes()[0]; first == '{' || first == '[' {
 			hasContainer = true
 		}
+		values = append(values, jsonValue{gap: gap, masked: value.Bytes()})
 		changed = changed || valueChanged
-		out.WriteByte('\n')
+		prevEnd = end
 	}
 	// More stops at a stray closing bracket as well as at the end, and only the end makes this JSON.
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, false, errors.New("not JSON")
 	}
-	if !isJSONDocument(values, hasContainer, nesting) {
-		return nil, false, errors.New("not a JSON document")
+	if len(values) > 1 && spansLines {
+		return nil, false, errors.New("several JSON values, not one to a line")
+	}
+	if nesting > 0 && !hasContainer && !(len(values) == 1 && values[0].masked[0] == '"') {
+		return nil, false, errors.New("JSON in a string that is neither an object, an array nor a string")
 	}
 	if !changed {
 		return data, false, nil
 	}
-	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), true, nil
+	var out bytes.Buffer
+	out.Write(data[:len(data)-len(body)])
+	for _, value := range values {
+		out.Write(value.gap)
+		out.Write(value.masked)
+	}
+	out.Write(body[prevEnd:])
+	return out.Bytes(), true, nil
 }
 
-func (m *responseMasker) copyJSONValue(dec *json.Decoder, out *bytes.Buffer, nesting, depth int) (bool, error) {
+// envelope means an object here is a JSON-RPC message: the top-level value of an MCP service's response, or an entry
+// of a batch.
+func (m *responseMasker) copyJSONValue(dec *json.Decoder, out *bytes.Buffer, nesting, depth int, envelope bool) (bool, error) {
 	if depth > maxMaskedJSONDepth {
 		return false, fmt.Errorf("the JSON is nested more than %d levels deep, %w", maxMaskedJSONDepth, errResponseUnmaskable)
 	}
@@ -270,9 +321,9 @@ func (m *responseMasker) copyJSONValue(dec *json.Decoder, out *bytes.Buffer, nes
 	case json.Delim:
 		switch v {
 		case '{':
-			return m.copyJSONObject(dec, out, nesting, depth)
+			return m.copyJSONObject(dec, out, nesting, depth, envelope)
 		case '[':
-			return m.copyJSONArray(dec, out, nesting, depth)
+			return m.copyJSONArray(dec, out, nesting, depth, envelope && depth == 0)
 		}
 		return false, errors.New("unexpected JSON delimiter")
 	case string:
@@ -283,23 +334,16 @@ func (m *responseMasker) copyJSONValue(dec *json.Decoder, out *bytes.Buffer, nes
 		writeJSONString(out, masked)
 		return changed, nil
 	case json.Number:
-		if m.matchesAny(v.String()) {
-			writeJSONString(out, maskedValue)
-			return true, nil
-		}
-		out.WriteString(v.String())
-		return false, nil
+		return m.writeJSONLiteral(out, v.String()), nil
 	case bool:
-		out.WriteString(strconv.FormatBool(v))
-		return false, nil
+		return m.writeJSONLiteral(out, strconv.FormatBool(v)), nil
 	case nil:
-		out.WriteString("null")
-		return false, nil
+		return m.writeJSONLiteral(out, "null"), nil
 	}
 	return false, errors.New("unexpected JSON token")
 }
 
-func (m *responseMasker) copyJSONObject(dec *json.Decoder, out *bytes.Buffer, nesting, depth int) (bool, error) {
+func (m *responseMasker) copyJSONObject(dec *json.Decoder, out *bytes.Buffer, nesting, depth int, envelope bool) (bool, error) {
 	changed := false
 	out.WriteByte('{')
 	for first := true; dec.More(); first = false {
@@ -313,6 +357,14 @@ func (m *responseMasker) copyJSONObject(dec *json.Decoder, out *bytes.Buffer, ne
 		}
 		if !first {
 			out.WriteByte(',')
+		}
+		if envelope && jsonRPCEnvelopeKeys[key] {
+			envelopeChanged, err := m.copyJSONRPCEnvelopeValue(dec, out, key, nesting, depth)
+			if err != nil {
+				return false, err
+			}
+			changed = changed || envelopeChanged
+			continue
 		}
 		// A key can itself be the value to hide, as in an object keyed by email address.
 		maskedKey, keyChanged := m.maskText([]byte(key))
@@ -328,7 +380,7 @@ func (m *responseMasker) copyJSONObject(dec *json.Decoder, out *bytes.Buffer, ne
 			changed = true
 			continue
 		}
-		valueChanged, err := m.copyJSONValue(dec, out, nesting, depth+1)
+		valueChanged, err := m.copyJSONValue(dec, out, nesting, depth+1, false)
 		if err != nil {
 			return false, err
 		}
@@ -341,14 +393,40 @@ func (m *responseMasker) copyJSONObject(dec *json.Decoder, out *bytes.Buffer, ne
 	return changed, nil
 }
 
-func (m *responseMasker) copyJSONArray(dec *json.Decoder, out *bytes.Buffer, nesting, depth int) (bool, error) {
+// The fields a JSON-RPC client matches a reply by. A pattern that changed them would leave the client waiting for a
+// reply it can no longer recognize.
+var jsonRPCEnvelopeKeys = map[string]bool{"jsonrpc": true, "id": true, "method": true}
+
+// Writes the field as sent when it holds what JSON-RPC allows there, a string, a number or null, and masks it like any
+// other field otherwise.
+func (m *responseMasker) copyJSONRPCEnvelopeValue(dec *json.Decoder, out *bytes.Buffer, key string, nesting, depth int) (bool, error) {
+	writeJSONString(out, key)
+	out.WriteByte(':')
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		return false, err
+	}
+	if first := raw[0]; first == '"' || first == '-' || first == 'n' || (first >= '0' && first <= '9') {
+		out.Write(raw)
+		return false, nil
+	}
+	if m.jsonKeys[strings.ToLower(key)] {
+		writeJSONString(out, maskedValue)
+		return true, nil
+	}
+	sub := json.NewDecoder(bytes.NewReader(raw))
+	sub.UseNumber()
+	return m.copyJSONValue(sub, out, nesting, depth+1, false)
+}
+
+func (m *responseMasker) copyJSONArray(dec *json.Decoder, out *bytes.Buffer, nesting, depth int, batch bool) (bool, error) {
 	changed := false
 	out.WriteByte('[')
 	for first := true; dec.More(); first = false {
 		if !first {
 			out.WriteByte(',')
 		}
-		valueChanged, err := m.copyJSONValue(dec, out, nesting, depth+1)
+		valueChanged, err := m.copyJSONValue(dec, out, nesting, depth+1, batch)
 		if err != nil {
 			return false, err
 		}
@@ -361,12 +439,12 @@ func (m *responseMasker) copyJSONArray(dec *json.Decoder, out *bytes.Buffer, nes
 	return changed, nil
 }
 
-// A string holding JSON is opened, so keys inside an MCP tool result's text are found too. JSON nested in strings
-// deeper than the proxy opens is refused rather than masked as text.
+// A string holding JSON is opened, so keys inside an MCP tool result's text are found too (see maskJSON for what is
+// opened). JSON nested in strings deeper than the proxy opens is refused rather than masked as text.
 func (m *responseMasker) maskJSONString(value string, nesting int) (string, bool, error) {
-	if startsLikeJSON([]byte(strings.TrimLeft(value, " \t\r\n"))) {
+	if strings.ContainsAny(value, `{["`) && startsLikeJSON([]byte(strings.TrimLeft(value, " \t\r\n"))) {
 		if nesting >= maxNestedJSONStrings {
-			if isJSONValues([]byte(value), nesting+1) {
+			if holdsJSONContainer([]byte(value)) {
 				return "", false, fmt.Errorf("the JSON is nested inside strings more than %d times, %w", maxNestedJSONStrings, errResponseUnmaskable)
 			}
 		} else {
@@ -379,15 +457,25 @@ func (m *responseMasker) maskJSONString(value string, nesting int) (string, bool
 			}
 		}
 	}
-	masked, changed := m.maskText([]byte(value))
-	return string(masked), changed, nil
+	masked, changed, err := m.maskAsText([]byte(value))
+	return string(masked), changed, err
 }
 
-// Whether maskJSON would take data as JSON, newline-delimited JSON included.
-func isJSONValues(data []byte, nesting int) bool {
+// A number, true, false or null, replaced by the marker when a pattern matches it.
+func (m *responseMasker) writeJSONLiteral(out *bytes.Buffer, literal string) bool {
+	if m.matchesAny(literal) {
+		writeJSONString(out, maskedValue)
+		return true
+	}
+	out.WriteString(literal)
+	return false
+}
+
+// Whether data is JSON, newline-delimited JSON included, with an object or an array in it.
+func holdsJSONContainer(data []byte) bool {
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))))
-	values, hasContainer := 0, false
-	for ; values == 0 || dec.More(); values++ {
+	hasContainer := false
+	for values := 0; values == 0 || dec.More(); values++ {
 		var skipped json.RawMessage
 		if err := dec.Decode(&skipped); err != nil {
 			return false
@@ -396,10 +484,8 @@ func isJSONValues(data []byte, nesting int) bool {
 			hasContainer = true
 		}
 	}
-	if _, err := dec.Token(); err != io.EOF {
-		return false
-	}
-	return isJSONDocument(values, hasContainer, nesting)
+	_, err := dec.Token()
+	return err == io.EOF && hasContainer
 }
 
 func writeJSONString(out *bytes.Buffer, value string) {
