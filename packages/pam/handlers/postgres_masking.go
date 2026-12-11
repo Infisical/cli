@@ -24,10 +24,11 @@ var pgTextTypes = map[uint32]bool{
 }
 
 type pgColumnFormat struct {
-	name    string
-	typeOID uint32
-	binary  bool
-	masked  bool
+	name     string
+	typeOID  uint32
+	binary   bool
+	masked   bool
+	computed bool
 	// Whether a value of this column went out as NULL in place of the placeholder, since the current result began.
 	nulled bool
 }
@@ -218,6 +219,9 @@ func (p *PostgresProxy) forgetNulledValues() {
 func (p *PostgresProxy) noticeNulledValues() {
 	var names []string
 	for _, column := range p.rowColumns {
+		if column.computed && p.catalogResult {
+			continue
+		}
 		if name := `"` + column.name + `"`; column.nulled && !slices.Contains(names, name) {
 			names = append(names, name)
 		}
@@ -269,12 +273,14 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 			// Dynamic SQL behind a cursor can name a column after a value.
 			m.Fields[i].Name = p.maskBytes(field.Name)
 			p.rowColumns = append(p.rowColumns, pgColumnFormat{
-				name:    string(m.Fields[i].Name),
-				typeOID: field.DataTypeOID,
-				binary:  field.Format == pgtype.BinaryFormatCode,
-				masked:  p.columnMasked(field),
+				name:     string(m.Fields[i].Name),
+				typeOID:  field.DataTypeOID,
+				binary:   field.Format == pgtype.BinaryFormatCode,
+				masked:   p.columnMasked(field),
+				computed: field.TableOID == 0,
 			})
 		}
+		p.catalogResult = p.config.ColumnRules.ShowOnly() && p.readsOnlyCatalogs(m.Fields)
 		entry, ok := p.popDescribe()
 		p.startRowCount(entry, ok)
 		return answerFor(entry, ok, msg)

@@ -52,6 +52,7 @@ type PostgresProxy struct {
 	portalRows      map[string]portalRowCount
 	countedPortal   *string
 	rowColumns      []pgColumnFormat
+	catalogResult   bool
 	typeMap         *pgtype.Map
 	discarding      bool
 	closeAfterReply bool

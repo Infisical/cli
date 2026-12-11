@@ -342,7 +342,7 @@ func newColumnProxy(t *testing.T, mode string, maxRows int, rules ...string) *Po
 	p := NewPostgresProxy(PostgresProxyConfig{ColumnRules: columnRules, MaxRows: maxRows})
 	p.catalog = &stubCatalog{tables: map[uint32]*pgTable{
 		usersOID:   {schema: "public", name: "users", columns: map[int16]string{1: "id", 2: "ssn", 3: "email"}},
-		pgStatsOID: {schema: "pg_catalog", name: "pg_stats", columns: map[int16]string{1: "most_common_vals"}},
+		pgStatsOID: {schema: "pg_catalog", name: "pg_stats", columns: map[int16]string{1: "most_common_vals", 2: "null_frac"}},
 		pgClassOID: {schema: "pg_catalog", name: "pg_class", columns: map[int16]string{1: "relname"}},
 	}}
 	return p
@@ -447,6 +447,34 @@ func TestColumnMaskingSaysWhichColumnsShowAsNull(t *testing.T) {
 		sourcedField("count", 0, 0, pgtype.Int8OID),
 	}}, dataRow([]byte("a@b.c"), nil))
 	assertTypes(t, forwarded, "RowDescription", "DataRow", "CommandComplete", "ReadyForQuery")
+}
+
+func TestColumnMaskingSaysNothingAboutComputedNullsWhileDescribingATable(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
+	query := func(fields ...pgproto3.FieldDescription) []pgproto3.BackendMessage {
+		row := &pgproto3.DataRow{}
+		for range fields {
+			row.Values = append(row.Values, []byte("1"))
+		}
+		_, forwarded := relay(p, []pgproto3.FrontendMessage{&pgproto3.Query{String: "SELECT"}}, []pgproto3.BackendMessage{
+			&pgproto3.RowDescription{Fields: fields}, row,
+			&pgproto3.CommandComplete{CommandTag: []byte("SELECT 1")}, &pgproto3.ReadyForQuery{TxStatus: 'I'},
+		})
+		return forwarded
+	}
+
+	// psql's \d reads pg_class next to a computed false AS relhasoids.
+	forwarded := query(sourcedField("relname", pgClassOID, 1, pgtype.NameOID), sourcedField("relhasoids", 0, 0, pgtype.BoolOID))
+	assertTypes(t, forwarded, "RowDescription", "DataRow", "CommandComplete", "ReadyForQuery")
+	if value := forwarded[1].(*pgproto3.DataRow).Values[1]; value != nil {
+		t.Fatalf("computed value forwarded as %q, want NULL", value)
+	}
+
+	forwarded = query(sourcedField("null_frac", pgStatsOID, 2, pgtype.Float4OID))
+	assertTypes(t, forwarded, "RowDescription", "DataRow", "NoticeResponse", "CommandComplete", "ReadyForQuery")
+
+	forwarded = query(sourcedField("id", usersOID, 1, pgtype.Int4OID), sourcedField("flag", 0, 0, pgtype.BoolOID))
+	assertTypes(t, forwarded, "RowDescription", "DataRow", "NoticeResponse", "CommandComplete", "ReadyForQuery")
 }
 
 func TestColumnMaskingLeavesEmptyValuesEmpty(t *testing.T) {

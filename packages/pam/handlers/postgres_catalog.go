@@ -150,6 +150,27 @@ func isReadableCatalog(table *pgTable, column string) bool {
 	return !sensitive || (columns != nil && !slices.Contains(columns, column))
 }
 
+// readsOnlyCatalogs reports whether every table column of a result comes from the system catalogs, as in the
+// queries client tools run to describe a table. Those compute some columns too, such as psql's false AS relhasoids,
+// and a notice that their masked values show as NULL would only confuse.
+func (p *PostgresProxy) readsOnlyCatalogs(fields []pgproto3.FieldDescription) bool {
+	found := false
+	for _, field := range fields {
+		if field.TableOID == 0 {
+			continue
+		}
+		table, err := p.resolveTable(field.TableOID)
+		if err != nil || table == nil {
+			return false
+		}
+		if _, ok := pgSensitiveCatalogColumns[table.schema]; !ok {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 func (p *PostgresProxy) resolveTable(oid uint32) (*pgTable, error) {
 	return p.catalog.lookupTable(oid)
 }
