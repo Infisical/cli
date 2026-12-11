@@ -264,7 +264,7 @@ func TestFilterCapsRowsAcrossBatches(t *testing.T) {
 	reply, kill, err := f.filterReply("getMore", "crm", getMore, gone)
 	require.NoError(t, err)
 	require.Nil(t, kill)
-	require.Equal(t, "Infisical stopped this query at 3 documents (Max Rows Returned)", str(reply, "errmsg"))
+	require.Equal(t, "Infisical stopped this query at 3 documents (Max Rows Returned). Add a limit of 3 to read the results without this error.", str(reply, "errmsg"))
 	require.Empty(t, f.returned.capped)
 }
 
@@ -282,7 +282,7 @@ func TestFilterReportsDocumentsHeldBackFromAFinishedCursor(t *testing.T) {
 	gone := marshal(t, bson.D{{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(cursorNotFoundCode)}})
 	reply, _, err = f.filterReply("getMore", "crm", getMore, gone)
 	require.NoError(t, err)
-	require.Equal(t, "Infisical stopped this query at 1 document (Max Rows Returned)", str(reply, "errmsg"))
+	require.Equal(t, "Infisical stopped this query at 1 document (Max Rows Returned). Add a limit of 1 to read the results without this error.", str(reply, "errmsg"))
 }
 
 func TestFilterChecksForMoreAfterABatchEndsAtTheCap(t *testing.T) {
@@ -297,7 +297,7 @@ func TestFilterChecksForMoreAfterABatchEndsAtTheCap(t *testing.T) {
 	reply, kill, err = f.filterReply("getMore", "crm", getMore, cursorReply(t, "nextBatch", 42, customer(3)))
 	require.NoError(t, err)
 	require.Equal(t, &cursorKill{database: "crm", collection: "customers", id: 42}, kill)
-	require.Equal(t, "Infisical stopped this query at 2 documents (Max Rows Returned)", str(reply, "errmsg"))
+	require.Equal(t, "Infisical stopped this query at 2 documents (Max Rows Returned). Add a limit of 2 to read the results without this error.", str(reply, "errmsg"))
 
 	// A cursor that had nothing left ends as usual.
 	_, _, err = f.filterReply("find", "crm", nil, cursorReply(t, "firstBatch", 42, customer(1), customer(2)))

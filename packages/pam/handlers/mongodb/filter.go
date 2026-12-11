@@ -612,7 +612,9 @@ func (f *responseFilter) answerCappedCursor(dbName string, command bson.Raw, bod
 	}
 	return bson.D{
 		{Key: "ok", Value: 0.0},
-		{Key: "errmsg", Value: fmt.Sprintf("Infisical stopped this query at %d %s (Max Rows Returned)", f.maxRows, noun)},
+		{Key: "errmsg", Value: fmt.Sprintf(
+			"Infisical stopped this query at %d %s (Max Rows Returned). Add a limit of %d to read the results without this error.",
+			f.maxRows, noun, f.maxRows)},
 	}, kill, true
 }
 
