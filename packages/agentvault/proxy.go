@@ -748,6 +748,9 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 		decision, status, code, body = decisionBlocked, http.StatusForbidden, errorCodeHostNotAllowed, err.Error()
 	case errors.Is(err, errPolicyBlocked):
 		decision, status, code, body = decisionBlocked, http.StatusForbidden, errorCodePolicyBlocked, err.Error()
+	case errors.Is(err, errResponseUnmaskable):
+		// The upstream answered, but nothing of the answer may reach the agent unmasked.
+		decision, status, code, body = decisionBlocked, http.StatusBadGateway, errorCodeResponseUnmaskable, err.Error()
 	case errors.Is(err, errBodyUnreadable):
 		// The agent's upload broke, so this is its request to retry rather than an upstream or policy failure.
 		decision, status, code, body = decisionBlocked, http.StatusBadRequest, errorCodeBadRequest, err.Error()
@@ -814,6 +817,9 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 	// exactly like one that fired.
 	if len(outcome.substituted) > 0 {
 		event = event.Strs("substituted", outcome.substituted)
+	}
+	if outcome.masked {
+		event = event.Bool("masked", true)
 	}
 	if err != nil {
 		event = event.Err(err)
@@ -933,6 +939,8 @@ type forwardOutcome struct {
 	hook        *hookOutcome
 	// Set only while the session records logs, the one place the usage is reported.
 	llm llmEndpoint
+	// The response went through the service's masking.
+	masked bool
 }
 
 func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *resolvedService, forwardOutcome, error) {
@@ -1087,6 +1095,14 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 			// can be filtered, and a legacy SSE stream watched, whatever encodings the agent accepts.
 			req.Header.Del("Accept-Encoding")
 		}
+		if matched.masking != nil {
+			// Go then asks for gzip itself and hands back the body decompressed, so it can be masked.
+			req.Header.Del("Accept-Encoding")
+			// A byte range holds part of a value, which no rule matches, so ranges would let the agent read a masked
+			// value a few bytes at a time.
+			req.Header.Del("Range")
+			req.Header.Del("If-Range")
+		}
 	}
 
 	if outcome.llm != llmEndpointNone {
@@ -1127,6 +1143,14 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 	if matched != nil && matched.kind == serviceKindMCP && (matched.allowedTools != nil || watchHookStream) {
 		if stream := hideUnlistedTools(resp, matched.allowedTools); stream != nil {
 			ps.sseStreams.watch(stream, sessionToken, matched.id, *req.URL)
+		}
+	}
+	// Last, so what the agent gets is masked whichever of the steps above rewrote or replaced the response.
+	if matched != nil && matched.masking != nil {
+		outcome.masked = true
+		if err := matched.masking.mask(resp); err != nil {
+			_ = resp.Body.Close()
+			return nil, matched, outcome, fmt.Errorf("service %q masks its responses: %w", matched.name, err)
 		}
 	}
 	return resp, matched, outcome, nil

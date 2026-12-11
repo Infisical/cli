@@ -36,6 +36,9 @@ func errCredentialNotConnected(svc *resolvedService) error {
 func checkServicePolicy(svc *resolvedService, req *http.Request) error {
 	// First, so the refusal names what the agent's owner can fix rather than a method or path rule. A removed or
 	// unconnected sign-in comes before missing personal values, which the server also sets on it for older proxies.
+	if svc.maskingUnavailable {
+		return errResponseMaskingUnavailable(svc)
+	}
 	if svc.credentialRemoved {
 		return errCredentialRemoved(svc)
 	}

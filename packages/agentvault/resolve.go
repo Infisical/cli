@@ -48,6 +48,7 @@ func newInfisicalResolver(proxyToken func() string) (*infisicalResolver, error) 
 func (r *infisicalResolver) resolve(sessionToken string, held *sessionLogGrant) (*resolveResult, error) {
 	res, err := api.CallResolveAgentVaultSession(r.client, sessionToken, api.ResolveAgentVaultSessionRequest{
 		HasSessionLogKey: held != nil,
+		Capabilities:     []string{capabilityResponseMasking},
 	})
 	if err != nil {
 		return nil, err
@@ -70,6 +71,7 @@ func (r *infisicalResolver) resolve(sessionToken string, held *sessionLogGrant) 
 		if !isNativeKind(kind) {
 			hostPatterns = parseHostPatterns(wire.HostPattern)
 		}
+		masking, maskingUnavailable := toResponseMasker(wire, kind)
 		services = append(services, &resolvedService{
 			id:                     wire.ID,
 			name:                   wire.Name,
@@ -90,6 +92,8 @@ func (r *infisicalResolver) resolve(sessionToken string, held *sessionLogGrant) 
 			credentialRemoved:      wire.CredentialRemoved,
 			credentialNotConnected: wire.CredentialNotConnected,
 			hook:                   toServiceHook(wire.Hook),
+			masking:                masking,
+			maskingUnavailable:     maskingUnavailable,
 		})
 	}
 
