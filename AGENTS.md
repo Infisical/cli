@@ -38,7 +38,7 @@ Never write: narration restating the next line; section headers inside a functio
 
 ### Agent Vault proxy
 
-**Read [packages/agentvault/AGENTS.md](packages/agentvault/AGENTS.md) before changing the proxy's doors, especially the MCP endpoint (`mcp_*.go`).**
+**Read [packages/agentvault/AGENTS.md](packages/agentvault/AGENTS.md) before changing the proxy's doors or the MCP gateway (`mcp_*.go`).**
 
 ### Agent Vault hooks
 

@@ -39,7 +39,7 @@ type sessionLogRecord struct {
 	// Set when the service's hook refused the request or failed to answer. Never the payload sent to it.
 	Hook *hookOutcome `json:"hook,omitempty"`
 	LLM  *llmDetail   `json:"llm,omitempty"`
-	// How the request reached the proxy, when not through the forward proxy: "mcp-endpoint".
+	// How the request reached the proxy, when not through the forward proxy: "mcp-gateway".
 	Via string `json:"via,omitempty"`
 	// The app the session signed in from. Never the client's self-reported clientInfo.
 	Client *sessionLogClient `json:"client,omitempty"`

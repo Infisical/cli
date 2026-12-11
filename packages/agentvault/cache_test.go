@@ -280,7 +280,7 @@ func TestAFreeLimitRefusalIsNotReResolvedEveryRequest(t *testing.T) {
 func TestABlockInInfisicalDropsTheSessionAtOnceAndIsNotASessionVerdict(t *testing.T) {
 	for _, name := range []string{accountBlockedName, organizationBlockedName} {
 		err := &api.APIError{StatusCode: 403, Name: name, ErrorMessage: "This account has been blocked."}
-		if isSessionGone(err) || isProxyTokenRejected(err) || isMCPSessionGone(err) {
+		if isSessionGone(err) || isProxyTokenRejected(err) || isProxyTypeMismatch(err) {
 			t.Fatalf("%s: a block was read as the session or the proxy being gone", name)
 		}
 

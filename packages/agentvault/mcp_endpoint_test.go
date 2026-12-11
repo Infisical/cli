@@ -280,7 +280,6 @@ func newMCPTestEndpoint(t *testing.T, upstream *fakeMCPServer, services ...*reso
 	ps := &proxyServer{transport: transport}
 	ps.cache = newSessionCache(&stubResolver{err: errSessionGone}, ps.pollInterval)
 	ps.mcpCache = newSessionCache(resolver, ps.pollInterval)
-	ps.mcpCache.sessionGone = isMCPSessionGone
 	ps.mcp = newMCPEndpoint(ps)
 	server := httptest.NewServer(ps.mcp)
 	t.Cleanup(server.Close)

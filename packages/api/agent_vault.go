@@ -22,7 +22,7 @@ type AgentVaultProxyConfig struct {
 	TrafficPolicy string `json:"trafficPolicy"`
 	AllowedHosts  string `json:"allowedHosts"`
 	PollInterval  int    `json:"pollInterval"`
-	// Nil while the MCP endpoint is off, and from older servers.
+	// Set only for an MCP gateway.
 	MCP *AgentVaultProxyMCPConfig `json:"mcp"`
 }
 
@@ -41,11 +41,19 @@ type AgentVaultProxyBootstrapRequest struct {
 	ServedCaCertificate string `json:"servedCaCertificate,omitempty"`
 }
 
+const (
+	AgentVaultProxyTypeProxy      = "proxy"
+	AgentVaultProxyTypeMCPGateway = "mcp-gateway"
+)
+
 type AgentVaultProxyBootstrapResponse struct {
-	ProxyID string                 `json:"proxyId"`
-	Name    string                 `json:"name"`
-	Config  AgentVaultProxyConfig  `json:"config"`
-	RootCa  *AgentVaultProxyRootCa `json:"rootCa"`
+	ProxyID string `json:"proxyId"`
+	Name    string `json:"name"`
+	// AgentVaultProxyTypeProxy or AgentVaultProxyTypeMCPGateway. Servers from before MCP gateways leave it empty.
+	Type   string                `json:"type"`
+	Config AgentVaultProxyConfig `json:"config"`
+	// Nil for an MCP gateway, which has no certificate authority.
+	RootCa *AgentVaultProxyRootCa `json:"rootCa"`
 }
 
 func CallAgentVaultProxyBootstrap(httpClient *resty.Client, request AgentVaultProxyBootstrapRequest) (AgentVaultProxyBootstrapResponse, error) {

@@ -30,6 +30,17 @@
     "proxy": "|string|",
     "session-token": "|string|"
   },
+  "infisical agent-vault mcp-gateway": {
+    "data-dir": "|string|",
+    "listen-host": "|string|",
+    "log-file": "|string|",
+    "log-format": "|string|console",
+    "mcp-gateway-token": "|string|",
+    "port": "|int|17324",
+    "tls-cert": "|string|",
+    "tls-enabled": "|bool|true",
+    "tls-key": "|string|"
+  },
   "infisical agent-vault proxy": {
     "ca-cert": "|string|",
     "ca-key": "|string|",
@@ -38,11 +49,6 @@
     "listen-host": "|string|",
     "log-file": "|string|",
     "log-format": "|string|console",
-    "mcp-listen-host": "|string|",
-    "mcp-port": "|int|0",
-    "mcp-tls-cert": "|string|",
-    "mcp-tls-enabled": "|bool|true",
-    "mcp-tls-key": "|string|",
     "port": "|int|17323",
     "proxy-token": "|string|",
     "socks5-allow-private-destinations": "|bool|false",
@@ -121,6 +127,17 @@
     "proxy": "|string|",
     "session-token": "|string|"
   },
+  "infisical av mcp-gateway": {
+    "data-dir": "|string|",
+    "listen-host": "|string|",
+    "log-file": "|string|",
+    "log-format": "|string|console",
+    "mcp-gateway-token": "|string|",
+    "port": "|int|17324",
+    "tls-cert": "|string|",
+    "tls-enabled": "|bool|true",
+    "tls-key": "|string|"
+  },
   "infisical av proxy": {
     "ca-cert": "|string|",
     "ca-key": "|string|",
@@ -129,11 +146,6 @@
     "listen-host": "|string|",
     "log-file": "|string|",
     "log-format": "|string|console",
-    "mcp-listen-host": "|string|",
-    "mcp-port": "|int|0",
-    "mcp-tls-cert": "|string|",
-    "mcp-tls-enabled": "|bool|true",
-    "mcp-tls-key": "|string|",
     "port": "|int|17323",
     "proxy-token": "|string|",
     "socks5-allow-private-destinations": "|bool|false",

@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	viaMCPEndpoint = "mcp-endpoint"
+	viaMCPEndpoint = "mcp-gateway"
 	mcpClientName  = "infisical-agent-vault"
 
 	mcpUpstreamIdleTTL  = 10 * time.Minute

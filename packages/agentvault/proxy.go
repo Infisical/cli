@@ -25,6 +25,8 @@ const (
 	// Not 17322: the shipped `secrets agent-proxy start` already defaults to it, and both are expected to
 	// run on one box.
 	DefaultPort = 17323
+	// Next to the proxy's, so both can run on one box.
+	DefaultMCPGatewayPort = 17324
 
 	tlsHandshakeTimeout = 10 * time.Second
 
@@ -85,11 +87,14 @@ type Options struct {
 	OwnCa      *OwnCa
 	// Nil leaves the SOCKS5 listener off.
 	Socks5 *Socks5Options
-	// Nil leaves the MCP endpoint's listener off.
+	// Set only for an MCP gateway, which then opens this listener and nothing else: no certificate authority, forward
+	// proxy or SOCKS5.
 	MCP *MCPEndpointOptions
 
 	OnReady func()
 }
+
+func (o Options) isMCPGateway() bool { return o.MCP != nil }
 
 type proxyServer struct {
 	opts  Options
@@ -278,6 +283,10 @@ func classifyGateRefusal(err error) gateRefusal {
 	if isProxyTokenRejected(err) {
 		return gateRefusal{log.Error().Err(err), decisionError, http.StatusServiceUnavailable, errorCodeProxyRevoked, proxyRevokedBody,
 			"agent-vault: refused, Infisical rejected this proxy's token"}
+	}
+	if isProxyTypeMismatch(err) {
+		return gateRefusal{log.Error().Err(err), decisionError, http.StatusServiceUnavailable, errorCodeSessionUnresolvable, "failed to resolve the session",
+			"agent-vault: refused, Infisical refused this token for a proxy's sessions. Start the proxy with a proxy token from the Proxies page"}
 	}
 	if isBlockedInInfisical(err) {
 		return gateRefusal{log.Warn(), decisionBlocked, http.StatusForbidden, errorCodeBlockedInInfisical, infisicalRefusalBody(err),
@@ -924,7 +933,7 @@ func classifyForward(resp *http.Response, outcome forwardOutcome, err error) for
 		return forwardVerdict{decisionError, http.StatusServiceUnavailable, errorCodeProxyRevoked, proxyRevokedBody, nil}
 	case isInfisicalRefusal(err):
 		return forwardVerdict{decisionBlocked, http.StatusForbidden, infisicalRefusalCode(err), infisicalRefusalBody(err), nil}
-	case isSessionGone(err), isMCPEndpointDisabled(err):
+	case isSessionGone(err):
 		return forwardVerdict{decisionBlocked, http.StatusForbidden, errorCodeSessionInvalid, sessionInvalidRefusal, nil}
 	case errors.Is(err, errSessionResolve):
 		return forwardVerdict{decisionError, http.StatusBadGateway, errorCodeSessionUnresolvable, "failed to resolve the session", nil}

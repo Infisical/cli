@@ -140,15 +140,12 @@ const (
 	listReconnect
 	listAdminBroken
 	listSessionEnded
-	listEndpointDisabled
 	listInfisicalRefused
 )
 
 // classifyExchange reads what one upstream exchange says about the service, apart from a usable reply.
 func classifyExchange(x mcpExchange, svc *resolvedService) (mcpListOutcome, string) {
 	switch {
-	case isMCPEndpointDisabled(x.err):
-		return listEndpointDisabled, ""
 	case x.verdict.code == errorCodeSessionInvalid:
 		return listSessionEnded, ""
 	case refusesInInfisical(x.verdict.code):
@@ -956,8 +953,8 @@ func (e *mcpEndpoint) serveToolsList(w http.ResponseWriter, r *http.Request, rc 
 	degraded := false
 	for _, l := range listings {
 		switch l.outcome {
-		case listSessionEnded, listEndpointDisabled:
-			rc.endSession(w, l.outcome)
+		case listSessionEnded:
+			rc.endSession(w)
 			return
 		case listInfisicalRefused:
 			rc.log.decision = decisionBlocked
@@ -1089,8 +1086,8 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 	if tool == mcpConnectTool {
 		l := rc.listService(r.Context(), svc)
 		switch l.outcome {
-		case listSessionEnded, listEndpointDisabled:
-			rc.endSession(w, l.outcome)
+		case listSessionEnded:
+			rc.endSession(w)
 			return
 		case listInfisicalRefused:
 			refuse(l.message)

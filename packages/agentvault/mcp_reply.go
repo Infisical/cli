@@ -40,7 +40,7 @@ func unreachableText(svc *resolvedService) string {
 	return fmt.Sprintf("Couldn't reach the %s MCP server. Try again in a moment.", svc.name)
 }
 
-const mcpBusyText = "The MCP endpoint is busy. Try again in a moment."
+const mcpBusyText = "The MCP gateway is busy. Try again in a moment."
 
 const inputRequiredText = "This tool needs more input from you, which Agent Vault can't pass on yet."
 
@@ -49,15 +49,9 @@ func (rc *mcpRequestCtx) writeToolError(w http.ResponseWriter, text string) {
 	writeMCPJSON(w, http.StatusOK, jsonrpcResultBody(rc.msg.id, toolErrorResult(text)))
 }
 
-// endSession answers a request whose session Infisical ended part way: 401 so the app signs in again, or 404 when
-// the endpoint itself was turned off.
-func (rc *mcpRequestCtx) endSession(w http.ResponseWriter, outcome mcpListOutcome) {
+// endSession answers a request whose session Infisical ended part way with 401, so the app signs in again.
+func (rc *mcpRequestCtx) endSession(w http.ResponseWriter) {
 	rc.log.decision = decisionBlocked
-	if outcome == listEndpointDisabled {
-		rc.log.status = http.StatusNotFound
-		http.Error(w, "404 page not found", http.StatusNotFound)
-		return
-	}
 	rc.log.status = http.StatusUnauthorized
 	writeBearerChallenge(w, rc.cfg, http.StatusUnauthorized, "invalid_token", "The access token isn't valid any more. Sign in again.")
 }
@@ -151,7 +145,7 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 					stream.send(jsonrpcResultBody(rc.msg.id, toolErrorResult("Your sign-in to Agent Vault ended. Sign in again, then retry.")))
 					return
 				}
-				rc.endSession(w, ended)
+				rc.endSession(w)
 				return
 			}
 			// A client that reads slowly holds the reply until the write deadline, so it counts against the budget
@@ -217,7 +211,7 @@ func (rc *mcpRequestCtx) callReply(svc *resolvedService, x mcpExchange) ([]byte,
 		rc.recordInbound(svc, rc.log.tool, decisionBlocked)
 	}
 	switch outcome {
-	case listSessionEnded, listEndpointDisabled:
+	case listSessionEnded:
 		return nil, outcome
 	case listInfisicalRefused:
 		return toolError(decisionBlocked, message)

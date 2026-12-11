@@ -27,51 +27,39 @@ func unauthorizedAPIError() error {
 	return &api.APIError{StatusCode: http.StatusUnauthorized, Name: infisicalUnauthorizedName}
 }
 
-func endpointDisabledAPIError() error {
-	return &api.APIError{StatusCode: http.StatusForbidden, Name: mcpEndpointDisabledName}
+func proxyTypeMismatchAPIError() error {
+	return &api.APIError{StatusCode: http.StatusForbidden, Name: proxyTypeMismatchName, ErrorMessage: "This token belongs to a proxy."}
 }
 
-func TestMCPClassifierTreatsTokenAndEndpointRefusalsAsTerminal(t *testing.T) {
+func TestMCPClassifierTreatsOnlyTokenRefusalsAsTerminal(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
 		want bool
 	}{
 		{"plain 401", unauthorizedAPIError(), true},
-		{"endpoint off", endpointDisabledAPIError(), true},
+		{"type mismatch", proxyTypeMismatchAPIError(), false},
 		{"other 403", &api.APIError{StatusCode: http.StatusForbidden, Name: "PermissionDenied"}, false},
 		{"proxy token", &api.APIError{StatusCode: http.StatusUnauthorized, Name: proxyTokenRejectedName}, false},
 		{"outage", errors.New("dial tcp: refused"), false},
 	} {
-		if got := isMCPSessionGone(tc.err); got != tc.want {
-			t.Errorf("%s: isMCPSessionGone = %v, want %v", tc.name, got, tc.want)
+		if got := isSessionGone(tc.err); got != tc.want {
+			t.Errorf("%s: isSessionGone = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+	if refreshEndedSession(proxyTypeMismatchAPIError()) {
+		t.Fatal("a type mismatch is not a verdict on the session")
 	}
 
 	resolver := &mcpTestResolver{}
 	cache := newTestCache(resolver)
-	cache.sessionGone = isMCPSessionGone
-	if !cache.endsSession(endpointDisabledAPIError()) || !cache.endsSession(unauthorizedAPIError()) {
-		t.Fatal("a credential refresh meeting either refusal must drop the session")
-	}
-	if refreshEndedSession(endpointDisabledAPIError()) {
-		t.Fatal("the forward proxy's own classifier must not change")
-	}
-
 	if _, err := cache.get("tok"); err != nil {
 		t.Fatal(err)
 	}
-	resolver.set(nil, endpointDisabledAPIError())
+	resolver.set(nil, proxyTypeMismatchAPIError())
 	cache.refresh()
-	if cache.hasSession(mcpTestSession) {
-		t.Fatal("a poll that finds the endpoint off must drop the entry")
-	}
-	calls := resolver.callCount()
-	if _, err := cache.get("tok"); !isMCPEndpointDisabled(err) {
-		t.Fatalf("get after the endpoint went off = %v", err)
-	}
-	if _, err := cache.get("tok"); !isMCPEndpointDisabled(err) || resolver.callCount() != calls+1 {
-		t.Fatalf("the refusal should be remembered: %v, %d resolves", err, resolver.callCount()-calls)
+	if !cache.hasSession(mcpTestSession) {
+		t.Fatal("a type mismatch on a poll must not drop the session")
 	}
 }
 
@@ -122,15 +110,19 @@ func TestMCPEndpointHourlyExpiryAsksTheAppToRefresh(t *testing.T) {
 	}
 }
 
-func TestMCPEndpointTurnedOffAnswersNotFound(t *testing.T) {
+func TestMCPGatewayAnswersATypeMismatchAsUnavailable(t *testing.T) {
 	up := newFakeMCPServer(t, true)
 	te := newMCPTestEndpoint(t, up, mcpEndpointService(up))
-	te.resolver.set(nil, endpointDisabledAPIError())
+	te.resolver.set(nil, proxyTypeMismatchAPIError())
 	body, header := modernCall(1, "tools/list", nil)
-	if reply := te.post(t, te.token(), body, header); reply.status != http.StatusNotFound {
-		t.Fatalf("resolve 403 AgentVaultMcpEndpointDisabled must answer 404, got %d", reply.status)
+	reply := te.post(t, te.token(), body, header)
+	if reply.status != http.StatusServiceUnavailable || reply.header.Get("WWW-Authenticate") != "" {
+		t.Fatalf("resolve 403 AgentVaultProxyTypeMismatch must answer 503 without a sign-in challenge, got %d %q", reply.status, reply.header.Get("WWW-Authenticate"))
 	}
+}
 
+func TestMCPGatewayWithoutUsableSettingsAnswersNotFound(t *testing.T) {
+	te := newMCPTestEndpoint(t, nil)
 	te.ps.setConfig(ProxyConfig{TrafficPolicy: TrafficPolicyAnyHost, PollInterval: 60})
 	for _, path := range []string{"/mcp", "/.well-known/oauth-protected-resource"} {
 		resp, err := http.Get(te.server.URL + path)
@@ -139,7 +131,7 @@ func TestMCPEndpointTurnedOffAnswersNotFound(t *testing.T) {
 		}
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusNotFound {
-			t.Fatalf("%s with the endpoint off = %d", path, resp.StatusCode)
+			t.Fatalf("%s without usable settings = %d", path, resp.StatusCode)
 		}
 	}
 }
@@ -858,11 +850,11 @@ func TestMCPListenerWarnsAboutPlainHTTPOffLoopback(t *testing.T) {
 	stop := make(chan struct{})
 	defer close(stop)
 
-	logMCPListening(&MCPEndpointOptions{Port: 1, ListenHost: "127.0.0.1"}, listener, stop)
+	logMCPListening(&MCPEndpointOptions{Port: 1, ListenHost: "127.0.0.1"}, listener, startup{}, stop)
 	if strings.Contains(logs.String(), "plain HTTP") {
 		t.Fatalf("warned on loopback: %s", logs.String())
 	}
-	logMCPListening(&MCPEndpointOptions{Port: 1}, listener, stop)
+	logMCPListening(&MCPEndpointOptions{Port: 1}, listener, startup{}, stop)
 	if !strings.Contains(logs.String(), "plain HTTP") {
 		t.Fatalf("no warning for all interfaces: %s", logs.String())
 	}
@@ -885,13 +877,13 @@ func TestMCPResolverUsesTheAccessTokenHeader(t *testing.T) {
 func TestMCPListenerServesTLSWithHTTP2(t *testing.T) {
 	logs := captureLogs(t)
 	certPEM, keyPEM, pool := selfSignedListenerCert(t, "localhost", time.Now().Add(5*24*time.Hour))
-	cert, err := LoadMCPListenerCert(OwnCaInput{Cert: certPEM, CertSource: "--mcp-tls-cert", Key: keyPEM, KeySource: "--mcp-tls-key"})
+	cert, err := LoadMCPListenerCert(OwnCaInput{Cert: certPEM, CertSource: "--tls-cert", Key: keyPEM, KeySource: "--tls-key"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cert.check(time.Now())
-	if !strings.Contains(logs.String(), `"door":"mcp"`) || !strings.Contains(logs.String(), "MCP endpoint's certificate expires") {
-		t.Fatalf("the expiry warning should name the MCP endpoint: %s", logs.String())
+	if !strings.Contains(logs.String(), `"door":"mcp"`) || !strings.Contains(logs.String(), "MCP gateway's certificate expires") || !strings.Contains(logs.String(), "restart the MCP gateway") {
+		t.Fatalf("the expiry warning should name the MCP gateway: %s", logs.String())
 	}
 
 	te := newMCPTestEndpoint(t, nil)
@@ -1111,7 +1103,6 @@ func newReauthEndpoint(t *testing.T, allowed map[string]bool) (*mcpTestEndpoint,
 	svc.allowedTools = allowed
 	te := newMCPTestEndpoint(t, up, svc)
 	te.ps.mcpCache = newSessionCache(reauthRefresher{te.resolver}, te.ps.pollInterval)
-	te.ps.mcpCache.sessionGone = isMCPSessionGone
 	return te, svc
 }
 
@@ -1720,7 +1711,7 @@ func TestMCPEndpointCapsListensAcrossSessions(t *testing.T) {
 	}
 	body, header := modernCall(1, "subscriptions/listen", nil)
 	reply := te.post(t, te.token(), body, header)
-	if reply.status != http.StatusTooManyRequests || !strings.Contains(reply.body, "Too many subscriptions are open on this proxy") {
+	if reply.status != http.StatusTooManyRequests || !strings.Contains(reply.body, "Too many subscriptions are open on this MCP gateway") {
 		t.Fatalf("listen with every slot taken = %d %s", reply.status, reply.body)
 	}
 	te.ps.mcp.listens.mu.Lock()
@@ -2074,7 +2065,7 @@ func TestMCPEndpointRefusesNewRequestsOnceShuttingDown(t *testing.T) {
 	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue"})
 	reply := te.post(t, te.token(), body, header)
 	if reply.status != http.StatusServiceUnavailable || reply.header.Get("Retry-After") != mcpUnavailableRetry ||
-		!strings.Contains(reply.body, "The proxy is shutting down. Try again in a moment.") {
+		!strings.Contains(reply.body, "The MCP gateway is shutting down. Try again in a moment.") {
 		t.Fatalf("reply = %d %v: %s", reply.status, reply.header, reply.body)
 	}
 	if len(up.seen()) != 0 {
@@ -2548,8 +2539,8 @@ func TestMCPEndpointAnswersOutsideTheMCPPathWithAWriteDeadline(t *testing.T) {
 	check("an unknown path", "/nothing")
 
 	te.ps.setConfig(ProxyConfig{TrafficPolicy: TrafficPolicyAnyHost, PollInterval: 60})
-	check("the endpoint turned off", mcpEndpointPath)
-	check("discovery with the endpoint off", prmPath)
+	check("without usable settings", mcpEndpointPath)
+	check("discovery without usable settings", prmPath)
 }
 
 func TestMCPToolReplyCountsAgainstTheBudgetUntilWritten(t *testing.T) {

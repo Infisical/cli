@@ -143,8 +143,6 @@ type credentialRefresher interface {
 type sessionCache struct {
 	resolver     sessionResolver
 	pollInterval func() time.Duration
-	// Whether a resolve error says the session is over, which drops its entry at once. Nil is isSessionGone.
-	sessionGone func(error) bool
 
 	// Concurrent misses for one session share a single resolve rather than each posting to Infisical.
 	inflight singleflight.Group
@@ -201,26 +199,6 @@ func newSessionCache(resolver sessionResolver, pollInterval func() time.Duration
 		failedRefreshes: make(map[string]refusedEntry),
 		reportedScopes:  make(map[string]refusedEntry),
 	}
-}
-
-func (c *sessionCache) gone(err error) bool {
-	if c.sessionGone != nil {
-		return c.sessionGone(err)
-	}
-	return isSessionGone(err)
-}
-
-// The refusals that drop the session's credentials when a credential refresh meets them.
-func (c *sessionCache) endsSession(err error) bool {
-	if refreshEndedSession(err) {
-		return true
-	}
-	return c.sessionGone != nil && c.sessionGone(err) && !isAPINotFound(err)
-}
-
-func isAPINotFound(err error) bool {
-	var apiErr *api.APIError
-	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
 }
 
 // Whether the cache holds a live entry for the session Infisical calls id.
@@ -289,18 +267,13 @@ func isProxyTokenRejected(err error) bool {
 // month resets.
 const freeLimitReachedName = "AgentVaultFreeLimitReached"
 
-// The name the server puts on a refusal because the proxy's MCP endpoint is turned off in Infisical. It ends
-// every session asking through the endpoint, which then answers as if it weren't there.
-const mcpEndpointDisabledName = "AgentVaultMcpEndpointDisabled"
+// The name the server puts on a 403 for a token used for the wrong kind of session: a proxy's token on the MCP
+// gateway's routes, or the reverse. Not a verdict on the session, and the right command never meets it.
+const proxyTypeMismatchName = "AgentVaultProxyTypeMismatch"
 
-func isMCPEndpointDisabled(err error) bool {
+func isProxyTypeMismatch(err error) bool {
 	var apiErr *api.APIError
-	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && apiErr.Name == mcpEndpointDisabledName
-}
-
-// The MCP endpoint's sessions also end when the endpoint is turned off in Infisical.
-func isMCPSessionGone(err error) bool {
-	return isSessionGone(err) || isMCPEndpointDisabled(err)
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && apiErr.Name == proxyTypeMismatchName
 }
 
 func isFreeLimitReached(err error) bool {
@@ -455,7 +428,7 @@ func (c *sessionCache) lookup(sessionToken string, admit func() bool) (cacheLook
 		if err != nil {
 			// A rejected proxy token is remembered too: the poll loop exits after two such heartbeats, but
 			// until then every agent request would otherwise cost a resolve.
-			if c.gone(err) || isProxyTokenRejected(err) || isInfisicalRefusal(err) {
+			if isSessionGone(err) || isProxyTokenRejected(err) || isInfisicalRefusal(err) {
 				c.mu.Lock()
 				c.rememberRefusalLocked(key, err)
 				c.forgetLocked(key, true)
@@ -656,7 +629,7 @@ func (c *sessionCache) handleRefreshFailure(key string, err error) {
 	entry, ok := c.entries[key]
 	if !ok {
 		// A pinned session whose entry is gone is still polled, and a verdict on it still ends its connections.
-		if c.pinnedLocked(key) && (isProxyTokenRejected(err) || c.gone(err) || isInfisicalRefusal(err)) {
+		if c.pinnedLocked(key) && (isProxyTokenRejected(err) || isSessionGone(err) || isInfisicalRefusal(err)) {
 			c.forgetLocked(key, true)
 		}
 		return
@@ -669,7 +642,7 @@ func (c *sessionCache) handleRefreshFailure(key string, err error) {
 		c.forgetLocked(key, true)
 		return
 	}
-	if c.gone(err) {
+	if isSessionGone(err) {
 		log.Debug().Err(err).Str("sessionId", entry.sessionID).Msg("agent-vault: session no longer valid, dropping")
 		c.forgetLocked(key, true)
 		return
@@ -789,7 +762,7 @@ func (c *sessionCache) refreshCredential(sessionToken, serviceID, hostPattern st
 			c.rememberRefreshFailure(flightKey, err)
 			// Dropped and refused the way lookup would, so the agent's next request is turned away at once
 			// rather than served from the entry until the next poll.
-			if c.endsSession(err) {
+			if refreshEndedSession(err) {
 				c.dropSession(key, err)
 			}
 			return nil, err

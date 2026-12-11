@@ -68,11 +68,10 @@ const (
 // shorten it.
 var mcpBodyReadTimeout = 60 * time.Second
 
-// MCPEndpointOptions turns on the MCP endpoint's listener. Whether it answers is Infisical's setting: with the
-// endpoint off there, every path is a 404.
+// MCPEndpointOptions is an MCP gateway's listener.
 type MCPEndpointOptions struct {
 	Port int
-	// Empty binds every interface. Never inherits the forward proxy's --listen-host.
+	// Empty binds every interface.
 	ListenHost string
 	// Nil serves plain HTTP, for a TLS terminator or tunnel in front.
 	Cert *ListenerCert
@@ -115,7 +114,7 @@ func checkedMCPConfig(cfg MCPConfig) MCPConfig {
 	key := cfg.PublicURL + "\x00" + cfg.AuthorizationServer
 	if last, _ := lastInvalidMCPConfig.Load().(string); last != key {
 		lastInvalidMCPConfig.Store(key)
-		log.Error().Msgf("agent-vault: the MCP endpoint is turned on in Infisical but %s, so it stays off", problem)
+		log.Error().Msgf("agent-vault: the MCP gateway's settings in Infisical can't be served because %s, so it answers 404 until they change", problem)
 	}
 	return MCPConfig{}
 }
@@ -247,11 +246,11 @@ func listenMCP(opts *MCPEndpointOptions) (net.Listener, error) {
 	addr := net.JoinHostPort(opts.ListenHost, strconv.Itoa(opts.Port))
 	raw, err := net.Listen("tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("failed to listen for the MCP endpoint on %s: %w", addr, err)
+		return nil, fmt.Errorf("failed to listen for the MCP gateway on %s: %w", addr, err)
 	}
 	limited := newLimitListener(raw, mcpMaxConns, func() {
 		log.Warn().Int("limit", mcpMaxConns).Str("door", "mcp").
-			Msg("agent-vault: MCP endpoint connection limit reached, new connections are waiting for a slot")
+			Msg("agent-vault: MCP gateway connection limit reached, new connections are waiting for a slot")
 	})
 	if opts.Cert != nil {
 		return tls.NewListener(limited, mcpTLSConfig(opts.Cert)), nil
@@ -267,7 +266,7 @@ func (e *mcpEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// lose its reply when the process exits, and the app's retry would make the change twice.
 	select {
 	case <-e.closing:
-		e.writeUnavailable(w, "The proxy is shutting down. Try again in a moment.", mcpUnavailableRetry)
+		e.writeUnavailable(w, "The MCP gateway is shutting down. Try again in a moment.", mcpUnavailableRetry)
 		return
 	default:
 	}
@@ -323,7 +322,7 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 
 	if !originAllowed(r, cfg) {
 		entry.status, entry.reason = http.StatusForbidden, "origin"
-		writeMCPJSON(w, http.StatusForbidden, jsonrpcErrorBody(nil, jsonrpcInvalidRequest, "This origin may not call the MCP endpoint.", nil))
+		writeMCPJSON(w, http.StatusForbidden, jsonrpcErrorBody(nil, jsonrpcInvalidRequest, "This origin may not call the MCP gateway.", nil))
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -376,10 +375,6 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 	case err == nil:
 		e.budget.recordSuccess(claims.TokenVersionID)
 		rc.found = found
-	case isMCPEndpointDisabled(err):
-		entry.status, entry.reason = http.StatusNotFound, "endpoint turned off in Infisical"
-		http.NotFound(w, r)
-		return
 	case isSessionGone(err):
 		entry.status, entry.reason = http.StatusUnauthorized, "Infisical refused the token"
 		writeBearerChallenge(w, cfg, http.StatusUnauthorized, "invalid_token", "The access token isn't valid any more. Sign in again.")
@@ -392,8 +387,13 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 		e.writeUnavailable(w, "Too many sign-ins are being checked right now. Try again in a moment.", "1")
 		return
 	case isProxyTokenRejected(err):
-		entry.decision, entry.status, entry.reason = decisionError, http.StatusServiceUnavailable, "Infisical rejected this proxy's token"
-		e.writeUnavailable(w, "This Agent Vault proxy can't serve requests right now.", mcpUnavailableRetry)
+		entry.decision, entry.status, entry.reason = decisionError, http.StatusServiceUnavailable, "Infisical rejected this MCP gateway's token"
+		e.writeUnavailable(w, "This Agent Vault MCP gateway can't serve requests right now.", mcpUnavailableRetry)
+		return
+	case isProxyTypeMismatch(err):
+		entry.decision, entry.status, entry.reason = decisionError, http.StatusServiceUnavailable, "Infisical refused this token for the MCP gateway"
+		log.Error().Err(err).Msg("agent-vault: Infisical refused this token for an MCP gateway's sessions. Start it with an MCP gateway token from the MCP Gateways page")
+		e.writeUnavailable(w, "This Agent Vault MCP gateway can't serve requests right now.", mcpUnavailableRetry)
 		return
 	default:
 		entry.decision, entry.status, entry.reason = decisionError, http.StatusServiceUnavailable, "Infisical unreachable"
@@ -414,9 +414,9 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 		writeMCPHTTPError(w, nil, fail)
 		return
 	}
-	// The body may have taken a while: a call must not go out after the endpoint was turned off or moved.
+	// The body may have taken a while: a call must not go out after the public URL moved.
 	if now := e.ps.currentConfig().MCP; !now.Enabled || now.PublicURL != cfg.PublicURL {
-		entry.status, entry.reason = http.StatusNotFound, "endpoint turned off in Infisical"
+		entry.status, entry.reason = http.StatusNotFound, "public URL changed in Infisical"
 		http.NotFound(w, r)
 		return
 	}
@@ -823,7 +823,7 @@ func (e *mcpEndpoint) serveListen(w http.ResponseWriter, r *http.Request, rc *mc
 		defer func() { <-e.listenSlots }()
 	default:
 		rc.log.status = http.StatusTooManyRequests
-		writeMCPJSON(w, http.StatusTooManyRequests, jsonrpcErrorBody(rc.msg.id, jsonrpcInternalError, "Too many subscriptions are open on this proxy. Try again later.", nil))
+		writeMCPJSON(w, http.StatusTooManyRequests, jsonrpcErrorBody(rc.msg.id, jsonrpcInternalError, "Too many subscriptions are open on this MCP gateway. Try again later.", nil))
 		return
 	}
 	// The stream can stay open for mcpListenMaxLife and needs only the request's id, so the body is let go first.

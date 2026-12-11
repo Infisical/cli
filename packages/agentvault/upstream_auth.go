@@ -121,7 +121,7 @@ func (ps *proxyServer) handleUpstreamAuth(sessions *sessionCache, upstream http.
 		_ = resp.Body.Close()
 		fresh, status, err := sessions.refreshCredential(sessionToken, svc.id, svc.hostPattern, sent)
 		// forwardHTTP answers these as it does for any request on a revoked session or proxy.
-		if sessions.endsSession(err) {
+		if refreshEndedSession(err) {
 			return nil, err
 		}
 		var notRecovered *refreshNotRecoveredError
