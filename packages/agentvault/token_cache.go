@@ -29,6 +29,8 @@ type tokenCacheEntry struct {
 	Name      string      `json:"name"`
 	Config    ProxyConfig `json:"config"`
 	OwnCa     bool        `json:"ownCa"`
+	// An MCP gateway has no certificate authority, so none is saved beside its settings.
+	MCPGateway bool `json:"mcpGateway,omitempty"`
 }
 
 type tokenCache struct {
@@ -46,7 +48,8 @@ func newTokenCache(dataDir, proxyToken string) *tokenCache {
 
 func (c *tokenCache) path(name string) string { return filepath.Join(c.dir, name) }
 
-// The operator's own key is never copied here: they pass it on every start anyway.
+// The operator's own key is never copied here: they pass it on every start anyway. A nil ca saves an MCP gateway's
+// settings, which have none.
 func (c *tokenCache) save(state persistedState, ca *caManager, ownCa bool) error {
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return err
@@ -59,7 +62,7 @@ func (c *tokenCache) save(state persistedState, ca *caManager, ownCa bool) error
 		return err
 	}
 
-	if ownCa {
+	if ownCa || ca == nil {
 		for _, name := range []string{caKeyFile, caCertFile} {
 			if err := removeIfExists(c.path(name)); err != nil {
 				return err
@@ -79,11 +82,12 @@ func (c *tokenCache) save(state persistedState, ca *caManager, ownCa bool) error
 	}
 
 	c.entry = tokenCacheEntry{
-		TokenHash: c.tokenHash,
-		ProxyID:   state.ProxyID,
-		Name:      state.ProxyName,
-		Config:    state.Config,
-		OwnCa:     ownCa,
+		TokenHash:  c.tokenHash,
+		ProxyID:    state.ProxyID,
+		Name:       state.ProxyName,
+		Config:     state.Config,
+		OwnCa:      ownCa,
+		MCPGateway: ca == nil,
 	}
 	return c.writeEntry()
 }
@@ -103,7 +107,7 @@ func (c *tokenCache) saveState(state persistedState) error {
 	return c.writeEntry()
 }
 
-func (c *tokenCache) load(proxyToken string, own *OwnCa) (persistedState, *caManager, error) {
+func (c *tokenCache) load(proxyToken string, own *OwnCa, gateway bool) (persistedState, *caManager, error) {
 	data, err := os.ReadFile(c.path(tokenCacheSettings))
 	if err != nil {
 		return persistedState{}, nil, err
@@ -115,12 +119,17 @@ func (c *tokenCache) load(proxyToken string, own *OwnCa) (persistedState, *caMan
 	if entry.TokenHash != c.tokenHash {
 		return persistedState{}, nil, fmt.Errorf("the settings saved in %s belong to a different proxy token", c.dir)
 	}
-	if !usableProxyConfig(entry.Config) {
+	if entry.MCPGateway != gateway {
+		return persistedState{}, nil, fmt.Errorf("the settings saved in %s belong to a different kind of token", c.dir)
+	}
+	config, ok := usableConfig(entry.Config, gateway)
+	if !ok {
 		return persistedState{}, nil, fmt.Errorf("the settings saved in %s are not usable", c.dir)
 	}
 
 	var ca *caManager
 	switch {
+	case gateway:
 	case own != nil:
 		ca = newCaManager(own.key, own.cert)
 	case entry.OwnCa:
@@ -147,7 +156,7 @@ func (c *tokenCache) load(proxyToken string, own *OwnCa) (persistedState, *caMan
 		ProxyID:     entry.ProxyID,
 		ProxyName:   entry.Name,
 		AccessToken: proxyToken,
-		Config:      entry.Config,
+		Config:      config,
 	}, ca, nil
 }
 

@@ -66,24 +66,7 @@ not un-intercepted.`,
 			util.HandleError(err)
 		}
 
-		logFormat, err := cmd.Flags().GetString("log-format")
-		if err != nil {
-			util.HandleError(err, "Unable to read --log-format")
-		}
-		logFile, err := cmd.Flags().GetString("log-file")
-		if err != nil {
-			util.HandleError(err, "Unable to read --log-file")
-		}
-
-		writer, err := BuildAgentProxyLogWriter(logFormat, logFile)
-		if err != nil {
-			util.HandleError(err, "Unable to configure logging")
-		}
-		log.Logger = zerolog.New(agentvault.RedactPayloadLogFields(writer)).With().Timestamp().Logger()
-
-		for _, warning := range in.warnings {
-			log.Warn().Msg("agent-vault: " + warning)
-		}
+		logFormat := setUpAgentVaultLogging(cmd, in.warnings)
 
 		opts := agentvault.Options{
 			Port:       in.port,
@@ -110,6 +93,89 @@ not un-intercepted.`,
 			util.HandleError(err, "Agent Vault proxy failed")
 		}
 	},
+}
+
+var agentVaultMCPGatewayCmd = &cobra.Command{
+	Use:   "mcp-gateway",
+	Short: "Run an Agent Vault MCP gateway",
+	Long: `Run an Agent Vault MCP gateway.
+
+An MCP gateway lets apps you don't run, such as Claude or ChatGPT, use your members' MCP services. Each
+member signs in to Infisical from the app, and the MCP gateway attaches the real credential on the way out,
+so the app never holds a secret.
+
+Start the MCP gateway with the MCP gateway token shown when it was created or its token was last rotated.
+On a shared host, pass the token in INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN rather than --mcp-gateway-token,
+which other users can read from the process list.
+
+The MCP gateway listens on --port (default 17324) on all interfaces, and serves TLS with the certificate
+you pass in --tls-cert and --tls-key. To put a TLS terminator or tunnel in front of it instead, pass
+--tls-enabled=false to serve plain HTTP. Apps reach it at the public URL set for it in Infisical, so point
+that URL at this port.
+
+After each start the MCP gateway saves its settings under --data-dir, when that directory is writable, and
+uses them only if Infisical can't be reached on a later start with the same token.
+
+Every flag except --log-format and --log-file can also be set with an environment variable:
+INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN, INFISICAL_AGENT_VAULT_MCP_GATEWAY_PORT,
+INFISICAL_AGENT_VAULT_MCP_GATEWAY_LISTEN_HOST, INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_CERT,
+INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_KEY, INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_ENABLED and
+INFISICAL_AGENT_VAULT_MCP_GATEWAY_DATA_DIR.`,
+	Example: `  INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN=eyJhb... infisical agent-vault mcp-gateway --domain https://app.infisical.com --tls-cert mcp.pem --tls-key mcp-key.pem
+  INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN=eyJhb... infisical agent-vault mcp-gateway --domain https://app.infisical.com --tls-enabled=false
+  INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN=eyJhb... infisical agent-vault mcp-gateway --port 8080 --listen-host 127.0.0.1 --tls-enabled=false`,
+	DisableFlagsInUseLine: true,
+	Args:                  cobra.NoArgs,
+	Run: func(cmd *cobra.Command, args []string) {
+		in, err := readAgentVaultMCPGatewayInputs(cmd)
+		if err != nil {
+			util.HandleError(err)
+		}
+
+		logFormat := setUpAgentVaultLogging(cmd, in.warnings)
+
+		opts := agentvault.Options{
+			DataDir: in.dataDir,
+			MCP:     in.mcp,
+			OnReady: func() {
+				Telemetry.CaptureEventAsync("cli-command:agent-vault mcp-gateway", posthog.NewProperties().
+					Set("version", util.CLI_VERSION).
+					Set("platform", runtime.GOOS).
+					Set("customPort", in.mcp.Port != agentvault.DefaultMCPGatewayPort).
+					Set("customListenHost", in.mcp.ListenHost != "").
+					Set("customDataDir", in.dataDir != "").
+					Set("ownCert", in.mcp.Cert != nil).
+					Set("logFormat", logFormat))
+			},
+		}
+
+		if err := agentvault.Start(opts, in.token); err != nil {
+			util.HandleError(err, "Agent Vault MCP gateway failed")
+		}
+	},
+}
+
+// Returns the log format for telemetry. Warnings are logged here because the logger is set up here.
+func setUpAgentVaultLogging(cmd *cobra.Command, warnings []string) string {
+	logFormat, err := cmd.Flags().GetString("log-format")
+	if err != nil {
+		util.HandleError(err, "Unable to read --log-format")
+	}
+	logFile, err := cmd.Flags().GetString("log-file")
+	if err != nil {
+		util.HandleError(err, "Unable to read --log-file")
+	}
+
+	writer, err := BuildAgentProxyLogWriter(logFormat, logFile)
+	if err != nil {
+		util.HandleError(err, "Unable to configure logging")
+	}
+	log.Logger = zerolog.New(agentvault.RedactPayloadLogFields(writer)).With().Timestamp().Logger()
+
+	for _, warning := range warnings {
+		log.Warn().Msg("agent-vault: " + warning)
+	}
+	return logFormat
 }
 
 type agentVaultProxyInputs struct {
@@ -200,6 +266,99 @@ func readAgentVaultProxyInputs(cmd *cobra.Command) (agentVaultProxyInputs, error
 	return in, nil
 }
 
+type agentVaultMCPGatewayInputs struct {
+	token    string
+	dataDir  string
+	mcp      *agentvault.MCPEndpointOptions
+	warnings []string
+}
+
+// Warnings are returned rather than logged because the logger is configured after this runs.
+func readAgentVaultMCPGatewayInputs(cmd *cobra.Command) (agentVaultMCPGatewayInputs, error) {
+	var in agentVaultMCPGatewayInputs
+
+	token, tokenSource, err := agentVaultFlagOrEnv(cmd, "mcp-gateway-token", "INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN")
+	if err != nil {
+		return in, err
+	}
+	if tokenSource == "--mcp-gateway-token" {
+		in.warnings = append(in.warnings, "--mcp-gateway-token is visible in the process list; prefer the env var INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN")
+	}
+	in.token = token
+
+	if in.dataDir, _, err = agentVaultFlagOrEnv(cmd, "data-dir", "INFISICAL_AGENT_VAULT_MCP_GATEWAY_DATA_DIR"); err != nil {
+		return in, err
+	}
+
+	port, portSource, _, err := agentVaultPortFlagOrEnv(cmd, "port", "INFISICAL_AGENT_VAULT_MCP_GATEWAY_PORT")
+	if err != nil {
+		return in, err
+	}
+	listenHost, listenHostSource, err := agentVaultFlagOrEnv(cmd, "listen-host", "INFISICAL_AGENT_VAULT_MCP_GATEWAY_LISTEN_HOST")
+	if err != nil {
+		return in, err
+	}
+	tlsCert, tlsCertSource, err := agentVaultFlagOrEnv(cmd, "tls-cert", "INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_CERT")
+	if err != nil {
+		return in, err
+	}
+	tlsKey, tlsKeySource, err := agentVaultFlagOrEnv(cmd, "tls-key", "INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_KEY")
+	if err != nil {
+		return in, err
+	}
+	tlsEnabled, tlsEnabledSource, _, err := agentVaultBoolFlagOrEnv(cmd, "tls-enabled", "INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_ENABLED", true)
+	if err != nil {
+		return in, err
+	}
+
+	// 0 is not "any free port" here: apps reach the MCP gateway at the public URL set in Infisical, which names a
+	// port someone has to point at this one.
+	if port < 1 || port > 65535 {
+		return in, fmt.Errorf("%s must be between 1 and 65535, got %d", portSource, port)
+	}
+
+	opts := &agentvault.MCPEndpointOptions{Port: port}
+	if opts.ListenHost, err = hostOnly(listenHost, listenHostSource); err != nil {
+		return in, err
+	}
+	if opts.ListenHost == "" && (listenHost != "" || cmd.Flags().Changed("listen-host")) {
+		source := listenHostSource
+		if listenHost == "" {
+			source = "--listen-host"
+		}
+		return in, fmt.Errorf("%s is empty; pass an address such as 127.0.0.1, or leave it out to listen on all interfaces", source)
+	}
+
+	switch {
+	case tlsCert != "" && tlsKey == "":
+		return in, fmt.Errorf("%s and --tls-key go together", tlsCertSource)
+	case tlsCert == "" && tlsKey != "":
+		return in, fmt.Errorf("--tls-cert and %s go together", tlsKeySource)
+	}
+	// Apps send sign-in tokens to this port, so plain HTTP is something the operator asks for, not what a
+	// forgotten certificate turns into.
+	if tlsEnabled && tlsCert == "" {
+		return in, errors.New("--tls-cert and --tls-key are required, or pass --tls-enabled=false to serve plain HTTP behind a TLS terminator")
+	}
+	if !tlsEnabled && tlsCert != "" {
+		return in, fmt.Errorf("--tls-cert and --tls-key don't apply with %s=false; leave them out to serve plain HTTP, or drop %s to serve TLS", tlsEnabledSource, tlsEnabledSource)
+	}
+	if tlsCert != "" {
+		if tlsKeySource == "--tls-key" && strings.Contains(tlsKey, "-----BEGIN ") {
+			in.warnings = append(in.warnings, "--tls-key is visible in the process list; prefer the env var INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_KEY")
+		}
+		opts.Cert, err = agentvault.LoadMCPListenerCert(agentvault.OwnCaInput{
+			Cert: tlsCert, CertSource: tlsCertSource,
+			Key: tlsKey, KeySource: tlsKeySource,
+		})
+		if err != nil {
+			return in, err
+		}
+	}
+	in.mcp = opts
+	return in, nil
+}
+
 func readAgentVaultSocks5Inputs(cmd *cobra.Command, in *agentVaultProxyInputs) (*agentvault.Socks5Options, error) {
 	port, portSource, portSet, err := agentVaultPortFlagOrEnv(cmd, "socks5-port", "INFISICAL_AGENT_VAULT_SOCKS5_PORT")
 	if err != nil {
@@ -217,7 +376,7 @@ func readAgentVaultSocks5Inputs(cmd *cobra.Command, in *agentVaultProxyInputs) (
 	if err != nil {
 		return nil, err
 	}
-	allowPrivate, allowPrivateSource, err := agentVaultBoolFlagOrEnv(cmd, "socks5-allow-private-destinations", "INFISICAL_AGENT_VAULT_SOCKS5_ALLOW_PRIVATE_DESTINATIONS")
+	allowPrivate, allowPrivateSource, _, err := agentVaultBoolFlagOrEnv(cmd, "socks5-allow-private-destinations", "INFISICAL_AGENT_VAULT_SOCKS5_ALLOW_PRIVATE_DESTINATIONS", false)
 	if err != nil {
 		return nil, err
 	}
@@ -333,25 +492,25 @@ func agentVaultPortFlagOrEnv(cmd *cobra.Command, flag, env string) (port int, so
 	return port, "--" + flag, false, nil
 }
 
-// Stricter than util.GetBoolFlagOrEnv, which turns an unreadable value into false with a warning: this switch
-// turns a protection off, so a value that says neither must stop the start rather than be guessed at.
-func agentVaultBoolFlagOrEnv(cmd *cobra.Command, flag, env string) (value bool, source string, err error) {
+// Stricter than util.GetBoolFlagOrEnv, which turns an unreadable value into false with a warning: these switches
+// turn a protection off, so a value that says neither must stop the start rather than be guessed at.
+func agentVaultBoolFlagOrEnv(cmd *cobra.Command, flag, env string, def bool) (value bool, source string, set bool, err error) {
 	if cmd.Flags().Changed(flag) {
 		value, err = cmd.Flags().GetBool(flag)
 		if err != nil {
-			return false, "", fmt.Errorf("unable to read --%s: %w", flag, err)
+			return false, "", true, fmt.Errorf("unable to read --%s: %w", flag, err)
 		}
-		return value, "--" + flag, nil
+		return value, "--" + flag, true, nil
 	}
 	switch raw := strings.ToLower(strings.TrimSpace(os.Getenv(env))); raw {
 	case "":
-		return false, "--" + flag, nil
+		return def, "--" + flag, false, nil
 	case "true", "1":
-		return true, env, nil
+		return true, env, true, nil
 	case "false", "0":
-		return false, env, nil
+		return false, env, true, nil
 	default:
-		return false, env, fmt.Errorf("%s must be true, false, 1 or 0, got %q", env, raw)
+		return false, env, true, fmt.Errorf("%s must be true, false, 1 or 0", env)
 	}
 }
 
@@ -369,8 +528,10 @@ func agentVaultFlagOrEnv(cmd *cobra.Command, flag, env string) (value, source st
 
 func init() {
 	addAgentVaultProxyFlags(agentVaultProxyCmd)
+	addAgentVaultMCPGatewayFlags(agentVaultMCPGatewayCmd)
 
 	agentVaultCmd.AddCommand(agentVaultProxyCmd)
+	agentVaultCmd.AddCommand(agentVaultMCPGatewayCmd)
 	RootCmd.AddCommand(agentVaultCmd)
 }
 
@@ -397,10 +558,31 @@ func addAgentVaultProxyFlags(cmd *cobra.Command) {
 	_ = cmd.Flags().MarkDeprecated("enrollment-token", "start the proxy with --proxy-token instead")
 }
 
+func addAgentVaultMCPGatewayFlags(cmd *cobra.Command) {
+	cmd.Flags().String("mcp-gateway-token", "", "token from Infisical that starts this MCP gateway")
+	cmd.Flags().String("data-dir", "",
+		fmt.Sprintf("where the MCP gateway saves its settings for starts while Infisical can't be reached (default: %s)", defaultMCPGatewayDataDirHelp()))
+	cmd.Flags().Int("port", agentvault.DefaultMCPGatewayPort, "port apps connect to; point the public URL set in Infisical at it")
+	cmd.Flags().String("listen-host", "", "host or IP address the MCP gateway listens on, such as 127.0.0.1 (default: all interfaces)")
+	cmd.Flags().String("tls-cert", "", "certificate to serve TLS with: PEM, base64 PEM or file path")
+	cmd.Flags().String("tls-key", "", "private key for --tls-cert: PEM, base64 PEM or file path")
+	cmd.Flags().Bool("tls-enabled", true, "serve TLS with --tls-cert and --tls-key; false serves plain HTTP, for a TLS terminator or tunnel in front")
+	cmd.Flags().String("log-format", "console", "log output format: console | json")
+	cmd.Flags().String("log-file", "", "path to also write logs to")
+}
+
 func defaultDataDirHelp() string {
 	dir, err := agentvault.DefaultDataDir()
 	if err != nil {
 		return "~/.infisical/agent-vault"
+	}
+	return dir
+}
+
+func defaultMCPGatewayDataDirHelp() string {
+	dir, err := agentvault.DefaultMCPGatewayDataDir()
+	if err != nil {
+		return "~/.infisical/agent-vault-mcp-gateway"
 	}
 	return dir
 }

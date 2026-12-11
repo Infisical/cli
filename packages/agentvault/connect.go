@@ -45,6 +45,8 @@ const sessionInvalidRefusal = "the session is no longer valid, or it belongs to 
 
 const freeLimitReachedRefusal = "This organization used its free Agent Vault requests for this month"
 
+const blockedInInfisicalRefusal = "This account or organization is blocked in Infisical"
+
 // SessionInvalid is true when the proxy refused because the session itself can't be used any more. A service refusal
 // is the same 403, so the code tells them apart.
 func (e *ProxyRefusedError) SessionInvalid() bool {

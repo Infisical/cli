@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"golang.org/x/sync/singleflight"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -89,6 +90,13 @@ type resolvedService struct {
 	credentialNotConnected bool
 	// Asked before the credential is attached. Nil when the service has none.
 	hook *serviceHook
+	// Where an MCP service's server is, for the MCP endpoint. Nil for other services and from older servers.
+	mcp *mcpServer
+}
+
+type mcpServer struct {
+	url       *url.URL
+	transport string
 }
 
 // lastSeen and fetchedAt are wall-clock (Round(0)) so time asleep counts toward the grace and idle windows.
@@ -193,6 +201,31 @@ func newSessionCache(resolver sessionResolver, pollInterval func() time.Duration
 	}
 }
 
+// Whether the cache holds a live entry for the session Infisical calls id.
+func (c *sessionCache) hasSession(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, entry := range c.entries {
+		if entry.sessionID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// A token whose live entry resolves to the session Infisical calls id, for work done on that session's behalf
+// after the request that started it has gone.
+func (c *sessionCache) tokenForSession(id string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, entry := range c.entries {
+		if entry.sessionID == id && c.tokens[key] != "" {
+			return c.tokens[key], true
+		}
+	}
+	return "", false
+}
+
 func (c *sessionCache) rememberRefusalLocked(key string, err error) {
 	c.refused = rememberLocked(c.refused, key, err)
 }
@@ -234,16 +267,54 @@ func isProxyTokenRejected(err error) bool {
 // month resets.
 const freeLimitReachedName = "AgentVaultFreeLimitReached"
 
+// The name the server puts on a 403 for a token used for the wrong kind of session: a proxy's token on the MCP
+// gateway's routes, or the reverse. Not a verdict on the session, and the right command never meets it.
+const proxyTypeMismatchName = "AgentVaultProxyTypeMismatch"
+
+func isProxyTypeMismatch(err error) bool {
+	var apiErr *api.APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden && apiErr.Name == proxyTypeMismatchName
+}
+
 func isFreeLimitReached(err error) bool {
 	var apiErr *api.APIError
 	return errors.As(err, &apiErr) && apiErr.Name == freeLimitReachedName
 }
 
-// The server's message names the limit and the day it resets, so the agent gets it when there is one.
-func freeLimitReachedBody(err error) string {
+// The names Infisical Cloud puts on a refusal because it blocked the user or the whole org. Like the free limit, not a
+// verdict on the session: once the block is lifted the session brokers again.
+const (
+	accountBlockedName      = "AccountBlocked"
+	organizationBlockedName = "OrganizationBlocked"
+)
+
+func isBlockedInInfisical(err error) bool {
+	var apiErr *api.APIError
+	return errors.As(err, &apiErr) && (apiErr.Name == accountBlockedName || apiErr.Name == organizationBlockedName)
+}
+
+// Infisical refusing the session's org or user rather than the session itself. Its credentials drop at once, the
+// refusal is remembered only briefly so lifting it takes effect within seconds, and the agent or app gets the
+// server's own message.
+func isInfisicalRefusal(err error) bool {
+	return isFreeLimitReached(err) || isBlockedInInfisical(err)
+}
+
+func infisicalRefusalCode(err error) string {
+	if isBlockedInInfisical(err) {
+		return errorCodeBlockedInInfisical
+	}
+	return errorCodeFreeLimitReached
+}
+
+// The server's message says why and, for the free limit, the day it resets, so the agent gets it when there is one.
+func infisicalRefusalBody(err error) string {
 	var apiErr *api.APIError
 	if errors.As(err, &apiErr) && apiErr.ErrorMessage != "" {
 		return apiErr.ErrorMessage
+	}
+	if isBlockedInInfisical(err) {
+		return blockedInInfisicalRefusal
 	}
 	return freeLimitReachedRefusal
 }
@@ -291,6 +362,33 @@ type cacheLookup struct {
 	session    *api.AgentVaultResolvedSession
 }
 
+// The app the session signed in from, as the session log records it. Nil for sessions started with a token.
+func (l cacheLookup) sessionLogClient() *sessionLogClient {
+	if l.session == nil || l.session.Client == nil {
+		return nil
+	}
+	c := l.session.Client
+	return &sessionLogClient{ID: c.ID, Name: c.Name, Host: c.Host, Key: c.Key}
+}
+
+// cached is whether lookup would answer sessionToken from memory, without asking Infisical. It changes nothing.
+func (c *sessionCache) cached(sessionToken string) bool {
+	key := sessionKey(sessionToken)
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.entries[key]; ok {
+		if entry.expiresAt != nil && now.After(*entry.expiresAt) {
+			return true
+		}
+		if now.Sub(entry.fetchedAt) <= c.grace() {
+			return true
+		}
+	}
+	refused, ok := c.refused[key]
+	return ok && now.Before(refused.until)
+}
+
 func (c *sessionCache) lookup(sessionToken string, admit func() bool) (cacheLookup, error) {
 	key := sessionKey(sessionToken)
 
@@ -330,7 +428,7 @@ func (c *sessionCache) lookup(sessionToken string, admit func() bool) (cacheLook
 		if err != nil {
 			// A rejected proxy token is remembered too: the poll loop exits after two such heartbeats, but
 			// until then every agent request would otherwise cost a resolve.
-			if isSessionGone(err) || isProxyTokenRejected(err) || isFreeLimitReached(err) {
+			if isSessionGone(err) || isProxyTokenRejected(err) || isInfisicalRefusal(err) {
 				c.mu.Lock()
 				c.rememberRefusalLocked(key, err)
 				c.forgetLocked(key, true)
@@ -531,7 +629,7 @@ func (c *sessionCache) handleRefreshFailure(key string, err error) {
 	entry, ok := c.entries[key]
 	if !ok {
 		// A pinned session whose entry is gone is still polled, and a verdict on it still ends its connections.
-		if c.pinnedLocked(key) && (isProxyTokenRejected(err) || isSessionGone(err) || isFreeLimitReached(err)) {
+		if c.pinnedLocked(key) && (isProxyTokenRejected(err) || isSessionGone(err) || isInfisicalRefusal(err)) {
 			c.forgetLocked(key, true)
 		}
 		return
@@ -549,9 +647,13 @@ func (c *sessionCache) handleRefreshFailure(key string, err error) {
 		c.forgetLocked(key, true)
 		return
 	}
-	// Dropped at once, not after the grace window: a credential must not outlive the org's free requests.
-	if isFreeLimitReached(err) {
-		log.Warn().Str("sessionId", entry.sessionID).Msg("agent-vault: this organization used its free Agent Vault requests for this month, dropping the session's credentials")
+	// Dropped at once, not after the grace window: a credential must not outlive the org's free requests or a block.
+	if isInfisicalRefusal(err) {
+		msg := "agent-vault: this organization used its free Agent Vault requests for this month, dropping the session's credentials"
+		if isBlockedInInfisical(err) {
+			msg = "agent-vault: this account or organization is blocked in Infisical, dropping the session's credentials"
+		}
+		log.Warn().Str("sessionId", entry.sessionID).Msg(msg)
 		c.rememberRefusalLocked(key, err)
 		c.forgetLocked(key, true)
 		return
@@ -620,7 +722,7 @@ func refreshEndedSession(err error) bool {
 	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
 		return false
 	}
-	return isProxyTokenRejected(err) || isSessionGone(err) || isFreeLimitReached(err)
+	return isProxyTokenRejected(err) || isSessionGone(err) || isInfisicalRefusal(err)
 }
 
 func credentialHash(cred *credential) string {

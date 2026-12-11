@@ -21,14 +21,23 @@ const (
 )
 
 func DefaultDataDir() (string, error) {
+	return defaultDataDir("agent-vault")
+}
+
+// Its own folder, so a proxy and an MCP gateway on one machine keep their saved settings apart.
+func DefaultMCPGatewayDataDir() (string, error) {
+	return defaultDataDir("agent-vault-mcp-gateway")
+}
+
+func defaultDataDir(name string) (string, error) {
 	if os.Geteuid() == 0 {
-		return "/etc/infisical/agent-vault", nil
+		return filepath.Join("/etc/infisical", name), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("unable to determine the home directory: %w", err)
 	}
-	return filepath.Join(home, ".infisical", "agent-vault"), nil
+	return filepath.Join(home, ".infisical", name), nil
 }
 
 // Same keys as the enroll response it was built from, so the file reads like the API did.
@@ -43,6 +52,17 @@ type ProxyConfig struct {
 	TrafficPolicy string `json:"trafficPolicy"`
 	AllowedHosts  string `json:"allowedHosts"`
 	PollInterval  int    `json:"pollInterval"`
+	// Set only for an MCP gateway.
+	MCP MCPConfig `json:"mcp"`
+}
+
+// MCPConfig is an MCP gateway's settings in Infisical. Comparable, so a heartbeat that changes nothing changes
+// nothing.
+type MCPConfig struct {
+	Enabled bool `json:"enabled"`
+	// The origin apps reach the endpoint at, exactly as Infisical sent it. The MCP URL is this plus /mcp.
+	PublicURL           string `json:"publicUrl"`
+	AuthorizationServer string `json:"authorizationServer"`
 }
 
 type store struct {

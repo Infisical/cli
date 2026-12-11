@@ -315,3 +315,30 @@ func TestAResolveCarriesCredentialRemoved(t *testing.T) {
 		t.Fatal("a service without the field resolved as having its sign-in removed")
 	}
 }
+
+func TestTheMCPResolverDoesNotFollowARedirectWithTheAppsToken(t *testing.T) {
+	var otherHits atomic.Int64
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		otherHits.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer other.Close()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer api.Close()
+	old := config.INFISICAL_URL
+	config.INFISICAL_URL = api.URL + "/api"
+	defer func() { config.INFISICAL_URL = old }()
+
+	resolver, err := newMCPResolver(func() string { return "ptok" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolver.resolve("app-access-token", nil); err == nil {
+		t.Fatal("a redirect resolved successfully")
+	}
+	if got := otherHits.Load(); got != 0 {
+		t.Fatalf("the resolver followed a 307 and sent the app's token to another host (%d requests)", got)
+	}
+}

@@ -278,7 +278,7 @@ func TestTokenCacheKeepsSettingsTheHeartbeatBrings(t *testing.T) {
 	}
 
 	reloaded := newTokenCache(dataDir, "pxt")
-	state, _, err := reloaded.load("pxt", nil)
+	state, _, err := reloaded.load("pxt", nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -337,3 +337,126 @@ func TestAgentVaultProxySocks5OwnCertificate(t *testing.T) {
 		t.Fatalf("a key on the command line should warn: %v", in.warnings)
 	}
 }
+
+func TestAgentVaultProxyHasNoMCPFlags(t *testing.T) {
+	cmd := &cobra.Command{Use: "proxy"}
+	addAgentVaultProxyFlags(cmd)
+	for _, name := range []string{"mcp-port", "mcp-listen-host", "mcp-tls-cert", "mcp-tls-key", "mcp-tls-enabled"} {
+		if cmd.Flags().Lookup(name) != nil {
+			t.Errorf("the proxy still has --%s; it belongs to agent-vault mcp-gateway", name)
+		}
+	}
+}
+
+var agentVaultMCPGatewayEnv = []string{
+	"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN",
+	"INFISICAL_AGENT_VAULT_MCP_GATEWAY_PORT",
+	"INFISICAL_AGENT_VAULT_MCP_GATEWAY_LISTEN_HOST",
+	"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_CERT",
+	"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_KEY",
+	"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_ENABLED",
+	"INFISICAL_AGENT_VAULT_MCP_GATEWAY_DATA_DIR",
+}
+
+func readMCPGatewayInputs(t *testing.T, env map[string]string, args ...string) (agentVaultMCPGatewayInputs, error) {
+	t.Helper()
+	for _, k := range append(agentVaultMCPGatewayEnv, agentVaultProxyEnv...) {
+		t.Setenv(k, env[k])
+	}
+	cmd := &cobra.Command{Use: "mcp-gateway"}
+	addAgentVaultMCPGatewayFlags(cmd)
+	if err := cmd.Flags().Parse(args); err != nil {
+		t.Fatal(err)
+	}
+	return readAgentVaultMCPGatewayInputs(cmd)
+}
+
+func TestAgentVaultMCPGatewayDefaults(t *testing.T) {
+	in, err := readMCPGatewayInputs(t, nil, "--tls-enabled=false")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.mcp == nil || in.mcp.Port != 17324 || in.mcp.ListenHost != "" || in.mcp.Cert != nil || in.dataDir != "" || in.token != "" {
+		t.Fatalf("got %+v, %+v", in, in.mcp)
+	}
+	if !strings.HasSuffix(defaultMCPGatewayDataDirHelp(), "agent-vault-mcp-gateway") || defaultMCPGatewayDataDirHelp() == defaultDataDirHelp() {
+		t.Fatalf("the MCP gateway's data dir must be its own, got %s", defaultMCPGatewayDataDirHelp())
+	}
+}
+
+func TestAgentVaultMCPGatewayFlags(t *testing.T) {
+	in, err := readMCPGatewayInputs(t, nil, "--mcp-gateway-token", "gwt", "--port", "8443", "--listen-host", "[::1]", "--tls-enabled=false", "--data-dir", "/tmp/gw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.token != "gwt" || in.dataDir != "/tmp/gw" || in.mcp.Port != 8443 || in.mcp.ListenHost != "::1" || in.mcp.Cert != nil {
+		t.Fatalf("got %+v, %+v", in, in.mcp)
+	}
+	if len(in.warnings) != 1 || !strings.Contains(in.warnings[0], "--mcp-gateway-token is visible in the process list; prefer the env var INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN") {
+		t.Fatalf("a token on the command line should warn: %v", in.warnings)
+	}
+
+	in, err = readMCPGatewayInputs(t, map[string]string{
+		"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN":       "gwt",
+		"INFISICAL_AGENT_VAULT_MCP_GATEWAY_PORT":        "9443",
+		"INFISICAL_AGENT_VAULT_MCP_GATEWAY_LISTEN_HOST": "127.0.0.1",
+		"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_ENABLED": "false",
+		"INFISICAL_AGENT_VAULT_MCP_GATEWAY_DATA_DIR":    "/tmp/gw",
+		"INFISICAL_AGENT_VAULT_PORT":                    "1",
+		"INFISICAL_AGENT_VAULT_LISTEN_HOST":             "10.0.0.1",
+		"INFISICAL_AGENT_VAULT_DATA_DIR":                "/tmp/proxy",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.token != "gwt" || in.dataDir != "/tmp/gw" || in.mcp.Port != 9443 || in.mcp.ListenHost != "127.0.0.1" || len(in.warnings) != 0 {
+		t.Fatalf("from env: got %+v, %+v", in, in.mcp)
+	}
+}
+
+func TestAgentVaultMCPGatewayValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		args []string
+		want string
+	}{
+		{"port 0", nil, []string{"--port", "0", "--tls-enabled=false"}, "--port must be between 1 and 65535, got 0"},
+		{"port 0 from env", map[string]string{"INFISICAL_AGENT_VAULT_MCP_GATEWAY_PORT": "0"}, []string{"--tls-enabled=false"}, "INFISICAL_AGENT_VAULT_MCP_GATEWAY_PORT must be between 1 and 65535, got 0"},
+		{"too high", nil, []string{"--port", "70000", "--tls-enabled=false"}, "--port must be between 1 and 65535, got 70000"},
+		{"empty host", nil, []string{"--listen-host", "", "--tls-enabled=false"}, "--listen-host is empty; pass an address such as 127.0.0.1, or leave it out to listen on all interfaces"},
+		{"host with port", nil, []string{"--listen-host", "127.0.0.1:1", "--tls-enabled=false"}, `--listen-host takes a host only, got "127.0.0.1:1". Set the port with its own flag`},
+		{"cert without key", nil, []string{"--tls-cert", "x"}, "--tls-cert and --tls-key go together"},
+		{"cert without key and tls off", nil, []string{"--tls-key", "x", "--tls-enabled=false"}, "--tls-cert and --tls-key go together"},
+		{"cert from env without key", map[string]string{"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_CERT": "x"}, nil, "INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_CERT and --tls-key go together"},
+		{"key from env without cert", map[string]string{"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_KEY": "x"}, nil, "--tls-cert and INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_KEY go together"},
+		{"no certificate", nil, nil, "--tls-cert and --tls-key are required, or pass --tls-enabled=false to serve plain HTTP behind a TLS terminator"},
+		{"no certificate, tls on from env", map[string]string{"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_ENABLED": "true"}, nil, "--tls-cert and --tls-key are required, or pass --tls-enabled=false to serve plain HTTP behind a TLS terminator"},
+		{"certificate with tls off", nil, []string{"--tls-cert", "x", "--tls-key", "y", "--tls-enabled=false"}, "--tls-cert and --tls-key don't apply with --tls-enabled=false; leave them out to serve plain HTTP, or drop --tls-enabled to serve TLS"},
+		{"certificate with tls off from env", map[string]string{"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_ENABLED": "0"}, []string{"--tls-cert", "x", "--tls-key", "y"}, "--tls-cert and --tls-key don't apply with INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_ENABLED=false; leave them out to serve plain HTTP, or drop INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_ENABLED to serve TLS"},
+		{"unreadable tls switch", map[string]string{"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_ENABLED": "no"}, nil, `INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_ENABLED must be true, false, 1 or 0`},
+	} {
+		_, err := readMCPGatewayInputs(t, tc.env, tc.args...)
+		if err == nil || err.Error() != tc.want {
+			t.Errorf("%s: got %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestAgentVaultMCPGatewayOwnCertificate(t *testing.T) {
+	certPEM, keyPEM := caPair(t)
+	in, err := readMCPGatewayInputs(t, map[string]string{"INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_KEY": keyPEM}, "--tls-cert", certPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.mcp == nil || in.mcp.Cert == nil || len(in.warnings) != 0 {
+		t.Fatalf("got %+v, warnings %v", in.mcp, in.warnings)
+	}
+	in, err = readMCPGatewayInputs(t, nil, "--tls-cert", certPEM, "--tls-key", keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(in.warnings) != 1 || !strings.Contains(in.warnings[0], "--tls-key is visible in the process list; prefer the env var INFISICAL_AGENT_VAULT_MCP_GATEWAY_TLS_KEY") {
+		t.Fatalf("a key on the command line should warn: %v", in.warnings)
+	}
+}

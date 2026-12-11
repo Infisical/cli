@@ -25,6 +25,17 @@ import (
 var errProxyTokenRequired = errors.New(
 	"a proxy token is required: start the proxy with --proxy-token or INFISICAL_AGENT_VAULT_PROXY_TOKEN")
 
+var errMCPGatewayTokenRequired = errors.New(
+	"an MCP gateway token is required: start the MCP gateway with --mcp-gateway-token or INFISICAL_AGENT_VAULT_MCP_GATEWAY_TOKEN")
+
+var errMCPGatewayTokenRejected = errors.New(
+	"Infisical doesn't accept this MCP gateway token. Check that it's the latest token for this Infisical, or generate a new one in Infisical")
+
+var (
+	errTokenIsMCPGateway = errors.New("This token belongs to an MCP gateway. Run `infisical agent-vault mcp-gateway` with it.")
+	errTokenIsProxy      = errors.New("This token belongs to a proxy. Run `infisical agent-vault proxy` with it.")
+)
+
 // Env files written for enrollment still set this. It is no longer read, so it only matters when a start fails
 // for lack of a token. Remove after 2026-12-21.
 func proxyTokenRequired() error {
@@ -114,6 +125,16 @@ func usableProxyConfig(c ProxyConfig) bool {
 	return isTrafficPolicy(c.TrafficPolicy) && c.PollInterval > 0
 }
 
+// An MCP gateway has no traffic policy, so whatever Infisical sends for one is dropped rather than applied to the
+// services its apps reach.
+func usableConfig(c ProxyConfig, gateway bool) (ProxyConfig, bool) {
+	if !gateway {
+		return c, usableProxyConfig(c)
+	}
+	c.TrafficPolicy, c.AllowedHosts = "", ""
+	return c, c.PollInterval > 0 && checkedMCPConfig(c.MCP).Enabled
+}
+
 type startup struct {
 	state   persistedState
 	ca      *caManager
@@ -122,8 +143,29 @@ type startup struct {
 	legacy  bool
 }
 
-// Start loads the proxy's settings and CA, then serves until interrupted.
+// Start loads the proxy's settings and CA, or an MCP gateway's settings, then serves until interrupted.
 func Start(opts Options, proxyToken string) error {
+	err := start(opts, proxyToken)
+	if opts.isMCPGateway() {
+		switch {
+		case errors.Is(err, errProxyTokenRejected):
+			return errMCPGatewayTokenRejected
+		case errors.Is(err, errBootstrapUnreachable):
+			return errMCPGatewayBootstrapUnreachable
+		}
+	}
+	return err
+}
+
+// What a user reads the running process as, in the messages the proxy and the MCP gateway share.
+func runningAs(gateway bool) string {
+	if gateway {
+		return "MCP gateway"
+	}
+	return "proxy"
+}
+
+func start(opts Options, proxyToken string) error {
 	s, err := prepareStart(opts, proxyToken)
 	if err != nil {
 		return err
@@ -135,20 +177,28 @@ func Start(opts Options, proxyToken string) error {
 }
 
 func prepareStart(opts Options, proxyToken string) (startup, error) {
+	gateway := opts.isMCPGateway()
+	if gateway && proxyToken == "" {
+		return startup{}, errMCPGatewayTokenRequired
+	}
+	defaultDataDir := DefaultDataDir
+	if gateway {
+		defaultDataDir = DefaultMCPGatewayDataDir
+	}
 	dataDir := opts.DataDir
 	if dataDir == "" {
-		dir, err := DefaultDataDir()
+		dir, err := defaultDataDir()
 		if err != nil && proxyToken == "" {
 			return startup{}, err
 		}
 		if err != nil {
-			log.Debug().Err(err).Msg("agent-vault: no data directory, so this proxy's settings are not saved")
+			log.Debug().Err(err).Msg("agent-vault: no data directory, so these settings are not saved")
 		}
 		dataDir = dir
 	}
 
 	if proxyToken != "" {
-		return startFromProxyToken(proxyToken, opts.OwnCa, dataDir, opts.DataDir != "")
+		return startFromProxyToken(proxyToken, opts.OwnCa, dataDir, opts.DataDir != "", gateway)
 	}
 
 	st := newStore(dataDir)
@@ -165,25 +215,28 @@ func prepareStart(opts Options, proxyToken string) (startup, error) {
 
 // The cache is a fallback for when Infisical can't be reached, never for when it refused the token, so a
 // rotated or revoked token can't keep a proxy serving.
-func startFromProxyToken(proxyToken string, own *OwnCa, dataDir string, dataDirChosen bool) (startup, error) {
+func startFromProxyToken(proxyToken string, own *OwnCa, dataDir string, dataDirChosen, gateway bool) (startup, error) {
 	var cache *tokenCache
 	if dataDir != "" {
 		cache = newTokenCache(dataDir, proxyToken)
 	}
 
-	state, ca, err := loadFromProxyToken(proxyToken, own)
+	state, ca, err := loadFromProxyToken(proxyToken, own, gateway)
 	if errors.Is(err, errBootstrapUnreachable) && cache != nil {
-		cachedState, cachedCa, cacheErr := cache.load(proxyToken, own)
+		cachedState, cachedCa, cacheErr := cache.load(proxyToken, own, gateway)
 		if cacheErr != nil {
 			if errors.Is(cacheErr, os.ErrNotExist) {
-				log.Debug().Err(cacheErr).Msg("agent-vault: no settings saved for this proxy token")
+				log.Debug().Err(cacheErr).Msgf("agent-vault: no settings saved for this %s token", runningAs(gateway))
 			} else {
-				log.Warn().Err(cacheErr).Msg("agent-vault: the settings saved for this proxy token can't be used")
+				log.Warn().Err(cacheErr).Msgf("agent-vault: the settings saved for this %s token can't be used", runningAs(gateway))
 			}
 			return startup{}, err
 		}
 		served := "the settings and certificate authority saved on this proxy token's last start"
-		if own != nil {
+		switch {
+		case gateway:
+			served = "the settings saved on this MCP gateway token's last start"
+		case own != nil:
 			served = "the settings saved on this proxy token's last start, with your own certificate authority"
 		}
 		log.Warn().Str("dataDir", dataDir).Msgf("agent-vault: can't reach Infisical, so serving %s. Settings update once Infisical answers", served)
@@ -205,7 +258,7 @@ func startFromProxyToken(proxyToken string, own *OwnCa, dataDir string, dataDirC
 		if dataDirChosen {
 			event = log.Warn()
 		}
-		event.Err(saveErr).Str("dataDir", dataDir).Msg("agent-vault: can't save this proxy's settings, so a start while Infisical can't be reached will fail")
+		event.Err(saveErr).Str("dataDir", dataDir).Msg("agent-vault: can't save these settings, so a start while Infisical can't be reached will fail")
 		return startup{state: state, ca: ca}, nil
 	}
 	cache.pruneOtherTokens(state.ProxyID)
@@ -227,6 +280,8 @@ const (
 
 var errBootstrapUnreachable = errors.New("can't reach Infisical to load this proxy's settings and CA; not serving")
 
+var errMCPGatewayBootstrapUnreachable = errors.New("can't reach Infisical to load this MCP gateway's settings; not serving")
+
 // A 4xx is Infisical's answer, such as a rotated token, so it ends the run at once. Anything else may be
 // Infisical restarting.
 func isBootstrapRetryable(err error) bool {
@@ -242,7 +297,15 @@ func bootstrapAttemptTimeout(remaining time.Duration) time.Duration {
 	return max(min(controlPlaneTimeout, remaining), bootstrapMinTimeout)
 }
 
-func bootstrap(proxyToken string, own *OwnCa) (api.AgentVaultProxyBootstrapResponse, error) {
+// Infisical's answer to a token of the other type, the same refusal the MCP endpoint's routes give.
+func tokenTypeMismatch(gateway bool) error {
+	if gateway {
+		return errTokenIsProxy
+	}
+	return errTokenIsMCPGateway
+}
+
+func bootstrap(proxyToken string, own *OwnCa, gateway bool) (api.AgentVaultProxyBootstrapResponse, error) {
 	// No client-side retries: this loop owns the retry window, and the client's would stretch it.
 	httpClient, err := util.GetRestyClientWithPolicy(util.RetryPolicy{})
 	if err != nil {
@@ -250,7 +313,10 @@ func bootstrap(proxyToken string, own *OwnCa) (api.AgentVaultProxyBootstrapRespo
 	}
 	httpClient.SetAuthToken(proxyToken)
 
-	req := api.AgentVaultProxyBootstrapRequest{}
+	req := api.AgentVaultProxyBootstrapRequest{Type: api.AgentVaultProxyTypeProxy}
+	if gateway {
+		req.Type = api.AgentVaultProxyTypeMCPGateway
+	}
 	if own != nil {
 		req.ServedCaCertificate = string(caPEM(own.cert))
 	}
@@ -264,7 +330,7 @@ func bootstrap(proxyToken string, own *OwnCa) (api.AgentVaultProxyBootstrapRespo
 	// fall back to anything saved for it.
 	rejected := false
 	giveUp := func(last error) (api.AgentVaultProxyBootstrapResponse, error) {
-		log.Warn().Err(last).Msg("agent-vault: failed to load this proxy's settings from Infisical")
+		log.Warn().Err(last).Msgf("agent-vault: failed to load this %s's settings from Infisical", runningAs(gateway))
 		if rejected {
 			return api.AgentVaultProxyBootstrapResponse{}, errProxyTokenRejected
 		}
@@ -286,10 +352,12 @@ func bootstrap(proxyToken string, own *OwnCa) (api.AgentVaultProxyBootstrapRespo
 
 		wait := backoff
 		switch {
+		case isProxyTypeMismatch(err):
+			return api.AgentVaultProxyBootstrapResponse{}, tokenTypeMismatch(gateway)
 		case isTokenRejected(err):
 			untilFatal := time.Until(unauthorizedDeadline)
 			if untilFatal <= 0 {
-				log.Warn().Err(err).Msg("agent-vault: failed to load this proxy's settings from Infisical")
+				log.Warn().Err(err).Msgf("agent-vault: failed to load this %s's settings from Infisical", runningAs(gateway))
 				return api.AgentVaultProxyBootstrapResponse{}, errProxyTokenRejected
 			}
 			rejected = true
@@ -301,33 +369,38 @@ func bootstrap(proxyToken string, own *OwnCa) (api.AgentVaultProxyBootstrapRespo
 		if time.Until(deadline) < wait {
 			return giveUp(err)
 		}
-		log.Warn().Err(err).Dur("retryIn", wait).Msg("agent-vault: failed to load this proxy's settings from Infisical, retrying")
+		log.Warn().Err(err).Dur("retryIn", wait).Msgf("agent-vault: failed to load this %s's settings from Infisical, retrying", runningAs(gateway))
 		bootstrapSleep(wait)
 		backoff = min(backoff*2, bootstrapMaxBackoff)
 	}
 }
 
-func loadFromProxyToken(proxyToken string, own *OwnCa) (persistedState, *caManager, error) {
-	res, err := bootstrap(proxyToken, own)
+func loadFromProxyToken(proxyToken string, own *OwnCa, gateway bool) (persistedState, *caManager, error) {
+	res, err := bootstrap(proxyToken, own, gateway)
 	if err != nil {
 		return persistedState{}, nil, err
 	}
-
-	config := ProxyConfig{
-		TrafficPolicy: res.Config.TrafficPolicy,
-		AllowedHosts:  res.Config.AllowedHosts,
-		PollInterval:  res.Config.PollInterval,
+	if err := checkTokenType(res.Type, gateway); err != nil {
+		return persistedState{}, nil, err
 	}
-	if !usableProxyConfig(config) {
+
+	config, ok := usableConfig(proxyConfigFrom(res.Config), gateway)
+	switch {
+	case gateway && !ok:
+		return persistedState{}, nil, errors.New(
+			"Infisical sent no usable MCP gateway settings. Check that SITE_URL is set to an https:// address on the Infisical server, and that --domain points at that Infisical")
+	case !ok:
 		return persistedState{}, nil, fmt.Errorf(
 			"Infisical's answer carried no usable proxy settings (trafficPolicy %q, pollInterval %d). Check that --domain points at Infisical and not at something answering in its place",
 			config.TrafficPolicy, config.PollInterval)
 	}
 
 	var ca *caManager
-	if own != nil {
+	switch {
+	case gateway:
+	case own != nil:
 		ca = newCaManager(own.key, own.cert)
-	} else {
+	default:
 		if res.RootCa == nil {
 			return persistedState{}, nil, errors.New("Infisical returned no certificate authority for this proxy; not serving")
 		}
@@ -344,6 +417,23 @@ func loadFromProxyToken(proxyToken string, own *OwnCa) (persistedState, *caManag
 		AccessToken: proxyToken,
 		Config:      config,
 	}, ca, nil
+}
+
+// Infisical refuses a token used for the wrong kind of session anyway; stopping here says which command to run.
+func checkTokenType(kind string, gateway bool) error {
+	switch kind {
+	case "", api.AgentVaultProxyTypeProxy:
+		if gateway {
+			return errTokenIsProxy
+		}
+	case api.AgentVaultProxyTypeMCPGateway:
+		if !gateway {
+			return errTokenIsMCPGateway
+		}
+	default:
+		return fmt.Errorf("Infisical says this token belongs to a %q, which this CLI doesn't know. Update the Infisical CLI", kind)
+	}
+	return nil
 }
 
 // A settings change the heartbeat brings is saved through this, so a restart while Infisical is down keeps it.
@@ -363,6 +453,8 @@ func serve(opts Options, s startup) error {
 	if config.PollInterval <= 0 {
 		config.PollInterval = 60
 	}
+	// Saved settings are checked like ones that arrive, so a file edited by hand can't point the endpoint elsewhere.
+	config.MCP = checkedMCPConfig(config.MCP)
 
 	ps := &proxyServer{
 		opts:      opts,
@@ -387,6 +479,12 @@ func serve(opts Options, s startup) error {
 		return err
 	}
 	ps.cache = newSessionCache(resolver, ps.pollInterval)
+	mcpResolver, err := newMCPResolver(opts.ProxyToken)
+	if err != nil {
+		return err
+	}
+	ps.mcpCache = newSessionCache(mcpResolver, ps.pollInterval)
+	ps.mcp = newMCPEndpoint(ps)
 
 	shipper, err := newSessionLogShipper(opts.ProxyToken)
 	if err != nil {
@@ -394,6 +492,10 @@ func serve(opts Options, s startup) error {
 	}
 	ps.sessionLogs = newSessionLogRecorder(state.ProxyID, shipper)
 	ps.usage = newUsageReporter(sendUsageReports(opts.ProxyToken), sendFinalUsageReports(opts.ProxyToken))
+
+	if opts.isMCPGateway() {
+		return serveMCPGateway(opts, s, ps)
+	}
 
 	// Port 0 is not "unset": it is the ordinary ask for any free port, so it is never substituted.
 	listenAddr := net.JoinHostPort(opts.ListenHost, strconv.Itoa(opts.Port))
@@ -511,21 +613,22 @@ func serve(opts Options, s startup) error {
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 
-	// Its own budget: in-flight requests can spend all of the shutdown's, and this is the last minute of session logs.
-	closeSessionLogs := func() {
-		ps.flushLateNativeLogs()
-		ctx, cancel := context.WithTimeout(context.Background(), sessionLogCloseTimeout)
+	shutdown := func() {
+		close(stop)
+		closeSocks()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		ps.sessionLogs.close(ctx)
+		ps.mcp.close()
+		_ = front.Shutdown(ctx)
+		ps.cache.closeNative(nativeShutdownWait)
+		ps.closeReporting(ps.closeSessionLogs)
+		ps.cache.close()
+		ps.mcpCache.close()
 	}
 
 	select {
 	case err := <-serveErr:
-		close(stop)
-		closeSocks()
-		ps.cache.closeNative(nativeShutdownWait)
-		ps.closeReporting(closeSessionLogs)
-		ps.cache.close()
+		shutdown()
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -535,37 +638,101 @@ func serve(opts Options, s startup) error {
 		if err == nil {
 			err = net.ErrClosed
 		}
-		close(stop)
-		closeSocks()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = front.Shutdown(ctx)
-		ps.cache.closeNative(nativeShutdownWait)
-		ps.closeReporting(closeSessionLogs)
-		ps.cache.close()
+		shutdown()
 		return fmt.Errorf("the SOCKS5 listener stopped: %w", err)
 	case <-signals:
 		log.Info().Msg("agent-vault: shutting down")
-		close(stop)
-		closeSocks()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = front.Shutdown(ctx)
-		ps.cache.closeNative(nativeShutdownWait)
-		ps.closeReporting(closeSessionLogs)
-		ps.cache.close()
+		shutdown()
 		return nil
 	case err := <-fatal:
-		close(stop)
-		closeSocks()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = front.Shutdown(ctx)
-		ps.cache.closeNative(nativeShutdownWait)
-		ps.closeReporting(closeSessionLogs)
-		ps.cache.close()
+		shutdown()
 		return err
 	}
+}
+
+// An MCP gateway opens only the MCP listener: no certificate authority, forward proxy, SOCKS5, or database and SSH
+// doors.
+func serveMCPGateway(opts Options, s startup, ps *proxyServer) error {
+	listener, err := listenMCP(opts.MCP)
+	if err != nil {
+		return err
+	}
+	server := newMCPServer(ps.mcp)
+
+	stop := make(chan struct{})
+	fatal := make(chan error, 1)
+	go ps.pollLoop(s.saver, stop, fatal)
+	go ps.sessionLogs.run(stop)
+	go ps.usage.run(stop)
+	go ps.mcp.evictLoop(stop)
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+
+	logMCPListening(opts.MCP, listener, s, stop)
+
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+
+	shutdown := func() {
+		close(stop)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		ps.mcp.close()
+		_ = server.Shutdown(ctx)
+		ps.closeReporting(ps.closeSessionLogs)
+		ps.cache.close()
+		ps.mcpCache.close()
+	}
+
+	select {
+	case err := <-serveErr:
+		shutdown()
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return fmt.Errorf("the MCP gateway's listener stopped: %w", err)
+	case <-signals:
+		log.Info().Msg("agent-vault: shutting down")
+		shutdown()
+		return nil
+	case err := <-fatal:
+		shutdown()
+		return err
+	}
+}
+
+func logMCPListening(opts *MCPEndpointOptions, listener net.Listener, s startup, stop <-chan struct{}) {
+	event := log.Info().Int("port", listener.Addr().(*net.TCPAddr).Port)
+	if opts.ListenHost != "" {
+		event = event.Str("host", opts.ListenHost)
+	}
+	event = event.
+		Str("mcpGatewayId", s.state.ProxyID).
+		Str("name", s.state.ProxyName).
+		Str("publicUrl", s.state.Config.MCP.PublicURL)
+	if s.saver != nil {
+		event = event.Str("dataDir", s.dataDir)
+	}
+	if opts.Cert != nil {
+		event = event.Str("certificate", "own").
+			Str("certificateFingerprint", opts.Cert.Fingerprint()).
+			Time("certificateExpiresAt", opts.Cert.NotAfter())
+		go opts.Cert.watch(stop)
+	}
+	event.Msg("agent-vault: MCP gateway listening")
+	if opts.Cert == nil && !isLoopbackHost(opts.ListenHost) {
+		log.Info().
+			Msg("agent-vault: the MCP gateway serves plain HTTP, so apps reach it through the TLS in front of it")
+	}
+}
+
+// Its own budget: in-flight requests can spend all of the shutdown's, and this is the last minute of session logs.
+func (ps *proxyServer) closeSessionLogs() {
+	ps.flushLateNativeLogs()
+	ctx, cancel := context.WithTimeout(context.Background(), sessionLogCloseTimeout)
+	defer cancel()
+	ps.sessionLogs.close(ctx)
 }
 
 // Session logs go first: they are the customer's record of what the agents did, and the usage report is small and
@@ -643,22 +810,24 @@ func (ps *proxyServer) tick(st stateSaver) (tokenRejected bool) {
 			tokenRejected = isTokenRejected(hbErr)
 			log.Warn().Err(hbErr).Msg("agent-vault: heartbeat failed")
 		} else {
-			next := ProxyConfig{
-				TrafficPolicy: res.Config.TrafficPolicy,
-				AllowedHosts:  res.Config.AllowedHosts,
-				PollInterval:  res.Config.PollInterval,
-			}
-			if !usableProxyConfig(next) {
+			next, ok := usableConfig(proxyConfigFrom(res.Config), ps.opts.isMCPGateway())
+			switch {
+			case !ok && ps.opts.isMCPGateway():
+				log.Warn().
+					Msg("agent-vault: Infisical sent no usable MCP gateway settings, so the MCP gateway keeps its current ones. Check that SITE_URL is set to an https:// address on the Infisical server")
+			case !ok:
 				log.Warn().
 					Str("trafficPolicy", next.TrafficPolicy).
 					Int("pollInterval", next.PollInterval).
 					Msg("agent-vault: heartbeat returned no usable settings, keeping the current ones")
-			} else if ps.setConfig(next) {
-				log.Info().
-					Str("trafficPolicy", next.TrafficPolicy).
-					Str("allowedHosts", next.AllowedHosts).
-					Int("pollInterval", next.PollInterval).
-					Msg("agent-vault: settings changed")
+			case ps.setConfig(next):
+				changed := log.Info().Int("pollInterval", next.PollInterval)
+				if ps.opts.isMCPGateway() {
+					changed = changed.Str("publicUrl", next.MCP.PublicURL)
+				} else {
+					changed = changed.Str("trafficPolicy", next.TrafficPolicy).Str("allowedHosts", next.AllowedHosts)
+				}
+				changed.Msg("agent-vault: settings changed")
 
 				// Persisted so a restart during an Infisical outage keeps the operator's policy rather than coming back up allowing.
 				ps.persisted.Config = next
@@ -672,6 +841,9 @@ func (ps *proxyServer) tick(st stateSaver) (tokenRejected bool) {
 	}
 
 	ps.cache.refreshInBackground()
+	if ps.mcpCache != nil {
+		ps.mcpCache.refreshInBackground()
+	}
 	return tokenRejected
 }
 
