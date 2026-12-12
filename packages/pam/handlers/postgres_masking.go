@@ -594,7 +594,8 @@ type pgSentText struct {
 
 func (s *pgSentText) add(text string) {
 	if len(text) > sentTextMaxSize {
-		text = text[:sentTextMaxSize]
+		// A slice of the statement would keep all of it in memory.
+		text = strings.Clone(text[:sentTextMaxSize])
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

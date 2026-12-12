@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -940,6 +941,15 @@ func TestColumnMaskingKeepsWhatTheClientSentInAValueThatFailsToParse(t *testing.
 		if e.Message != c.want || e.Detail != c.wantDetail {
 			t.Fatalf("message %q detail %q with context %q, want %q and %q", e.Message, e.Detail, c.where, c.want, c.wantDetail)
 		}
+	}
+}
+
+func TestColumnMaskingKeepsOnlyTheStartOfALargeStatementInMemory(t *testing.T) {
+	var sent pgSentText
+	statement := strings.Repeat("x", 2*sentTextMaxSize)
+	sent.add(statement)
+	if len(sent.texts[0]) != sentTextMaxSize || unsafe.StringData(sent.texts[0]) == unsafe.StringData(statement) {
+		t.Fatal("the kept text shares the statement's memory, which keeps all of it alive")
 	}
 }
 
