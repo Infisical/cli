@@ -347,6 +347,9 @@ func TestPersonalValuesMissing(t *testing.T) {
 		!strings.Contains(err.Error(), "It can take a few minutes to apply") {
 		t.Fatalf("the refusal should say what to set up, where, and that saving takes a poll to apply: %q", err.Error())
 	}
+	if strings.Contains(err.Error(), errPolicyBlocked.Error()) {
+		t.Fatalf("the refusal should name the setup, not the service's rules: %q", err.Error())
+	}
 
 	svc.personalValuesMissing = false
 	if err := checkServicePolicy(svc, requestTo(t, "GET", "/x")); err != nil {
@@ -375,9 +378,9 @@ func TestARemovedSignInIsRefusedBeforeMissingPersonalValues(t *testing.T) {
 	if !errors.Is(err, errPolicyBlocked) {
 		t.Fatalf("a service whose sign-in was removed should be blocked, got %v", err)
 	}
-	if !strings.Contains(err.Error(), `service "github"`) ||
-		!strings.Contains(err.Error(), "This service's sign-in was removed in Infisical Agent Vault.") {
-		t.Fatalf("the refusal should say the sign-in was removed: %q", err.Error())
+	want := `service "github" can't be used: its sign-in was removed in Infisical Agent Vault, so the request was not sent. An admin has to give the service a new sign-in.`
+	if err.Error() != want {
+		t.Fatalf("refusal = %q, want %q", err.Error(), want)
 	}
 }
 
@@ -391,7 +394,7 @@ func TestAnUnconnectedSignInIsRefusedBeforeMissingPersonalValues(t *testing.T) {
 	if !errors.Is(err, errPolicyBlocked) {
 		t.Fatalf("a service whose sign-in isn't connected should be blocked, got %v", err)
 	}
-	want := `service "github": blocked by service policy. The sign-in used by this service isn't connected in Infisical Agent Vault.`
+	want := `service "github" can't be used: its sign-in isn't connected in Infisical Agent Vault, so the request was not sent. An admin has to authorize the service, or the OAuth variable it uses.`
 	if err.Error() != want {
 		t.Fatalf("refusal = %q, want %q", err.Error(), want)
 	}

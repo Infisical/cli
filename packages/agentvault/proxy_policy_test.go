@@ -167,6 +167,47 @@ func TestMethodPolicyThroughTheTunnel(t *testing.T) {
 	}
 }
 
+func TestASignInToSetUpIsRefusedWithTheSetupHint(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		mark  func(*resolvedService)
+		wants string
+	}{
+		{"not connected", func(s *resolvedService) { s.credentialNotConnected = true }, "its sign-in isn't connected in Infisical Agent Vault"},
+		{"removed", func(s *resolvedService) { s.credentialRemoved = true }, "its sign-in was removed in Infisical Agent Vault"},
+		{"personal values missing", func(s *resolvedService) {}, "needs your own credential or sign-in"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, host := newPolicyFixture(t, func(h string) *resolvedService {
+				svc := policyService(h, nil, nil, nil, nil)
+				// The server sets this beside the other two, for proxies that predate them.
+				svc.personalValuesMissing = true
+				tc.mark(svc)
+				return svc
+			})
+
+			status, body := do(t, client, "GET", fmt.Sprintf("https://%s/anything", host), "")
+			if status != http.StatusForbidden {
+				t.Fatalf("want 403, got %d: %s", status, body)
+			}
+			refusal := decodeProxyError(t, body)
+			if refusal.Error != errorCodePolicyBlocked || refusal.Hint != credentialSetupHint ||
+				!strings.Contains(refusal.Message, tc.wants) || strings.Contains(refusal.Message, errPolicyBlocked.Error()) {
+				t.Fatalf("refusal = %+v", refusal)
+			}
+		})
+	}
+
+	// A refusal by the service's own rules keeps the rules hint.
+	client, host := newPolicyFixture(t, func(h string) *resolvedService {
+		return policyService(h, []string{"GET"}, nil, nil, nil)
+	})
+	_, body := do(t, client, "POST", fmt.Sprintf("https://%s/anything", host), "x")
+	if refusal := decodeProxyError(t, body); refusal.Hint != proxyErrorHint(errorCodePolicyBlocked) {
+		t.Fatalf("a method refusal should keep the rules hint, got %q", refusal.Hint)
+	}
+}
+
 func decodeProxyError(t *testing.T, body string) proxyErrorBody {
 	t.Helper()
 	var refusal proxyErrorBody

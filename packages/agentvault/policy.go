@@ -15,6 +15,14 @@ var errPolicyBlocked = errors.New("blocked by service policy")
 // own status rather than landing in either of theirs.
 var errBodyUnreadable = errors.New("could not read the request body")
 
+// A service a person has to set up in Infisical before the proxy can use it. It still counts as errPolicyBlocked,
+// so every refusal path keeps refusing it, but its message names that fix instead of the service's rules.
+type credentialSetupError struct{ message string }
+
+func (e *credentialSetupError) Error() string { return e.message }
+
+func (e *credentialSetupError) Unwrap() error { return errPolicyBlocked }
+
 // Shared by HTTP requests and database or SSH connections, so the agent's owner reads the same fix either way.
 func errPersonalValuesMissing(svc *resolvedService) error {
 	// A database or SSH login has no sign-in to set up, only a username or a password.
@@ -22,15 +30,15 @@ func errPersonalValuesMissing(svc *resolvedService) error {
 	if svc.native != nil {
 		what = "username or password"
 	}
-	return fmt.Errorf("service %q needs your own %s, which isn't set up yet: %w. Set it up under Services in Infisical Agent Vault, or for a machine identity, start the session on behalf of a user who has set it up. It can take a few minutes to apply.", svc.name, what, errPolicyBlocked)
+	return &credentialSetupError{fmt.Sprintf("service %q needs your own %s, which isn't set up yet, so nothing was sent to it. Set it up under Services in Infisical Agent Vault, or for a machine identity, start the session on behalf of a user who has set it up. It can take a few minutes to apply.", svc.name, what)}
 }
 
 func errCredentialRemoved(svc *resolvedService) error {
-	return fmt.Errorf("service %q: %w. This service's sign-in was removed in Infisical Agent Vault.", svc.name, errPolicyBlocked)
+	return &credentialSetupError{fmt.Sprintf("service %q can't be used: its sign-in was removed in Infisical Agent Vault, so the request was not sent. An admin has to give the service a new sign-in.", svc.name)}
 }
 
 func errCredentialNotConnected(svc *resolvedService) error {
-	return fmt.Errorf("service %q: %w. The sign-in used by this service isn't connected in Infisical Agent Vault.", svc.name, errPolicyBlocked)
+	return &credentialSetupError{fmt.Sprintf("service %q can't be used: its sign-in isn't connected in Infisical Agent Vault, so the request was not sent. An admin has to authorize the service, or the OAuth variable it uses.", svc.name)}
 }
 
 func checkServicePolicy(svc *resolvedService, req *http.Request) error {
