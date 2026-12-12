@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -375,7 +376,7 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		}
 	case *pgproto3.CopyBothResponse:
 		// A replication stream never reaches ReadyForQuery, so only ending the connection stops it.
-		p.closeAfterReply = true
+		p.closeAfter = errors.New("replication refused because the account masks output")
 		return &pgproto3.ErrorResponse{
 			Severity: "FATAL",
 			Code:     "42501",
@@ -395,6 +396,17 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		}
 		p.maskStrings(&m.Channel, &m.Payload)
 	case *pgproto3.ParameterStatus:
+		// A superuser can get around column masking, such as by copying a table to a program on the database host,
+		// where nothing passes through here. The server reports it at startup and after a SET ROLE.
+		if m.Name == "is_superuser" && m.Value == "on" && p.config.ColumnRules != nil {
+			p.closeAfter = errors.New("superuser refused because the account masks columns")
+			return &pgproto3.ErrorResponse{
+				Severity: "FATAL",
+				Code:     "42501",
+				Message:  "Superuser connections are blocked because this account masks columns",
+				Hint:     "Use a database user without superuser rights for this account.",
+			}
+		}
 		// The reported parameters a query can set to arbitrary text, through set_config.
 		if m.Name == "application_name" || m.Name == "search_path" {
 			if p.config.ColumnRules != nil {

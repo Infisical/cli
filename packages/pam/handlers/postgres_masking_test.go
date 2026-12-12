@@ -4,7 +4,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -207,8 +209,8 @@ func TestMaskingRefusesCopyAndReplication(t *testing.T) {
 	assertTypes(t, forwarded, "ErrorResponse", "ReadyForQuery")
 
 	_, forwarded = relay(p, nil, []pgproto3.BackendMessage{&pgproto3.CopyBothResponse{}})
-	if err, ok := forwarded[0].(*pgproto3.ErrorResponse); !ok || err.Severity != "FATAL" || !p.closeAfterReply {
-		t.Fatalf("replication reply %+v, closeAfterReply %v", forwarded[0], p.closeAfterReply)
+	if err, ok := forwarded[0].(*pgproto3.ErrorResponse); !ok || err.Severity != "FATAL" || p.closeAfter == nil {
+		t.Fatalf("replication reply %+v, closeAfter %v", forwarded[0], p.closeAfter)
 	}
 }
 
@@ -913,6 +915,69 @@ func TestColumnMaskingHidesValuesInReportedParameters(t *testing.T) {
 		forwarded := answer(p, client, &pgproto3.ParameterStatus{Name: "application_name", Value: c.value})
 		if got := forwarded[0].(*pgproto3.ParameterStatus).Value; got != c.want {
 			t.Fatalf("application_name %q after %q, want %q", got, c.query, c.want)
+		}
+	}
+}
+
+func TestColumnMaskingRefusesASuperuser(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
+	_, forwarded := relay(p, nil, []pgproto3.BackendMessage{&pgproto3.ParameterStatus{Name: "is_superuser", Value: "on"}})
+	if e, ok := forwarded[0].(*pgproto3.ErrorResponse); !ok || e.Severity != "FATAL" || p.closeAfter == nil {
+		t.Fatalf("superuser reply %+v, closeAfter %v", forwarded[0], p.closeAfter)
+	}
+
+	limited := NewPostgresProxy(PostgresProxyConfig{MaxRows: 10})
+	_, forwarded = relay(limited, nil, []pgproto3.BackendMessage{&pgproto3.ParameterStatus{Name: "is_superuser", Value: "on"}})
+	if _, ok := forwarded[0].(*pgproto3.ParameterStatus); !ok || limited.closeAfter != nil {
+		t.Fatalf("a row limit alone refused a superuser: %+v", forwarded[0])
+	}
+}
+
+func TestColumnMaskingChecksForASuperuserBeforeTheClientCanSendAStatement(t *testing.T) {
+	for _, superuser := range []string{"on", "off"} {
+		p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
+		serverConn, serverPeer := net.Pipe()
+		clientConn, clientPeer := net.Pipe()
+		go func() {
+			server := pgproto3.NewBackend(serverPeer, serverPeer)
+			server.Send(&pgproto3.ParameterStatus{Name: "is_superuser", Value: superuser})
+			server.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+			_ = server.Flush()
+		}()
+		received := make(chan []string, 1)
+		go func() {
+			client := pgproto3.NewFrontend(clientPeer, clientPeer)
+			var got []string
+			for {
+				msg, err := client.Receive()
+				if err != nil {
+					break
+				}
+				if e, ok := msg.(*pgproto3.ErrorResponse); ok {
+					got = append(got, "ErrorResponse "+e.Severity)
+					continue
+				}
+				got = append(got, strings.TrimPrefix(fmt.Sprintf("%T", msg), "*pgproto3."))
+			}
+			received <- got
+		}()
+
+		err := p.awaitReady(pgproto3.NewBackend(clientConn, clientConn), pgproto3.NewFrontend(serverConn, serverConn))
+		clientConn.Close()
+		serverConn.Close()
+		got := <-received
+
+		want := []string{"ParameterStatus", "ReadyForQuery"}
+		if superuser == "on" {
+			want = []string{"ErrorResponse FATAL"}
+			if err == nil {
+				t.Fatal("startup went through for a superuser")
+			}
+		} else if err != nil {
+			t.Fatalf("startup failed: %v", err)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("is_superuser %s: client got %v, want %v", superuser, got, want)
 		}
 	}
 }

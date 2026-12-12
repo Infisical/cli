@@ -8,7 +8,6 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -48,22 +47,23 @@ type PostgresProxy struct {
 	preparedStatements map[string]string
 	activePortal       string
 
-	describes       []describeEntry
-	copyIn          bool
-	boundPortals    map[string]bool
-	portalRows      map[string]portalRowCount
-	countedPortal   *string
-	rowColumns      []pgColumnFormat
-	catalogResult   bool
-	typeMap         *pgtype.Map
-	discarding      bool
-	closeAfterReply bool
-	rowsSeen        int
-	capNoticeSent   bool
-	pendingNotices  []pgproto3.BackendMessage
-	catalog         pgCatalog
-	sent            pgSentText
-	startupWords    masking.KnownWords
+	describes     []describeEntry
+	copyIn        bool
+	boundPortals  map[string]bool
+	portalRows    map[string]portalRowCount
+	countedPortal *string
+	rowColumns    []pgColumnFormat
+	catalogResult bool
+	typeMap       *pgtype.Map
+	discarding    bool
+	// closeAfter ends the connection once the reply being sent goes out, saying why.
+	closeAfter     error
+	rowsSeen       int
+	capNoticeSent  bool
+	pendingNotices []pgproto3.BackendMessage
+	catalog        pgCatalog
+	sent           pgSentText
+	startupWords   masking.KnownWords
 }
 
 type PendingRequest struct {
@@ -287,13 +287,15 @@ func (p *PostgresProxy) handleStartup(clientConn net.Conn, clientBackend *pgprot
 				return fmt.Errorf("failed to flush startup message: %w", err)
 			}
 
-			if p.config.ColumnRules != nil {
-				// A server message can repeat what the client chose here, such as its application name.
-				p.startupWords = masking.NewKnownWords(slices.Collect(maps.Values(msg.Parameters))...)
+			if p.config.ColumnRules == nil {
+				return p.handleAuthentication(clientBackend, serverFrontend)
 			}
-
-			// Handle authentication exchange
-			return p.handleAuthentication(clientBackend, serverFrontend)
+			// A server message can repeat what the client chose here, such as its application name.
+			p.startupWords = masking.NewKnownWords(slices.Collect(maps.Values(msg.Parameters))...)
+			if err := p.handleAuthentication(clientBackend, serverFrontend); err != nil {
+				return err
+			}
+			return p.awaitReady(clientBackend, serverFrontend)
 
 		case *pgproto3.CancelRequest:
 			log.Debug().Str("sessionID", p.config.SessionID).Uint32("pid", msg.ProcessID).Str("secret", hex.EncodeToString(msg.SecretKey)).Msg("← CLIENT: CancelRequest")
@@ -387,6 +389,32 @@ func (p *PostgresProxy) handleAuthentication(clientBackend *pgproto3.Backend, se
 			if err != nil {
 				return fmt.Errorf("failed to flush unknown auth message: %w", err)
 			}
+		}
+	}
+}
+
+// awaitReady forwards the rest of the server's startup through its first ReadyForQuery before the client can send
+// anything, so a session the gateway refuses, such as a superuser's, never runs a statement.
+func (p *PostgresProxy) awaitReady(clientBackend *pgproto3.Backend, serverFrontend *pgproto3.Frontend) error {
+	for {
+		msg, err := serverFrontend.Receive()
+		if err != nil {
+			return fmt.Errorf("receive startup message from server: %w", err)
+		}
+		for _, out := range p.filterServerMessage(msg) {
+			clientBackend.Send(out)
+		}
+		if err := clientBackend.Flush(); err != nil {
+			return fmt.Errorf("failed to flush startup message: %w", err)
+		}
+		if p.closeAfter != nil {
+			return p.closeAfter
+		}
+		switch m := msg.(type) {
+		case *pgproto3.ReadyForQuery:
+			return nil
+		case *pgproto3.ErrorResponse:
+			return fmt.Errorf("server refused the session: %s", m.Message)
 		}
 	}
 }
@@ -763,8 +791,8 @@ func (p *PostgresProxy) proxyServerToClient(serverFrontend *pgproto3.Frontend, c
 			errChan <- err
 			return
 		}
-		if p.closeAfterReply {
-			errChan <- errors.New("replication refused because the account masks output")
+		if p.closeAfter != nil {
+			errChan <- p.closeAfter
 			return
 		}
 	}
