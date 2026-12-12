@@ -238,7 +238,7 @@ func (p *SnowflakeProxy) handleQuery(l zeroLogger) http.HandlerFunc {
 			if queryCtx.Err() != nil {
 				abortUpstream(r.Context(), p.upstream, l)
 			}
-			err = p.maskError(err)
+			err = p.maskError(err, statement, body.Bindings)
 			p.logStatement(statement, fmt.Sprintf("ERROR: %s", err))
 			writeUpstreamFailure(w, err)
 			return

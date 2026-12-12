@@ -2,8 +2,11 @@ package snowflake
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
@@ -177,16 +180,64 @@ func quoteIdent(name string) string {
 }
 
 // Snowflake quotes the offending value in some errors, such as a failed cast.
-func (p *SnowflakeProxy) maskError(err error) error {
+func (p *SnowflakeProxy) maskError(err error, statement string, bindings json.RawMessage) error {
 	masker := p.config.OutputMasker
-	if masker == nil {
+	var sfErr *snowflakeError
+	if !errors.As(err, &sfErr) {
+		if masker == nil {
+			return err
+		}
+		return errors.New(masker.MaskString(err.Error()))
+	}
+	if masker == nil && p.config.ColumnRules == nil {
 		return err
 	}
-	var sfErr *snowflakeError
-	if errors.As(err, &sfErr) {
-		masked := *sfErr
-		masked.message = masker.MaskString(sfErr.message)
-		return &masked
+	masked := *sfErr
+	if p.config.ColumnRules != nil {
+		masked.message = masking.MaskMessage(masked.message, statementWords(statement, bindings), errorPositions(masked.message))
 	}
-	return errors.New(masker.MaskString(err.Error()))
+	if masker != nil {
+		masked.message = masker.MaskString(masked.message)
+	}
+	return &masked
+}
+
+// statementWords returns the words of a statement and the values bound to it, which an error can quote back.
+func statementWords(statement string, bindings json.RawMessage) masking.KnownWords {
+	words := masking.NewKnownWords(statement)
+	var values any
+	if json.Unmarshal(bindings, &values) == nil {
+		addBindingWords(words, values)
+	}
+	return words
+}
+
+func addBindingWords(words masking.KnownWords, value any) {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, element := range v {
+			words.Add(key)
+			addBindingWords(words, element)
+		}
+	case []any:
+		for _, element := range v {
+			addBindingWords(words, element)
+		}
+	case string:
+		words.Add(v)
+	case float64:
+		words.Add(strconv.FormatFloat(v, 'f', -1, 64))
+	}
+}
+
+var errorPosition = regexp.MustCompile(`(?i)\bline (\d+) at position (\d+)\b`)
+
+// errorPositions returns the line and position numbers a compilation error points at in the statement, as in "syntax
+// error line 1 at position 7".
+func errorPositions(message string) masking.KnownWords {
+	positions := masking.KnownWords{}
+	for _, match := range errorPosition.FindAllStringSubmatch(message, -1) {
+		positions.Add(match[1] + " " + match[2])
+	}
+	return positions
 }

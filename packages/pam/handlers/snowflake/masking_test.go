@@ -185,7 +185,36 @@ func TestPatternMaskingCoversErrors(t *testing.T) {
 	proxy, _ := newTestProxy(t)
 	proxy.config.OutputMasker = masking.NewMatcherMasker([]masking.Matcher{regexp.MustCompile(`\d{3}-\d{2}-\d{4}`)})
 
-	err := proxy.maskError(&snowflakeError{code: "100038", message: "Numeric value '123-45-6789' is not recognized"})
+	err := proxy.maskError(&snowflakeError{code: "100038", message: "Numeric value '123-45-6789' is not recognized"}, "SELECT ssn::number FROM users", nil)
 
 	require.Equal(t, "Numeric value '[MASKED]' is not recognized", err.Error())
+}
+
+func TestColumnMaskingHidesValuesInErrorsButNotWhatTheClientSent(t *testing.T) {
+	proxy, _ := newTestProxy(t)
+	proxy.config.ColumnRules = columnRules(t, masking.ColumnModeShowOnlyListed, "app.public.users.id")
+	cases := []struct {
+		statement, bindings, message, want string
+	}{
+		{
+			statement: "SELECT ssn::number FROM users",
+			message:   "Numeric value '123-45-6789' is not recognized",
+			want:      "Numeric value '[MASKED]' is not recognized",
+		},
+		{
+			statement: "SELECT * FORM users",
+			message:   "SQL compilation error:\nsyntax error line 1 at position 9 unexpected 'FORM'.",
+			want:      "SQL compilation error:\nsyntax error line 1 at position 9 unexpected 'FORM'.",
+		},
+		{
+			statement: "SELECT ?::number",
+			bindings:  `{"1": {"type": "TEXT", "value": "abc"}}`,
+			message:   "Numeric value 'abc' is not recognized",
+			want:      "Numeric value 'abc' is not recognized",
+		},
+	}
+	for _, c := range cases {
+		err := proxy.maskError(&snowflakeError{code: "100038", message: c.message}, c.statement, json.RawMessage(c.bindings))
+		require.Equal(t, c.want, err.Error())
+	}
 }
