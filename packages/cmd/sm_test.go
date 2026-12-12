@@ -397,6 +397,29 @@ func TestDescribeDeletesNamesAFlaggedProject(t *testing.T) {
 	}
 }
 
+func TestSecretsDeleteRerunKeepsAnEmptyPathTheUserPassed(t *testing.T) {
+	t.Setenv(util.INFISICAL_SECRET_PATH_NAME, "/production")
+	secretsDelete := findCommand(t, smPath([]string{"secrets", "delete"}))
+	_ = secretsDelete.Flags().Set("projectId", testProjectID)
+	_ = secretsDelete.Flags().Set("path", "")
+	t.Cleanup(func() {
+		for _, name := range []string{"projectId", "path"} {
+			_ = secretsDelete.Flags().Set(name, "")
+			secretsDelete.Flags().Lookup(name).Changed = false
+		}
+		_ = secretsDelete.Flags().Set("path", "/")
+		secretsDelete.Flags().Lookup("path").Changed = false
+	})
+	action, ok := describeSecretsDelete(secretsDelete, []string{"API_KEY"})
+	if !ok {
+		t.Fatalf("%+v", action)
+	}
+	got := rerunWithYes(secretsDelete, []string{"API_KEY"}, action.Scope)
+	if !strings.Contains(got, "--path") || strings.Contains(got, "/production") {
+		t.Errorf("rerun = %q, want the --path the user passed, not INFISICAL_SECRET_PATH", got)
+	}
+}
+
 // With no project anywhere, the command's own "run infisical init" error reports it, as before.
 func TestDescribeDeletesWithoutAProject(t *testing.T) {
 	t.Setenv(util.INFISICAL_PROJECT_ID_NAME, "")

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -46,6 +47,7 @@ infisical secrets-manager run --env dev --command "npm run migrate && npm start"
 	runCmd.Flags().Bool("include-imports", true, "import linked secrets ")
 	runCmd.Flags().Bool("recursive", false, "fetch secrets from all sub-folders")
 	runCmd.Flags().Bool("secret-overriding", true, "prioritizes personal secrets, if any, with the same name over shared secrets")
+	runCmd.Flags().Bool("prefer-local-env", false, "when a secret has the same name as a variable in your local environment, keep the local value")
 	runCmd.Flags().Bool("watch", false, "enable reload of application when secrets change")
 	runCmd.Flags().Int("watch-interval", 10, "interval in seconds to check for secret changes")
 	runCmd.Flags().StringP("command", "c", "", "chained commands to execute (e.g. \"npm install && npm run dev; echo ...\")")
@@ -113,6 +115,11 @@ func runRun(cmd *cobra.Command, args []string) {
 		util.HandleError(err, "Unable to parse flag")
 	}
 
+	preferLocalEnv, err := cmd.Flags().GetBool("prefer-local-env")
+	if err != nil {
+		util.HandleError(err, "Unable to parse flag")
+	}
+
 	watchMode, err := cmd.Flags().GetBool("watch")
 	if err != nil {
 		util.HandleError(err, "Unable to parse flag")
@@ -160,7 +167,7 @@ func runRun(cmd *cobra.Command, args []string) {
 		ExpandSecretReferences: shouldExpandSecrets,
 	}
 
-	injectableEnvironment, err := fetchAndFormatSecretsForShell(request, projectConfigDir, secretOverriding, token)
+	injectableEnvironment, err := fetchAndFormatSecretsForShell(request, projectConfigDir, secretOverriding, preferLocalEnv, token)
 	if err != nil {
 		util.HandleError(err, "Could not fetch secrets", "If you are using a service token to fetch secrets, please ensure it is valid")
 	}
@@ -168,7 +175,7 @@ func runRun(cmd *cobra.Command, args []string) {
 	log.Debug().Msgf("injecting the following environment variables into shell: %v", injectableEnvironment.Variables)
 
 	if watchMode {
-		executeCommandWithWatchMode(command, args, watchModeInterval, request, projectConfigDir, secretOverriding, token)
+		executeCommandWithWatchMode(command, args, watchModeInterval, request, projectConfigDir, secretOverriding, preferLocalEnv, token)
 	} else {
 		if cmd.Flags().Changed("command") {
 			command := cmd.Flag("command").Value.String()
@@ -302,7 +309,7 @@ func waitForExitCommand(cmd *exec.Cmd) (int, error) {
 	return waitStatus.ExitStatus(), nil
 }
 
-func executeCommandWithWatchMode(commandFlag string, args []string, watchModeInterval int, request models.GetMultiPathSecretsParameters, projectConfigDir string, secretOverriding bool, token *models.TokenDetails) {
+func executeCommandWithWatchMode(commandFlag string, args []string, watchModeInterval int, request models.GetMultiPathSecretsParameters, projectConfigDir string, secretOverriding bool, preferLocalEnv bool, token *models.TokenDetails) {
 
 	var cmd *exec.Cmd
 	var err error
@@ -418,7 +425,7 @@ func executeCommandWithWatchMode(commandFlag string, args []string, watchModeInt
 			watchMutex.Lock()
 			defer watchMutex.Unlock()
 
-			newEnvironmentVariables, err := fetchAndFormatSecretsForShell(request, projectConfigDir, secretOverriding, token)
+			newEnvironmentVariables, err := fetchAndFormatSecretsForShell(request, projectConfigDir, secretOverriding, preferLocalEnv, token)
 			if err != nil {
 				log.Error().Err(err).Msg("[HOT RELOAD] Failed to fetch secrets")
 				return
@@ -466,9 +473,21 @@ func fetchSecrets(request models.GetMultiPathSecretsParameters, projectConfigDir
 	return allSecrets, nil
 }
 
-func formatSecretsForShell(secrets []models.SingleEnvironmentVariable) models.InjectableEnvironmentResult {
+// Windows treats Api_Key and API_KEY as one variable. Lowercase, not uppercase, because that is
+// how os/exec folds names when it removes duplicates, and the two differ for some Unicode letters.
+var envNamesIgnoreCase = util.IsWindows
+
+func envNameKey(name string) string {
+	if envNamesIgnoreCase {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
+func formatSecretsForShell(secrets []models.SingleEnvironmentVariable, preferLocalEnv bool) models.InjectableEnvironmentResult {
 	secretsByKey := getSecretsByKeys(secrets)
 	environmentVariables := make(map[string]string)
+	localNames := make(map[string]bool)
 
 	// add all existing environment vars
 	for _, s := range os.Environ() {
@@ -476,14 +495,37 @@ func formatSecretsForShell(secrets []models.SingleEnvironmentVariable) models.In
 		key := kv[0]
 		value := kv[1]
 		environmentVariables[key] = value
+		localNames[envNameKey(key)] = true
+	}
+
+	// os/exec splits an entry at its first '=', so a name like "PATH=/x:" would reach the process
+	// as PATH and get past both the reserved names and --prefer-local-env.
+	for k := range secretsByKey {
+		if strings.Contains(k, "=") {
+			log.Warn().Msgf("skipping secret %q: an environment variable name cannot contain '='", k)
+			delete(secretsByKey, k)
+		}
 	}
 
 	// check to see if there are any reserved key words in secrets to inject
 	filterReservedEnvVars(secretsByKey)
 
-	// now add infisical secrets
+	// The ETag covers only injected secrets, so in watch mode a change to a secret that a local
+	// variable hides doesn't restart the process.
+	injectedSecrets := make([]models.SingleEnvironmentVariable, 0, len(secretsByKey))
+	var keptLocal []string
 	for k, v := range secretsByKey {
+		if preferLocalEnv && localNames[envNameKey(k)] {
+			keptLocal = append(keptLocal, k)
+			continue
+		}
 		environmentVariables[k] = v.Value
+		injectedSecrets = append(injectedSecrets, v)
+	}
+
+	if len(keptLocal) > 0 {
+		sort.Strings(keptLocal)
+		log.Debug().Msgf("keeping local value for: %s", strings.Join(keptLocal, ", "))
 	}
 
 	env := make([]string, 0, len(environmentVariables))
@@ -493,16 +535,16 @@ func formatSecretsForShell(secrets []models.SingleEnvironmentVariable) models.In
 
 	return models.InjectableEnvironmentResult{
 		Variables:    env,
-		ETag:         util.GenerateETagFromSecrets(secrets),
-		SecretsCount: len(secretsByKey),
+		ETag:         util.GenerateETagFromSecrets(injectedSecrets),
+		SecretsCount: len(injectedSecrets),
 	}
 }
 
-func fetchAndFormatSecretsForShell(request models.GetMultiPathSecretsParameters, projectConfigDir string, secretOverriding bool, token *models.TokenDetails) (models.InjectableEnvironmentResult, error) {
+func fetchAndFormatSecretsForShell(request models.GetMultiPathSecretsParameters, projectConfigDir string, secretOverriding bool, preferLocalEnv bool, token *models.TokenDetails) (models.InjectableEnvironmentResult, error) {
 	secrets, err := fetchSecrets(request, projectConfigDir, secretOverriding, token)
 	if err != nil {
 		return models.InjectableEnvironmentResult{}, err
 	}
 
-	return formatSecretsForShell(secrets), nil
+	return formatSecretsForShell(secrets, preferLocalEnv), nil
 }

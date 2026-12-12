@@ -59,6 +59,9 @@ var clsidCertAdminD = uuid.MustParse("d99e6e73-fc88-11d0-b498-00a0c90312f3")
 // host/port is never echoed back to the control plane.
 var ErrConnect = errors.New("failed to connect to the ADCS host")
 
+// ErrNTLMRefused marks an NTLM sign-in the CA refused outright, which is how a domain that restricts NTLM shows up.
+var ErrNTLMRefused = errors.New("the ADCS host refused NTLM sign-in")
+
 const (
 	crPropCASigCertChain = 0x0000000D
 	crPropTemplates      = 0x0000001D
@@ -78,9 +81,13 @@ const (
 
 // Credentials identifies and authenticates to the CA host.
 type Credentials struct {
-	Host     string // CA server FQDN (or IP)
-	Username string // DOMAIN\user or user@domain
-	Password string
+	Host       string // CA server FQDN (or IP)
+	Username   string // DOMAIN\user or user@domain
+	Password   string
+	AuthMethod string // "" or AuthMethodUsernamePassword for NTLM, AuthMethodKerberos for Kerberos only
+	Realm      string
+	KDCAddress string
+	SPN        string
 }
 
 // Template is a certificate template published on the CA.
@@ -131,11 +138,40 @@ func (s *dcomSession) close(ctx context.Context) {
 // coclass, and binds the requested interface syntax, returning a session the caller turns
 // into a typed interface client.
 func dialAndActivate(ctx context.Context, creds Credentials, clsid *uuid.UUID, iid *dcom.IID, syntax *dcerpc.SyntaxID) (*dcomSession, error) {
+	sess, err := dialAndActivateWith(ctx, creds, clsid, iid, syntax)
+	if err != nil && !creds.IsKerberos() && isRPCNTLMRefusal(err) {
+		return nil, fmt.Errorf("%w: %w", ErrNTLMRefused, err)
+	}
+	return sess, classifyKerberosError(err, creds)
+}
+
+// isRPCNTLMRefusal reports an NTLM bind refused by policy: a CA that restricts incoming NTLM fails it with an invalid
+// checksum, and a domain that restricts NTLM with RPC_S_SEC_PKG_ERROR. A wrong password is ACCESS_DENIED instead.
+func isRPCNTLMRefusal(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "invalid checksum") || strings.Contains(msg, "RPC_S_SEC_PKG_ERROR")
+}
+
+func dialAndActivateWith(ctx context.Context, creds Credentials, clsid *uuid.UUID, iid *dcom.IID, syntax *dcerpc.SyntaxID) (*dcomSession, error) {
+	if err := creds.Validate(); err != nil {
+		return nil, err
+	}
 	cfg := config.New()
 	cfg.Server = "ncacn_ip_tcp:" + creds.Host // ServerAddr() returns this when Protocol is empty
 	cfg.Auth.Level = "privacy"                // RPC packet privacy: seals and integrity-protects the channel
 	cfg.Username = creds.Username             // credential pkg parses DOMAIN\user or user@domain
 	cfg.Credential.Password = creds.Password
+
+	var krbClientOpts []dcerpc.Option
+	if creds.IsKerberos() {
+		var err error
+		if krbClientOpts, _, err = applyKerberos(ctx, cfg, creds); err != nil {
+			return nil, err
+		}
+	}
+	clientOptions := func(ctx context.Context) []dcerpc.Option {
+		return append(cfg.ClientOptions(ctx), krbClientOpts...)
+	}
 
 	sctx := gssapi.NewSecurityContext(ctx)
 
@@ -144,7 +180,7 @@ func dialAndActivate(ctx context.Context, creds Credentials, clsid *uuid.UUID, i
 		return nil, fmt.Errorf("dial CA endpoint mapper (port 135): %w", err)
 	}
 
-	oxc, err := iobjectexporter.NewObjectExporterClient(sctx, top, cfg.ClientOptions(sctx)...)
+	oxc, err := iobjectexporter.NewObjectExporterClient(sctx, top, clientOptions(sctx)...)
 	if err != nil {
 		_ = top.Close(sctx)
 		return nil, fmt.Errorf("create object exporter client: %w", err)
@@ -155,7 +191,7 @@ func dialAndActivate(ctx context.Context, creds Credentials, clsid *uuid.UUID, i
 		return nil, fmt.Errorf("authenticate to CA (check host and credentials): %w", err)
 	}
 
-	iact, err := iactivation.NewActivationClient(sctx, top, cfg.ClientOptions(sctx)...)
+	iact, err := iactivation.NewActivationClient(sctx, top, clientOptions(sctx)...)
 	if err != nil {
 		_ = top.Close(sctx)
 		return nil, fmt.Errorf("create activation client: %w", err)
@@ -190,7 +226,7 @@ func dialAndActivate(ctx context.Context, creds Credentials, clsid *uuid.UUID, i
 	// endpoint): the activation connection's context can't be reused across the new dial.
 	bctx := gssapi.NewSecurityContext(sctx)
 	// Bind ONLY the requested syntax so it is the default presentation context.
-	bound, err := dyn.Bind(bctx, append(cfg.ClientOptions(bctx), dcerpc.WithAbstractSyntax(syntax))...)
+	bound, err := dyn.Bind(bctx, append(clientOptions(bctx), dcerpc.WithAbstractSyntax(syntax))...)
 	if err != nil {
 		_ = dyn.Close(sctx)
 		_ = top.Close(sctx)
@@ -418,6 +454,24 @@ const certSvcActiveValuePath = `SYSTEM\CurrentControlSet\Services\CertSvc\Config
 // DiscoverCAName reads the active CA name from the host's registry over MS-RRP,
 // using the same host and credentials as the WCCE path.
 func DiscoverCAName(ctx context.Context, creds Credentials) (string, error) {
+	name, err := discoverCAName(ctx, creds)
+	if err != nil && !creds.IsKerberos() && isSMBNTLMRefusal(err) {
+		return "", fmt.Errorf("%w: %w", ErrNTLMRefused, err)
+	}
+	return name, classifyKerberosError(err, creds)
+}
+
+// isSMBNTLMRefusal reports an NTLM SMB session setup that a server restricting incoming NTLM refused, which it
+// answers with STATUS_NOT_SUPPORTED rather than the logon failure a wrong password gets.
+func isSMBNTLMRefusal(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "open smb session") && strings.Contains(msg, "The request is not supported")
+}
+
+func discoverCAName(ctx context.Context, creds Credentials) (string, error) {
+	if err := creds.Validate(); err != nil {
+		return "", err
+	}
 	// The Remote Registry service (winreg) is exposed over named pipes (SMB), not
 	// the TCP endpoint mapper, so use ncacn_np and skip EPM. SMB supports only the
 	// insecure or seal (privacy) RPC security levels.
@@ -428,14 +482,22 @@ func DiscoverCAName(ctx context.Context, creds Credentials) (string, error) {
 	cfg.Username = creds.Username
 	cfg.Credential.Password = creds.Password
 
+	var krbClientOpts, krbSMBDialOpts []dcerpc.Option
+	if creds.IsKerberos() {
+		var err error
+		if krbClientOpts, krbSMBDialOpts, err = applyKerberos(ctx, cfg, creds); err != nil {
+			return "", err
+		}
+	}
+
 	sctx := gssapi.NewSecurityContext(ctx)
-	cc, err := dcerpc.Dial(sctx, cfg.ServerAddr(), cfg.DialOptions(sctx)...)
+	cc, err := dcerpc.Dial(sctx, cfg.ServerAddr(), append(cfg.DialOptions(sctx), krbSMBDialOpts...)...)
 	if err != nil {
 		return "", fmt.Errorf("dial remote registry: %w", err)
 	}
 	defer func() { _ = cc.Close(sctx) }()
 
-	cli, err := winreg.NewWinregClient(sctx, cc, cfg.ClientOptions(sctx)...)
+	cli, err := winreg.NewWinregClient(sctx, cc, append(cfg.ClientOptions(sctx), krbClientOpts...)...)
 	if err != nil {
 		return "", fmt.Errorf("create winreg client (is the Remote Registry service running?): %w", err)
 	}

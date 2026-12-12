@@ -13,6 +13,10 @@ import (
 // their length and characters; it does not tell a name from a secret, so a name the agent made up is logged as
 // written. Tool arguments are parsed past but never kept in the record.
 //
+// The second is llm, the model name and token counts of an LLM API call. They come from the upstream's response,
+// never from the agent's request, so no credential the proxy injected can be among them, and llmModelPattern and
+// llmTagPattern bound every string kept. The prompt and the reply are read past but never kept.
+//
 // The other is native, what a database or SSH connection did: statements, commands, file operations and capped
 // output, as PAM records them. The injected credential never passes through the agent's side of that connection,
 // so it can only appear there if the server itself returns it.
@@ -34,6 +38,7 @@ type sessionLogRecord struct {
 	Native      *nativeDetail `json:"native,omitempty"`
 	// Set when the service's hook refused the request or failed to answer. Never the payload sent to it.
 	Hook *hookOutcome `json:"hook,omitempty"`
+	LLM  *llmDetail   `json:"llm,omitempty"`
 
 	at time.Time
 	// An estimate of the record's size, so the spool can budget memory as well as rows.
@@ -59,6 +64,7 @@ func (rec *sessionLogRecord) estimateSize() int {
 	if h := rec.Hook; h != nil {
 		size += 64 + len(h.Decision) + len(h.Reason) + len(h.Cause) + len(h.DeliveryID)
 	}
+	size += rec.LLM.estimateSize()
 	return size
 }
 
@@ -315,6 +321,7 @@ func (s *sessionLogSpool) sealSlice(records []sessionLogRecord, plaintext []byte
 		}
 	}
 	meta.DecisionCounts = counts
+	meta.LLMUsage = aggregateLLMUsage(records)
 
 	return &sealedChunk{
 		meta:       meta,

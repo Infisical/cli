@@ -25,9 +25,25 @@ type adcsRequestEnvelope struct {
 	// because go-msrpc's cfg.Credential.Password is itself a string, so a zeroable copy
 	// would not remove the secret from process memory anyway. It lives only for the
 	// request and is never persisted or logged.
-	Password string          `json:"password"`
-	CAName   string          `json:"caName"`
-	Params   json.RawMessage `json:"params"`
+	Password   string          `json:"password"`
+	CAName     string          `json:"caName"`
+	Params     json.RawMessage `json:"params"`
+	AuthMethod string          `json:"authMethod"`
+	Realm      string          `json:"realm"`
+	KDCAddress string          `json:"kdcAddress"`
+	SPN        string          `json:"spn"`
+}
+
+func (env *adcsRequestEnvelope) credentials(host string) adcs.Credentials {
+	return adcs.Credentials{
+		Host:       host,
+		Username:   env.Username,
+		Password:   env.Password,
+		AuthMethod: env.AuthMethod,
+		Realm:      env.Realm,
+		KDCAddress: env.KDCAddress,
+		SPN:        env.SPN,
+	}
 }
 
 // adcsCAHostContextKey carries the CA host into the operation handlers. The host comes from the
@@ -59,7 +75,9 @@ type adcsErrorResponse struct {
 }
 
 type adcsErrorBody struct {
-	Message string `json:"message"`
+	Message string         `json:"message"`
+	Code    string         `json:"code,omitempty"`
+	Details map[string]any `json:"details,omitempty"`
 }
 
 const (
@@ -162,12 +180,19 @@ func wrapAdcs(fn adcsHandler, needsWcce bool) http.HandlerFunc {
 			writeAdcsError(w, http.StatusBadRequest, "CA host and username are required")
 			return
 		}
+		if err := env.credentials(caHost).Validate(); err != nil {
+			writeAdcsError(w, http.StatusBadRequest, validationMessage(err))
+			return
+		}
 
 		var client *adcs.Client
 		if needsWcce {
-			dialed, err := adcs.Dial(ctx, adcs.Credentials{Host: caHost, Username: env.Username, Password: env.Password})
+			dialed, err := adcs.Dial(ctx, env.credentials(caHost))
 			if err != nil {
 				log.Warn().Err(err).Msg("adcs: dial failed")
+				if writeKerberosError(w, err) || writeNTLMRefusedError(w, err) {
+					return
+				}
 				writeAdcsError(w, http.StatusBadGateway, "Failed to connect to the ADCS host")
 				return
 			}
@@ -178,6 +203,9 @@ func wrapAdcs(fn adcsHandler, needsWcce bool) http.HandlerFunc {
 		result, err := fn(ctx, client, &env)
 		if err != nil {
 			log.Warn().Err(err).Str("path", r.URL.Path).Msg("adcs: operation failed")
+			if writeKerberosError(w, err) || writeNTLMRefusedError(w, err) {
+				return
+			}
 			writeAdcsError(w, http.StatusBadGateway, err.Error())
 			return
 		}
@@ -203,7 +231,7 @@ func handleAdcsTest(ctx context.Context, client *adcs.Client, _ *adcsRequestEnve
 }
 
 func handleAdcsDiscoverCA(ctx context.Context, _ *adcs.Client, env *adcsRequestEnvelope) (any, error) {
-	name, err := adcs.DiscoverCAName(ctx, adcs.Credentials{Host: adcsCAHostFromContext(ctx), Username: env.Username, Password: env.Password})
+	name, err := adcs.DiscoverCAName(ctx, env.credentials(adcsCAHostFromContext(ctx)))
 	if err != nil {
 		return nil, err
 	}
@@ -253,20 +281,68 @@ func handleAdcsRevoke(ctx context.Context, _ *adcs.Client, env *adcsRequestEnvel
 	if p.SerialNumber == "" {
 		return nil, fmt.Errorf("serialNumber is required")
 	}
-	creds := adcs.Credentials{Host: adcsCAHostFromContext(ctx), Username: env.Username, Password: env.Password}
+	creds := env.credentials(adcsCAHostFromContext(ctx))
 	if err := adcs.Revoke(ctx, creds, env.CAName, p.SerialNumber, p.Reason); err != nil {
-		if errors.Is(err, adcs.ErrConnect) {
-			log.Warn().Err(err).Msg("adcs: revoke connection failed")
-			return nil, adcs.ErrConnect
-		}
-		return nil, err
+		return nil, revokeError(err)
 	}
 	return map[string]any{"ok": true}, nil
 }
 
+// revokeError keeps the sign-in failures the handler reports with a code, and hides the connection detail.
+func revokeError(err error) error {
+	var krbErr *adcs.KerberosError
+	if errors.As(err, &krbErr) {
+		return krbErr
+	}
+	if errors.Is(err, adcs.ErrNTLMRefused) {
+		log.Warn().Err(err).Msg("adcs: revoke NTLM sign-in refused")
+		return adcs.ErrNTLMRefused
+	}
+	if errors.Is(err, adcs.ErrConnect) {
+		log.Warn().Err(err).Msg("adcs: revoke connection failed")
+		return adcs.ErrConnect
+	}
+	return err
+}
+
+func validationMessage(err error) string {
+	switch {
+	case errors.Is(err, adcs.ErrRealmRequired):
+		return "Realm is required for Kerberos"
+	case errors.Is(err, adcs.ErrUnsupportedAuthMethod):
+		return "Unsupported authentication method"
+	default:
+		return "Invalid credentials"
+	}
+}
+
+// writeKerberosError reports a Kerberos sign-in failure as its code and safe details; the platform owns the
+// wording shown to the user. It returns false for any other error.
+func writeKerberosError(w http.ResponseWriter, err error) bool {
+	var krbErr *adcs.KerberosError
+	if !errors.As(err, &krbErr) {
+		return false
+	}
+	log.Warn().AnErr("cause", krbErr.Cause()).Str("code", krbErr.Code).Msg("adcs: kerberos sign-in failed")
+	writeAdcsErrorBody(w, http.StatusBadGateway, adcsErrorBody{Message: krbErr.Error(), Code: krbErr.Code, Details: krbErr.Details})
+	return true
+}
+
+func writeNTLMRefusedError(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, adcs.ErrNTLMRefused) {
+		return false
+	}
+	writeAdcsErrorBody(w, http.StatusBadGateway, adcsErrorBody{Message: "Failed to connect to the ADCS host", Code: "ntlm_refused"})
+	return true
+}
+
 func writeAdcsError(w http.ResponseWriter, status int, message string) {
-	body, _ := json.Marshal(adcsErrorResponse{Error: adcsErrorBody{Message: message}})
+	writeAdcsErrorBody(w, status, adcsErrorBody{Message: message})
+}
+
+func writeAdcsErrorBody(w http.ResponseWriter, status int, body adcsErrorBody) {
+	raw, _ := json.Marshal(adcsErrorResponse{Error: body})
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_, _ = w.Write(body)
+	_, _ = w.Write(raw)
 }

@@ -24,13 +24,13 @@ const (
 )
 
 func serveSQLOverTLS(ctx context.Context, conn *tls.Conn, reader *bufio.Reader, forwardConfig *ForwardConfig) error {
-	return serveRPCOverTLS(ctx, conn, reader, forwardConfig, sqlMux(), sqlReqDeadline, "sql")
+	return serveRPCOverTLS(ctx, conn, reader, forwardConfig, sqlRoutes(), sqlReqDeadline, "sql")
 }
 
-var sqlMux = sync.OnceValue(func() *http.ServeMux {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/rotate-credential", handleSQLRotateCredential)
-	return mux
+var sqlRoutes = sync.OnceValue(func() *rpcRoutes {
+	routes := newRPCRoutes()
+	routes.handle("/v1/rotate-credential", maxSQLRequestBytes, handleSQLRotateCredential)
+	return routes
 })
 
 type sqlRotateParams struct {

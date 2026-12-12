@@ -309,6 +309,40 @@ type CreateAgentVaultSessionLogChunkRequest struct {
 	RecordCount      int    `json:"recordCount"`
 	// Nil sends nothing, so Infisical can tell a chunk that was never counted from one with no requests of a kind.
 	DecisionCounts *AgentVaultSessionLogDecisionCounts `json:"decisionCounts,omitempty"`
+	// Nil when the chunk holds no LLM requests.
+	LLMUsage *AgentVaultSessionLogLLMUsage `json:"llmUsage,omitempty"`
+}
+
+type AgentVaultSessionLogLLMUsage struct {
+	Calls   []AgentVaultSessionLogLLMCall    `json:"calls"`
+	Unknown []AgentVaultSessionLogLLMUnknown `json:"unknown"`
+}
+
+type AgentVaultSessionLogLLMCall struct {
+	Provider     string `json:"provider"`
+	Model        string `json:"model,omitempty"`
+	Speed        string `json:"speed,omitempty"`
+	ServiceTier  string `json:"serviceTier,omitempty"`
+	InferenceGeo string `json:"inferenceGeo,omitempty"`
+	PromptBand   string `json:"promptBand"`
+	Requests     int64  `json:"requests"`
+	// Calls summed into this entry, so Infisical can tell a priced call from the request it belonged to; differs from
+	// Requests when a request ran several models or steps.
+	Calls                    int64 `json:"calls"`
+	InputTokens              int64 `json:"inputTokens"`
+	OutputTokens             int64 `json:"outputTokens"`
+	CacheReadInputTokens     int64 `json:"cacheReadInputTokens"`
+	CacheWrite5mInputTokens  int64 `json:"cacheWrite5mInputTokens"`
+	CacheWrite1hInputTokens  int64 `json:"cacheWrite1hInputTokens"`
+	CacheWrite30mInputTokens int64 `json:"cacheWrite30mInputTokens"`
+	CacheWrite12hInputTokens int64 `json:"cacheWrite12hInputTokens"`
+	WebSearchRequests        int64 `json:"webSearchRequests"`
+}
+
+type AgentVaultSessionLogLLMUnknown struct {
+	Provider string `json:"provider"`
+	Reason   string `json:"reason"`
+	Requests int64  `json:"requests"`
 }
 
 type AgentVaultSessionLogDecisionCounts struct {
