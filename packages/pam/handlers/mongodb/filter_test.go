@@ -777,7 +777,16 @@ func TestFilterTreatsBulkWriteResultsAsWriteErrors(t *testing.T) {
 		{Key: "ok", Value: 1.0},
 	})
 
-	filtered, _, err := f.filterReply("bulkWrite", "admin", nil, reply)
+	command := marshal(t, bson.D{
+		{Key: "bulkWrite", Value: int32(1)},
+		{Key: "ops", Value: bson.A{
+			bson.D{{Key: "insert", Value: int32(0)}, {Key: "document", Value: bson.D{{Key: "email", Value: "bo@acme.com"}}}},
+			bson.D{{Key: "insert", Value: int32(0)}, {Key: "document", Value: bson.D{{Key: "email", Value: "ana@acme.com"}}}},
+		}},
+		{Key: "nsInfo", Value: bson.A{bson.D{{Key: "ns", Value: "crm.customers"}}}},
+	})
+
+	filtered, _, err := f.filterReply("bulkWrite", "admin", command, reply)
 
 	require.NoError(t, err)
 	out := batchOf(t, filtered)
@@ -963,4 +972,47 @@ func TestFilterMatchesManyComputedFieldsInLinearTime(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("a pipeline that computes many fields shouldn't make each field cost a pass over all of them")
 	}
+}
+
+func TestFilterHidesValuesInErrorsButNotWhatTheRequestSent(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name")})
+	fail := func(command bson.D, reply bson.D) bson.Raw {
+		filtered, _, err := f.filterReply(command[0].Key, "crm", marshal(t, command), marshal(t, reply))
+		require.NoError(t, err)
+		return filtered
+	}
+
+	out := fail(
+		bson.D{{Key: "aggregate", Value: "customers"}, {Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$project", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$toInt", Value: "$ssn"}}}}}},
+		}}},
+		bson.D{{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(241)}, {Key: "errmsg", Value: "Executor error during " +
+			"aggregate command on namespace: crm.customers :: caused by :: Failed to parse number '123-45-6789' in $convert"}})
+	require.Equal(t, "Executor error during aggregate command on namespace: crm.customers :: caused by :: "+
+		"Failed to parse number '[MASKED]' in $convert", str(out, "errmsg"))
+
+	out = fail(
+		bson.D{{Key: "aggregate", Value: "customers"}, {Key: "pipeline", Value: bson.A{bson.D{{Key: "$lokup", Value: bson.D{}}}}}},
+		bson.D{{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(40324)}, {Key: "errmsg", Value: "Unrecognized pipeline stage name: '$lokup'"}})
+	require.Equal(t, "Unrecognized pipeline stage name: '$lokup'", str(out, "errmsg"))
+
+	// A $merge copies documents the request never named, so the key that collided is the source's value.
+	out = fail(
+		bson.D{{Key: "aggregate", Value: "customers"}, {Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$project", Value: bson.D{{Key: "_id", Value: "$ssn"}, {Key: "joined", Value: int32(2024)}}}},
+			bson.D{{Key: "$merge", Value: bson.D{{Key: "into", Value: "dupes"}, {Key: "whenMatched", Value: "fail"}}}},
+		}}},
+		bson.D{
+			{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(11000)},
+			{Key: "errmsg", Value: `E11000 duplicate key error collection: crm.dupes index: _id_ dup key: { _id: "123-45-6789" }`},
+			{Key: "keyValue", Value: bson.D{
+				{Key: "_id", Value: "123-45-6789"}, {Key: "joined", Value: int32(2024)}, {Key: "pin", Value: int32(4321)},
+				{Key: "rank", Value: int32(1)},
+			}},
+		})
+	require.Equal(t, `E11000 duplicate key error collection: crm.dupes index: _id_ dup key: { _id: "[MASKED]" }`, str(out, "errmsg"))
+	require.Equal(t, masking.Placeholder, str(out, "keyValue", "_id"))
+	require.EqualValues(t, 2024, out.Lookup("keyValue", "joined").Int32(), "the request sent this number")
+	require.True(t, isNull(t, out, "keyValue", "pin"), "a placeholder would change the field's type")
+	require.True(t, isNull(t, out, "keyValue", "rank"), "the request's array indexes aren't numbers it sent")
 }

@@ -21,6 +21,11 @@ type responseFilter struct {
 	returned *cursorCounts
 	// computed holds the fields the command being answered computes. A connection gets one reply at a time.
 	computed *computedFields
+	// command is the request being answered and database the one it runs in, whose words an error can quote back,
+	// built from them when one does.
+	command      bson.Raw
+	database     string
+	commandWords masking.KnownWords
 }
 
 // cursorCounts holds the documents already returned per open cursor, keyed by namespace and cursor id. A
@@ -71,6 +76,7 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 	if err := bson.Unmarshal(reply, &body); err != nil {
 		return nil, nil, fmt.Errorf("could not read the reply: %w", err)
 	}
+	f.command, f.database, f.commandWords = command, dbName, nil
 
 	cmd := strings.ToLower(cmdName)
 	if cmd == "getmore" {
@@ -481,17 +487,30 @@ func (f *responseFilter) maskStrings(value any) any {
 	return value
 }
 
-// filterError applies the pattern masker to the parts of an error document that can quote a value: the
-// message, and the colliding key and validation details a write error carries.
+// filterError masks the parts of an error document that can quote a value: the message, and the colliding key and
+// validation details a write error carries.
 func (f *responseFilter) filterError(doc bson.D) bson.D {
 	for i, elem := range doc {
 		switch elem.Key {
 		case "errmsg":
-			if message, ok := elem.Value.(string); ok && f.masker != nil {
-				doc[i].Value = f.masker.MaskString(message)
+			message, ok := elem.Value.(string)
+			if !ok {
+				continue
 			}
+			if f.rules != nil {
+				message = masking.MaskMessage(message, f.requestWords())
+			}
+			if f.masker != nil {
+				message = f.masker.MaskString(message)
+			}
+			doc[i].Value = message
 		case "keyValue":
-			doc[i].Value = f.walkValue(elem.Value, "", "", nil, masking.FieldVisible, false)
+			value := elem.Value
+			if f.rules != nil {
+				// The key can come from documents the request never named, such as those a $merge copies.
+				value = f.maskUnsentValues(value)
+			}
+			doc[i].Value = f.walkValue(value, "", "", nil, masking.FieldVisible, false)
 		case "errInfo":
 			value := elem.Value
 			if f.rules != nil {
@@ -502,6 +521,100 @@ func (f *responseFilter) filterError(doc bson.D) bson.D {
 		}
 	}
 	return doc
+}
+
+// maskUnsentValues hides the values the request didn't send, as MaskMessage does for the message quoting them.
+func (f *responseFilter) maskUnsentValues(value any) any {
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case bson.D:
+		for i, elem := range v {
+			v[i].Value = f.maskUnsentValues(elem.Value)
+		}
+		return v
+	case bson.A:
+		for i, element := range v {
+			v[i] = f.maskUnsentValues(element)
+		}
+		return v
+	case string:
+		return masking.MaskMessage(v, f.requestWords())
+	}
+	raw, err := bson.Marshal(bson.D{{Key: "v", Value: value}})
+	if err != nil {
+		return nil
+	}
+	if text := requestValueText(bson.Raw(raw).Lookup("v")); masking.MaskMessage(text, f.requestWords()) != text {
+		// A placeholder would change the field's type.
+		return nil
+	}
+	return value
+}
+
+// requestWordsLimit bounds how much of a request is read for its words, since an insert can carry many documents.
+const requestWordsLimit = 1 << 20
+
+// requestWords returns the words of the request being answered, which an error can quote back, such as a field it
+// names or a value it sent.
+func (f *responseFilter) requestWords() masking.KnownWords {
+	if f.commandWords == nil {
+		// The gateway can run the request in a database other than the one it names.
+		f.commandWords = masking.NewKnownWords(f.database)
+		budget := requestWordsLimit
+		addRequestWords(f.commandWords, f.command, &budget)
+	}
+	return f.commandWords
+}
+
+func addRequestWords(words masking.KnownWords, doc bson.Raw, budget *int) {
+	elems, err := doc.Elements()
+	if err != nil {
+		return
+	}
+	for _, elem := range elems {
+		addRequestText(words, elem.Key(), budget)
+		addRequestValue(words, elem.Value(), budget)
+	}
+}
+
+// An array's keys are its indexes, which would make every number up to its length a word of the request.
+func addRequestValue(words masking.KnownWords, value bson.RawValue, budget *int) {
+	if *budget <= 0 {
+		return
+	}
+	if doc, ok := value.DocumentOK(); ok {
+		addRequestWords(words, doc, budget)
+		return
+	}
+	if array, ok := value.ArrayOK(); ok {
+		values, _ := array.Values()
+		for _, element := range values {
+			addRequestValue(words, element, budget)
+		}
+		return
+	}
+	addRequestText(words, requestValueText(value), budget)
+}
+
+func addRequestText(words masking.KnownWords, text string, budget *int) {
+	if *budget <= 0 {
+		return
+	}
+	*budget -= len(text)
+	words.Add(text)
+}
+
+// requestValueText writes a value with its digits as an error quotes them, which extended JSON does for all but
+// strings and doubles.
+func requestValueText(value bson.RawValue) string {
+	if s, ok := value.StringValueOK(); ok {
+		return s
+	}
+	if d, ok := value.DoubleOK(); ok {
+		return strconv.FormatFloat(d, 'f', -1, 64)
+	}
+	return value.String()
 }
 
 // withholdConsideredValues drops the values a document validation error quotes, keeping the details that say
