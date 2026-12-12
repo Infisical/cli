@@ -212,14 +212,20 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // writeProxyError answers a request the proxy itself refused or could not complete. The message is the same fixed
 // text the proxy always sent; the code and hint are for an agent deciding what to do next.
 func writeProxyError(w http.ResponseWriter, status int, decision, code, message string) {
+	writeProxyErrorHint(w, status, decision, code, message, proxyErrorHint(code))
+}
+
+// writeProxyErrorHint is writeProxyError with a hint other than the code's own, for a refusal whose fix differs from
+// the usual one for its code.
+func writeProxyErrorHint(w http.ResponseWriter, status int, decision, code, message, hint string) {
 	// A caller whose session the proxy refused, or couldn't check, learns nothing about where its Infisical is.
-	writeProxyErrorAPIURL(w, status, decision, code, message, !refusesSession(code))
+	writeProxyErrorAPIURL(w, status, decision, code, message, hint, !refusesSession(code))
 }
 
 // writeUncheckedProxyError answers a request refused before its session was checked, so it never names the proxy's
 // Infisical, whatever the code.
 func writeUncheckedProxyError(w http.ResponseWriter, status int, decision, code, message string) {
-	writeProxyErrorAPIURL(w, status, decision, code, message, false)
+	writeProxyErrorAPIURL(w, status, decision, code, message, proxyErrorHint(code), false)
 }
 
 // Seconds a client waits before retrying a request the hook couldn't answer.
@@ -232,14 +238,14 @@ func setRetryAfter(h http.Header, code string) {
 	}
 }
 
-func writeProxyErrorAPIURL(w http.ResponseWriter, status int, decision, code, message string, namesAPIURL bool) {
+func writeProxyErrorAPIURL(w http.ResponseWriter, status int, decision, code, message, hint string, namesAPIURL bool) {
 	w.Header().Set(HeaderDecision, decision)
 	w.Header().Set(HeaderError, code)
 	setRetryAfter(w.Header(), code)
 	if apiURL := proxyAPIURL(); apiURL != "" && namesAPIURL {
 		w.Header().Set(HeaderAPIURL, apiURL)
 	}
-	writeJSON(w, status, proxyErrorBody{Error: code, Message: message, Hint: proxyErrorHint(code)})
+	writeJSON(w, status, proxyErrorBody{Error: code, Message: message, Hint: hint})
 }
 
 // refusesSession reports whether a refusal with code is about the session itself, which no check has shown valid.
@@ -285,6 +291,12 @@ const (
 	errorCodeHookFailed           = "hook_failed"
 	errorCodeFreeLimitReached     = "free_limit_reached"
 )
+
+// Sent with policy_blocked when a person has to set the service up in Infisical first, which the service's rules can't
+// explain.
+const credentialSetupHint = "This is the Agent Vault proxy, not the API: this service's credential or sign-in isn't set up in " +
+	"Infisical, so the request was not sent and a different key will not help. Pass the message on to the user; nothing in " +
+	"this environment can fix it."
 
 var proxyErrorHints = map[string]string{
 	errorCodeFreeLimitReached: "This is the Agent Vault proxy, not the API: this organization used its free Agent Vault requests " +

@@ -733,7 +733,9 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 	status := 0
 	body := ""
 	code := ""
+	hint := ""
 	var refusal *mcpToolRefusal
+	var setup *credentialSetupError
 	switch {
 	case errors.Is(err, errHookDenied):
 		decision, status, code, body = decisionBlocked, http.StatusForbidden, errorCodeHookDenied, outcome.hook.message
@@ -746,6 +748,9 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 		}
 	case errors.Is(err, errHostBlocked):
 		decision, status, code, body = decisionBlocked, http.StatusForbidden, errorCodeHostNotAllowed, err.Error()
+	case errors.As(err, &setup):
+		decision, status, code, body = decisionBlocked, http.StatusForbidden, errorCodePolicyBlocked, setup.Error()
+		hint = credentialSetupHint
 	case errors.Is(err, errPolicyBlocked):
 		decision, status, code, body = decisionBlocked, http.StatusForbidden, errorCodePolicyBlocked, err.Error()
 	case errors.Is(err, errBodyUnreadable):
@@ -865,7 +870,10 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 		return
 	}
 	if err != nil {
-		writeProxyError(w, status, decision, code, body)
+		if hint == "" {
+			hint = proxyErrorHint(code)
+		}
+		writeProxyErrorHint(w, status, decision, code, body, hint)
 		return
 	}
 	defer resp.Body.Close()
