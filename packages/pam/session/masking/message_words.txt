@@ -1,0 +1,106 @@
+_id _id_ a abnormally abort aborted aborttransaction about above absolute accept accepted accepting access accessible
+accessor account accounts accumulator acquire acquired action actions active actual add added addfields address addtoset
+administrator affected after again against aggregate aggregates aggregation algorithm alias aliases all alloc allocate
+allocated allow allowdiskuse allowed already also alter alternating always ambiguous among an analyze and another any
+anyarray anycompatible anycompatiblearray anyelement anyenum anymultirange anynonarray anyone anyrange appear append
+application applied apply are argument arguments array arrayfilters arrays as asc ascending ascii assert assertion
+assign assigned assignment associated at attach attached attempt attempted attribute authenticate authenticated
+authentication authorization authorized auto autocommit automatic automatically available avg avoid back backend
+backward bad balanced base base64 based batch batchsize be because become been before begin being belong belongs below
+between beyond bigint bigserial binary bind bindata binding bindings bit bits blob block blocked blocks body bool
+boolean both bound boundaries boundary bounds box bpchar brace braces bracket brackets broken bson bsonobj bucket
+bucketauto buffer build built but by bypassdocumentvalidation byte bytea bytes cache call called calls can can't cancel
+canceled canceling cancelled cancelling cannot cardinality cascade case cast casting casts catalog catalogs cause caused
+century certificate chain change changed changestream char character characters check checked checkpoint child chunk cid
+cidr circle class clause client close closed closing cluster clustering code coerce coercion collate collation
+collection collections collmod collstats column columns combination combine comma command commands commas comment commit
+committed committransaction compare comparison compatible compilation compile complete completed composite compute
+computed concat concurrent concurrently condition conditions conf configuration configured conflict conflicts connect
+connected connection connections consider consist consistent constant constraint constraints constructor consume contact
+contain contained containing contains contents context continue control conversion convert converted coordinates copied
+copy correct correctly correlated correspond corresponding corrupted could couldn't count create created createindexes
+creating credentials credit credits cross cstring current currentdate currently currentop currval cursor cursors custom
+cycle data database databases date daterange datestyle datetostring day days dbpointer deadlock deallocate debug decade
+decimal decimal128 declare declared decode decoded decoding default defaults deferrable deferred define defined
+definition delete deleted delimited delimiter delimiters denied densify dependent depends deployment deprecated depth
+desc descending describe descriptor destination detach detail details detected determine deterministic dictionary did
+didn't differ different digit digits dimension dimensions direction directory disabled disallowed discard discarded
+disconnect disconnected disk distinct divide division do document documents does doesn't dollar domain don't done dotted
+double dow down doy driver drop dropdatabase dropindexes dropped due dup duplicate during dynamic e11000 each effect
+either element elements elemmatch else elsif embedded empty enable enabled encode encoded encoding encountered end ended
+ending ensure entire entries entry enum epoch eq equal equals equivalent error errors escape escaped evaluate evaluated
+evaluation even event event_trigger exact exactly exceed exceeded exceeds except exception exclude excluded exclusion
+exclusive execute executed executing execution executor exist existing exists exit expect expected expecting expired
+explain explicit explicitly exponent expr expression expressions extended extension external extra extract extraction
+facet fail failed failing fails failure false fatal feature features fetch few field fieldpath fields file files fill
+filter filters final find findandmodify findcommandrequest finished first fit fixed flag flags flatten float float4
+float8 follow following follows for forbidden forced foreign form format formats formatted forward found fraction
+fractional frame free from full fully function functions further generate generated generic geography geojson geometry
+geonear get getfield getmore given global grant granted graphlookup greater group grouped grouping groups gt gte
+gtsvector had handle handler has hash hashed hasn't have haven't having header heap held hello here hex hexadecimal
+hidden hint hold holding host hour hours hybrid iceberg id identical identifier identifiers identity idle if ignore
+ignored ilike illegal immediate immutable implemented implicit implicitly import improper in inc include included
+includes including inclusion incompatible incomplete inconsistent incorrect increment indeterminate index indexes
+indexstats indicate indicates inet infinite infinity info information inherit inheritance inherited initial
+initialization initialize initialized inline inline_code_block inner input insert inside instance instead insufficient
+int int2 int2vector int32 int4 int4multirange int4range int64 int8 int8range integer integration integrity interface
+internal internalerror interpret interpreted interrupted intersect interval into invalid invocation invoked is isdate
+ismaster isn't isodow isolated isolation isoyear issue it item items iteration its javascript join json jsonb
+jsonb_build_object jsonpath jsonschema julian junk keep key keys keyword kill killcursors killed killop kind known label
+lack language large last lastval later lateral leading least left length less let let's level library like limit limited
+limits line lines link linked list listcollections listdatabases listen listindexes literal literals load loaded local
+locale located location lock locked locks log logged logical long longer lookup loop lost lower lseg lsid lt lte macaddr
+macaddr8 made make malformed many map mapped mapping mapreduce marked master match matched matches matching materialize
+materialized max maximum maxkey maxtimems maxtimemsexpired may member members memory merge message messages metadata
+method microseconds might millennium millisecond milliseconds min minimum minkey minute minutes mismatch mismatched
+missing mixed mod mode modified modifier modifiers modify modulo money mongod mongodb mongos month more most move moved
+mul multi multiple must name named names namespace nan natural ne near necessary need needed needs negative neither
+nested network never new newline next nin no node nodes non none nonexistent nor normal not notation nothing notice
+notify notprimary notwritableprimary nowait ns null nullable nulls number numberdecimal numberdouble numberint
+numberlong numbers numeric numrange object objectid objects obtain occur occurred odd of off offset oid oidvector ok on
+once one onerror only op open opened operand operands operate operation operations operator operators opt optimize
+option optional options or order ordered ordering ordinal ordinality original other otherwise out outer output outside
+over overflow override own owned owner ownership padding page pages parallel parameter parameters parent parentheses
+parenthesis parenthesized parse parsed parsing part partial partially partition partitioned partitions pass passed
+passing password path pattern pending per perform performing perhaps permission permitted pg_catalog pg_lsn pg_snapshot
+pg_temp pg_toast pgsql pid pipe pipeline pipes pl placeholder plan planner please plpgsql point pointer policy polygon
+polymorphic pool pop portal position positional positive possible possibly postgresql precede preceded preceding
+precision predicate prefix prefixed prepare prepared present previous primary prior privilege privileges problem
+procedural procedure procedures proceed process processing produce produced program progress prohibited project
+projection properly properties property protocol provided public publication pull pullall push qualified qualifier
+quantifier quarter query quote quoted quotes raise raised range rangeerror rather raw reach reached read readable
+readconcern reading readpreference ready real reason reassign rebuild receive received recognize recognized record
+records recovery recursion recursive redact reduce refcursor reference referenced referenceerror references referencing
+referential refers refresh refused regclass regcollation regconfig regdictionary regex regexmatch regexp region register
+registered regnamespace regoper regoperator regproc regprocedure regrole regtype regular regularexpression reindex
+reject rejected relation relations relative release reload remain remaining remains remote remove removed rename
+renamecollection repeat repeatable repeated replace replacement replaceroot replacewith replica replicas replication
+replset report reported represent representation represented request requested require required requires reserved reset
+resolve resolved resource restart restore restrict restricted result results resume resumed retried retrieve retry
+retryable retrywrites return returned returning returns reverse revoke rewrite right role roles rollback round routine
+row rows rowtype rule rules run running runtime safe same sample satisfy saved savepoint scalar scale scan schema
+schemas scope script scroll search second secondary seconds section secure security segment select selected self
+semicolon send sending sent separate separated separator sequence sequences serial serializable serialize server session
+sessions set setfield setof setoninsert setting settings setwindowfields several shard sharding shardkey shards share
+shared short shorter should shouldn't show shown shutdown shutting side sign signal signed similar simple since single
+singlebatch singleton size sizes skip skipped skipping slash slice slot slots smallint smallserial snapshot snowflake
+socket some sort sortbycount sorted sorting source space spaces sparse special specific specification specified
+specifier specify spill spilled sql ssl stack stage stages stale staleconfig standard standby start started starting
+starts starttransaction state statement statements statistics status step stepdown stepped still stop stopped storage
+store stored stream streams strict string strings structure style subquery subscript subscription subscripts substrbytes
+substring subtype succeed success successful successfully such suffix sum superuser supplied supplies support supported
+supports sure surrogate suspended switch symbol syntax syntaxerror system table tables tablespace tag tags target
+targets task tasks temp template temporarily temporary terminate terminated terminating text than that the their them
+then there these this those thread threshold through throw thrown tid ties time timed timeout timestamp timestamp_ltz
+timestamp_ntz timestamp_tz timestamps timestamptz timetz timezone to toast together token tokens too top total track
+trailing transaction transactions transform transient translate tree trigger triggers trim true truncate truncated
+truncation try tsquery tsrange tstzrange tsvector ttl tuple tuples twice txid_snapshot txnnumber type typed typeerror
+types udf udfs udtf unable unacceptable unavailable unbalanced unbounded uncaught uncommitted undefined under unequal
+unexpected unexpectedly uninitialized union unionwith unique unit units unknown unless unlisten unload unlogged
+unmatched unnamed unreachable unrecognized unsafe unset unsigned unsupported unterminated until unused unwind up update
+updating upon upper upsert usable usage use used user users uses using utf8 uuid vacuum valid validate validated
+validation value values varbit varchar variable variables variadic variant varying vector verify version versions via
+view views violates visible void volatile wait waiting waits want warehouse warning was wasn't week were weren't what
+when where whether which while whole wildcard window with within without won't word words work works would wouldn't
+wrapper writable write writeconcern writeconflict writes writing written wrong xid xid8 xml xpath year years yet you
+your zero zone
