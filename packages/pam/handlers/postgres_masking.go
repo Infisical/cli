@@ -3,6 +3,12 @@ package handlers
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -21,21 +27,59 @@ var pgTextTypes = map[uint32]bool{
 }
 
 type pgColumnFormat struct {
-	typeOID uint32
-	binary  bool
+	name     string
+	typeOID  uint32
+	binary   bool
+	masked   bool
+	computed bool
+	// Whether a value of this column went out as NULL in place of the placeholder, since the current result began.
+	nulled bool
 }
 
-// The server answers Describes in request order, so a queue of these says whose answer each one is.
+// The server answers Describes and Closes in request order, so a queue of these says whose answer each one is.
 type describeSource int
 
 const (
 	describeForClient describeSource = iota
 	describeForMasking
+	closePortal
+	closeStatement
 	syncPoint
 )
 
-func (p *PostgresProxy) masking() bool {
-	return p.config.OutputMasker != nil
+type describeEntry struct {
+	source describeSource
+	// For describeForMasking, the portal the following Execute reads and whether it was bound since its last
+	// Execute, which makes it a new query rather than a resumed one. For closePortal, the portal closed.
+	portal string
+	fresh  bool
+	// For syncPoint, whether a Sync set it rather than a simple query or function call.
+	fromSync bool
+}
+
+// A portal read in batches keeps its count across Syncs inside a transaction, so a client can't reset it by
+// resuming the same portal.
+type portalRowCount struct {
+	rows    int
+	noticed bool
+}
+
+func (p *PostgresProxy) filtering() bool {
+	return p.config.OutputMasker != nil || p.config.ColumnRules != nil || p.config.MaxRows > 0
+}
+
+func (p *PostgresProxy) maskBytes(b []byte) []byte {
+	if p.config.OutputMasker == nil {
+		return b
+	}
+	return p.config.OutputMasker.Mask(b)
+}
+
+func (p *PostgresProxy) maskString(s string) string {
+	if p.config.OutputMasker == nil {
+		return s
+	}
+	return p.config.OutputMasker.MaskString(s)
 }
 
 // Each Execute gets a portal Describe sent ahead of it, so its rows always follow a RowDescription.
@@ -44,20 +88,180 @@ func (p *PostgresProxy) trackDescribe(msg pgproto3.FrontendMessage) *pgproto3.De
 	defer p.mutex.Unlock()
 
 	switch m := msg.(type) {
+	case *pgproto3.Bind:
+		if p.boundPortals == nil {
+			p.boundPortals = map[string]bool{}
+		}
+		p.boundPortals[m.DestinationPortal] = true
 	case *pgproto3.Describe:
-		p.describes = append(p.describes, describeForClient)
+		p.describes = append(p.describes, describeEntry{source: describeForClient})
+	case *pgproto3.Close:
+		if m.ObjectType == 'P' {
+			delete(p.boundPortals, m.Name)
+			p.describes = append(p.describes, describeEntry{source: closePortal, portal: m.Name})
+		} else {
+			p.describes = append(p.describes, describeEntry{source: closeStatement})
+		}
 	case *pgproto3.Execute:
-		p.describes = append(p.describes, describeForMasking)
+		fresh := p.boundPortals[m.Portal]
+		delete(p.boundPortals, m.Portal)
+		p.describes = append(p.describes, describeEntry{source: describeForMasking, portal: m.Portal, fresh: fresh})
 		return &pgproto3.Describe{ObjectType: 'P', Name: m.Portal}
-	case *pgproto3.Sync, *pgproto3.Query, *pgproto3.FunctionCall:
-		p.describes = append(p.describes, syncPoint)
+	case *pgproto3.Sync:
+		// The server ignores a Sync that arrives while it reads COPY data, so that Sync gets no ReadyForQuery.
+		if !p.copyIn {
+			p.describes = append(p.describes, describeEntry{source: syncPoint, fromSync: true})
+		}
+	case *pgproto3.Query, *pgproto3.FunctionCall:
+		p.describes = append(p.describes, describeEntry{source: syncPoint})
+	case *pgproto3.CopyDone, *pgproto3.CopyFail:
+		p.copyIn = false
 	}
 	return nil
 }
 
+// startCopyIn drops the Syncs a client sent right after a COPY FROM STDIN's Execute, as tokio-postgres does,
+// since the server ignores them, and keeps further ones out of the queue until the COPY data ends.
+func (p *PostgresProxy) startCopyIn() {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.copyIn = true
+	for len(p.describes) > 0 && p.describes[0].fromSync {
+		p.describes = p.describes[1:]
+	}
+}
+
+func (p *PostgresProxy) endCopyIn() {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.copyIn = false
+}
+
+// forgetBoundPortals drops the portals bound but never executed, so a client that keeps binding portals the
+// server rejects or never runs doesn't grow the map.
+func (p *PostgresProxy) forgetBoundPortals() {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	clear(p.boundPortals)
+}
+
+// filterServerMessage returns what to forward for one server message, which can be nothing, the message, or
+// a notice followed by it.
+func (p *PostgresProxy) filterServerMessage(msg pgproto3.BackendMessage) []pgproto3.BackendMessage {
+	out := p.maskServerMessage(msg)
+	if out == nil {
+		return nil
+	}
+	if len(p.pendingNotices) > 0 {
+		forwarded := append(p.pendingNotices, out)
+		p.pendingNotices = nil
+		return forwarded
+	}
+	return []pgproto3.BackendMessage{out}
+}
+
+func (p *PostgresProxy) resetRowCount() {
+	p.rowsSeen = 0
+	p.capNoticeSent = false
+}
+
+// startRowCount begins counting the rows that follow a RowDescription, picking up a resumed portal's count.
+func (p *PostgresProxy) startRowCount(entry describeEntry, ok bool) {
+	p.resetRowCount()
+	p.countedPortal = nil
+	if !ok || entry.source != describeForMasking {
+		return
+	}
+	portal := entry.portal
+	p.countedPortal = &portal
+	if entry.fresh {
+		delete(p.portalRows, portal)
+		return
+	}
+	count := p.portalRows[portal]
+	p.rowsSeen, p.capNoticeSent = count.rows, count.noticed
+}
+
+func (p *PostgresProxy) saveRowCount() {
+	if p.countedPortal == nil {
+		return
+	}
+	if p.portalRows == nil {
+		p.portalRows = map[string]portalRowCount{}
+	}
+	p.portalRows[*p.countedPortal] = portalRowCount{rows: p.rowsSeen, noticed: p.capNoticeSent}
+}
+
+func (p *PostgresProxy) endRowCount() {
+	if p.countedPortal != nil {
+		delete(p.portalRows, *p.countedPortal)
+		p.countedPortal = nil
+	}
+	p.resetRowCount()
+}
+
+func (p *PostgresProxy) rowCapNotice(message string) *pgproto3.NoticeResponse {
+	p.capNoticeSent = true
+	return &pgproto3.NoticeResponse{Severity: "NOTICE", Code: "01000", Message: message}
+}
+
+func (p *PostgresProxy) markNulled(column int) {
+	if column < len(p.rowColumns) {
+		p.rowColumns[column].nulled = true
+	}
+}
+
+func (p *PostgresProxy) forgetNulledValues() {
+	for i := range p.rowColumns {
+		p.rowColumns[i].nulled = false
+	}
+}
+
+// noticeNulledValues names the columns whose masked values went out as NULL, which a client can't tell apart from
+// a stored NULL.
+func (p *PostgresProxy) noticeNulledValues() {
+	var names []string
+	for _, column := range p.rowColumns {
+		if column.computed && p.catalogResult {
+			continue
+		}
+		if name := `"` + column.name + `"`; column.nulled && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	p.forgetNulledValues()
+	if len(names) == 0 {
+		return
+	}
+
+	const listed = 3
+	var list string
+	switch {
+	case len(names) == 1:
+		list = "column " + names[0]
+	case len(names) <= listed:
+		list = "columns " + strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+	default:
+		list = fmt.Sprintf("columns %s and %d more", strings.Join(names[:listed], ", "), len(names)-listed)
+	}
+	p.pendingNotices = append(p.pendingNotices, &pgproto3.NoticeResponse{
+		Severity: "NOTICE",
+		Code:     "01000",
+		Message:  fmt.Sprintf("Infisical: masked values in %s show as NULL (Output Masking)", list),
+	})
+}
+
 func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.BackendMessage {
-	if _, ok := msg.(*pgproto3.ReadyForQuery); ok {
+	if ready, ok := msg.(*pgproto3.ReadyForQuery); ok {
 		p.discarding = false
+		p.resetRowCount()
+		p.countedPortal = nil
+		// Portals end with their transaction.
+		if ready.TxStatus == 'I' {
+			clear(p.portalRows)
+			p.forgetBoundPortals()
+		}
+		p.forgetCatalog()
 		p.popThroughSync()
 		return msg
 	}
@@ -65,20 +269,36 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		return nil
 	}
 
-	masker := p.config.OutputMasker
 	switch m := msg.(type) {
 	case *pgproto3.RowDescription:
 		p.rowColumns = p.rowColumns[:0]
 		for i, field := range m.Fields {
-			p.rowColumns = append(p.rowColumns, pgColumnFormat{field.DataTypeOID, field.Format == pgtype.BinaryFormatCode})
 			// Dynamic SQL behind a cursor can name a column after a value.
-			m.Fields[i].Name = masker.Mask(field.Name)
+			m.Fields[i].Name = p.maskBytes(field.Name)
+			p.rowColumns = append(p.rowColumns, pgColumnFormat{
+				name:     string(m.Fields[i].Name),
+				typeOID:  field.DataTypeOID,
+				binary:   field.Format == pgtype.BinaryFormatCode,
+				masked:   p.columnMasked(field),
+				computed: field.TableOID == 0,
+			})
 		}
-		return p.answerDescribe(msg)
+		p.catalogResult = p.config.ColumnRules.ShowOnly() && p.readsOnlyCatalogs(m.Fields)
+		entry, ok := p.popDescribe()
+		p.startRowCount(entry, ok)
+		return answerFor(entry, ok, msg)
 	case *pgproto3.NoData:
 		p.rowColumns = p.rowColumns[:0]
-		return p.answerDescribe(msg)
+		entry, ok := p.popDescribe()
+		p.startRowCount(entry, ok)
+		return answerFor(entry, ok, msg)
 	case *pgproto3.DataRow:
+		if p.config.MaxRows > 0 {
+			p.rowsSeen++
+			if p.rowsSeen > p.config.MaxRows {
+				return nil
+			}
+		}
 		for i, value := range m.Values {
 			if value == nil {
 				continue
@@ -88,8 +308,24 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 				column = p.rowColumns[i]
 			}
 			isText := pgTextTypes[column.typeOID]
+			if column.masked {
+				if len(value) == 0 {
+					// An empty value holds nothing, and psql's \d reads one as "not a typed table".
+					continue
+				}
+				if isText && keepsValidJSON(column, []byte(masking.Placeholder)) {
+					m.Values[i] = []byte(masking.Placeholder)
+				} else {
+					m.Values[i] = nil
+					p.markNulled(i)
+				}
+				continue
+			}
+			if p.config.OutputMasker == nil {
+				continue
+			}
 			text := p.matchText(column, value)
-			masked := masker.Mask(text)
+			masked := p.config.OutputMasker.Mask(text)
 			if bytes.Equal(masked, text) {
 				continue
 			}
@@ -98,41 +334,110 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 			} else {
 				// A placeholder would not decode as this column's type.
 				m.Values[i] = nil
+				p.markNulled(i)
 			}
 		}
+	case *pgproto3.PortalSuspended:
+		// A client reading through a cursor, like the Data Explorer, can close the portal before the statement
+		// completes, so it would never see the notice sent with CommandComplete.
+		if p.config.MaxRows > 0 && p.rowsSeen > p.config.MaxRows && !p.capNoticeSent {
+			noun := "rows"
+			if p.config.MaxRows == 1 {
+				noun = "row"
+			}
+			p.pendingNotices = append(p.pendingNotices, p.rowCapNotice(fmt.Sprintf(
+				"Infisical: returned %d %s and held back the rest (Max Rows Returned)", p.config.MaxRows, noun)))
+		}
+		p.noticeNulledValues()
+		p.saveRowCount()
+	case *pgproto3.CommandComplete:
+		if p.config.MaxRows > 0 && p.rowsSeen > p.config.MaxRows {
+			m.CommandTag = rewriteRowCount(m.CommandTag, p.config.MaxRows)
+			if !p.capNoticeSent {
+				p.pendingNotices = append(p.pendingNotices, p.rowCapNotice(fmt.Sprintf(
+					"Infisical: returned %d of %d rows (Max Rows Returned)", p.config.MaxRows, p.rowsSeen)))
+			}
+		}
+		p.noticeNulledValues()
+		p.endRowCount()
+	case *pgproto3.CloseComplete:
+		// A client can keep a transaction open for as long as it likes, so a closed portal's count goes now.
+		if entry, ok := p.popDescribe(); ok && entry.source == closePortal {
+			delete(p.portalRows, entry.portal)
+		}
+	case *pgproto3.CopyInResponse:
+		p.startCopyIn()
 	case *pgproto3.CopyOutResponse:
-		// COPY escapes its fields, so patterns can miss values in it.
+		// COPY escapes its fields, so patterns can miss values in it, and its rows skip the row limit.
 		p.discarding = true
 		return &pgproto3.ErrorResponse{
 			Severity: "ERROR",
 			Code:     "42501",
-			Message:  "COPY TO STDOUT is blocked because this account masks output, use SELECT instead",
+			Message:  "COPY TO STDOUT is blocked because this account masks or limits query output, use SELECT instead",
 		}
 	case *pgproto3.CopyBothResponse:
 		// A replication stream never reaches ReadyForQuery, so only ending the connection stops it.
-		p.closeAfterReply = true
+		p.closeAfter = errors.New("replication refused because the account masks output")
 		return &pgproto3.ErrorResponse{
 			Severity: "FATAL",
 			Code:     "42501",
-			Message:  "Replication is blocked because this account masks output",
+			Message:  "Replication is blocked because this account masks or limits query output",
 		}
 	case *pgproto3.FunctionCallResponse:
-		if masked := masker.Mask(m.Result); !bytes.Equal(masked, m.Result) {
+		// A fastpath call, such as a large object read, has no source column.
+		if p.config.ColumnRules.ShowOnly() {
+			m.Result = nil
+		} else if masked := p.maskBytes(m.Result); !bytes.Equal(masked, m.Result) {
 			m.Result = nil
 		}
 	case *pgproto3.NotificationResponse:
-		maskStrings(masker, &m.Channel, &m.Payload)
+		// A payload has no source column, even when a trigger sends a whole row in it.
+		if p.config.ColumnRules.ShowOnly() && m.Payload != "" {
+			m.Payload = masking.Placeholder
+		}
+		p.maskStrings(&m.Channel, &m.Payload)
 	case *pgproto3.ParameterStatus:
-		// The one reported parameter a query can set to arbitrary text, through set_config.
-		if m.Name == "application_name" {
-			m.Value = masker.MaskString(m.Value)
+		// A superuser can get around column masking, such as by copying a table to a program on the database host,
+		// where nothing passes through here. The server reports it at startup and after a SET ROLE.
+		if m.Name == "is_superuser" && m.Value == "on" && p.config.ColumnRules != nil {
+			p.closeAfter = errors.New("superuser refused because the account masks columns")
+			return &pgproto3.ErrorResponse{
+				Severity: "FATAL",
+				Code:     "42501",
+				Message:  "Superuser connections are blocked because this account masks columns",
+				Hint:     "Use a database user without superuser rights for this account.",
+			}
+		}
+		// The reported parameters a query can set to arbitrary text, through set_config.
+		if m.Name == "application_name" || m.Name == "search_path" {
+			if p.config.ColumnRules != nil {
+				m.Value = masking.MaskMessage(m.Value, p.sent.knownWords(), p.startupWords)
+			}
+			m.Value = p.maskString(m.Value)
 		}
 	case *pgproto3.ErrorResponse:
-		maskErrorFields(masker, m)
+		// An error also ends a COPY, after which the server answers the next Sync.
+		p.endCopyIn()
+		// An error aborts the transaction, and its portals with it.
+		p.forgetNulledValues()
+		p.resetRowCount()
+		p.countedPortal = nil
+		clear(p.portalRows)
+		p.forgetBoundPortals()
+		p.maskErrorFields(m)
 	case *pgproto3.NoticeResponse:
-		maskErrorFields(masker, (*pgproto3.ErrorResponse)(m))
+		p.maskErrorFields((*pgproto3.ErrorResponse)(m))
 	}
 	return msg
+}
+
+// Only SELECT and FETCH tags count the rows sent; INSERT ... RETURNING counts rows written, which stays true.
+func rewriteRowCount(tag []byte, sent int) []byte {
+	fields := strings.Fields(string(tag))
+	if len(fields) != 2 || (fields[0] != "SELECT" && fields[0] != "FETCH") {
+		return tag
+	}
+	return []byte(fmt.Sprintf("%s %d", fields[0], sent))
 }
 
 // Matches the content a client reads out of a value, so binary encoding or bytea's hex can't hide a match.
@@ -210,31 +515,129 @@ func keepsValidJSON(column pgColumnFormat, masked []byte) bool {
 }
 
 // Severity, code and source location come from the server, and clients act on them.
-func maskErrorFields(masker masking.Masker, e *pgproto3.ErrorResponse) {
-	maskStrings(masker, &e.Message, &e.Detail, &e.Hint, &e.Where, &e.InternalQuery, &e.SchemaName, &e.TableName,
+func (p *PostgresProxy) maskErrorFields(e *pgproto3.ErrorResponse) {
+	if p.config.ColumnRules != nil {
+		p.maskMessageWords(e)
+	}
+	if p.config.OutputMasker == nil {
+		return
+	}
+	p.maskStrings(&e.Message, &e.Detail, &e.Hint, &e.Where, &e.InternalQuery, &e.SchemaName, &e.TableName,
 		&e.ColumnName, &e.DataTypeName, &e.ConstraintName)
 	for key, value := range e.UnknownFields {
-		e.UnknownFields[key] = masker.MaskString(value)
+		e.UnknownFields[key] = p.maskString(value)
 	}
 }
 
-func maskStrings(masker masking.Masker, fields ...*string) {
+// maskMessageWords hides the values a message quotes, keeping the server's own words and the client's. A message
+// raised inside a function says where it ran, and its text and object names can be anything the function built,
+// such as a RAISE of each row it read, so it keeps only the server's words.
+func (p *PostgresProxy) maskMessageWords(e *pgproto3.ErrorResponse) {
+	text := []*string{&e.Message, &e.Detail, &e.Hint, &e.Where, &e.InternalQuery}
+	names := []*string{&e.SchemaName, &e.TableName, &e.ColumnName, &e.DataTypeName, &e.ConstraintName}
+	var known []masking.KnownWords
+	if !raisedInsideFunction(e.Where) {
+		// The objects the error is about, such as a violated constraint, which the catalogs show anyway.
+		objects := masking.KnownWords{}
+		for _, name := range names {
+			objects.Add(*name)
+		}
+		known = []masking.KnownWords{p.sent.knownWords(), p.startupWords, objects}
+	} else {
+		text = append(text, names...)
+	}
+	for _, field := range text {
+		*field = masking.MaskMessage(*field, known...)
+	}
+	for key, value := range e.UnknownFields {
+		e.UnknownFields[key] = masking.MaskMessage(value, known...)
+	}
+}
+
+// Parsing a bind parameter or JSON text adds a line to where a message came from, as each function it ran in does.
+// Any other line counts as a function's.
+var parseContextLine = regexp.MustCompile(`^(?:(?:unnamed portal|portal ".*") parameter \$\d+(?: = .*)?|JSON data, line \d+: .*)$`)
+
+func raisedInsideFunction(where string) bool {
+	if where == "" {
+		return false
+	}
+	for _, line := range strings.Split(where, "\n") {
+		if !parseContextLine.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *PostgresProxy) rememberSent(text string) {
+	if p.config.ColumnRules != nil {
+		p.sent.add(text)
+	}
+}
+
+const (
+	// A server message quotes the statement it answers, which is among the last few the client sent.
+	sentTextsKept   = 8
+	sentTextMaxSize = 64 << 10
+)
+
+// pgSentText keeps the latest statements and values the client sent, which a server message can quote back. The
+// client side adds them and the reply side reads their words, built only when a message needs them.
+type pgSentText struct {
+	mu      sync.Mutex
+	texts   []string
+	version int
+	words   masking.KnownWords
+	built   int
+}
+
+func (s *pgSentText) add(text string) {
+	if len(text) > sentTextMaxSize {
+		// A slice of the statement would keep all of it in memory.
+		text = strings.Clone(text[:sentTextMaxSize])
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.texts) == sentTextsKept {
+		s.texts = s.texts[1:]
+	}
+	s.texts = append(s.texts, text)
+	s.version++
+}
+
+func (s *pgSentText) knownWords() masking.KnownWords {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.words == nil || s.built != s.version {
+		s.words = masking.NewKnownWords(s.texts...)
+		s.built = s.version
+	}
+	return s.words
+}
+
+func (p *PostgresProxy) maskStrings(fields ...*string) {
 	for _, field := range fields {
-		*field = masker.MaskString(*field)
+		*field = p.maskString(*field)
 	}
 }
 
-// Outside an extended batch a RowDescription answers a simple query, so it goes to the client.
-func (p *PostgresProxy) answerDescribe(msg pgproto3.BackendMessage) pgproto3.BackendMessage {
+// Outside an extended batch a RowDescription answers a simple query, so there is no entry and it goes to
+// the client.
+func (p *PostgresProxy) popDescribe() (describeEntry, bool) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 
-	if len(p.describes) == 0 || p.describes[0] == syncPoint {
-		return msg
+	if len(p.describes) == 0 || p.describes[0].source == syncPoint {
+		return describeEntry{}, false
 	}
-	source := p.describes[0]
+	entry := p.describes[0]
 	p.describes = p.describes[1:]
-	if source == describeForMasking {
+	return entry, true
+}
+
+func answerFor(entry describeEntry, ok bool, msg pgproto3.BackendMessage) pgproto3.BackendMessage {
+	if ok && entry.source == describeForMasking {
 		return nil
 	}
 	return msg
@@ -246,7 +649,7 @@ func (p *PostgresProxy) popThroughSync() {
 	defer p.mutex.Unlock()
 
 	for len(p.describes) > 0 {
-		source := p.describes[0]
+		source := p.describes[0].source
 		p.describes = p.describes[1:]
 		if source == syncPoint {
 			return

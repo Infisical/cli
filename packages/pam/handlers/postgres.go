@@ -8,10 +8,11 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,8 @@ type PostgresProxyConfig struct {
 	SessionID      string
 	SessionLogger  session.SessionLogger
 	OutputMasker   masking.Masker
+	ColumnRules    *masking.ColumnRules
+	MaxRows        int
 }
 
 type PostgresProxy struct {
@@ -44,11 +47,23 @@ type PostgresProxy struct {
 	preparedStatements map[string]string
 	activePortal       string
 
-	describes       []describeSource
-	rowColumns      []pgColumnFormat
-	typeMap         *pgtype.Map
-	discarding      bool
-	closeAfterReply bool
+	describes     []describeEntry
+	copyIn        bool
+	boundPortals  map[string]bool
+	portalRows    map[string]portalRowCount
+	countedPortal *string
+	rowColumns    []pgColumnFormat
+	catalogResult bool
+	typeMap       *pgtype.Map
+	discarding    bool
+	// closeAfter ends the connection once the reply being sent goes out, saying why.
+	closeAfter     error
+	rowsSeen       int
+	capNoticeSent  bool
+	pendingNotices []pgproto3.BackendMessage
+	catalog        pgCatalog
+	sent           pgSentText
+	startupWords   masking.KnownWords
 }
 
 type PendingRequest struct {
@@ -62,11 +77,14 @@ type PendingRequest struct {
 }
 
 func NewPostgresProxy(config PostgresProxyConfig) *PostgresProxy {
-	return &PostgresProxy{
+	p := &PostgresProxy{
 		config:             config,
 		pendingRequests:    make(map[string]*PendingRequest),
 		preparedStatements: make(map[string]string),
 	}
+	// Made here rather than on first use, so the reply goroutine can't make one after the session closed it.
+	p.catalog = &pgSideCatalog{proxy: p, tables: map[uint32]*pgTable{}}
+	return p
 }
 
 // HandleConnection handles a single client connection using the provided connection
@@ -142,14 +160,24 @@ func (p *PostgresProxy) HandleConnection(ctx context.Context, clientConn net.Con
 
 	// Clean up any pending requests and write them to file
 	p.cleanupPendingRequests()
+	p.closeCatalog()
 
 	return err
 }
 
 func (p *PostgresProxy) connectToServer() (net.Conn, error) {
-	serverConn, err := net.Dial("tcp", p.config.TargetAddr)
+	return p.connectToServerContext(context.Background())
+}
+
+// connectToServerContext bounds the dial, the SSL response and the TLS handshake by ctx.
+func (p *PostgresProxy) connectToServerContext(ctx context.Context) (net.Conn, error) {
+	var dialer net.Dialer
+	serverConn, err := dialer.DialContext(ctx, "tcp", p.config.TargetAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to dial server: %w", err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = serverConn.SetDeadline(deadline)
 	}
 
 	sslRequest := &pgproto3.SSLRequest{}
@@ -171,12 +199,13 @@ func (p *PostgresProxy) connectToServer() (net.Conn, error) {
 
 	if response[0] == 'S' {
 		tlsConn := tls.Client(serverConn, p.config.TLSConfig)
-		err = tlsConn.Handshake()
+		err = tlsConn.HandshakeContext(ctx)
 		if err != nil {
 			serverConn.Close()
 			return nil, fmt.Errorf("TLS handshake failed: %w", err)
 		}
 
+		_ = serverConn.SetDeadline(time.Time{})
 		log.Info().
 			Str("sessionID", p.config.SessionID).
 			Msg("Successfully established TLS connection to PostgreSQL server")
@@ -184,8 +213,10 @@ func (p *PostgresProxy) connectToServer() (net.Conn, error) {
 
 	} else if response[0] == 'N' {
 		if p.config.EnableTLS {
+			serverConn.Close()
 			return nil, fmt.Errorf("PostgreSQL server does not support SSL, but TLS was requested")
 		}
+		_ = serverConn.SetDeadline(time.Time{})
 
 		log.Info().
 			Str("sessionID", p.config.SessionID).
@@ -256,8 +287,15 @@ func (p *PostgresProxy) handleStartup(clientConn net.Conn, clientBackend *pgprot
 				return fmt.Errorf("failed to flush startup message: %w", err)
 			}
 
-			// Handle authentication exchange
-			return p.handleAuthentication(clientBackend, serverFrontend)
+			if p.config.ColumnRules == nil {
+				return p.handleAuthentication(clientBackend, serverFrontend)
+			}
+			// A server message can repeat what the client chose here, such as its application name.
+			p.startupWords = masking.NewKnownWords(slices.Collect(maps.Values(msg.Parameters))...)
+			if err := p.handleAuthentication(clientBackend, serverFrontend); err != nil {
+				return err
+			}
+			return p.awaitReady(clientBackend, serverFrontend)
 
 		case *pgproto3.CancelRequest:
 			log.Debug().Str("sessionID", p.config.SessionID).Uint32("pid", msg.ProcessID).Str("secret", hex.EncodeToString(msg.SecretKey)).Msg("← CLIENT: CancelRequest")
@@ -351,6 +389,32 @@ func (p *PostgresProxy) handleAuthentication(clientBackend *pgproto3.Backend, se
 			if err != nil {
 				return fmt.Errorf("failed to flush unknown auth message: %w", err)
 			}
+		}
+	}
+}
+
+// awaitReady forwards the rest of the server's startup through its first ReadyForQuery before the client can send
+// anything, so a session the gateway refuses, such as a superuser's, never runs a statement.
+func (p *PostgresProxy) awaitReady(clientBackend *pgproto3.Backend, serverFrontend *pgproto3.Frontend) error {
+	for {
+		msg, err := serverFrontend.Receive()
+		if err != nil {
+			return fmt.Errorf("receive startup message from server: %w", err)
+		}
+		for _, out := range p.filterServerMessage(msg) {
+			clientBackend.Send(out)
+		}
+		if err := clientBackend.Flush(); err != nil {
+			return fmt.Errorf("failed to flush startup message: %w", err)
+		}
+		if p.closeAfter != nil {
+			return p.closeAfter
+		}
+		switch m := msg.(type) {
+		case *pgproto3.ReadyForQuery:
+			return nil
+		case *pgproto3.ErrorResponse:
+			return fmt.Errorf("server refused the session: %s", m.Message)
 		}
 	}
 }
@@ -689,7 +753,7 @@ func (p *PostgresProxy) proxyClientToServer(clientBackend *pgproto3.Backend, ser
 
 		p.trackClientMessage(msg)
 
-		if p.masking() {
+		if p.filtering() {
 			if describe := p.trackDescribe(msg); describe != nil {
 				serverFrontend.Send(describe)
 			}
@@ -711,22 +775,24 @@ func (p *PostgresProxy) proxyServerToClient(serverFrontend *pgproto3.Frontend, c
 			return
 		}
 
-		if p.masking() {
-			if msg = p.maskServerMessage(msg); msg == nil {
+		outgoing := []pgproto3.BackendMessage{msg}
+		if p.filtering() {
+			if outgoing = p.filterServerMessage(msg); len(outgoing) == 0 {
 				continue
 			}
 		}
 
-		p.trackServerMessage(msg)
-
-		clientBackend.Send(msg)
+		for _, out := range outgoing {
+			p.trackServerMessage(out)
+			clientBackend.Send(out)
+		}
 		err = clientBackend.Flush()
 		if err != nil {
 			errChan <- err
 			return
 		}
-		if p.closeAfterReply {
-			errChan <- errors.New("replication refused because the account masks output")
+		if p.closeAfter != nil {
+			errChan <- p.closeAfter
 			return
 		}
 	}
@@ -746,6 +812,7 @@ func (p *PostgresProxy) trackClientMessage(msg pgproto3.FrontendMessage) {
 			RequestType: "Query",
 		}
 		p.mutex.Unlock()
+		p.rememberSent(m.String)
 
 	case *pgproto3.Parse:
 		// Store prepared statement SQL for later use
@@ -754,6 +821,7 @@ func (p *PostgresProxy) trackClientMessage(msg pgproto3.FrontendMessage) {
 		p.mutex.Lock()
 		p.preparedStatements[m.Name] = m.Query
 		p.mutex.Unlock()
+		p.rememberSent(m.Query)
 
 	case *pgproto3.Bind:
 		// Bind parameters to prepared statement
@@ -783,6 +851,8 @@ func (p *PostgresProxy) trackClientMessage(msg pgproto3.FrontendMessage) {
 			PortalName:  m.DestinationPortal,
 		}
 		p.mutex.Unlock()
+		// A client can prepare a statement once and run it many times, so its text goes with every run's values.
+		p.rememberSent(preparedSQL + "\n" + strings.Join(boundParams, "\n"))
 
 	case *pgproto3.Execute:
 		// Execute the portal - mark it as active

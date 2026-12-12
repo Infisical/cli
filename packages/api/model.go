@@ -1165,14 +1165,26 @@ type PAMSessionLogMaskingConfig struct {
 }
 
 type PAMOutputMaskingConfig struct {
-	Patterns           []string `json:"patterns"`
-	AccountCredentials bool     `json:"accountCredentials"`
-	CreditCards        bool     `json:"creditCards"`
+	Patterns           []string                `json:"patterns"`
+	AccountCredentials bool                    `json:"accountCredentials"`
+	CreditCards        bool                    `json:"creditCards"`
+	Columns            *PAMColumnMaskingConfig `json:"columns,omitempty"`
+}
+
+// Mode is "deny" (mask the listed columns) or "allow" (show only the listed columns).
+type PAMColumnMaskingConfig struct {
+	Mode  string   `json:"mode"`
+	Rules []string `json:"rules"`
+}
+
+type PAMMaxRowsReturnedConfig struct {
+	MaxRows int `json:"maxRows"`
 }
 
 type PAMPolicyRules struct {
 	CommandBlocking   *PAMPolicyRuleConfig        `json:"command-blocking,omitempty"`
 	OutputMasking     *PAMOutputMaskingConfig     `json:"output-masking,omitempty"`
+	MaxRowsReturned   *PAMMaxRowsReturnedConfig   `json:"max-rows-returned,omitempty"`
 	SessionLogMasking *PAMSessionLogMaskingConfig `json:"session-log-masking,omitempty"`
 }
 

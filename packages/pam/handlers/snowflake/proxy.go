@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session"
+	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
 	"github.com/rs/zerolog/log"
 )
 
@@ -35,6 +36,10 @@ type SnowflakeProxyConfig struct {
 	SessionExpiry   time.Time
 	SessionLogger   session.SessionLogger
 	BlockedCommands []*regexp.Regexp
+
+	OutputMasker masking.Masker
+	ColumnRules  *masking.ColumnRules
+	MaxRows      int
 }
 
 const (
@@ -53,6 +58,12 @@ type SnowflakeProxy struct {
 	token      string
 	sessionCtx map[string]string
 	parameters json.RawMessage
+
+	relationMu sync.Mutex
+	relations  map[string]map[string]bool
+
+	metadataMu sync.Mutex
+	metadata   *upstream
 }
 
 func NewSnowflakeProxy(config SnowflakeProxyConfig) *SnowflakeProxy {
@@ -111,6 +122,17 @@ func (p *SnowflakeProxy) Close() {
 	}
 
 	p.upstream.close()
+
+	p.metadataMu.Lock()
+	metadata := p.metadata
+	p.metadata = nil
+	p.metadataMu.Unlock()
+	if metadata != nil {
+		if err := metadata.logout(ctx); err != nil {
+			log.Debug().Err(err).Str("sessionId", p.config.SessionID).Msg("Failed to close the Snowflake metadata session")
+		}
+		metadata.close()
+	}
 }
 
 func (p *SnowflakeProxy) HandleConnection(ctx context.Context, clientConn net.Conn) error {
@@ -216,11 +238,13 @@ func (p *SnowflakeProxy) handleQuery(l zeroLogger) http.HandlerFunc {
 			if queryCtx.Err() != nil {
 				abortUpstream(r.Context(), p.upstream, l)
 			}
+			err = p.maskError(err, statement, body.Bindings)
 			p.logStatement(statement, fmt.Sprintf("ERROR: %s", err))
 			writeUpstreamFailure(w, err)
 			return
 		}
 
+		p.filterResult(queryCtx, result)
 		p.logStatement(statement, result.summary())
 		writeEnvelope(w, envelope{Success: true, Data: result.data()})
 	}
