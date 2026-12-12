@@ -218,3 +218,19 @@ func TestColumnMaskingHidesValuesInErrorsButNotWhatTheClientSent(t *testing.T) {
 		require.Equal(t, c.want, err.Error())
 	}
 }
+
+func TestColumnMaskingReadsTheWordsOfAStatementOnlyUpToTheLimit(t *testing.T) {
+	proxy, _ := newTestProxy(t)
+	proxy.config.ColumnRules = columnRules(t, masking.ColumnModeShowOnlyListed, "app.public.users.id")
+	values := []string{"qznearword"}
+	for len(values)*len("filler") < statementWordsLimit {
+		values = append(values, "filler")
+	}
+	values = append(values, "qzfarword")
+	bindings, err := json.Marshal(map[string]any{"1": map[string]any{"type": "TEXT", "value": values}})
+	require.NoError(t, err)
+
+	masked := proxy.maskError(&snowflakeError{code: "100038", message: "Numeric value 'qznearword' or 'qzfarword' is not recognized"},
+		"INSERT INTO users (note) VALUES (?)", bindings)
+	require.Equal(t, "Numeric value 'qznearword' or '[MASKED]' is not recognized", masked.Error())
+}

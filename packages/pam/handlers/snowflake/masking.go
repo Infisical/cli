@@ -202,31 +202,40 @@ func (p *SnowflakeProxy) maskError(err error, statement string, bindings json.Ra
 	return &masked
 }
 
+// statementWordsLimit bounds how much of a statement and its bindings is read for words, since a statement can bind
+// many rows.
+const statementWordsLimit = 1 << 20
+
 // statementWords returns the words of a statement and the values bound to it, which an error can quote back.
 func statementWords(statement string, bindings json.RawMessage) masking.KnownWords {
-	words := masking.NewKnownWords(statement)
+	words := masking.KnownWords{}
+	budget := statementWordsLimit
+	words.AddUpTo(statement, &budget)
 	var values any
 	if json.Unmarshal(bindings, &values) == nil {
-		addBindingWords(words, values)
+		addBindingWords(words, values, &budget)
 	}
 	return words
 }
 
-func addBindingWords(words masking.KnownWords, value any) {
+func addBindingWords(words masking.KnownWords, value any, budget *int) {
+	if *budget <= 0 {
+		return
+	}
 	switch v := value.(type) {
 	case map[string]any:
 		for key, element := range v {
-			words.Add(key)
-			addBindingWords(words, element)
+			words.AddUpTo(key, budget)
+			addBindingWords(words, element, budget)
 		}
 	case []any:
 		for _, element := range v {
-			addBindingWords(words, element)
+			addBindingWords(words, element, budget)
 		}
 	case string:
-		words.Add(v)
+		words.AddUpTo(v, budget)
 	case float64:
-		words.Add(strconv.FormatFloat(v, 'f', -1, 64))
+		words.AddUpTo(strconv.FormatFloat(v, 'f', -1, 64), budget)
 	}
 }
 
