@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -535,7 +536,7 @@ func (p *PostgresProxy) maskMessageWords(e *pgproto3.ErrorResponse) {
 	text := []*string{&e.Message, &e.Detail, &e.Hint, &e.Where, &e.InternalQuery}
 	names := []*string{&e.SchemaName, &e.TableName, &e.ColumnName, &e.DataTypeName, &e.ConstraintName}
 	var known []masking.KnownWords
-	if e.Where == "" {
+	if !raisedInsideFunction(e.Where) {
 		// The objects the error is about, such as a violated constraint, which the catalogs show anyway.
 		objects := masking.KnownWords{}
 		for _, name := range names {
@@ -551,6 +552,22 @@ func (p *PostgresProxy) maskMessageWords(e *pgproto3.ErrorResponse) {
 	for key, value := range e.UnknownFields {
 		e.UnknownFields[key] = masking.MaskMessage(value, known...)
 	}
+}
+
+// Parsing a bind parameter or JSON text adds a line to where a message came from, as each function it ran in does.
+// Any other line counts as a function's.
+var parseContextLine = regexp.MustCompile(`^(?:(?:unnamed portal|portal ".*") parameter \$\d+(?: = .*)?|JSON data, line \d+: .*)$`)
+
+func raisedInsideFunction(where string) bool {
+	if where == "" {
+		return false
+	}
+	for _, line := range strings.Split(where, "\n") {
+		if !parseContextLine.MatchString(line) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *PostgresProxy) rememberSent(text string) {

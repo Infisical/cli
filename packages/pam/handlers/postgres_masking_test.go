@@ -897,6 +897,52 @@ func TestColumnMaskingKeepsOnlyServerWordsInAMessageRaisedInsideAFunction(t *tes
 	}
 }
 
+func TestColumnMaskingKeepsWhatTheClientSentInAValueThatFailsToParse(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
+	bind := []pgproto3.FrontendMessage{
+		&pgproto3.Parse{Query: "SELECT $1::int"},
+		&pgproto3.Bind{Parameters: [][]byte{[]byte("xqzv42")}},
+		&pgproto3.Execute{},
+		&pgproto3.Sync{},
+	}
+	cases := []struct {
+		client                 []pgproto3.FrontendMessage
+		message, detail, where string
+		want, wantDetail       string
+	}{
+		{
+			client:  bind,
+			message: `invalid input syntax for type integer: "xqzv42"`,
+			where:   "unnamed portal parameter $1 = '...'",
+			want:    `invalid input syntax for type integer: "xqzv42"`,
+		},
+		{
+			client:     []pgproto3.FrontendMessage{&pgproto3.Query{String: `SELECT '{"k": qzork}'::jsonb`}},
+			message:    "invalid input syntax for type json",
+			detail:     `Token "qzork" is invalid.`,
+			where:      `JSON data, line 1: {"k": qzork...`,
+			want:       "invalid input syntax for type json",
+			wantDetail: `Token "qzork" is invalid.`,
+		},
+		{
+			// A domain's check can run a function on the parameter.
+			client:  bind,
+			message: "xqzv42",
+			where:   "PL/pgSQL function check_code(text) line 3 at RAISE\nunnamed portal parameter $1 = '...'",
+			want:    masking.Placeholder,
+		},
+	}
+	for _, c := range cases {
+		forwarded := answer(p, c.client,
+			&pgproto3.ErrorResponse{Severity: "ERROR", Code: "22P02", Message: c.message, Detail: c.detail, Where: c.where},
+			&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		e := forwarded[0].(*pgproto3.ErrorResponse)
+		if e.Message != c.want || e.Detail != c.wantDetail {
+			t.Fatalf("message %q detail %q with context %q, want %q and %q", e.Message, e.Detail, c.where, c.want, c.wantDetail)
+		}
+	}
+}
+
 func TestColumnMaskingHidesValuesInReportedParameters(t *testing.T) {
 	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
 	p.startupWords = masking.NewKnownWords("psql")
