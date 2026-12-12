@@ -34,6 +34,17 @@ func (k KnownWords) Add(text string) {
 	})
 }
 
+// AddUpTo adds the words in at most budget bytes of text and takes what it read from budget, so reading a large
+// request for its words stops at a limit even inside one value.
+func (k KnownWords) AddUpTo(text string, budget *int) {
+	if *budget <= 0 {
+		return
+	}
+	text = text[:min(len(text), *budget)]
+	*budget -= len(text)
+	k.Add(text)
+}
+
 // MaskMessage hides each word of a server message that is neither a word of the server's own messages nor known,
 // merging hidden words and what separates them into one placeholder unless a quote or bracket does, so a value's
 // shape stays hidden but a hidden name before it doesn't swallow the quotes around it. A message can quote a value the

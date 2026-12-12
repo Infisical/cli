@@ -594,7 +594,7 @@ func addRequestWords(words masking.KnownWords, doc bson.Raw, budget *int) {
 		return
 	}
 	for _, elem := range elems {
-		addRequestText(words, elem.Key(), budget)
+		words.AddUpTo(elem.Key(), budget)
 		addRequestValue(words, elem.Value(), budget)
 	}
 }
@@ -615,15 +615,7 @@ func addRequestValue(words masking.KnownWords, value bson.RawValue, budget *int)
 		}
 		return
 	}
-	addRequestText(words, requestValueText(value), budget)
-}
-
-func addRequestText(words masking.KnownWords, text string, budget *int) {
-	if *budget <= 0 {
-		return
-	}
-	*budget -= len(text)
-	words.Add(text)
+	words.AddUpTo(requestValueText(value), budget)
 }
 
 // requestValueText writes a value with its digits as an error quotes them, which extended JSON does for all but

@@ -1039,6 +1039,19 @@ func TestFilterKeepsTheDocumentsAnInsertSendsInAnError(t *testing.T) {
 	require.Equal(t, "alice@example.com", str(out, "writeErrors", "0", "keyValue", "email"))
 }
 
+func TestFilterReadsTheWordsOfARequestOnlyUpToTheLimit(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name")})
+	note := strings.Repeat("filler ", requestWordsLimit/len("filler ")) + "qzfarword"
+	command := marshal(t, bson.D{{Key: "insert", Value: "customers"}, {Key: "documents", Value: bson.A{
+		bson.D{{Key: "_id", Value: "qznearword"}, {Key: "note", Value: note}},
+	}}})
+	reply := marshal(t, bson.D{{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(2)}, {Key: "errmsg", Value: "qznearword qzfarword"}})
+
+	out, _, err := f.filterReply("insert", "crm", command, reply)
+	require.NoError(t, err)
+	require.Equal(t, "qznearword [MASKED]", str(out, "errmsg"))
+}
+
 func TestFilterKeepsTheNamesAnErrorStatesButNotTheKeyValues(t *testing.T) {
 	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name")})
 	command := marshal(t, bson.D{{Key: "aggregate", Value: "customers"}, {Key: "pipeline", Value: bson.A{
