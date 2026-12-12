@@ -213,8 +213,14 @@ func (b *bridge) handleOpMsg(ctx context.Context, hdr *wireHeader, raw []byte) e
 		}
 	}
 
+	cmdDoc, mergeErr := mergeDocumentSequences(msg.Body, msg.DocumentSequences)
 	if b.filter != nil && !isHelloCommand(cmdName) {
-		filtered, err := b.filterServerReply(ctx, cmdName, dbName, msg.Body, respHdr, serverBytes)
+		// An error can quote the documents a client sends alongside the command, such as those an insert carries.
+		command := msg.Body
+		if mergeErr == nil {
+			command = cmdDoc
+		}
+		filtered, err := b.filterServerReply(ctx, cmdName, dbName, command, respHdr, serverBytes)
 		if err != nil {
 			log.Warn().Err(err).Str("cmd", cmdName).Msg("[WIRE] refusing a MongoDB reply that could not be filtered")
 			return replyError(b.clientConn, msg.Header.RequestID, unfilterableMessage)
@@ -231,7 +237,6 @@ func (b *bridge) handleOpMsg(ctx context.Context, hdr *wireHeader, raw []byte) e
 				respBody = respMsg.Body
 			}
 		}
-		cmdDoc, _ := mergeDocumentSequences(msg.Body, msg.DocumentSequences)
 		b.logCommand(cmdName, dbName, cmdDoc, respBody)
 	}
 

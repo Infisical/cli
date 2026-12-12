@@ -1016,3 +1016,46 @@ func TestFilterHidesValuesInErrorsButNotWhatTheRequestSent(t *testing.T) {
 	require.True(t, isNull(t, out, "keyValue", "pin"), "a placeholder would change the field's type")
 	require.True(t, isNull(t, out, "keyValue", "rank"), "the request's array indexes aren't numbers it sent")
 }
+
+func TestFilterKeepsTheDocumentsAnInsertSendsInAnError(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name")})
+	// Drivers send an insert's documents in a sequence beside the command, which the bridge merges into it.
+	command, err := mergeDocumentSequences(
+		marshal(t, bson.D{{Key: "insert", Value: "customers"}, {Key: "ordered", Value: true}}),
+		[]documentSequence{{Identifier: "documents", Documents: []bson.Raw{
+			marshal(t, bson.D{{Key: "_id", Value: int32(7)}, {Key: "email", Value: "alice@example.com"}}),
+		}}})
+	require.NoError(t, err)
+	reply := marshal(t, bson.D{{Key: "n", Value: int32(0)}, {Key: "ok", Value: 1.0}, {Key: "writeErrors", Value: bson.A{bson.D{
+		{Key: "index", Value: int32(0)}, {Key: "code", Value: int32(11000)},
+		{Key: "errmsg", Value: `E11000 duplicate key error collection: crm.customers index: _id_ dup key: { email: "alice@example.com" }`},
+		{Key: "keyValue", Value: bson.D{{Key: "email", Value: "alice@example.com"}}},
+	}}}})
+
+	out, _, err := f.filterReply("insert", "crm", command, reply)
+	require.NoError(t, err)
+	require.Equal(t, `E11000 duplicate key error collection: crm.customers index: _id_ dup key: { email: "alice@example.com" }`,
+		str(out, "writeErrors", "0", "errmsg"))
+	require.Equal(t, "alice@example.com", str(out, "writeErrors", "0", "keyValue", "email"))
+}
+
+func TestFilterKeepsTheNamesAnErrorStatesButNotTheKeyValues(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name")})
+	command := marshal(t, bson.D{{Key: "aggregate", Value: "customers"}, {Key: "pipeline", Value: bson.A{
+		bson.D{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "score", Value: "$pin"}}}},
+		bson.D{{Key: "$merge", Value: bson.D{{Key: "into", Value: "scores"}, {Key: "whenMatched", Value: "fail"}}}},
+	}}})
+	reply := marshal(t, bson.D{
+		{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(11000)}, {Key: "codeName", Value: "DuplicateKey"},
+		{Key: "errmsg", Value: "$merge failed due to a DuplicateKey error :: caused by :: E11000 duplicate key error " +
+			"collection: crm.scores index: rank_1 dup key: { rank: 1 }"},
+		{Key: "keyPattern", Value: bson.D{{Key: "rank", Value: int32(1)}}},
+		{Key: "keyValue", Value: bson.D{{Key: "rank", Value: int32(1)}}},
+	})
+
+	out, _, err := f.filterReply("aggregate", "crm", command, reply)
+	require.NoError(t, err)
+	require.Equal(t, "$merge failed due to a DuplicateKey error :: caused by :: E11000 duplicate key error "+
+		"collection: crm.scores index: [MASKED] dup key: { rank: [MASKED] }", str(out, "errmsg"))
+	require.True(t, isNull(t, out, "keyValue", "rank"))
+}

@@ -498,7 +498,7 @@ func (f *responseFilter) filterError(doc bson.D) bson.D {
 				continue
 			}
 			if f.rules != nil {
-				message = masking.MaskMessage(message, f.requestWords())
+				message = masking.MaskMessage(message, f.requestWords(), errorWords(doc))
 			}
 			if f.masker != nil {
 				message = f.masker.MaskString(message)
@@ -521,6 +521,27 @@ func (f *responseFilter) filterError(doc bson.D) bson.D {
 		}
 	}
 	return doc
+}
+
+// errorWords returns the names an error states outside its message, which the message repeats: its code name and the
+// fields of a colliding key, but not the key's values.
+func errorWords(doc bson.D) masking.KnownWords {
+	words := masking.KnownWords{}
+	for _, elem := range doc {
+		switch v := elem.Value.(type) {
+		case string:
+			if elem.Key == "codeName" {
+				words.Add(v)
+			}
+		case bson.D:
+			if elem.Key == "keyPattern" {
+				for _, field := range v {
+					words.Add(field.Key)
+				}
+			}
+		}
+	}
+	return words
 }
 
 // maskUnsentValues hides the values the request didn't send, as MaskMessage does for the message quoting them.
