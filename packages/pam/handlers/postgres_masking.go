@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
 	"github.com/jackc/pgx/v5/pgproto3"
@@ -394,8 +395,11 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		}
 		p.maskStrings(&m.Channel, &m.Payload)
 	case *pgproto3.ParameterStatus:
-		// The one reported parameter a query can set to arbitrary text, through set_config.
-		if m.Name == "application_name" {
+		// The reported parameters a query can set to arbitrary text, through set_config.
+		if m.Name == "application_name" || m.Name == "search_path" {
+			if p.config.ColumnRules != nil {
+				m.Value = masking.MaskMessage(m.Value, p.sent.knownWords(), p.startupWords)
+			}
 			m.Value = p.maskString(m.Value)
 		}
 	case *pgproto3.ErrorResponse:
@@ -499,6 +503,9 @@ func keepsValidJSON(column pgColumnFormat, masked []byte) bool {
 
 // Severity, code and source location come from the server, and clients act on them.
 func (p *PostgresProxy) maskErrorFields(e *pgproto3.ErrorResponse) {
+	if p.config.ColumnRules != nil {
+		p.maskMessageWords(e)
+	}
 	if p.config.OutputMasker == nil {
 		return
 	}
@@ -507,6 +514,76 @@ func (p *PostgresProxy) maskErrorFields(e *pgproto3.ErrorResponse) {
 	for key, value := range e.UnknownFields {
 		e.UnknownFields[key] = p.maskString(value)
 	}
+}
+
+// maskMessageWords hides the values a message quotes, keeping the server's own words and the client's. A message
+// raised inside a function says where it ran, and its text and object names can be anything the function built,
+// such as a RAISE of each row it read, so it keeps only the server's words.
+func (p *PostgresProxy) maskMessageWords(e *pgproto3.ErrorResponse) {
+	text := []*string{&e.Message, &e.Detail, &e.Hint, &e.Where, &e.InternalQuery}
+	names := []*string{&e.SchemaName, &e.TableName, &e.ColumnName, &e.DataTypeName, &e.ConstraintName}
+	var known []masking.KnownWords
+	if e.Where == "" {
+		// The objects the error is about, such as a violated constraint, which the catalogs show anyway.
+		objects := masking.KnownWords{}
+		for _, name := range names {
+			objects.Add(*name)
+		}
+		known = []masking.KnownWords{p.sent.knownWords(), p.startupWords, objects}
+	} else {
+		text = append(text, names...)
+	}
+	for _, field := range text {
+		*field = masking.MaskMessage(*field, known...)
+	}
+	for key, value := range e.UnknownFields {
+		e.UnknownFields[key] = masking.MaskMessage(value, known...)
+	}
+}
+
+func (p *PostgresProxy) rememberSent(text string) {
+	if p.config.ColumnRules != nil {
+		p.sent.add(text)
+	}
+}
+
+const (
+	// A server message quotes the statement it answers, which is among the last few the client sent.
+	sentTextsKept   = 8
+	sentTextMaxSize = 64 << 10
+)
+
+// pgSentText keeps the latest statements and values the client sent, which a server message can quote back. The
+// client side adds them and the reply side reads their words, built only when a message needs them.
+type pgSentText struct {
+	mu      sync.Mutex
+	texts   []string
+	version int
+	words   masking.KnownWords
+	built   int
+}
+
+func (s *pgSentText) add(text string) {
+	if len(text) > sentTextMaxSize {
+		text = text[:sentTextMaxSize]
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.texts) == sentTextsKept {
+		s.texts = s.texts[1:]
+	}
+	s.texts = append(s.texts, text)
+	s.version++
+}
+
+func (s *pgSentText) knownWords() masking.KnownWords {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.words == nil || s.built != s.version {
+		s.words = masking.NewKnownWords(s.texts...)
+		s.built = s.version
+	}
+	return s.words
 }
 
 func (p *PostgresProxy) maskStrings(fields ...*string) {

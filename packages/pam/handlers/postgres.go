@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,6 +62,8 @@ type PostgresProxy struct {
 	capNoticeSent   bool
 	pendingNotices  []pgproto3.BackendMessage
 	catalog         pgCatalog
+	sent            pgSentText
+	startupWords    masking.KnownWords
 }
 
 type PendingRequest struct {
@@ -281,6 +285,11 @@ func (p *PostgresProxy) handleStartup(clientConn net.Conn, clientBackend *pgprot
 			err := serverFrontend.Flush()
 			if err != nil {
 				return fmt.Errorf("failed to flush startup message: %w", err)
+			}
+
+			if p.config.ColumnRules != nil {
+				// A server message can repeat what the client chose here, such as its application name.
+				p.startupWords = masking.NewKnownWords(slices.Collect(maps.Values(msg.Parameters))...)
 			}
 
 			// Handle authentication exchange
@@ -775,6 +784,7 @@ func (p *PostgresProxy) trackClientMessage(msg pgproto3.FrontendMessage) {
 			RequestType: "Query",
 		}
 		p.mutex.Unlock()
+		p.rememberSent(m.String)
 
 	case *pgproto3.Parse:
 		// Store prepared statement SQL for later use
@@ -783,6 +793,7 @@ func (p *PostgresProxy) trackClientMessage(msg pgproto3.FrontendMessage) {
 		p.mutex.Lock()
 		p.preparedStatements[m.Name] = m.Query
 		p.mutex.Unlock()
+		p.rememberSent(m.Query)
 
 	case *pgproto3.Bind:
 		// Bind parameters to prepared statement
@@ -812,6 +823,8 @@ func (p *PostgresProxy) trackClientMessage(msg pgproto3.FrontendMessage) {
 			PortalName:  m.DestinationPortal,
 		}
 		p.mutex.Unlock()
+		// A client can prepare a statement once and run it many times, so its text goes with every run's values.
+		p.rememberSent(preparedSQL + "\n" + strings.Join(boundParams, "\n"))
 
 	case *pgproto3.Execute:
 		// Execute the portal - mark it as active

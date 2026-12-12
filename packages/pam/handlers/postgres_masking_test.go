@@ -808,3 +808,111 @@ func TestColumnMaskingShowOnlyMasksStoredSettingsAndFunctionBodies(t *testing.T)
 		t.Error("a role or function name was masked, which client tools read to list them")
 	}
 }
+
+// answer has the client send each message and the server reply, returning what reaches the client.
+func answer(p *PostgresProxy, client []pgproto3.FrontendMessage, server ...pgproto3.BackendMessage) []pgproto3.BackendMessage {
+	for _, msg := range client {
+		p.trackClientMessage(msg)
+	}
+	_, forwarded := relay(p, client, server)
+	return forwarded
+}
+
+func TestColumnMaskingHidesValuesInErrorsButNotWhatTheClientSent(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
+	cases := []struct {
+		client        []pgproto3.FrontendMessage
+		message, want string
+	}{
+		{
+			client:  []pgproto3.FrontendMessage{&pgproto3.Query{String: "SELECT ssn::int FROM users"}},
+			message: `invalid input syntax for type integer: "123-45-6789"`,
+			want:    `invalid input syntax for type integer: "[MASKED]"`,
+		},
+		{
+			client:  []pgproto3.FrontendMessage{&pgproto3.Query{String: "SELECT * FROM NoSuchTable"}},
+			message: `relation "nosuchtable" does not exist`,
+			want:    `relation "nosuchtable" does not exist`,
+		},
+		{
+			client: []pgproto3.FrontendMessage{
+				&pgproto3.Parse{Name: "find", Query: "SELECT * FROM users WHERE id = $1"},
+				&pgproto3.Bind{PreparedStatement: "find", Parameters: [][]byte{[]byte("abc")}},
+				&pgproto3.Execute{},
+				&pgproto3.Sync{},
+			},
+			message: `invalid input syntax for type integer: "abc"`,
+			want:    `invalid input syntax for type integer: "abc"`,
+		},
+	}
+	for _, c := range cases {
+		forwarded := answer(p, c.client,
+			&pgproto3.ErrorResponse{Severity: "ERROR", Code: "22P02", Message: c.message},
+			&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		if got := forwarded[0].(*pgproto3.ErrorResponse).Message; got != c.want {
+			t.Fatalf("message %q, want %q", got, c.want)
+		}
+	}
+}
+
+func TestColumnMaskingKeepsTheObjectsAnErrorNames(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
+	forwarded := answer(p,
+		[]pgproto3.FrontendMessage{&pgproto3.Query{String: "INSERT INTO users (id, ssn) SELECT id, ssn FROM staging"}},
+		&pgproto3.ErrorResponse{
+			Severity:       "ERROR",
+			Code:           "23505",
+			Message:        `duplicate key value violates unique constraint "users_ssn_key"`,
+			Detail:         "Key (ssn)=(123-45-6789) already exists.",
+			SchemaName:     "public",
+			TableName:      "users",
+			ConstraintName: "users_ssn_key",
+		})
+	e := forwarded[0].(*pgproto3.ErrorResponse)
+	if e.Message != `duplicate key value violates unique constraint "users_ssn_key"` ||
+		e.Detail != "Key (ssn)=([MASKED]) already exists." || e.ConstraintName != "users_ssn_key" {
+		t.Fatalf("error %+v", e)
+	}
+}
+
+func TestColumnMaskingKeepsOnlyServerWordsInAMessageRaisedInsideAFunction(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
+	// A statement can list every value it expects a RAISE to print, so its words don't count here.
+	forwarded := answer(p,
+		[]pgproto3.FrontendMessage{&pgproto3.Query{String: "DO $$ DECLARE r record; BEGIN FOR r IN SELECT ssn FROM users " +
+			"LOOP RAISE NOTICE '%', r.ssn USING COLUMN = r.ssn; END LOOP; END $$ -- 123 45 6789"}},
+		&pgproto3.NoticeResponse{
+			Severity:   "NOTICE",
+			Code:       "00000",
+			Message:    "123-45-6789",
+			Where:      "PL/pgSQL function inline_code_block line 1 at RAISE",
+			ColumnName: "123-45-6789",
+		})
+	notice := forwarded[0].(*pgproto3.NoticeResponse)
+	if notice.Message != masking.Placeholder || notice.ColumnName != masking.Placeholder ||
+		notice.Where != "PL/pgSQL function inline_code_block line [MASKED] at RAISE" {
+		t.Fatalf("notice %+v", notice)
+	}
+}
+
+func TestColumnMaskingHidesValuesInReportedParameters(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
+	p.startupWords = masking.NewKnownWords("psql")
+	cases := []struct {
+		query, value, want string
+	}{
+		{query: "", value: "psql", want: "psql"},
+		{query: "SELECT set_config('application_name', ssn, false) FROM users", value: "123-45-6789", want: masking.Placeholder},
+		{query: "SET application_name = 'reports'", value: "reports", want: "reports"},
+	}
+	for _, c := range cases {
+		var client []pgproto3.FrontendMessage
+		if c.query != "" {
+			client = append(client, &pgproto3.Query{String: c.query})
+		}
+		forwarded := answer(p, client, &pgproto3.ParameterStatus{Name: "application_name", Value: c.value})
+		if got := forwarded[0].(*pgproto3.ParameterStatus).Value; got != c.want {
+			t.Fatalf("application_name %q after %q, want %q", got, c.query, c.want)
+		}
+	}
+}
