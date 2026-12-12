@@ -1052,6 +1052,17 @@ func TestFilterReadsTheWordsOfARequestOnlyUpToTheLimit(t *testing.T) {
 	require.Equal(t, "qznearword [MASKED]", str(out, "errmsg"))
 }
 
+func TestFilterLetsGoOfTheRequestOnceItsReplyIsFiltered(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name")})
+	command := marshal(t, bson.D{{Key: "insert", Value: "customers"}, {Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "a"}}}}})
+	reply := marshal(t, bson.D{{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(2)}, {Key: "errmsg", Value: "bad a"}})
+
+	_, _, err := f.filterReply("insert", "crm", command, reply)
+	require.NoError(t, err)
+	require.Nil(t, f.command, "the request would stay in memory until the next reply")
+	require.Nil(t, f.commandWords)
+}
+
 func TestFilterKeepsTheNamesAnErrorStatesButNotTheKeyValues(t *testing.T) {
 	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name")})
 	command := marshal(t, bson.D{{Key: "aggregate", Value: "customers"}, {Key: "pipeline", Value: bson.A{

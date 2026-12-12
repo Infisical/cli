@@ -77,6 +77,8 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 		return nil, nil, fmt.Errorf("could not read the reply: %w", err)
 	}
 	f.command, f.database, f.commandWords = command, dbName, nil
+	// The request is a slice of the client's whole message, which can be a large insert.
+	defer func() { f.command, f.commandWords = nil, nil }()
 
 	cmd := strings.ToLower(cmdName)
 	if cmd == "getmore" {
