@@ -1,0 +1,181 @@
+package iac
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type tarEntry struct {
+	name     string
+	body     string
+	typeflag byte
+	linkname string
+	mode     int64
+}
+
+func buildArchive(t *testing.T, entries []tarEntry) []byte {
+	t.Helper()
+	var buffer bytes.Buffer
+	gz := gzip.NewWriter(&buffer)
+	writer := tar.NewWriter(gz)
+	for _, entry := range entries {
+		header := &tar.Header{Name: entry.name, Typeflag: entry.typeflag, Linkname: entry.linkname, Mode: entry.mode, Size: int64(len(entry.body))}
+		if header.Mode == 0 {
+			header.Mode = 0o644
+		}
+		if err := writer.WriteHeader(header); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.Write([]byte(entry.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buffer.Bytes()
+}
+
+func TestExtractTarGzDropsTheTopLevelDirectory(t *testing.T) {
+	dest := t.TempDir()
+	archive := buildArchive(t, []tarEntry{
+		{name: "acme-infra-abc123/", typeflag: tar.TypeDir},
+		{name: "acme-infra-abc123/main.tf", body: "resource {}", typeflag: tar.TypeReg},
+		{name: "acme-infra-abc123/scripts/run.sh", body: "#!/bin/sh", typeflag: tar.TypeReg, mode: 0o755},
+	})
+
+	if err := extractTarGz(archive, dest); err != nil {
+		t.Fatal(err)
+	}
+
+	content, err := os.ReadFile(filepath.Join(dest, "main.tf"))
+	if err != nil || string(content) != "resource {}" {
+		t.Fatalf("main.tf = %q, %v", content, err)
+	}
+	info, err := os.Stat(filepath.Join(dest, "scripts", "run.sh"))
+	if err != nil || info.Mode().Perm()&0o100 == 0 {
+		t.Fatalf("run.sh should be executable: %v, %v", info, err)
+	}
+}
+
+func TestExtractTarGzWritesNothingOutsideTheDestination(t *testing.T) {
+	parent := t.TempDir()
+	dest := filepath.Join(parent, "source")
+	if err := os.Mkdir(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(parent, "outside.txt")
+	archive := buildArchive(t, []tarEntry{
+		{name: "top/../../outside.txt", body: "escaped", typeflag: tar.TypeReg},
+		{name: "top/link", typeflag: tar.TypeSymlink, linkname: parent},
+		{name: "top/link/outside.txt", body: "through-link", typeflag: tar.TypeReg},
+		{name: "top/hard", typeflag: tar.TypeLink, linkname: "../outside.txt"},
+		{name: "top/kept.tf", body: "ok", typeflag: tar.TypeReg},
+	})
+
+	if err := extractTarGz(archive, dest); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(outside); !os.IsNotExist(err) {
+		t.Fatalf("a file was written outside the destination: %v", err)
+	}
+	if info, err := os.Lstat(filepath.Join(dest, "link")); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("the symlink entry must not become a link: %v, %v", info, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dest, "hard")); !os.IsNotExist(err) {
+		t.Fatalf("the hard link entry must be skipped: %v", err)
+	}
+	if content, _ := os.ReadFile(filepath.Join(dest, "kept.tf")); string(content) != "ok" {
+		t.Fatalf("ordinary files should still be extracted, got %q", content)
+	}
+}
+
+func TestExtractTarGzRefusesAnOversizedFile(t *testing.T) {
+	var buffer bytes.Buffer
+	gz := gzip.NewWriter(&buffer)
+	writer := tar.NewWriter(gz)
+	// Only the header matters: the size is refused before any content is read.
+	_ = writer.WriteHeader(&tar.Header{Name: "top/huge.bin", Typeflag: tar.TypeReg, Mode: 0o644, Size: maxExtractedFileBytes + 1})
+	_ = writer.Flush()
+	_ = gz.Close()
+	dest := t.TempDir()
+
+	err := extractTarGz(buffer.Bytes(), dest)
+
+	if err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("expected a size refusal, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "huge.bin")); !os.IsNotExist(statErr) {
+		t.Fatal("the oversized file must not be created")
+	}
+}
+
+func TestResolveInsideRefusesPathsThatLeaveTheRoot(t *testing.T) {
+	root := filepath.Join(string(os.PathSeparator), "work", "source")
+	for _, relative := range []string{"..", "../other", "envs/../../other", "../source-evil"} {
+		if path, err := resolveInside(root, relative); err == nil {
+			t.Errorf("%q resolved to %q, expected a refusal", relative, path)
+		}
+	}
+	if path, err := resolveInside(root, "envs/dev"); err != nil || path != filepath.Join(root, "envs", "dev") {
+		t.Errorf("envs/dev = %q, %v", path, err)
+	}
+}
+
+func TestMaskingWriterHidesSensitiveValuesSplitAcrossWrites(t *testing.T) {
+	var out bytes.Buffer
+	writer := newMaskingWriter(&out, []Variable{
+		{Key: "db_password", Value: "hunter2-secret", IsSensitive: true},
+		{Key: "db_password_long", Value: "hunter2-secret-extended", IsSensitive: true},
+		{Key: "region", Value: "us-east-1"},
+		{Key: "pin", Value: "12", IsSensitive: true},
+	})
+
+	for _, part := range []string{"password = hunt", "er2-secret\nlong = hunter2-secret-extended in us-east-1\npin 12 ", "tail hunter2-secret"} {
+		if _, err := writer.Write([]byte(part)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writer.Flush()
+
+	want := "password = ***\nlong = *** in us-east-1\npin 12 tail ***"
+	if out.String() != want {
+		t.Fatalf("got  %q\nwant %q", out.String(), want)
+	}
+}
+
+func TestWriteVariablesKeepsEnvironmentAndTerraformVariablesApart(t *testing.T) {
+	dir := t.TempDir()
+
+	env, err := writeVariables(dir, []Variable{
+		{Key: "AWS_REGION", Value: "us-east-1", Category: "env"},
+		{Key: "instance_count", Value: "3", Category: "terraform"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(env) != 1 || env[0] != "AWS_REGION=us-east-1" {
+		t.Fatalf("env = %v", env)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "infisical.auto.tfvars.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"instance_count"`) || strings.Contains(string(data), "AWS_REGION") {
+		t.Fatalf("tfvars = %s", data)
+	}
+	info, _ := os.Stat(filepath.Join(dir, "infisical.auto.tfvars.json"))
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("the variables file is readable by others: %v", info.Mode().Perm())
+	}
+}

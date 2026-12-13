@@ -1,0 +1,426 @@
+package iac
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-resty/resty/v2"
+)
+
+const gatewayToken = "gateway-identity-token"
+
+// fakePlatform is the executor API as a gateway sees it: one claimable job, and a record of what each job token sent.
+type fakePlatform struct {
+	mu            sync.Mutex
+	jobs          []ClaimedJob
+	claimAuth     []string
+	logs          map[string]string
+	results       map[string]map[string]any
+	cancelAfter   string
+	refuseToken   string
+	resultArrived chan string
+	server        *httptest.Server
+}
+
+func newFakePlatform(t *testing.T, jobs ...ClaimedJob) *fakePlatform {
+	t.Helper()
+	p := &fakePlatform{jobs: jobs, logs: map[string]string{}, results: map[string]map[string]any{}, resultArrived: make(chan string, 8)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/iac/executor/jobs/claim", func(w http.ResponseWriter, r *http.Request) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.claimAuth = append(p.claimAuth, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		var job *ClaimedJob
+		if len(p.jobs) > 0 {
+			job = &p.jobs[0]
+			p.jobs = p.jobs[1:]
+		} else {
+			time.Sleep(20 * time.Millisecond)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"job": job})
+	})
+	jobRoute := func(path string, handle func(token string, body []byte) any) {
+		mux.HandleFunc("/api/v1/iac/executor/job"+path, func(w http.ResponseWriter, r *http.Request) {
+			token := r.Header.Get(jobTokenHeader)
+			body, _ := io.ReadAll(r.Body)
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if token == "" || token == p.refuseToken || r.Header.Get("Authorization") != "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Invalid job token"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(handle(token, body))
+		})
+	}
+	cancelState := func(token string) any {
+		return map[string]bool{"cancelRequested": p.cancelAfter != "" && strings.Contains(p.logs[token], p.cancelAfter)}
+	}
+	jobRoute("/logs", func(token string, body []byte) any {
+		p.logs[token] += string(body)
+		return cancelState(token)
+	})
+	jobRoute("/heartbeat", func(token string, _ []byte) any { return cancelState(token) })
+	jobRoute("/result", func(token string, body []byte) any {
+		var result map[string]any
+		_ = json.Unmarshal(body, &result)
+		p.results[token] = result
+		p.resultArrived <- token
+		return map[string]any{}
+	})
+	p.server = httptest.NewServer(mux)
+	t.Cleanup(p.server.Close)
+	return p
+}
+
+func (p *fakePlatform) waitForResult(t *testing.T) (token string, result map[string]any, logs string) {
+	t.Helper()
+	select {
+	case token = <-p.resultArrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the worker never reported a result")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return token, p.results[token], p.logs[token]
+}
+
+type fakeRun struct {
+	spec    RunSpec
+	output  *io.PipeWriter
+	reader  *io.PipeReader
+	exit    chan int
+	stopped bool
+	removed bool
+}
+
+// fakeRuntime stands in for Docker: a run prints what the test writes and exits when the test, or Stop, says so.
+type fakeRuntime struct {
+	mu       sync.Mutex
+	runs     map[string]*fakeRun
+	started  chan *fakeRun
+	startErr error
+}
+
+func newFakeRuntime() *fakeRuntime {
+	return &fakeRuntime{runs: map[string]*fakeRun{}, started: make(chan *fakeRun, 8)}
+}
+
+func (f *fakeRuntime) add(spec RunSpec) *fakeRun {
+	reader, writer := io.Pipe()
+	run := &fakeRun{spec: spec, output: writer, reader: reader, exit: make(chan int, 1)}
+	f.mu.Lock()
+	f.runs[spec.JobID] = run
+	f.mu.Unlock()
+	return run
+}
+
+func (f *fakeRuntime) get(handle RunHandle) *fakeRun {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.runs[handle.JobID]
+}
+
+func (f *fakeRuntime) Name() string                { return "fake" }
+func (f *fakeRuntime) Ready(context.Context) error { return nil }
+
+func (f *fakeRuntime) Start(_ context.Context, spec RunSpec) (RunHandle, error) {
+	if f.startErr != nil {
+		return RunHandle{}, f.startErr
+	}
+	f.started <- f.add(spec)
+	return RunHandle{ID: "container-" + spec.JobID, JobID: spec.JobID}, nil
+}
+
+func (f *fakeRuntime) Logs(_ context.Context, handle RunHandle, _ bool) (io.ReadCloser, error) {
+	return f.get(handle).reader, nil
+}
+
+func (f *fakeRuntime) Wait(ctx context.Context, handle RunHandle) (int, error) {
+	select {
+	case code := <-f.get(handle).exit:
+		return code, nil
+	case <-ctx.Done():
+		return -1, ctx.Err()
+	}
+}
+
+func (f *fakeRuntime) Stop(_ context.Context, handle RunHandle, _ time.Duration) error {
+	run := f.get(handle)
+	f.mu.Lock()
+	run.stopped = true
+	f.mu.Unlock()
+	run.finish(143)
+	return nil
+}
+
+func (f *fakeRuntime) List(context.Context) ([]RunHandle, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var handles []RunHandle
+	for jobID := range f.runs {
+		handles = append(handles, RunHandle{ID: "container-" + jobID, JobID: jobID})
+	}
+	return handles, nil
+}
+
+func (f *fakeRuntime) Env(_ context.Context, handle RunHandle, name string) (string, error) {
+	value, ok := f.get(handle).spec.Env[name]
+	if !ok {
+		return "", errors.New("not set")
+	}
+	return value, nil
+}
+
+func (f *fakeRuntime) Cleanup(_ context.Context, handle RunHandle) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.runs[handle.JobID].removed = true
+	return nil
+}
+
+func (r *fakeRun) finish(code int) {
+	_ = r.output.Close()
+	r.exit <- code
+}
+
+// The worker removes a container after it reports, so removal is waited for rather than read once.
+func (f *fakeRuntime) waitRemoved(t *testing.T, jobID string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, removed := f.state(jobID); removed {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the container of job %s was not removed", jobID)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func (f *fakeRuntime) state(jobID string) (stopped, removed bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.runs[jobID].stopped, f.runs[jobID].removed
+}
+
+func startWorker(t *testing.T, platform *fakePlatform, runtime Runtime, config WorkerConfig) {
+	t.Helper()
+	config.APIURL = platform.server.URL + "/api"
+	worker := NewWorker(config, runtime, resty.New().SetAuthToken(gatewayToken))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("the worker did not stop")
+		}
+	})
+}
+
+func waitStarted(t *testing.T, runtime *fakeRuntime) *fakeRun {
+	t.Helper()
+	select {
+	case run := <-runtime.started:
+		return run
+	case <-time.After(5 * time.Second):
+		t.Fatal("the worker never started a run")
+		return nil
+	}
+}
+
+func job(id string) ClaimedJob {
+	return ClaimedJob{Token: "iacjob." + id + ".secret", Spec: JobSpec{JobID: id, RunID: "run-" + id, Type: "plan", Engine: "opentofu", EngineVersion: "1.10.6"}}
+}
+
+func TestWorkerRunsAClaimedJobAndReportsItsOutputAndExit(t *testing.T) {
+	platform := newFakePlatform(t, job("a"))
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{RunAPIURL: "http://infisical.internal/api", DefaultImage: "runner:1"})
+
+	run := waitStarted(t, runtime)
+	_, _ = run.output.Write([]byte("Plan: 1 to add, 0 to change, 0 to destroy.\n"))
+	run.finish(0)
+	token, result, logs := platform.waitForResult(t)
+
+	if token != "iacjob.a.secret" || result["exitCode"] != float64(0) || result["errorMessage"] != nil {
+		t.Fatalf("result from %s = %v", token, result)
+	}
+	if logs != "Plan: 1 to add, 0 to change, 0 to destroy.\n" {
+		t.Fatalf("logs = %q", logs)
+	}
+	if run.spec.Image != "runner:1" || strings.Join(run.spec.Args, " ") != "iac exec" {
+		t.Fatalf("started %s %v", run.spec.Image, run.spec.Args)
+	}
+	if run.spec.Env[APIURLEnvName] != "http://infisical.internal/api" {
+		t.Fatalf("the run was pointed at %q", run.spec.Env[APIURLEnvName])
+	}
+	runtime.waitRemoved(t, "a")
+}
+
+func TestWorkerNeverGivesTheRunTheGatewayCredential(t *testing.T) {
+	platform := newFakePlatform(t, job("a"))
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	run := waitStarted(t, runtime)
+	run.finish(0)
+	platform.waitForResult(t)
+
+	for name, value := range run.spec.Env {
+		if strings.Contains(value, gatewayToken) {
+			t.Fatalf("%s carries the gateway's token into the run", name)
+		}
+	}
+	if run.spec.Env[JobTokenEnvName] != "iacjob.a.secret" {
+		t.Fatalf("the run got job token %q", run.spec.Env[JobTokenEnvName])
+	}
+	platform.mu.Lock()
+	defer platform.mu.Unlock()
+	if platform.claimAuth[0] != "Bearer "+gatewayToken {
+		t.Fatalf("the claim was sent with %q", platform.claimAuth[0])
+	}
+}
+
+func TestWorkerReportsAFailingRunWithItsExitStatus(t *testing.T) {
+	platform := newFakePlatform(t, job("a"))
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	waitStarted(t, runtime).finish(1)
+	_, result, _ := platform.waitForResult(t)
+
+	if result["exitCode"] != float64(1) || !strings.Contains(result["errorMessage"].(string), "status 1") {
+		t.Fatalf("result = %v", result)
+	}
+}
+
+func TestWorkerReportsARunItCouldNotStart(t *testing.T) {
+	platform := newFakePlatform(t, job("a"))
+	runtime := newFakeRuntime()
+	runtime.startErr = errors.New("could not pull image runner:1")
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	_, result, _ := platform.waitForResult(t)
+
+	if result["exitCode"] != float64(-1) || !strings.Contains(result["errorMessage"].(string), "could not pull image") {
+		t.Fatalf("result = %v", result)
+	}
+}
+
+func TestWorkerStopsTheRunWhenThePlatformAsksToCancel(t *testing.T) {
+	platform := newFakePlatform(t, job("a"))
+	platform.cancelAfter = "Applying"
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	run := waitStarted(t, runtime)
+	_, _ = run.output.Write([]byte("Applying...\n"))
+	// The run only ends because the worker stops it: the test never finishes it.
+	_, result, _ := platform.waitForResult(t)
+
+	if stopped, _ := runtime.state("a"); !stopped {
+		t.Fatal("the run was not stopped")
+	}
+	if result["exitCode"] != float64(143) {
+		t.Fatalf("result = %v", result)
+	}
+}
+
+func TestWorkerStopsARunWhoseTokenThePlatformNoLongerAccepts(t *testing.T) {
+	platform := newFakePlatform(t, job("a"))
+	platform.refuseToken = "iacjob.a.secret"
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	run := waitStarted(t, runtime)
+	_, _ = run.output.Write([]byte("still applying\n"))
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if stopped, removed := runtime.state("a"); stopped && removed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a run the platform disowned kept running")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	platform.mu.Lock()
+	defer platform.mu.Unlock()
+	if len(platform.results) != 0 || platform.logs["iacjob.a.secret"] != "" {
+		t.Fatalf("a refused token still delivered: %v %q", platform.results, platform.logs["iacjob.a.secret"])
+	}
+}
+
+func TestWorkerRunsNoMoreJobsAtOnceThanItsConcurrency(t *testing.T) {
+	platform := newFakePlatform(t, job("a"), job("b"))
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{Concurrency: 1})
+
+	first := waitStarted(t, runtime)
+	select {
+	case <-runtime.started:
+		t.Fatal("a second run started while the only slot was taken")
+	case <-time.After(300 * time.Millisecond):
+	}
+	first.finish(0)
+	second := waitStarted(t, runtime)
+	second.finish(0)
+
+	if first.spec.JobID != "a" || second.spec.JobID != "b" {
+		t.Fatalf("ran %s then %s", first.spec.JobID, second.spec.JobID)
+	}
+}
+
+func TestWorkerResumesARunLeftByAPreviousStart(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	left := runtime.add(RunSpec{JobID: "old", Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	_, _ = left.output.Write([]byte("Apply complete!\n"))
+	left.finish(0)
+	token, result, logs := platform.waitForResult(t)
+
+	if token != "iacjob.old.secret" || result["exitCode"] != float64(0) || logs != "Apply complete!\n" {
+		t.Fatalf("token=%s result=%v logs=%q", token, result, logs)
+	}
+	runtime.waitRemoved(t, "old")
+}
+
+func TestWorkerRemovesALeftoverRunItHasNoTokenFor(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	runtime.add(RunSpec{JobID: "orphan", Env: map[string]string{}})
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	runtime.waitRemoved(t, "orphan")
+}
+
+func TestDockerRuntimeRefusesAnImageThatWouldBeReadAsAnOption(t *testing.T) {
+	runtime := &DockerRuntime{GatewayName: "gw", BinaryPath: "/bin/true", command: "docker-must-not-be-called"}
+
+	for _, image := range []string{"--privileged", "-v=/:/host", "alpine --privileged", ""} {
+		_, err := runtime.Start(context.Background(), RunSpec{JobID: "a", Image: image})
+		if err == nil || !strings.Contains(err.Error(), "not a container image reference") {
+			t.Errorf("image %q: got %v", image, err)
+		}
+	}
+}

@@ -9,10 +9,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var imagePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._\-/:@]*$`)
 
 const containerBinaryPath = "/usr/local/bin/infisical"
 
@@ -59,6 +62,10 @@ func (d *DockerRuntime) Ready(ctx context.Context) error {
 }
 
 func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, error) {
+	// The image comes from project settings; one starting with a dash would be read as a docker option.
+	if !imagePattern.MatchString(spec.Image) {
+		return RunHandle{}, fmt.Errorf("%q is not a container image reference", spec.Image)
+	}
 	// Values go through a file rather than the command line, where any local user could read them from `ps`.
 	envFile, err := os.CreateTemp("", "infisical-iac-env-*")
 	if err != nil {
