@@ -1,0 +1,187 @@
+package iac
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const containerBinaryPath = "/usr/local/bin/infisical"
+
+// DockerRuntime drives the local Docker (or Podman) daemon through its CLI, so the gateway needs no daemon client
+// library and works with whatever socket the `docker` command is configured for.
+type DockerRuntime struct {
+	// GatewayName scopes List to this gateway when several share a host.
+	GatewayName string
+	Network     string
+	// BinaryPath is the CLI binary mounted read-only into every run.
+	BinaryPath string
+	command    string
+}
+
+func NewDockerRuntime(gatewayName, network string) (*DockerRuntime, error) {
+	binary, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("could not locate the infisical binary to mount into runs: %w", err)
+	}
+	return &DockerRuntime{GatewayName: gatewayName, Network: network, BinaryPath: binary, command: "docker"}, nil
+}
+
+func (d *DockerRuntime) Name() string { return RuntimeDocker }
+
+func (d *DockerRuntime) run(ctx context.Context, args ...string) (string, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, d.command, args...)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("docker %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+func (d *DockerRuntime) Ready(ctx context.Context) error {
+	if _, err := exec.LookPath(d.command); err != nil {
+		return errors.New("the docker command was not found on this host")
+	}
+	if _, err := d.run(ctx, "version", "--format", "{{.Server.Version}}"); err != nil {
+		return fmt.Errorf("the Docker daemon is not reachable: %w", err)
+	}
+	return nil
+}
+
+func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, error) {
+	// Values go through a file rather than the command line, where any local user could read them from `ps`.
+	envFile, err := os.CreateTemp("", "infisical-iac-env-*")
+	if err != nil {
+		return RunHandle{}, err
+	}
+	defer os.Remove(envFile.Name())
+	if err := envFile.Chmod(0o600); err != nil {
+		return RunHandle{}, err
+	}
+	for name, value := range spec.Env {
+		if strings.ContainsAny(value, "\n\r") {
+			return RunHandle{}, fmt.Errorf("environment variable %s contains a line break", name)
+		}
+		fmt.Fprintf(envFile, "%s=%s\n", name, value)
+	}
+	if err := envFile.Close(); err != nil {
+		return RunHandle{}, err
+	}
+
+	args := []string{
+		"create",
+		"--label", jobLabel + "=" + spec.JobID,
+		"--label", gatewayLabel + "=" + d.GatewayName,
+		"--env-file", envFile.Name(),
+		// The run gets the CLI binary and nothing else from the host: no Docker socket, no host paths.
+		"--mount", "type=bind,source=" + d.BinaryPath + ",target=" + containerBinaryPath + ",readonly",
+		"--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges",
+		"--pids-limit", "4096",
+		"--workdir", "/workspace",
+		"--entrypoint", containerBinaryPath,
+	}
+	if d.Network != "" {
+		args = append(args, "--network", d.Network)
+	}
+	args = append(args, spec.Image)
+	args = append(args, spec.Args...)
+
+	if _, err := d.run(ctx, "image", "inspect", "--format", "{{.Id}}", spec.Image); err != nil {
+		if _, pullErr := d.run(ctx, "pull", "--quiet", spec.Image); pullErr != nil {
+			return RunHandle{}, fmt.Errorf("could not pull image %s: %w", spec.Image, pullErr)
+		}
+	}
+	id, err := d.run(ctx, args...)
+	if err != nil {
+		return RunHandle{}, err
+	}
+	handle := RunHandle{ID: id, JobID: spec.JobID}
+	if _, err := d.run(ctx, "start", id); err != nil {
+		_ = d.Cleanup(context.WithoutCancel(ctx), handle)
+		return RunHandle{}, err
+	}
+	return handle, nil
+}
+
+func (d *DockerRuntime) Logs(ctx context.Context, handle RunHandle, fromStart bool) (io.ReadCloser, error) {
+	args := []string{"logs", "--follow"}
+	if !fromStart {
+		args = append(args, "--tail", "0")
+	}
+	cmd := exec.CommandContext(ctx, d.command, append(args, handle.ID)...)
+	reader, writer := io.Pipe()
+	cmd.Stdout = writer
+	cmd.Stderr = writer
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	go func() { writer.CloseWithError(cmd.Wait()) }()
+	return reader, nil
+}
+
+func (d *DockerRuntime) Wait(ctx context.Context, handle RunHandle) (int, error) {
+	out, err := d.run(ctx, "wait", handle.ID)
+	if err != nil {
+		return -1, err
+	}
+	code, err := strconv.Atoi(out)
+	if err != nil {
+		return -1, fmt.Errorf("unexpected exit status %q", out)
+	}
+	return code, nil
+}
+
+func (d *DockerRuntime) Stop(ctx context.Context, handle RunHandle, grace time.Duration) error {
+	_, err := d.run(ctx, "stop", "--time", strconv.Itoa(int(grace.Seconds())), handle.ID)
+	return err
+}
+
+func (d *DockerRuntime) List(ctx context.Context) ([]RunHandle, error) {
+	out, err := d.run(ctx, "ps", "--all", "--no-trunc",
+		"--filter", "label="+gatewayLabel+"="+d.GatewayName,
+		"--format", `{{.ID}} {{.Label "`+jobLabel+`"}}`)
+	if err != nil {
+		return nil, err
+	}
+	var handles []RunHandle
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 {
+			handles = append(handles, RunHandle{ID: fields[0], JobID: fields[1]})
+		}
+	}
+	return handles, nil
+}
+
+func (d *DockerRuntime) Env(ctx context.Context, handle RunHandle, name string) (string, error) {
+	out, err := d.run(ctx, "inspect", "--format", "{{json .Config.Env}}", handle.ID)
+	if err != nil {
+		return "", err
+	}
+	var env []string
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		return "", err
+	}
+	for _, entry := range env {
+		if value, ok := strings.CutPrefix(entry, name+"="); ok {
+			return value, nil
+		}
+	}
+	return "", fmt.Errorf("the run has no %s", name)
+}
+
+func (d *DockerRuntime) Cleanup(ctx context.Context, handle RunHandle) error {
+	_, err := d.run(ctx, "rm", "--force", "--volumes", handle.ID)
+	return err
+}

@@ -1,0 +1,162 @@
+package iac
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const jobTokenHeader = "x-infisical-iac-job-token"
+
+type JobSpec struct {
+	JobID            string  `json:"jobId"`
+	RunID            string  `json:"runId"`
+	ProjectID        string  `json:"projectId"`
+	Type             string  `json:"type"`
+	IsSpeculative    bool    `json:"isSpeculative"`
+	IsDestroy        bool    `json:"isDestroy"`
+	Engine           string  `json:"engine"`
+	EngineVersion    string  `json:"engineVersion"`
+	CustomImage      *string `json:"customImage"`
+	CustomCommand    *string `json:"customCommand"`
+	WorkingDirectory string  `json:"workingDirectory"`
+	LeaseSeconds     int     `json:"leaseSeconds"`
+}
+
+type ClaimedJob struct {
+	Token string  `json:"token"`
+	Spec  JobSpec `json:"spec"`
+}
+
+type Variable struct {
+	Key         string `json:"key"`
+	Value       string `json:"value"`
+	Category    string `json:"category"`
+	IsSensitive bool   `json:"isSensitive"`
+	IsHcl       bool   `json:"isHcl"`
+}
+
+// JobClient calls the endpoints one job's token reaches. apiURL ends in /api.
+type JobClient struct {
+	apiURL string
+	token  string
+	http   *http.Client
+}
+
+func NewJobClient(apiURL, token string) *JobClient {
+	return &JobClient{apiURL: strings.TrimRight(apiURL, "/"), token: token, http: &http.Client{Timeout: 5 * time.Minute}}
+}
+
+type statusError struct {
+	Status  int
+	Message string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("Infisical answered %d: %s", e.Status, e.Message)
+}
+
+func (c *JobClient) url(path string) string { return c.apiURL + "/v1/iac/executor/job" + path }
+
+func (c *JobClient) do(ctx context.Context, method, path, contentType string, body []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.url(path), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set(jobTokenHeader, c.token)
+	if body != nil {
+		req.Header.Set("Content-Type", contentType)
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode >= 300 {
+		var parsed struct {
+			Message string `json:"message"`
+		}
+		_ = json.Unmarshal(data, &parsed)
+		return nil, &statusError{Status: res.StatusCode, Message: parsed.Message}
+	}
+	return data, nil
+}
+
+func (c *JobClient) postJSON(ctx context.Context, method, path string, payload, out any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	data, err := c.do(ctx, method, path, "application/json", body)
+	if err != nil {
+		return err
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(data, out)
+}
+
+type cancelState struct {
+	CancelRequested bool `json:"cancelRequested"`
+}
+
+func (c *JobClient) Heartbeat(ctx context.Context) (cancelRequested bool, err error) {
+	var out cancelState
+	err = c.postJSON(ctx, http.MethodPost, "/heartbeat", struct{}{}, &out)
+	return out.CancelRequested, err
+}
+
+func (c *JobClient) AppendLogs(ctx context.Context, chunk []byte) (cancelRequested bool, err error) {
+	data, err := c.do(ctx, http.MethodPost, "/logs", "application/octet-stream", chunk)
+	if err != nil {
+		return false, err
+	}
+	var out cancelState
+	err = json.Unmarshal(data, &out)
+	return out.CancelRequested, err
+}
+
+func (c *JobClient) ReportResult(ctx context.Context, exitCode int, errorMessage string) error {
+	payload := map[string]any{"exitCode": exitCode}
+	if errorMessage != "" {
+		payload["errorMessage"] = errorMessage
+	}
+	return c.postJSON(ctx, http.MethodPost, "/result", payload, nil)
+}
+
+func (c *JobClient) Source(ctx context.Context) ([]byte, error) {
+	return c.do(ctx, http.MethodGet, "/source", "", nil)
+}
+
+func (c *JobClient) Variables(ctx context.Context) ([]Variable, error) {
+	data, err := c.do(ctx, http.MethodGet, "/variables", "", nil)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Variables []Variable `json:"variables"`
+	}
+	return out.Variables, json.Unmarshal(data, &out)
+}
+
+func (c *JobClient) UploadPlan(ctx context.Context, planFile, planJSON []byte) error {
+	return c.postJSON(ctx, http.MethodPut, "/plan", map[string]string{
+		"planFile": base64.StdEncoding.EncodeToString(planFile),
+		"planJson": base64.StdEncoding.EncodeToString(planJSON),
+	}, nil)
+}
+
+func (c *JobClient) PlanFile(ctx context.Context) ([]byte, error) {
+	return c.do(ctx, http.MethodGet, "/plan", "", nil)
+}

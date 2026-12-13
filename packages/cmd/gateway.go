@@ -3,11 +3,13 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"github.com/Infisical/infisical-merge/packages/iac"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -435,7 +437,13 @@ var gatewayStartCmd = &cobra.Command{
 		pkcs11ModulePath, _ := util.GetCmdFlagOrEnv(cmd, "pkcs11-module", []string{gatewayv2.INFISICAL_PKCS11_MODULE_ENV_NAME})
 		bindAddress, _ := util.GetCmdFlagOrEnv(cmd, "bind", []string{gatewayv2.BIND_ADDRESS_ENV_NAME})
 
+		iacWorker, err := iacWorkerConfigFromFlags(cmd, gatewayName)
+		if err != nil {
+			util.HandleError(err)
+		}
+
 		gatewayInstance, err := gatewayv2.NewGateway(&gatewayv2.GatewayConfig{
+			IacWorker:        iacWorker,
 			Name:             gatewayName,
 			RelayName:        relayName,
 			ReconnectDelay:   10 * time.Second,
@@ -758,6 +766,11 @@ func init() {
 	gatewayStartCmd.Flags().String("jwt", "", "JWT for jwt-based auth methods [oidc-auth, jwt-auth]")
 	gatewayStartCmd.Flags().String("pam-session-recording-path", "", "directory path for PAM session recordings (defaults to /var/lib/infisical/session_recordings)")
 	gatewayStartCmd.Flags().String("pkcs11-module", "", "absolute path to a PKCS#11 driver (e.g. /opt/fortanix/pkcs11/fortanix_pkcs11.so). When set, the gateway loads the driver and serves HSM operations through it.")
+	gatewayStartCmd.Flags().String("iac-runtime", "", "run infrastructure-as-code jobs on this gateway using the given runtime (docker). Use a gateway dedicated to this: runs execute code from your repositories.")
+	gatewayStartCmd.Flags().String("iac-image", "", "container image infrastructure runs start from when the project sets none (default "+iac.DefaultImage+")")
+	gatewayStartCmd.Flags().Int("iac-concurrency", 1, "how many infrastructure runs this gateway executes at once")
+	gatewayStartCmd.Flags().String("iac-docker-network", "", "Docker network infrastructure runs are attached to (defaults to Docker's default bridge)")
+	gatewayStartCmd.Flags().String("iac-api-url", "", "address infrastructure runs use to reach the Infisical API, when it differs from the gateway's (e.g. https://infisical.internal/api)")
 	gatewayStartCmd.Flags().String("listen-address", "", "stable host:port advertised for direct gateway connections")
 	gatewayStartCmd.Flags().String("bind", "", "local host:port to bind for a direct gateway (defaults to all interfaces on the configured direct port)")
 
@@ -784,4 +797,36 @@ func init() {
 	gatewayCmd.AddCommand(gatewayStartCmd)
 	gatewayCmd.AddCommand(gatewaySystemdCmd)
 	RootCmd.AddCommand(gatewayCmd)
+}
+
+// iacWorkerConfigFromFlags returns nil when no runtime is configured: the gateway then takes no infrastructure runs.
+func iacWorkerConfigFromFlags(cmd *cobra.Command, gatewayName string) (*gatewayv2.IacWorkerConfig, error) {
+	runtimeName, _ := util.GetCmdFlagOrEnv(cmd, "iac-runtime", []string{iac.RuntimeEnvName})
+	if runtimeName == "" {
+		return nil, nil
+	}
+	if runtimeName != iac.RuntimeDocker {
+		return nil, fmt.Errorf("--iac-runtime %q is not supported. The available runtime is %q", runtimeName, iac.RuntimeDocker)
+	}
+	network, _ := util.GetCmdFlagOrEnv(cmd, "iac-docker-network", []string{iac.DockerNetworkEnvName})
+	runtime, err := iac.NewDockerRuntime(gatewayName, network)
+	if err != nil {
+		return nil, err
+	}
+	image, _ := util.GetCmdFlagOrEnv(cmd, "iac-image", []string{iac.ImageEnvName})
+	runAPIURL, _ := util.GetCmdFlagOrEnv(cmd, "iac-api-url", []string{iac.APIURLEnvName})
+	concurrency, _ := cmd.Flags().GetInt("iac-concurrency")
+	if !cmd.Flags().Changed("iac-concurrency") {
+		if value := os.Getenv(iac.ConcurrencyEnvName); value != "" {
+			parsed, parseErr := strconv.Atoi(value)
+			if parseErr != nil {
+				return nil, fmt.Errorf("%s must be a number (got %q)", iac.ConcurrencyEnvName, value)
+			}
+			concurrency = parsed
+		}
+	}
+	if concurrency < 1 || concurrency > 64 {
+		return nil, fmt.Errorf("--iac-concurrency must be between 1 and 64 (got %d)", concurrency)
+	}
+	return &gatewayv2.IacWorkerConfig{Runtime: runtime, RunAPIURL: runAPIURL, DefaultImage: image, Concurrency: concurrency}, nil
 }

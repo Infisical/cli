@@ -1,0 +1,509 @@
+package iac
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	engineOpenTofu  = "opentofu"
+	engineTerraform = "terraform"
+	engineCustom    = "custom"
+
+	jobTypePlan  = "plan"
+	jobTypeApply = "apply"
+
+	categoryTerraform = "terraform"
+
+	planFileName = "infisical.tfplan"
+	// Largest file accepted out of a source archive or an engine download.
+	maxExtractedFileBytes = 512 * 1024 * 1024
+	maxSourceBytes        = 1024 * 1024 * 1024
+	// Shorter values would mask ordinary words in the output.
+	minMaskedValueLength = 4
+)
+
+var engineVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$`)
+
+// Exec runs one job from inside its container: it fetches the source and variables with the job token, runs the
+// engine against Infisical's state backend, and uploads the plan. Its exit status is the job's.
+func Exec(ctx context.Context, stdout io.Writer) error {
+	token := os.Getenv(JobTokenEnvName)
+	apiURL := os.Getenv(APIURLEnvName)
+	var spec JobSpec
+	if token == "" || apiURL == "" {
+		return errors.New("this command runs inside an Infisical infrastructure run and cannot be started by hand")
+	}
+	if err := json.Unmarshal([]byte(os.Getenv(JobSpecEnvName)), &spec); err != nil {
+		return fmt.Errorf("the job description is not readable: %w", err)
+	}
+	// The engine and anything it starts do not need the token in their environment.
+	os.Unsetenv(JobTokenEnvName)
+	os.Unsetenv(JobSpecEnvName)
+
+	ctx, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stopSignals()
+
+	client := NewJobClient(apiURL, token)
+	root, err := os.MkdirTemp("", "infisical-iac-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(root)
+
+	fmt.Fprintf(stdout, "Fetching source for %s...\n", spec.Type)
+	source, err := client.Source(ctx)
+	if err != nil {
+		return fmt.Errorf("could not download the source: %w", err)
+	}
+	sourceDir := filepath.Join(root, "source")
+	if err := extractTarGz(source, sourceDir); err != nil {
+		return fmt.Errorf("could not unpack the source: %w", err)
+	}
+	workDir, err := resolveInside(sourceDir, spec.WorkingDirectory)
+	if err != nil {
+		return err
+	}
+	if info, statErr := os.Stat(workDir); statErr != nil || !info.IsDir() {
+		return fmt.Errorf("the working directory %q does not exist in the repository", spec.WorkingDirectory)
+	}
+
+	variables, err := client.Variables(ctx)
+	if err != nil {
+		return fmt.Errorf("could not load the project's variables: %w", err)
+	}
+	env, err := writeVariables(workDir, variables)
+	if err != nil {
+		return err
+	}
+	masked := newMaskingWriter(stdout, variables)
+	defer masked.Flush()
+
+	backend, err := startStateProxy(apiURL, token)
+	if err != nil {
+		return err
+	}
+	defer backend.Close()
+	env = append(env,
+		"TF_HTTP_ADDRESS="+backend.URL+"/state",
+		"TF_HTTP_LOCK_ADDRESS="+backend.URL+"/state/lock",
+		"TF_HTTP_UNLOCK_ADDRESS="+backend.URL+"/state/unlock",
+		"TF_HTTP_LOCK_METHOD=POST",
+		"TF_HTTP_UNLOCK_METHOD=POST",
+		"TF_IN_AUTOMATION=1",
+		"TF_INPUT=0",
+	)
+
+	run := func(name string, args ...string) error {
+		cmd := exec.Command(name, args...)
+		cmd.Dir = workDir
+		cmd.Env = append(os.Environ(), env...)
+		cmd.Stdout = masked
+		cmd.Stderr = masked
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case err := <-done:
+			return err
+		case <-ctx.Done():
+			// The engine releases its state lock on an interrupt; a kill would leave it for the platform to clear.
+			_ = cmd.Process.Signal(os.Interrupt)
+			return <-done
+		}
+	}
+
+	if spec.Engine == engineCustom {
+		if spec.CustomCommand == nil || strings.TrimSpace(*spec.CustomCommand) == "" {
+			return errors.New("this project uses a custom engine but has no command configured")
+		}
+		return run("/bin/sh", "-c", *spec.CustomCommand)
+	}
+
+	engine, err := resolveEngine(ctx, spec, filepath.Join(root, "bin"), masked)
+	if err != nil {
+		return err
+	}
+	// Overrides any backend the repository declares, so state can only go to this project in Infisical.
+	override := "terraform {\n  backend \"http\" {}\n}\n"
+	if err := os.WriteFile(filepath.Join(workDir, "infisical_backend_override.tf"), []byte(override), 0o600); err != nil {
+		return err
+	}
+
+	if err := run(engine, "init", "-input=false", "-no-color"); err != nil {
+		return err
+	}
+	planPath := filepath.Join(workDir, planFileName)
+
+	switch spec.Type {
+	case jobTypePlan:
+		args := []string{"plan", "-input=false", "-no-color", "-out=" + planFileName}
+		if spec.IsDestroy {
+			args = append(args, "-destroy")
+		}
+		// A speculative plan never holds the project lock, so it cannot take the engine's either.
+		if spec.IsSpeculative {
+			args = append(args, "-lock=false")
+		}
+		if err := run(engine, args...); err != nil {
+			return err
+		}
+		var planJSON bytes.Buffer
+		show := exec.CommandContext(ctx, engine, "show", "-json", planFileName)
+		show.Dir = workDir
+		show.Env = append(os.Environ(), env...)
+		show.Stdout = &planJSON
+		show.Stderr = masked
+		if err := show.Run(); err != nil {
+			return fmt.Errorf("could not render the plan: %w", err)
+		}
+		planFile, err := os.ReadFile(planPath)
+		if err != nil {
+			return err
+		}
+		if err := client.UploadPlan(ctx, planFile, planJSON.Bytes()); err != nil {
+			return fmt.Errorf("could not upload the plan: %w", err)
+		}
+		return nil
+	case jobTypeApply:
+		planFile, err := client.PlanFile(ctx)
+		if err != nil {
+			return fmt.Errorf("could not download the plan to apply: %w", err)
+		}
+		if err := os.WriteFile(planPath, planFile, 0o600); err != nil {
+			return err
+		}
+		return run(engine, "apply", "-input=false", "-no-color", planFileName)
+	default:
+		return fmt.Errorf("unknown job type %q", spec.Type)
+	}
+}
+
+// ExitCode maps an Exec error to the process exit status, passing the engine's own through.
+func ExitCode(err error) int {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		if code := exitErr.ExitCode(); code > 0 {
+			return code
+		}
+	}
+	return 1
+}
+
+func resolveInside(root, relative string) (string, error) {
+	joined := filepath.Join(root, relative)
+	if joined != root && !strings.HasPrefix(joined, root+string(os.PathSeparator)) {
+		return "", fmt.Errorf("the path %q leaves the repository", relative)
+	}
+	return joined, nil
+}
+
+// extractTarGz unpacks a repository archive, dropping the single top-level directory hosts wrap it in. Links and
+// anything that would land outside dest are skipped.
+func extractTarGz(archive []byte, dest string) error {
+	gz, err := gzip.NewReader(bytes.NewReader(archive))
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	reader := tar.NewReader(gz)
+	var total int64
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		_, name, hasTop := strings.Cut(filepath.ToSlash(header.Name), "/")
+		if !hasTop || name == "" {
+			continue
+		}
+		target, err := resolveInside(dest, filepath.FromSlash(name))
+		if err != nil {
+			continue
+		}
+		switch header.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if header.Size > maxExtractedFileBytes {
+				return fmt.Errorf("%s is too large", name)
+			}
+			total += header.Size
+			if total > maxSourceBytes {
+				return errors.New("the repository is too large")
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			mode := os.FileMode(0o644)
+			if header.Mode&0o111 != 0 {
+				mode = 0o755
+			}
+			file, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.CopyN(file, reader, header.Size)
+			closeErr := file.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+		}
+	}
+}
+
+// writeVariables puts Terraform variables in auto-loaded files and returns the environment variables as KEY=VALUE.
+func writeVariables(workDir string, variables []Variable) ([]string, error) {
+	values := map[string]string{}
+	var hcl strings.Builder
+	var env []string
+	for _, variable := range variables {
+		switch {
+		case variable.Category != categoryTerraform:
+			env = append(env, variable.Key+"="+variable.Value)
+		case variable.IsHcl:
+			fmt.Fprintf(&hcl, "%s = %s\n", variable.Key, variable.Value)
+		default:
+			values[variable.Key] = variable.Value
+		}
+	}
+	if len(values) > 0 {
+		data, err := json.Marshal(values)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(workDir, "infisical.auto.tfvars.json"), data, 0o600); err != nil {
+			return nil, err
+		}
+	}
+	if hcl.Len() > 0 {
+		if err := os.WriteFile(filepath.Join(workDir, "infisical_hcl.auto.tfvars"), []byte(hcl.String()), 0o600); err != nil {
+			return nil, err
+		}
+	}
+	return env, nil
+}
+
+type stateProxy struct {
+	URL    string
+	server *http.Server
+}
+
+func (p *stateProxy) Close() { _ = p.server.Close() }
+
+// startStateProxy serves the engine's http backend on loopback and forwards to Infisical with the job token. The
+// engine's http backend can only send basic credentials, which Infisical's API does not take.
+func startStateProxy(apiURL, token string) (*stateProxy, error) {
+	target, err := url.Parse(strings.TrimRight(apiURL, "/") + "/v1/iac/executor/job")
+	if err != nil {
+		return nil, err
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(request *httputil.ProxyRequest) {
+			request.Out.URL.Scheme = target.Scheme
+			request.Out.URL.Host = target.Host
+			request.Out.URL.Path = target.Path + request.In.URL.Path
+			request.Out.Host = target.Host
+			request.Out.Header.Del("Authorization")
+			request.Out.Header.Set(jobTokenHeader, token)
+			// State is sent as JSON but stored byte for byte.
+			if request.In.Method == http.MethodPost && request.In.URL.Path == "/state" {
+				request.Out.Header.Set("Content-Type", "application/octet-stream")
+			}
+		},
+	}
+	mux := http.NewServeMux()
+	for _, path := range []string{"/state", "/state/lock", "/state/unlock"} {
+		mux.Handle(path, proxy)
+	}
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = server.Serve(listener) }()
+	return &stateProxy{URL: "http://" + listener.Addr().String(), server: server}, nil
+}
+
+// resolveEngine uses the engine already in the image when its version matches, and otherwise downloads the
+// official release and checks it against the publisher's checksum list.
+func resolveEngine(ctx context.Context, spec JobSpec, binDir string, out io.Writer) (string, error) {
+	if !engineVersionPattern.MatchString(spec.EngineVersion) {
+		return "", fmt.Errorf("%q is not a valid engine version", spec.EngineVersion)
+	}
+	binary, product := "tofu", "tofu"
+	base := fmt.Sprintf("https://github.com/opentofu/opentofu/releases/download/v%s/", spec.EngineVersion)
+	if spec.Engine == engineTerraform {
+		binary, product = "terraform", "terraform"
+		base = fmt.Sprintf("https://releases.hashicorp.com/terraform/%s/", spec.EngineVersion)
+	} else if spec.Engine != engineOpenTofu {
+		return "", fmt.Errorf("unknown engine %q", spec.Engine)
+	}
+
+	if installed, err := exec.LookPath(binary); err == nil {
+		version, _ := exec.CommandContext(ctx, installed, "version", "-json").Output()
+		var parsed struct {
+			Version string `json:"terraform_version"`
+		}
+		if json.Unmarshal(version, &parsed) == nil && parsed.Version == spec.EngineVersion {
+			return installed, nil
+		}
+	}
+
+	fmt.Fprintf(out, "Downloading %s %s...\n", binary, spec.EngineVersion)
+	archiveName := fmt.Sprintf("%s_%s_%s_%s.zip", product, spec.EngineVersion, runtime.GOOS, runtime.GOARCH)
+	sums, err := download(ctx, base+fmt.Sprintf("%s_%s_SHA256SUMS", product, spec.EngineVersion), 1024*1024)
+	if err != nil {
+		return "", fmt.Errorf("could not download the checksums for %s %s: %w", binary, spec.EngineVersion, err)
+	}
+	expected := ""
+	scanner := bufio.NewScanner(bytes.NewReader(sums))
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) == 2 && strings.TrimPrefix(fields[1], "*") == archiveName {
+			expected = fields[0]
+		}
+	}
+	if expected == "" {
+		return "", fmt.Errorf("%s %s has no release for %s/%s", binary, spec.EngineVersion, runtime.GOOS, runtime.GOARCH)
+	}
+	archive, err := download(ctx, base+archiveName, maxExtractedFileBytes)
+	if err != nil {
+		return "", fmt.Errorf("could not download %s %s: %w", binary, spec.EngineVersion, err)
+	}
+	sum := sha256.Sum256(archive)
+	if hex.EncodeToString(sum[:]) != expected {
+		return "", fmt.Errorf("the %s %s download does not match its published checksum", binary, spec.EngineVersion)
+	}
+
+	files, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		return "", err
+	}
+	for _, file := range files.File {
+		if file.Name != binary {
+			continue
+		}
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			return "", err
+		}
+		source, err := file.Open()
+		if err != nil {
+			return "", err
+		}
+		defer source.Close()
+		target := filepath.Join(binDir, binary)
+		dest, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o755)
+		if err != nil {
+			return "", err
+		}
+		if _, err := io.Copy(dest, io.LimitReader(source, maxExtractedFileBytes)); err != nil {
+			dest.Close()
+			return "", err
+		}
+		return target, dest.Close()
+	}
+	return "", fmt.Errorf("the %s %s download does not contain the %s binary", binary, spec.EngineVersion, binary)
+}
+
+func download(ctx context.Context, address string, limit int64) ([]byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil {
+		return nil, err
+	}
+	response, err := (&http.Client{Timeout: 5 * time.Minute}).Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s answered %d", request.URL.Host, response.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errors.New("the download is larger than expected")
+	}
+	return data, nil
+}
+
+// maskingWriter replaces sensitive variable values in the engine's output. It works a line at a time so a value
+// split across writes is still caught. It is a safety net, not a boundary: an encoded value passes through.
+type maskingWriter struct {
+	out     io.Writer
+	secrets []string
+	pending []byte
+}
+
+func newMaskingWriter(out io.Writer, variables []Variable) *maskingWriter {
+	var secrets []string
+	for _, variable := range variables {
+		if variable.IsSensitive && len(variable.Value) >= minMaskedValueLength {
+			secrets = append(secrets, variable.Value)
+		}
+	}
+	// Longest first, so a value containing another is replaced whole.
+	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	return &maskingWriter{out: out, secrets: secrets}
+}
+
+func (m *maskingWriter) mask(data []byte) []byte {
+	for _, secret := range m.secrets {
+		data = bytes.ReplaceAll(data, []byte(secret), []byte("***"))
+	}
+	return data
+}
+
+func (m *maskingWriter) Write(data []byte) (int, error) {
+	m.pending = append(m.pending, data...)
+	end := bytes.LastIndexByte(m.pending, '\n')
+	if end < 0 {
+		return len(data), nil
+	}
+	_, err := m.out.Write(m.mask(m.pending[:end+1]))
+	m.pending = append([]byte(nil), m.pending[end+1:]...)
+	return len(data), err
+}
+
+func (m *maskingWriter) Flush() {
+	if len(m.pending) > 0 {
+		_, _ = m.out.Write(m.mask(m.pending))
+		m.pending = nil
+	}
+}
