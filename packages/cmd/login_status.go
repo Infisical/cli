@@ -98,15 +98,9 @@ func runLoginStatus(cmd *cobra.Command, args []string) {
 	}
 
 	loggedInUserDetails, err := util.GetCurrentLoggedInUserDetails(true)
-	if err != nil && !errors.Is(err, util.ErrUserNotLoggedIn) {
-		if len(sessions) == 0 {
-			util.HandleError(err, "Unable to read logged-in user details")
-		}
-		util.PrintWarning(fmt.Sprintf("Unable to read logged-in user details: %v", err))
-	}
-	if loggedInUserDetails.IsUserLoggedIn {
-		userDomain := strings.TrimSuffix(config.INFISICAL_URL, "/api")
-		sessions = append(sessions, buildUserContext(loggedInUserDetails, userDomain))
+	sessions, err = appendUserSession(sessions, loggedInUserDetails, err, strings.TrimSuffix(config.INFISICAL_URL, "/api"))
+	if err != nil {
+		util.HandleError(err, "Unable to read logged-in user details")
 	}
 
 	if len(sessions) == 0 {
@@ -125,6 +119,19 @@ func runLoginStatus(cmd *cobra.Command, args []string) {
 			os.Exit(1)
 		}
 	}
+}
+
+func appendUserSession(sessions []loginStatusContext, details util.LoggedInUserDetails, readErr error, userDomain string) ([]loginStatusContext, error) {
+	if readErr != nil && !errors.Is(readErr, util.ErrUserNotLoggedIn) {
+		if len(sessions) == 0 {
+			return sessions, readErr
+		}
+		util.PrintWarning(fmt.Sprintf("Unable to read logged-in user details: %v", readErr))
+	}
+	if details.IsUserLoggedIn {
+		sessions = append(sessions, buildUserContext(details, userDomain))
+	}
+	return sessions, nil
 }
 
 func buildUserContext(details util.LoggedInUserDetails, domain string) loginStatusContext {

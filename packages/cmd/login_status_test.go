@@ -1,8 +1,11 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -535,4 +538,83 @@ func TestUserOrgNames(t *testing.T) {
 	if got := organizationLineFor(unsplit); got != "root-1" {
 		t.Fatalf("organization line without a split name = %q", got)
 	}
+}
+
+func TestAppendUserSession_KeyringFailure(t *testing.T) {
+	keyringErr := errors.New("failed to retrieve value from system keyring")
+
+	captureOutput := func(t *testing.T) (*bytes.Buffer, *bytes.Buffer) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		oldStdout, oldStderr := util.GetStdoutWriter, util.GetStderrWriter
+		util.GetStdoutWriter = func() io.Writer { return &stdout }
+		util.GetStderrWriter = func() io.Writer { return &stderr }
+		t.Cleanup(func() { util.GetStdoutWriter, util.GetStderrWriter = oldStdout, oldStderr })
+		return &stdout, &stderr
+	}
+
+	t.Run("warns and keeps the environment token session", func(t *testing.T) {
+		stdout, stderr := captureOutput(t)
+		t.Setenv(util.INFISICAL_TOKEN_NAME, makeUnsignedJWT(t, map[string]any{
+			"authTokenType": authTokenTypeIdentityAccess,
+			"identityId":    "identity-1",
+			"identityName":  "ci-bot",
+			"exp":           time.Now().Add(time.Hour).Unix(),
+		}))
+
+		token, source, ok := detectMachineIdentityEnvToken()
+		if !ok {
+			t.Fatalf("detectMachineIdentityEnvToken() = !ok, want ok")
+		}
+		ctx, err := buildContextFromToken(token, source, "https://example.test")
+		if err != nil {
+			t.Fatalf("buildContextFromToken: unexpected error: %v", err)
+		}
+
+		sessions, err := appendUserSession([]loginStatusContext{ctx}, util.LoggedInUserDetails{}, keyringErr, "https://example.test")
+		if err != nil {
+			t.Fatalf("appendUserSession: unexpected error: %v", err)
+		}
+		if len(sessions) != 1 || sessions[0].kind != principalKindMachineIdentity {
+			t.Fatalf("sessions = %+v, want only the machine identity session", sessions)
+		}
+		if !strings.Contains(stderr.String(), keyringErr.Error()) {
+			t.Errorf("stderr = %q, want a warning containing %q", stderr.String(), keyringErr.Error())
+		}
+
+		emitLoginStatus(sessions, false)
+		if !strings.Contains(stdout.String(), "Authenticated as") || !strings.Contains(stdout.String(), "ci-bot") {
+			t.Errorf("stdout = %q, want the machine identity status", stdout.String())
+		}
+		if strings.Contains(stdout.String(), keyringErr.Error()) {
+			t.Errorf("stdout = %q, want the warning kept off stdout", stdout.String())
+		}
+	})
+
+	t.Run("stays fatal without another session", func(t *testing.T) {
+		_, stderr := captureOutput(t)
+
+		sessions, err := appendUserSession(nil, util.LoggedInUserDetails{}, keyringErr, "https://example.test")
+		if !errors.Is(err, keyringErr) {
+			t.Fatalf("appendUserSession error = %v, want %v", err, keyringErr)
+		}
+		if len(sessions) != 0 {
+			t.Errorf("sessions = %+v, want none", sessions)
+		}
+		if stderr.Len() != 0 {
+			t.Errorf("stderr = %q, want no warning", stderr.String())
+		}
+	})
+
+	t.Run("not logged in is not an error", func(t *testing.T) {
+		_, stderr := captureOutput(t)
+
+		sessions, err := appendUserSession(nil, util.LoggedInUserDetails{}, util.ErrUserNotLoggedIn, "https://example.test")
+		if err != nil {
+			t.Fatalf("appendUserSession: unexpected error: %v", err)
+		}
+		if len(sessions) != 0 || stderr.Len() != 0 {
+			t.Errorf("sessions = %+v, stderr = %q, want neither", sessions, stderr.String())
+		}
+	})
 }
