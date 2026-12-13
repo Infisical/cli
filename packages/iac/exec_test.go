@@ -356,19 +356,28 @@ func TestHasConfiguration(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "modules.tf"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "terraform.tfvars"), []byte("a = 1\n"), 0o600); err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name      string
+		terraform bool
+		opentofu  bool
+	}{
+		{"terraform.tfvars", false, false},
+		{".hidden.tf", false, false},
+		{"main.tf", true, true},
+		{"main.tf.json", true, true},
+		{"main.tofu", false, true},
+		{"main.tofu.json", false, true},
 	}
-	if hasConfiguration(dir) {
-		t.Fatal("a directory with only variable values and subdirectories was taken to hold configuration")
-	}
-	for _, name := range []string{"main.tf", "main.tf.json", "main.tofu"} {
-		path := filepath.Join(dir, name)
+	for _, c := range cases {
+		path := filepath.Join(dir, c.name)
 		if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if !hasConfiguration(dir) {
-			t.Fatalf("%s was not taken as configuration", name)
+		if got := hasConfiguration(dir, engineTerraform); got != c.terraform {
+			t.Fatalf("%s as Terraform configuration: got %v", c.name, got)
+		}
+		if got := hasConfiguration(dir, engineOpenTofu); got != c.opentofu {
+			t.Fatalf("%s as OpenTofu configuration: got %v", c.name, got)
 		}
 		if err := os.Remove(path); err != nil {
 			t.Fatal(err)

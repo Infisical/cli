@@ -156,7 +156,8 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 		return err
 	}
 	// With no configuration the backend override would be the only file, and the engine would plan nothing and succeed.
-	if !hasConfiguration(workDir) {
+	// A destroy run needs none: it plans from the state alone. An apply runs a plan that already passed this.
+	if spec.Type == jobTypePlan && !spec.IsDestroy && !hasConfiguration(workDir, spec.Engine) {
 		directory := spec.WorkingDirectory
 		if directory == "" || directory == "." {
 			directory = "the repository root"
@@ -329,16 +330,22 @@ func writeVariables(workDir string, variables []Variable) ([]string, error) {
 	return env, nil
 }
 
-func hasConfiguration(workDir string) bool {
+// hasConfiguration reports whether the engine would load any file from the directory. Both engines skip dotfiles, and
+// only OpenTofu reads .tofu files.
+func hasConfiguration(workDir, engine string) bool {
 	entries, err := os.ReadDir(workDir)
 	if err != nil {
 		return false
 	}
+	suffixes := []string{".tf", ".tf.json"}
+	if engine == engineOpenTofu {
+		suffixes = append(suffixes, ".tofu", ".tofu.json")
+	}
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-		for _, suffix := range []string{".tf", ".tf.json", ".tofu", ".tofu.json"} {
+		for _, suffix := range suffixes {
 			if strings.HasSuffix(entry.Name(), suffix) {
 				return true
 			}
