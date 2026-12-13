@@ -99,7 +99,10 @@ func runLoginStatus(cmd *cobra.Command, args []string) {
 
 	loggedInUserDetails, err := util.GetCurrentLoggedInUserDetails(true)
 	if err != nil && !errors.Is(err, util.ErrUserNotLoggedIn) {
-		util.HandleError(err, "Unable to read logged-in user details")
+		if len(sessions) == 0 {
+			util.HandleError(err, "Unable to read logged-in user details")
+		}
+		util.PrintWarning(fmt.Sprintf("Unable to read logged-in user details: %v", err))
 	}
 	if loggedInUserDetails.IsUserLoggedIn {
 		userDomain := strings.TrimSuffix(config.INFISICAL_URL, "/api")
