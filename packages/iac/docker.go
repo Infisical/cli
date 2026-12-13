@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -44,8 +45,16 @@ func NewDockerRuntime(gatewayName, network, binaryPath string) (*DockerRuntime, 
 			return nil, fmt.Errorf("could not locate the infisical binary to copy into runs: %w", err)
 		}
 		binaryPath = binary
-	} else if err := requireLinuxBinary(binaryPath); err != nil {
-		return nil, err
+	} else {
+		// docker cp copies a symlink as a link, which would dangle inside the container.
+		resolved, err := filepath.EvalSymlinks(binaryPath)
+		if err != nil {
+			return nil, fmt.Errorf("could not read the --iac-cli-binary file: %w", err)
+		}
+		if err := requireLinuxBinary(resolved); err != nil {
+			return nil, err
+		}
+		binaryPath = resolved
 	}
 	return &DockerRuntime{GatewayName: gatewayName, Network: network, BinaryPath: binaryPath, command: "docker"}, nil
 }
@@ -56,6 +65,13 @@ func requireLinuxBinary(path string) error {
 		return fmt.Errorf("could not read the --iac-cli-binary file: %w", err)
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("could not read the --iac-cli-binary file: %w", err)
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("the --iac-cli-binary file %s is not executable. Run chmod +x on it", path)
+	}
 	magic := make([]byte, 4)
 	if _, err := io.ReadFull(file, magic); err != nil || !bytes.Equal(magic, []byte("\x7fELF")) {
 		return fmt.Errorf("the --iac-cli-binary file %s is not a Linux executable. Build one with GOOS=linux, or download a Linux release of the Infisical CLI", path)
