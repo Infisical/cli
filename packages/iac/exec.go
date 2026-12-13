@@ -155,6 +155,14 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+	// With no configuration the backend override would be the only file, and the engine would plan nothing and succeed.
+	if !hasConfiguration(workDir) {
+		directory := spec.WorkingDirectory
+		if directory == "" || directory == "." {
+			directory = "the repository root"
+		}
+		return fmt.Errorf("no Terraform configuration files (.tf) found in %s; set the project's working directory to the folder that contains them", directory)
+	}
 	if err := writeBackendOverride(workDir); err != nil {
 		return err
 	}
@@ -319,6 +327,24 @@ func writeVariables(workDir string, variables []Variable) ([]string, error) {
 		}
 	}
 	return env, nil
+}
+
+func hasConfiguration(workDir string) bool {
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		for _, suffix := range []string{".tf", ".tf.json", ".tofu", ".tofu.json"} {
+			if strings.HasSuffix(entry.Name(), suffix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // writeBackendOverride makes the engine use Infisical's state whatever backend the repository declares. Override

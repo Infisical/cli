@@ -350,3 +350,28 @@ func TestMaskingWriterMasksAValueThatStartsInsideAnother(t *testing.T) {
 		t.Fatalf("wrote %q", out.String())
 	}
 }
+
+func TestHasConfiguration(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "modules.tf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "terraform.tfvars"), []byte("a = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if hasConfiguration(dir) {
+		t.Fatal("a directory with only variable values and subdirectories was taken to hold configuration")
+	}
+	for _, name := range []string{"main.tf", "main.tf.json", "main.tofu"} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !hasConfiguration(dir) {
+			t.Fatalf("%s was not taken as configuration", name)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
