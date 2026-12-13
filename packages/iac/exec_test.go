@@ -4,6 +4,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -177,5 +180,107 @@ func TestWriteVariablesKeepsEnvironmentAndTerraformVariablesApart(t *testing.T) 
 	info, _ := os.Stat(filepath.Join(dir, "infisical.auto.tfvars.json"))
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("the variables file is readable by others: %v", info.Mode().Perm())
+	}
+}
+
+func TestMaskingWriterHidesValuesHoweverTheyAreSplit(t *testing.T) {
+	variables := []Variable{
+		{Key: "key", Value: "-----BEGIN KEY-----\nabcdef\n-----END KEY-----", IsSensitive: true},
+		{Key: "short", Value: "hunter2-secret", IsSensitive: true},
+		{Key: "long", Value: "hunter2-secret-extended", IsSensitive: true},
+		{Key: "left", Value: "abcd", IsSensitive: true},
+		{Key: "right", Value: "cdef", IsSensitive: true},
+	}
+	input := "key:\n-----BEGIN KEY-----\nabcdef\n-----END KEY-----\nlong hunter2-secret-extended short hunter2-secret abcd x cdef -----BEGIN KEY----- end\n"
+	want := "key:\n***\nlong *** short *** *** x *** -----BEGIN KEY----- end\n"
+
+	for size := 1; size <= len(input); size++ {
+		var out bytes.Buffer
+		writer := newMaskingWriter(&out, variables)
+		for start := 0; start < len(input); start += size {
+			if _, err := writer.Write([]byte(input[start:min(start+size, len(input))])); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writer.Flush()
+		if out.String() != want {
+			t.Fatalf("in writes of %d bytes:\ngot  %q\nwant %q", size, out.String(), want)
+		}
+	}
+}
+
+func TestMaskingWriterDoesNotHoldBackOutputThatCannotBeAValue(t *testing.T) {
+	var out bytes.Buffer
+	writer := newMaskingWriter(&out, []Variable{{Key: "short", Value: "hunter2-secret", IsSensitive: true}})
+
+	_, _ = writer.Write([]byte("Enter a value: "))
+
+	if out.String() != "Enter a value: " {
+		t.Fatalf("got %q before any line break", out.String())
+	}
+}
+
+func TestBackendOverrideSortsAfterEveryFileTheRepositoryHas(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"main.tf", "zzzz_override.tf", "~~~_override.tf.json", "infisical_backend_override.tf"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := writeBackendOverride(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := entries[len(entries)-1].Name()
+	if len(entries) != 5 || !strings.HasSuffix(last, "_override.tf") {
+		t.Fatalf("%d files, the last is %q", len(entries), last)
+	}
+	content, _ := os.ReadFile(filepath.Join(dir, last))
+	if !strings.Contains(string(content), `backend "http"`) {
+		t.Fatalf("the last override is %q", content)
+	}
+}
+
+func TestStateProxyOnlyAnswersAtItsSecretAddress(t *testing.T) {
+	var seen []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.Path+" "+r.Header.Get(jobTokenHeader)+" "+r.Header.Get("Content-Type"))
+		_, _ = w.Write([]byte(`{"version":4}`))
+	}))
+	defer upstream.Close()
+	proxy, err := startStateProxy(upstream.URL+"/api", "iacjob.a.secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	address, _ := url.Parse(proxy.URL)
+
+	for _, path := range []string{"/state", "/state/lock", "/" + strings.Repeat("0", 64) + "/state"} {
+		response, err := http.Get("http://" + address.Host + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s answered %d without the secret", path, response.StatusCode)
+		}
+	}
+	if len(seen) != 0 {
+		t.Fatalf("requests without the secret reached Infisical: %v", seen)
+	}
+
+	response, err := http.Post(proxy.URL+"/state", "application/json", strings.NewReader(`{"version":4}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	want := "POST /api/v1/iac/executor/job/state iacjob.a.secret application/octet-stream"
+	if response.StatusCode != http.StatusOK || len(seen) != 1 || seen[0] != want {
+		t.Fatalf("status %d, Infisical saw %v", response.StatusCode, seen)
 	}
 }

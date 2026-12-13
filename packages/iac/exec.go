@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -150,9 +151,7 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// Overrides any backend the repository declares, so state can only go to this project in Infisical.
-	override := "terraform {\n  backend \"http\" {}\n}\n"
-	if err := os.WriteFile(filepath.Join(workDir, "infisical_backend_override.tf"), []byte(override), 0o600); err != nil {
+	if err := writeBackendOverride(workDir); err != nil {
 		return err
 	}
 
@@ -318,6 +317,23 @@ func writeVariables(workDir string, variables []Variable) ([]string, error) {
 	return env, nil
 }
 
+// writeBackendOverride makes the engine use Infisical's state whatever backend the repository declares. Override
+// files are merged in name order and the last wins, so this one is named to sort after any the repository has.
+func writeBackendOverride(workDir string) error {
+	entries, err := os.ReadDir(workDir)
+	if err != nil {
+		return err
+	}
+	last := ""
+	for _, entry := range entries {
+		if entry.Name() > last {
+			last = entry.Name()
+		}
+	}
+	override := "terraform {\n  backend \"http\" {}\n}\n"
+	return os.WriteFile(filepath.Join(workDir, last+"_infisical_backend_override.tf"), []byte(override), 0o600)
+}
+
 type stateProxy struct {
 	URL    string
 	server *http.Server
@@ -336,27 +352,35 @@ func startStateProxy(apiURL, token string) (*stateProxy, error) {
 	if err != nil {
 		return nil, err
 	}
+	// On a shared network namespace (--iac-docker-network=host) other runs can reach this port, so the address
+	// carries a secret only this run's engine is given.
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		return nil, err
+	}
+	prefix := "/" + hex.EncodeToString(secret)
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(request *httputil.ProxyRequest) {
 			request.Out.URL.Scheme = target.Scheme
 			request.Out.URL.Host = target.Host
-			request.Out.URL.Path = target.Path + request.In.URL.Path
+			path := strings.TrimPrefix(request.In.URL.Path, prefix)
+			request.Out.URL.Path = target.Path + path
 			request.Out.Host = target.Host
 			request.Out.Header.Del("Authorization")
 			request.Out.Header.Set(jobTokenHeader, token)
 			// State is sent as JSON but stored byte for byte.
-			if request.In.Method == http.MethodPost && request.In.URL.Path == "/state" {
+			if request.In.Method == http.MethodPost && path == "/state" {
 				request.Out.Header.Set("Content-Type", "application/octet-stream")
 			}
 		},
 	}
 	mux := http.NewServeMux()
 	for _, path := range []string{"/state", "/state/lock", "/state/unlock"} {
-		mux.Handle(path, proxy)
+		mux.Handle(prefix+path, proxy)
 	}
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = server.Serve(listener) }()
-	return &stateProxy{URL: "http://" + listener.Addr().String(), server: server}, nil
+	return &stateProxy{URL: "http://" + listener.Addr().String() + prefix, server: server}, nil
 }
 
 // resolveEngine uses the engine already in the image when its version matches, and otherwise downloads the
@@ -463,8 +487,9 @@ func download(ctx context.Context, address string, limit int64) ([]byte, error) 
 	return data, nil
 }
 
-// maskingWriter replaces sensitive variable values in the engine's output. It works a line at a time so a value
-// split across writes is still caught. It is a safety net, not a boundary: an encoded value passes through.
+// maskingWriter replaces sensitive variable values in the engine's output. It holds back output that could be the
+// start of a value, so one split across writes or lines is still caught. It is a safety net, not a boundary: an
+// encoded value passes through.
 type maskingWriter struct {
 	out     io.Writer
 	secrets []string
@@ -490,14 +515,40 @@ func (m *maskingWriter) mask(data []byte) []byte {
 	return data
 }
 
+// readyLength is how much of data can be written now: everything before a tail that a sensitive value starts
+// with, and never part of a value that is already complete.
+func (m *maskingWriter) readyLength(data []byte) int {
+	cut := len(data)
+	for _, secret := range m.secrets {
+		for size := min(len(secret)-1, len(data)); size > len(data)-cut; size-- {
+			if bytes.HasSuffix(data, []byte(secret[:size])) {
+				cut = len(data) - size
+				break
+			}
+		}
+	}
+	for moved := true; moved; {
+		moved = false
+		for _, secret := range m.secrets {
+			from := max(0, cut-len(secret)+1)
+			to := min(len(data), cut+len(secret)-1)
+			if at := bytes.Index(data[from:to], []byte(secret)); at >= 0 && from+at < cut {
+				cut = from + at
+				moved = true
+			}
+		}
+	}
+	return cut
+}
+
 func (m *maskingWriter) Write(data []byte) (int, error) {
 	m.pending = append(m.pending, data...)
-	end := bytes.LastIndexByte(m.pending, '\n')
-	if end < 0 {
+	ready := m.readyLength(m.pending)
+	if ready == 0 {
 		return len(data), nil
 	}
-	_, err := m.out.Write(m.mask(m.pending[:end+1]))
-	m.pending = append([]byte(nil), m.pending[end+1:]...)
+	_, err := m.out.Write(m.mask(m.pending[:ready]))
+	m.pending = append([]byte(nil), m.pending[ready:]...)
 	return len(data), err
 }
 
