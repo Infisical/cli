@@ -114,8 +114,7 @@ type GatewayConfig struct {
 	Pkcs11ModulePath string
 	ListenAddress    string
 	BindAddress      string
-	// IacWorker, when set, makes this gateway an executor for infrastructure runs.
-	IacWorker *IacWorkerConfig
+	IacWorker        *IacWorkerConfig
 	// RelaySelector, when non-nil, is called to re-select a relay during failover.
 	// nil means relay was explicitly selected and failover is disabled.
 	RelaySelector func(httpClient *resty.Client) (string, error)

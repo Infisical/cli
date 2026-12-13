@@ -87,7 +87,6 @@ type WorkerConfig struct {
 	StateDir string
 }
 
-// Worker claims jobs for one gateway and runs each in its own container.
 type Worker struct {
 	config  WorkerConfig
 	runtime Runtime
@@ -493,7 +492,6 @@ func (w *Worker) report(client *JobClient, exitCode int, message string) {
 	log.Error().Msg("IaC: could not report the job's result; Infisical will end the run when its lease expires")
 }
 
-// recover picks up runs a previous gateway process left behind.
 func (w *Worker) recover(ctx context.Context, pool *slotPool, running *sync.WaitGroup) {
 	handles, err := w.runtime.List(ctx)
 	if err != nil {

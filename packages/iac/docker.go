@@ -28,9 +28,8 @@ type DockerRuntime struct {
 	// GatewayName scopes List to this gateway when several share a host.
 	GatewayName string
 	Network     string
-	// BinaryPath is the CLI binary copied into every run.
-	BinaryPath string
-	command    string
+	BinaryPath  string
+	command     string
 }
 
 // NewDockerRuntime copies binaryPath into every run, or the running binary when it is empty. Runs are Linux
