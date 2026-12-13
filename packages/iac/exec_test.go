@@ -209,6 +209,19 @@ func TestMaskingWriterHidesValuesHoweverTheyAreSplit(t *testing.T) {
 	}
 }
 
+func TestMaskingWriterHidesTheJobToken(t *testing.T) {
+	var out bytes.Buffer
+	writer := newMaskingWriter(&out, nil, "iacjob.job-1.s3cr3t")
+
+	_, _ = writer.Write([]byte("token=iacjob.job-1."))
+	_, _ = writer.Write([]byte("s3cr3t\n"))
+	writer.Flush()
+
+	if out.String() != "token=***\n" {
+		t.Fatalf("got %q", out.String())
+	}
+}
+
 func TestMaskingWriterDoesNotHoldBackOutputThatCannotBeAValue(t *testing.T) {
 	var out bytes.Buffer
 	writer := newMaskingWriter(&out, []Variable{{Key: "short", Value: "hunter2-secret", IsSensitive: true}})

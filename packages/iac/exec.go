@@ -101,7 +101,7 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	masked := newMaskingWriter(stdout, variables)
+	masked := newMaskingWriter(stdout, variables, token)
 	defer masked.Flush()
 
 	backend, err := startStateProxy(apiURL, token)
@@ -487,7 +487,7 @@ func download(ctx context.Context, address string, limit int64) ([]byte, error) 
 	return data, nil
 }
 
-// maskingWriter replaces sensitive variable values in the engine's output. It holds back output that could be the
+// maskingWriter replaces sensitive variable values and the job token in the engine's output. It holds back output that could be the
 // start of a value, so one split across writes or lines is still caught. It is a safety net, not a boundary: an
 // encoded value passes through.
 type maskingWriter struct {
@@ -496,8 +496,8 @@ type maskingWriter struct {
 	pending []byte
 }
 
-func newMaskingWriter(out io.Writer, variables []Variable) *maskingWriter {
-	var secrets []string
+func newMaskingWriter(out io.Writer, variables []Variable, credentials ...string) *maskingWriter {
+	secrets := append([]string{}, credentials...)
 	for _, variable := range variables {
 		if variable.IsSensitive && len(variable.Value) >= minMaskedValueLength {
 			secrets = append(secrets, variable.Value)
