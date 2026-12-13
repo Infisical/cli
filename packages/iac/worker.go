@@ -109,7 +109,10 @@ func NewWorker(config WorkerConfig, runtime Runtime, gatewayHTTP *resty.Client) 
 	}
 	if config.StateDir == "" {
 		// Not the shared temporary directory, where another local user could plant the directory or a link in it.
-		if cache, err := os.UserCacheDir(); err == nil {
+		// A systemd service runs as root with no home directory to derive a cache directory from.
+		if os.Geteuid() == 0 {
+			config.StateDir = "/var/lib/infisical/iac"
+		} else if cache, err := os.UserCacheDir(); err == nil {
 			config.StateDir = filepath.Join(cache, "infisical", "iac")
 		}
 	}
