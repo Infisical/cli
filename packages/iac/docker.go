@@ -103,6 +103,9 @@ func (d *DockerRuntime) Ready(ctx context.Context) error {
 }
 
 func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, error) {
+	if !jobIDPattern.MatchString(spec.JobID) {
+		return RunHandle{}, errors.New("the job's identifier is not a UUID")
+	}
 	// The image comes from project settings; one starting with a dash would be read as a docker option.
 	if !imagePattern.MatchString(spec.Image) {
 		return RunHandle{}, errors.New("the image configured for the run is not a container image reference")
@@ -203,14 +206,23 @@ func (d *DockerRuntime) Stop(ctx context.Context, handle RunHandle, grace time.D
 func (d *DockerRuntime) List(ctx context.Context) ([]RunHandle, error) {
 	out, err := d.run(ctx, "ps", "--all", "--no-trunc",
 		"--filter", "label="+gatewayLabel+"="+d.GatewayName,
-		"--format", `{{.ID}} {{.Label "`+jobLabel+`"}} {{.State}}`)
+		"--format", `{{json .ID}} {{json (.Label "`+jobLabel+`")}} {{json .State}}`)
 	if err != nil {
 		return nil, err
 	}
+	// Each field is JSON-encoded so a label holding spaces or line breaks cannot pass for another container's row.
 	var handles []RunHandle
 	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 3 {
+		var fields [3]string
+		decoder := json.NewDecoder(strings.NewReader(line))
+		complete := true
+		for i := range fields {
+			if decoder.Decode(&fields[i]) != nil {
+				complete = false
+				break
+			}
+		}
+		if complete && !decoder.More() {
 			handles = append(handles, RunHandle{ID: fields[0], JobID: fields[1], NeverStarted: fields[2] == "created"})
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -382,5 +383,47 @@ func TestHasConfiguration(t *testing.T) {
 		if err := os.Remove(path); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestBackendOverrideIsNotNamedAfterAFileTheEngineSkips(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writeBackendOverride(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, backendOverrideSuffix)); err != nil {
+		t.Fatalf("the override was not written under a name the engine reads: %v", err)
+	}
+}
+
+func TestDescribeDirectoryRepeatsOnlyPlainPaths(t *testing.T) {
+	cases := map[string]string{
+		"":                   "the repository root",
+		".":                  "the repository root",
+		"envs/prod":          "the working directory envs/prod",
+		"ghp_secret value=1": "the project's working directory",
+	}
+	for input, want := range cases {
+		if got := describeDirectory(input); got != want {
+			t.Errorf("describeDirectory(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestJobClientReturnsTheProjectVariables(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"variables":[{"key":"DIGITALOCEAN_TOKEN","value":"v","category":"env","isSensitive":true}]}`))
+	}))
+	defer server.Close()
+
+	variables, err := NewJobClient(server.URL, "token").Variables(context.Background())
+
+	if err != nil || len(variables) != 1 || variables[0].Key != "DIGITALOCEAN_TOKEN" {
+		t.Fatalf("got %v, %v", variables, err)
 	}
 }

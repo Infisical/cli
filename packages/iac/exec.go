@@ -94,7 +94,7 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 		return err
 	}
 	if info, statErr := os.Stat(workDir); statErr != nil || !info.IsDir() {
-		return fmt.Errorf("the working directory %q does not exist in the repository", spec.WorkingDirectory)
+		return fmt.Errorf("%s does not exist in the repository", describeDirectory(spec.WorkingDirectory))
 	}
 
 	variables, err := client.Variables(ctx)
@@ -158,11 +158,7 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 	// With no configuration the backend override would be the only file, and the engine would plan nothing and succeed.
 	// A destroy run needs none: it plans from the state alone. An apply runs a plan that already passed this.
 	if spec.Type == jobTypePlan && !spec.IsDestroy && !hasConfiguration(workDir, spec.Engine) {
-		directory := spec.WorkingDirectory
-		if directory == "" || directory == "." {
-			directory = "the repository root"
-		}
-		return fmt.Errorf("no Terraform configuration files (.tf) found in %s; set the project's working directory to the folder that contains them", directory)
+		return fmt.Errorf("no Terraform configuration files (.tf) found in %s; set the project's working directory to the folder that contains them", describeDirectory(spec.WorkingDirectory))
 	}
 	if err := writeBackendOverride(workDir); err != nil {
 		return err
@@ -332,6 +328,20 @@ func writeVariables(workDir string, variables []Variable) ([]string, error) {
 
 // hasConfiguration reports whether the engine would load any file from the directory. Both engines skip dotfiles, and
 // only OpenTofu reads .tofu files.
+var plainDirectoryPattern = regexp.MustCompile(`^[A-Za-z0-9._/\-]{1,200}$`)
+
+// describeDirectory names the working directory in an error, which ends up in the run's log. A value that is not
+// a plain path is not repeated, in case something else was pasted into the setting.
+func describeDirectory(directory string) string {
+	if directory == "" || directory == "." {
+		return "the repository root"
+	}
+	if !plainDirectoryPattern.MatchString(directory) {
+		return "the project's working directory"
+	}
+	return "the working directory " + directory
+}
+
 func hasConfiguration(workDir, engine string) bool {
 	entries, err := os.ReadDir(workDir)
 	if err != nil {
@@ -363,6 +373,10 @@ func writeBackendOverride(workDir string) error {
 	}
 	last := ""
 	for _, entry := range entries {
+		// The engine skips dotfiles, so an override named after one would be skipped too.
+		if strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
 		if entry.Name() > last {
 			last = entry.Name()
 		}
@@ -436,7 +450,7 @@ func startStateProxy(apiURL, token string) (*stateProxy, error) {
 // official release and checks it against the publisher's checksum list.
 func resolveEngine(ctx context.Context, spec JobSpec, binDir string, out io.Writer) (string, error) {
 	if !engineVersionPattern.MatchString(spec.EngineVersion) {
-		return "", fmt.Errorf("%q is not a valid engine version", spec.EngineVersion)
+		return "", errors.New("the project's engine version is not a version number such as 1.10.6")
 	}
 	binary, product := "tofu", "tofu"
 	base := fmt.Sprintf("https://github.com/opentofu/opentofu/releases/download/v%s/", spec.EngineVersion)

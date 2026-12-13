@@ -13,7 +13,11 @@ import (
 	"time"
 )
 
-const jobTokenHeader = "x-infisical-iac-job-token"
+const (
+	jobTokenHeader = "x-infisical-iac-job-token"
+	// The largest answer is a repository archive; anything bigger is refused rather than read into memory.
+	maxResponseBytes = maxSourceBytes
+)
 
 type JobSpec struct {
 	JobID            string  `json:"jobId"`
@@ -98,9 +102,12 @@ func (c *JobClient) do(ctx context.Context, method, path, contentType string, bo
 		return nil, err
 	}
 	defer res.Body.Close()
-	data, err := io.ReadAll(res.Body)
+	data, err := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(data) > maxResponseBytes {
+		return nil, errors.New("Infisical's answer is larger than a run accepts")
 	}
 	if res.StatusCode >= 300 {
 		var parsed struct {
@@ -167,7 +174,10 @@ func (c *JobClient) Variables(ctx context.Context) ([]Variable, error) {
 	var out struct {
 		Variables []Variable `json:"variables"`
 	}
-	return out.Variables, json.Unmarshal(data, &out)
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	return out.Variables, nil
 }
 
 func (c *JobClient) UploadPlan(ctx context.Context, planFile, planJSON []byte) error {

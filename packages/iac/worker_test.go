@@ -3,8 +3,10 @@ package iac
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -281,8 +283,14 @@ func waitStarted(t *testing.T, runtime *fakeRuntime) *fakeRun {
 	}
 }
 
+// jid turns a readable test name into the UUID form job identifiers have.
+func jid(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
+
 func job(id string) ClaimedJob {
-	return ClaimedJob{Token: "iacjob." + id + ".secret", Spec: JobSpec{JobID: id, RunID: "run-" + id, Type: "plan", Engine: "opentofu", EngineVersion: "1.10.6"}}
+	return ClaimedJob{Token: "iacjob." + id + ".secret", Spec: JobSpec{JobID: jid(id), RunID: "run-" + id, Type: "plan", Engine: "opentofu", EngineVersion: "1.10.6"}}
 }
 
 func TestWorkerRunsAClaimedJobAndReportsItsOutputAndExit(t *testing.T) {
@@ -307,7 +315,7 @@ func TestWorkerRunsAClaimedJobAndReportsItsOutputAndExit(t *testing.T) {
 	if run.spec.Env[APIURLEnvName] != "http://infisical.internal/api" {
 		t.Fatalf("the run was pointed at %q", run.spec.Env[APIURLEnvName])
 	}
-	runtime.waitRemoved(t, "a")
+	runtime.waitRemoved(t, jid("a"))
 }
 
 func TestWorkerNeverGivesTheRunTheGatewayCredential(t *testing.T) {
@@ -371,7 +379,7 @@ func TestWorkerStopsTheRunWhenThePlatformAsksToCancel(t *testing.T) {
 	// The run only ends because the worker stops it: the test never finishes it.
 	_, result, _ := platform.waitForResult(t)
 
-	if stopped, _ := runtime.state("a"); !stopped {
+	if stopped, _ := runtime.state(jid("a")); !stopped {
 		t.Fatal("the run was not stopped")
 	}
 	if result["exitCode"] != float64(143) {
@@ -390,7 +398,7 @@ func TestWorkerStopsARunWhoseTokenThePlatformNoLongerAccepts(t *testing.T) {
 
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		if stopped, removed := runtime.state("a"); stopped && removed {
+		if stopped, removed := runtime.state(jid("a")); stopped && removed {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -420,7 +428,7 @@ func TestWorkerRunsNoMoreJobsAtOnceThanItsConcurrency(t *testing.T) {
 	second := waitStarted(t, runtime)
 	second.finish(0)
 
-	if first.spec.JobID != "a" || second.spec.JobID != "b" {
+	if first.spec.JobID != jid("a") || second.spec.JobID != jid("b") {
 		t.Fatalf("ran %s then %s", first.spec.JobID, second.spec.JobID)
 	}
 }
@@ -428,7 +436,7 @@ func TestWorkerRunsNoMoreJobsAtOnceThanItsConcurrency(t *testing.T) {
 func TestWorkerResumesARunLeftByAPreviousStart(t *testing.T) {
 	platform := newFakePlatform(t)
 	runtime := newFakeRuntime()
-	left := runtime.add(RunSpec{JobID: "old", Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
+	left := runtime.add(RunSpec{JobID: jid("old"), Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
 	startWorker(t, platform, runtime, WorkerConfig{})
 
 	_, _ = left.output.Write([]byte("Apply complete!\n"))
@@ -438,23 +446,23 @@ func TestWorkerResumesARunLeftByAPreviousStart(t *testing.T) {
 	if token != "iacjob.old.secret" || result["exitCode"] != float64(0) || logs != "Apply complete!\n" {
 		t.Fatalf("token=%s result=%v logs=%q", token, result, logs)
 	}
-	runtime.waitRemoved(t, "old")
+	runtime.waitRemoved(t, jid("old"))
 }
 
 func TestWorkerRemovesALeftoverRunItHasNoTokenFor(t *testing.T) {
 	platform := newFakePlatform(t)
 	runtime := newFakeRuntime()
-	runtime.add(RunSpec{JobID: "orphan", Env: map[string]string{}})
+	runtime.add(RunSpec{JobID: jid("orphan"), Env: map[string]string{}})
 	startWorker(t, platform, runtime, WorkerConfig{})
 
-	runtime.waitRemoved(t, "orphan")
+	runtime.waitRemoved(t, jid("orphan"))
 }
 
 func TestDockerRuntimeRefusesAnImageThatWouldBeReadAsAnOption(t *testing.T) {
 	runtime := &DockerRuntime{GatewayName: "gw", BinaryPath: "/bin/true", command: "docker-must-not-be-called"}
 
 	for _, image := range []string{"--privileged", "-v=/:/host", "alpine --privileged", ""} {
-		_, err := runtime.Start(context.Background(), RunSpec{JobID: "a", Image: image})
+		_, err := runtime.Start(context.Background(), RunSpec{JobID: jid("a"), Image: image})
 		if err == nil || !strings.Contains(err.Error(), "not a container image reference") {
 			t.Errorf("image %q: got %v", image, err)
 		}
@@ -464,7 +472,7 @@ func TestDockerRuntimeRefusesAnImageThatWouldBeReadAsAnOption(t *testing.T) {
 func TestWorkerReportsALeftoverRunThatNeverStartedAsFailed(t *testing.T) {
 	platform := newFakePlatform(t)
 	runtime := newFakeRuntime()
-	left := runtime.add(RunSpec{JobID: "created", Env: map[string]string{JobTokenEnvName: "iacjob.created.secret"}})
+	left := runtime.add(RunSpec{JobID: jid("created"), Env: map[string]string{JobTokenEnvName: "iacjob.created.secret"}})
 	left.neverStarted = true
 	// What `docker wait` answers for a container that was never started.
 	left.exit <- 0
@@ -475,7 +483,7 @@ func TestWorkerReportsALeftoverRunThatNeverStartedAsFailed(t *testing.T) {
 	if token != "iacjob.created.secret" || result["exitCode"] != float64(-1) {
 		t.Fatalf("token=%s result=%v", token, result)
 	}
-	runtime.waitRemoved(t, "created")
+	runtime.waitRemoved(t, jid("created"))
 }
 
 func TestWorkerTakesNoJobWhileItsRuntimeIsDown(t *testing.T) {
@@ -523,10 +531,10 @@ func TestWorkerSendsTheCustomHeadersWithJobRequests(t *testing.T) {
 func TestWorkerUploadsOnlyTheOutputAPreviousStartDidNotUpload(t *testing.T) {
 	platform := newFakePlatform(t)
 	runtime := newFakeRuntime()
-	left := runtime.add(RunSpec{JobID: "old", Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
+	left := runtime.add(RunSpec{JobID: jid("old"), Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
 	stateDir := t.TempDir()
 	uploaded := "Applying...\n"
-	if err := os.WriteFile(filepath.Join(stateDir, "old.uploaded"), []byte(strconv.Itoa(len(uploaded))), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(stateDir, jid("old")+".uploaded"), []byte(strconv.Itoa(len(uploaded))), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
@@ -543,7 +551,7 @@ func TestWorkerUploadsOnlyTheOutputAPreviousStartDidNotUpload(t *testing.T) {
 func TestWorkerCountsARecoveredRunAgainstItsConcurrency(t *testing.T) {
 	platform := newFakePlatform(t, job("new"))
 	runtime := newFakeRuntime()
-	left := runtime.add(RunSpec{JobID: "old", Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
+	left := runtime.add(RunSpec{JobID: jid("old"), Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
 	startWorker(t, platform, runtime, WorkerConfig{Concurrency: 1})
 
 	select {
@@ -555,7 +563,7 @@ func TestWorkerCountsARecoveredRunAgainstItsConcurrency(t *testing.T) {
 	started := waitStarted(t, runtime)
 	started.finish(0)
 
-	if started.spec.JobID != "new" {
+	if started.spec.JobID != jid("new") {
 		t.Fatalf("started %s", started.spec.JobID)
 	}
 }
@@ -564,7 +572,7 @@ func TestWorkerLeavesALeftoverRunItCannotInspect(t *testing.T) {
 	envReadRetryDelay = time.Millisecond
 	platform := newFakePlatform(t, job("new"))
 	runtime := newFakeRuntime()
-	runtime.add(RunSpec{JobID: "old", Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
+	runtime.add(RunSpec{JobID: jid("old"), Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
 	runtime.envErr = errors.New("the daemon did not answer")
 	startWorker(t, platform, runtime, WorkerConfig{})
 
@@ -572,7 +580,7 @@ func TestWorkerLeavesALeftoverRunItCannotInspect(t *testing.T) {
 	waitStarted(t, runtime).finish(0)
 	platform.waitForResult(t)
 
-	if _, removed := runtime.state("old"); removed {
+	if _, removed := runtime.state(jid("old")); removed {
 		t.Fatal("a run that could not be inspected was removed")
 	}
 }
@@ -639,7 +647,7 @@ func TestWorkerResumesAfterOutputItHadToDrop(t *testing.T) {
 	// The worker removes the position once the run is reported, so it is read while the run is still going.
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		saved, err := os.ReadFile(filepath.Join(stateDir, "a.uploaded"))
+		saved, err := os.ReadFile(filepath.Join(stateDir, jid("a")+".uploaded"))
 		if err == nil && string(saved) == strconv.Itoa(total) {
 			break
 		}
@@ -670,5 +678,34 @@ func TestJobClientDoesNotFollowARedirectToAnotherHost(t *testing.T) {
 	}
 	if token := leaked.Load(); token != nil {
 		t.Fatalf("the other host received the job token %q", token)
+	}
+}
+
+func TestWorkerRefusesAJobWhoseIdentifierIsNotAUUID(t *testing.T) {
+	forged := job("a")
+	forged.Spec.JobID = "../../../../tmp/outside"
+	platform := newFakePlatform(t, forged)
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: t.TempDir()})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		platform.mu.Lock()
+		claims := len(platform.claimAuth)
+		platform.mu.Unlock()
+		if claims > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the worker never asked for a job")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if len(runtime.runs) != 0 {
+		t.Fatalf("the worker started %d runs for a job with a forged identifier", len(runtime.runs))
 	}
 }
