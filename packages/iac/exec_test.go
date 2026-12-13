@@ -306,8 +306,11 @@ func TestMaskingWriterPassesOutputThatKeepsRepeatingAValue(t *testing.T) {
 		_, _ = writer.Write([]byte("a\n"))
 	}
 
-	if out.String() != strings.Repeat("***", 500) || len(writer.pending) != 0 {
-		t.Fatalf("%d bytes written, %d held back", out.Len(), len(writer.pending))
+	held := len(writer.pending)
+	writer.Flush()
+
+	if out.String() != "***" || held >= len("a\na\n") {
+		t.Fatalf("wrote %q, %d bytes held back", out.String(), held)
 	}
 }
 
@@ -329,5 +332,21 @@ func TestBackendOverrideFitsAFileNameNextToAVeryLongOne(t *testing.T) {
 	last := entries[len(entries)-1].Name()
 	if len(entries) != 2 || last == long || !strings.HasSuffix(last, "_override.tf") {
 		t.Fatalf("%d files, the last is %q", len(entries), last)
+	}
+}
+
+func TestMaskingWriterMasksAValueThatStartsInsideAnother(t *testing.T) {
+	var out bytes.Buffer
+	writer := newMaskingWriter(&out, []Variable{
+		{Key: "first", Value: "abcd", IsSensitive: true},
+		{Key: "second", Value: "cdef", IsSensitive: true},
+	})
+
+	_, _ = writer.Write([]byte("x abc"))
+	_, _ = writer.Write([]byte("def y"))
+	writer.Flush()
+
+	if out.String() != "x *** y" {
+		t.Fatalf("wrote %q", out.String())
 	}
 }

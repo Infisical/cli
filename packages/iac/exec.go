@@ -510,6 +510,8 @@ type maskingWriter struct {
 	out     io.Writer
 	secrets []string
 	pending []byte
+	// covered is how many of the next bytes belong to a value whose mask is already written.
+	covered int
 }
 
 func newMaskingWriter(out io.Writer, variables []Variable, credentials ...string) *maskingWriter {
@@ -524,7 +526,8 @@ func newMaskingWriter(out io.Writer, variables []Variable, credentials ...string
 	return &maskingWriter{out: out, secrets: secrets}
 }
 
-// scan masks every complete value in data and returns it with how much of data it covers. It stops at the first
+// scan masks every complete value in data, overlapping ones under one mask, and returns it with how much of data it
+// covers. It stops at the first
 // position where what remains could still grow into a value, unless final.
 func (m *maskingWriter) scan(data []byte, final bool) (masked []byte, consumed int) {
 	longest := 0
@@ -545,19 +548,21 @@ func (m *maskingWriter) scan(data []byte, final bool) (masked []byte, consumed i
 				return masked, at
 			}
 		}
-		matched := 0
 		for _, secret := range m.secrets {
 			if bytes.HasPrefix(rest, []byte(secret)) {
-				matched = len(secret)
+				if m.covered == 0 {
+					masked = append(masked, "***"...)
+				}
+				m.covered = max(m.covered, len(secret))
 				break
 			}
 		}
-		if matched > 0 {
-			masked = append(masked, "***"...)
-			at += matched
-			continue
+		// A value can start inside another one, so the bytes under a mask are still checked for the next match.
+		if m.covered > 0 {
+			m.covered--
+		} else {
+			masked = append(masked, data[at])
 		}
-		masked = append(masked, data[at])
 		at++
 	}
 	return masked, len(data)
