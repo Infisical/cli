@@ -120,3 +120,4 @@ Please do not file GitHub issues or post on public forums for security vulnerabi
 <p align="center">
   Made with ❤️ by the <a href="https://infisical.com">Infisical</a> team
 </p>
+
