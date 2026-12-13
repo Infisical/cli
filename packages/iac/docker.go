@@ -14,6 +14,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/rs/zerolog/log"
 	"time"
 )
 
@@ -178,11 +180,20 @@ func (d *DockerRuntime) Logs(ctx context.Context, handle RunHandle, fromStart bo
 	cmd := exec.CommandContext(ctx, d.command, append(args, handle.ID)...)
 	reader, writer := io.Pipe()
 	cmd.Stdout = writer
-	cmd.Stderr = writer
+	// A run writes everything to stdout. Docker's own diagnostics arrive on stderr and are not part of the run's
+	// output, so counting them would misplace where a reopened stream resumes.
+	var diagnostics bytes.Buffer
+	cmd.Stderr = &limitedWriter{out: &diagnostics, remaining: 4096}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	go func() { writer.CloseWithError(cmd.Wait()) }()
+	go func() {
+		err := cmd.Wait()
+		if message := strings.TrimSpace(diagnostics.String()); message != "" {
+			log.Warn().Str("jobId", handle.JobID).Str("output", message).Msg("IaC: Docker reported a problem reading the run's output")
+		}
+		writer.CloseWithError(err)
+	}()
 	return reader, nil
 }
 
@@ -249,4 +260,17 @@ func (d *DockerRuntime) Env(ctx context.Context, handle RunHandle, name string) 
 func (d *DockerRuntime) Cleanup(ctx context.Context, handle RunHandle) error {
 	_, err := d.run(ctx, "rm", "--force", "--volumes", handle.ID)
 	return err
+}
+
+type limitedWriter struct {
+	out       io.Writer
+	remaining int
+}
+
+func (l *limitedWriter) Write(data []byte) (int, error) {
+	if keep := min(len(data), l.remaining); keep > 0 {
+		l.remaining -= keep
+		_, _ = l.out.Write(data[:keep])
+	}
+	return len(data), nil
 }

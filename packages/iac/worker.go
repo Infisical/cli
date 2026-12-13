@@ -44,6 +44,7 @@ var jobIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a
 
 var (
 	readyRetryDelay    = 5 * time.Second
+	runtimeLostAfter   = time.Minute
 	envReadRetryDelay  = 2 * time.Second
 	finalLogRetryDelay = 2 * time.Second
 )
@@ -293,7 +294,7 @@ func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 		w.report(client, -1, "The executor could not start the run: "+err.Error())
 		return
 	}
-	w.follow(ctx, handle, client, 0, every)
+	w.follow(ctx, handle, client, 0, every, false)
 }
 
 // stopRequested reads a heartbeat or upload answer: the user canceled, or the platform no longer recognises the job
@@ -335,7 +336,7 @@ func (w *Worker) saveUploadedBytes(jobID string, uploaded int64) {
 
 // follow relays a run's output, stops it on request, and reports how it ended. skip is how much of the output is
 // already uploaded, or -1 to relay only what is written from now on.
-func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient, skip int64, every time.Duration) {
+func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient, skip int64, every time.Duration, stopNow bool) {
 	logger := log.With().Str("jobId", handle.JobID).Logger()
 	// A gateway shutdown must not kill the run mid-apply: the container keeps going and the next start recovers it.
 	runCtx := context.WithoutCancel(ctx)
@@ -363,6 +364,11 @@ func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient
 				}
 			}()
 		})
+	}
+
+	// The gateway was away while the run was canceled or its token ended.
+	if stopNow {
+		stop()
 	}
 
 	logsDone := make(chan struct{})
@@ -400,7 +406,10 @@ func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient
 		case <-time.After(readyRetryDelay):
 		case <-ctx.Done():
 		}
-		w.waitUntilReady(ctx)
+		// A runtime that stays away must use up the attempts, or the lease would be renewed for a run nobody watches.
+		readyCtx, cancel := context.WithTimeout(ctx, runtimeLostAfter)
+		w.waitUntilReady(readyCtx)
+		cancel()
 		exitCode, err = w.runtime.Wait(ctx, handle)
 	}
 	// Losing track of the run is not an exit: a cancel must still stop it while its output is drained.
@@ -608,8 +617,8 @@ func (w *Worker) recover(ctx context.Context, pool *slotPool, running *sync.Wait
 			defer running.Done()
 			defer pool.release()
 			// The lease went unrenewed while the gateway was down, so it is renewed before the first tick.
-			_, _ = heartbeat(ctx, client, every)
-			w.follow(ctx, handle, client, w.uploadedBytes(handle.JobID), every)
+			stopNow := stopRequested(heartbeat(ctx, client, every))
+			w.follow(ctx, handle, client, w.uploadedBytes(handle.JobID), every, stopNow)
 		}()
 	}
 }

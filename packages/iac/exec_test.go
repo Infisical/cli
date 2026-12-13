@@ -427,3 +427,25 @@ func TestJobClientReturnsTheProjectVariables(t *testing.T) {
 		t.Fatalf("got %v, %v", variables, err)
 	}
 }
+
+func TestMaskingWriterHidesMembersOfSensitiveHclValues(t *testing.T) {
+	var out bytes.Buffer
+	writer := newMaskingWriter(&out, []Variable{
+		{Key: "credentials", Value: `{ password = "hunter2-secret", note = "a \"quoted\" value" }`, IsSensitive: true, IsHcl: true},
+		{Key: "plain", Value: `{ name = "visible-name" }`, IsHcl: true},
+	})
+
+	_, err := writer.Write([]byte("input = \"hunter2-secret\" for visible-name and a \"quoted\" value\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.Flush()
+
+	got := out.String()
+	if strings.Contains(got, "hunter2-secret") || strings.Contains(got, `a "quoted" value`) {
+		t.Fatalf("a member of a sensitive HCL value was printed: %s", got)
+	}
+	if !strings.Contains(got, "visible-name") {
+		t.Fatalf("a value that is not sensitive was masked: %s", got)
+	}
+}
