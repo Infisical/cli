@@ -17,7 +17,8 @@ import (
 
 var imagePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._\-/:@]*$`)
 
-const containerBinaryPath = "/usr/local/bin/infisical"
+// At the root because docker cp needs the destination's directory to exist, and a custom image guarantees no other.
+const containerBinaryPath = "/infisical-iac"
 
 // DockerRuntime drives the local Docker (or Podman) daemon through its CLI, so the gateway needs no daemon client
 // library and works with whatever socket the `docker` command is configured for.
