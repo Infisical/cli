@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Infisical/infisical-merge/packages/util"
 	"github.com/go-resty/resty/v2"
 	"github.com/rs/zerolog/log"
 )
@@ -21,6 +22,8 @@ const (
 	// A job whose result could not be delivered is left for the platform's lease expiry to end.
 	resultAttempts = 5
 )
+
+var readyRetryDelay = 5 * time.Second
 
 type WorkerConfig struct {
 	// APIURL ends in /api.
@@ -38,6 +41,8 @@ type Worker struct {
 	runtime Runtime
 	// Carries the gateway's own token. Only used to claim; a run never sees it.
 	gatewayHTTP *resty.Client
+	// What INFISICAL_CUSTOM_HEADERS adds to the gateway's requests, for the calls made with a job's token.
+	headers map[string]string
 }
 
 func NewWorker(config WorkerConfig, runtime Runtime, gatewayHTTP *resty.Client) *Worker {
@@ -50,7 +55,37 @@ func NewWorker(config WorkerConfig, runtime Runtime, gatewayHTTP *resty.Client) 
 	if config.RunAPIURL == "" {
 		config.RunAPIURL = config.APIURL
 	}
-	return &Worker{config: config, runtime: runtime, gatewayHTTP: gatewayHTTP}
+	headers, err := util.GetInfisicalCustomHeadersMap()
+	if err != nil {
+		log.Warn().Err(err).Msg("IaC: INFISICAL_CUSTOM_HEADERS could not be read and is not sent with job requests")
+	}
+	return &Worker{config: config, runtime: runtime, gatewayHTTP: gatewayHTTP, headers: headers}
+}
+
+func (w *Worker) jobClient(token string) *JobClient {
+	client := NewJobClient(w.config.APIURL, token)
+	client.headers = w.headers
+	return client
+}
+
+// waitUntilReady returns once the runtime can start a run, so a gateway whose runtime is down takes no jobs.
+func (w *Worker) waitUntilReady(ctx context.Context) {
+	for warned := false; ctx.Err() == nil; {
+		readyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := w.runtime.Ready(readyCtx)
+		cancel()
+		if err == nil {
+			return
+		}
+		if !warned {
+			log.Warn().Err(err).Msg("IaC: the runtime is not ready; not taking jobs until it is")
+			warned = true
+		}
+		select {
+		case <-time.After(readyRetryDelay):
+		case <-ctx.Done():
+		}
+	}
 }
 
 func (w *Worker) claim(ctx context.Context) (*ClaimedJob, error) {
@@ -80,6 +115,11 @@ func (w *Worker) Run(ctx context.Context) {
 		case <-ctx.Done():
 			continue
 		}
+		w.waitUntilReady(ctx)
+		if ctx.Err() != nil {
+			<-slots
+			continue
+		}
 		job, err := w.claim(ctx)
 		if err != nil || job == nil {
 			<-slots
@@ -104,7 +144,7 @@ func (w *Worker) Run(ctx context.Context) {
 
 func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 	logger := log.With().Str("jobId", job.Spec.JobID).Str("runId", job.Spec.RunID).Logger()
-	client := NewJobClient(w.config.APIURL, job.Token)
+	client := w.jobClient(job.Token)
 
 	specJSON, err := json.Marshal(job.Spec)
 	if err != nil {
@@ -116,6 +156,20 @@ func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 		image = *job.Spec.CustomImage
 	}
 	logger.Info().Str("type", job.Spec.Type).Str("image", image).Msg("IaC: starting job")
+	// Starting can mean pulling an image, which may take longer than the lease.
+	started := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(heartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-started:
+				return
+			case <-ticker.C:
+				_, _ = client.Heartbeat(ctx)
+			}
+		}
+	}()
 	handle, err := w.runtime.Start(ctx, RunSpec{
 		JobID: job.Spec.JobID,
 		Image: image,
@@ -127,6 +181,7 @@ func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 			"HOME":          "/workspace",
 		},
 	})
+	close(started)
 	if err != nil {
 		logger.Error().Err(err).Msg("IaC: could not start the run")
 		w.report(client, -1, "The executor could not start the run: "+err.Error())
@@ -301,6 +356,12 @@ func (w *Worker) recover(ctx context.Context, slots chan struct{}, running *sync
 			_ = w.runtime.Cleanup(ctx, handle)
 			continue
 		}
+		if handle.NeverStarted {
+			log.Warn().Str("jobId", handle.JobID).Msg("IaC: removing a run the previous start never started")
+			_ = w.runtime.Cleanup(ctx, handle)
+			w.report(w.jobClient(token), -1, "The executor restarted before the run started.")
+			continue
+		}
 		log.Info().Str("jobId", handle.JobID).Msg("IaC: resuming a run left by a previous start")
 		running.Add(1)
 		go func() {
@@ -311,7 +372,7 @@ func (w *Worker) recover(ctx context.Context, slots chan struct{}, running *sync
 				defer func() { <-slots }()
 			default:
 			}
-			w.follow(ctx, handle, NewJobClient(w.config.APIURL, token), false)
+			w.follow(ctx, handle, w.jobClient(token), false)
 		}()
 	}
 }

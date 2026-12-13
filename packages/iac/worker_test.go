@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,15 +20,16 @@ const gatewayToken = "gateway-identity-token"
 
 // fakePlatform is the executor API as a gateway sees it: one claimable job, and a record of what each job token sent.
 type fakePlatform struct {
-	mu            sync.Mutex
-	jobs          []ClaimedJob
-	claimAuth     []string
-	logs          map[string]string
-	results       map[string]map[string]any
-	cancelAfter   string
-	refuseToken   string
-	resultArrived chan string
-	server        *httptest.Server
+	mu                sync.Mutex
+	jobs              []ClaimedJob
+	claimAuth         []string
+	resultProxyHeader string
+	logs              map[string]string
+	results           map[string]map[string]any
+	cancelAfter       string
+	refuseToken       string
+	resultArrived     chan string
+	server            *httptest.Server
 }
 
 func newFakePlatform(t *testing.T, jobs ...ClaimedJob) *fakePlatform {
@@ -58,6 +60,9 @@ func newFakePlatform(t *testing.T, jobs ...ClaimedJob) *fakePlatform {
 				w.WriteHeader(http.StatusUnauthorized)
 				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Invalid job token"})
 				return
+			}
+			if path == "/result" {
+				p.resultProxyHeader = r.Header.Get("X-Proxy-Key")
 			}
 			_ = json.NewEncoder(w).Encode(handle(token, body))
 		})
@@ -101,6 +106,8 @@ type fakeRun struct {
 	exit    chan int
 	stopped bool
 	removed bool
+	// Set for a run List reports as created but never started.
+	neverStarted bool
 }
 
 // fakeRuntime stands in for Docker: a run prints what the test writes and exits when the test, or Stop, says so.
@@ -109,6 +116,7 @@ type fakeRuntime struct {
 	runs     map[string]*fakeRun
 	started  chan *fakeRun
 	startErr error
+	notReady atomic.Bool
 }
 
 func newFakeRuntime() *fakeRuntime {
@@ -130,8 +138,13 @@ func (f *fakeRuntime) get(handle RunHandle) *fakeRun {
 	return f.runs[handle.JobID]
 }
 
-func (f *fakeRuntime) Name() string                { return "fake" }
-func (f *fakeRuntime) Ready(context.Context) error { return nil }
+func (f *fakeRuntime) Name() string { return "fake" }
+func (f *fakeRuntime) Ready(context.Context) error {
+	if f.notReady.Load() {
+		return errors.New("the daemon is down")
+	}
+	return nil
+}
 
 func (f *fakeRuntime) Start(_ context.Context, spec RunSpec) (RunHandle, error) {
 	if f.startErr != nil {
@@ -167,8 +180,8 @@ func (f *fakeRuntime) List(context.Context) ([]RunHandle, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var handles []RunHandle
-	for jobID := range f.runs {
-		handles = append(handles, RunHandle{ID: "container-" + jobID, JobID: jobID})
+	for jobID, run := range f.runs {
+		handles = append(handles, RunHandle{ID: "container-" + jobID, JobID: jobID, NeverStarted: run.neverStarted})
 	}
 	return handles, nil
 }
@@ -421,6 +434,65 @@ func TestDockerRuntimeRefusesAnImageThatWouldBeReadAsAnOption(t *testing.T) {
 		_, err := runtime.Start(context.Background(), RunSpec{JobID: "a", Image: image})
 		if err == nil || !strings.Contains(err.Error(), "not a container image reference") {
 			t.Errorf("image %q: got %v", image, err)
+		}
+	}
+}
+
+func TestWorkerReportsALeftoverRunThatNeverStartedAsFailed(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	left := runtime.add(RunSpec{JobID: "created", Env: map[string]string{JobTokenEnvName: "iacjob.created.secret"}})
+	left.neverStarted = true
+	// What `docker wait` answers for a container that was never started.
+	left.exit <- 0
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	token, result, _ := platform.waitForResult(t)
+
+	if token != "iacjob.created.secret" || result["exitCode"] != float64(-1) {
+		t.Fatalf("token=%s result=%v", token, result)
+	}
+	runtime.waitRemoved(t, "created")
+}
+
+func TestWorkerTakesNoJobWhileItsRuntimeIsDown(t *testing.T) {
+	platform := newFakePlatform(t, job("a"))
+	runtime := newFakeRuntime()
+	runtime.notReady.Store(true)
+	readyRetryDelay = 50 * time.Millisecond
+	t.Cleanup(func() { readyRetryDelay = 5 * time.Second })
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	time.Sleep(300 * time.Millisecond)
+	platform.mu.Lock()
+	claims := len(platform.claimAuth)
+	platform.mu.Unlock()
+	if claims != 0 {
+		t.Fatalf("the worker asked for a job %d times with its runtime down", claims)
+	}
+
+	runtime.notReady.Store(false)
+	waitStarted(t, runtime).finish(0)
+}
+
+func TestWorkerSendsTheCustomHeadersWithJobRequests(t *testing.T) {
+	t.Setenv("INFISICAL_CUSTOM_HEADERS", "X-Proxy-Key=let-me-in")
+	platform := newFakePlatform(t, job("a"))
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	run := waitStarted(t, runtime)
+	run.finish(0)
+	platform.waitForResult(t)
+
+	platform.mu.Lock()
+	defer platform.mu.Unlock()
+	if platform.resultProxyHeader != "let-me-in" {
+		t.Fatalf("the result was sent with X-Proxy-Key %q", platform.resultProxyHeader)
+	}
+	for name, value := range run.spec.Env {
+		if strings.Contains(value, "let-me-in") {
+			t.Fatalf("the run was given the custom header in %s", name)
 		}
 	}
 }

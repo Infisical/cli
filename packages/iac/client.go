@@ -47,6 +47,8 @@ type JobClient struct {
 	apiURL string
 	token  string
 	http   *http.Client
+	// Sent with every request. The gateway sets these from INFISICAL_CUSTOM_HEADERS; a run has none.
+	headers map[string]string
 }
 
 func NewJobClient(apiURL, token string) *JobClient {
@@ -68,6 +70,9 @@ func (c *JobClient) do(ctx context.Context, method, path, contentType string, bo
 	req, err := http.NewRequestWithContext(ctx, method, c.url(path), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
+	}
+	for name, value := range c.headers {
+		req.Header.Set(name, value)
 	}
 	req.Header.Set(jobTokenHeader, c.token)
 	if body != nil {

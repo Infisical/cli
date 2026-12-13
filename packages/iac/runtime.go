@@ -43,6 +43,8 @@ type RunSpec struct {
 type RunHandle struct {
 	ID    string
 	JobID string
+	// NeverStarted is set by List for a run that was created but not started: it has no exit status to report.
+	NeverStarted bool
 }
 
 // Runtime starts and watches one container per job. Docker is the first; a Kubernetes one creates a Job instead.

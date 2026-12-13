@@ -157,15 +157,15 @@ func (d *DockerRuntime) Stop(ctx context.Context, handle RunHandle, grace time.D
 func (d *DockerRuntime) List(ctx context.Context) ([]RunHandle, error) {
 	out, err := d.run(ctx, "ps", "--all", "--no-trunc",
 		"--filter", "label="+gatewayLabel+"="+d.GatewayName,
-		"--format", `{{.ID}} {{.Label "`+jobLabel+`"}}`)
+		"--format", `{{.ID}} {{.Label "`+jobLabel+`"}} {{.State}}`)
 	if err != nil {
 		return nil, err
 	}
 	var handles []RunHandle
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 2 {
-			handles = append(handles, RunHandle{ID: fields[0], JobID: fields[1]})
+		if len(fields) == 3 {
+			handles = append(handles, RunHandle{ID: fields[0], JobID: fields[1], NeverStarted: fields[2] == "created"})
 		}
 	}
 	return handles, nil
