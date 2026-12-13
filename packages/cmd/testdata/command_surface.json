@@ -392,6 +392,7 @@
     "gateway-id": "|string|",
     "gcp-auth-type": "|string|",
     "iac-api-url": "|string|",
+    "iac-cli-binary": "|string|",
     "iac-concurrency": "|int|1",
     "iac-docker-network": "|string|",
     "iac-image": "|string|",

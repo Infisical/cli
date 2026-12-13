@@ -16,6 +16,7 @@ const (
 	ImageEnvName         = "INFISICAL_IAC_IMAGE"
 	ConcurrencyEnvName   = "INFISICAL_IAC_CONCURRENCY"
 	DockerNetworkEnvName = "INFISICAL_IAC_DOCKER_NETWORK"
+	CLIBinaryEnvName     = "INFISICAL_IAC_CLI_BINARY"
 
 	// Read by `infisical iac exec` inside the run container. The job token is the only credential a run gets.
 	JobTokenEnvName = "INFISICAL_IAC_JOB_TOKEN"

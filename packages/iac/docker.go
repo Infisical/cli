@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -31,12 +32,35 @@ type DockerRuntime struct {
 	command    string
 }
 
-func NewDockerRuntime(gatewayName, network string) (*DockerRuntime, error) {
-	binary, err := os.Executable()
-	if err != nil {
-		return nil, fmt.Errorf("could not locate the infisical binary to copy into runs: %w", err)
+// NewDockerRuntime copies binaryPath into every run, or the running binary when it is empty. Runs are Linux
+// containers, so a gateway on another operating system has to be given a Linux build.
+func NewDockerRuntime(gatewayName, network, binaryPath string) (*DockerRuntime, error) {
+	if binaryPath == "" {
+		if runtime.GOOS != "linux" {
+			return nil, fmt.Errorf("infrastructure runs execute in Linux containers, and this gateway runs on %s. Set --iac-cli-binary to a Linux build of the Infisical CLI that matches the Docker daemon's architecture", runtime.GOOS)
+		}
+		binary, err := os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("could not locate the infisical binary to copy into runs: %w", err)
+		}
+		binaryPath = binary
+	} else if err := requireLinuxBinary(binaryPath); err != nil {
+		return nil, err
 	}
-	return &DockerRuntime{GatewayName: gatewayName, Network: network, BinaryPath: binary, command: "docker"}, nil
+	return &DockerRuntime{GatewayName: gatewayName, Network: network, BinaryPath: binaryPath, command: "docker"}, nil
+}
+
+func requireLinuxBinary(path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("could not read the --iac-cli-binary file: %w", err)
+	}
+	defer file.Close()
+	magic := make([]byte, 4)
+	if _, err := io.ReadFull(file, magic); err != nil || !bytes.Equal(magic, []byte("\x7fELF")) {
+		return fmt.Errorf("the --iac-cli-binary file %s is not a Linux executable. Build one with GOOS=linux, or download a Linux release of the Infisical CLI", path)
+	}
+	return nil
 }
 
 func (d *DockerRuntime) Name() string { return RuntimeDocker }

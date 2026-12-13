@@ -770,6 +770,7 @@ func init() {
 	gatewayStartCmd.Flags().String("iac-image", "", "container image infrastructure runs start from when the project sets none (default "+iac.DefaultImage+")")
 	gatewayStartCmd.Flags().Int("iac-concurrency", 1, "how many infrastructure runs this gateway executes at once")
 	gatewayStartCmd.Flags().String("iac-docker-network", "", "Docker network infrastructure runs are attached to (defaults to Docker's default bridge)")
+	gatewayStartCmd.Flags().String("iac-cli-binary", "", "path to a Linux build of the Infisical CLI to copy into infrastructure runs. Required when the gateway runs on macOS or Windows, where its own binary cannot run in a Linux container")
 	gatewayStartCmd.Flags().String("iac-api-url", "", "address infrastructure runs use to reach the Infisical API, when it differs from the gateway's (e.g. https://infisical.internal/api)")
 	gatewayStartCmd.Flags().String("listen-address", "", "stable host:port advertised for direct gateway connections")
 	gatewayStartCmd.Flags().String("bind", "", "local host:port to bind for a direct gateway (defaults to all interfaces on the configured direct port)")
@@ -809,7 +810,8 @@ func iacWorkerConfigFromFlags(cmd *cobra.Command, gatewayName string) (*gatewayv
 		return nil, fmt.Errorf("the value of --iac-runtime is not supported. The available runtime is %q", iac.RuntimeDocker)
 	}
 	network, _ := util.GetCmdFlagOrEnv(cmd, "iac-docker-network", []string{iac.DockerNetworkEnvName})
-	runtime, err := iac.NewDockerRuntime(gatewayName, network)
+	cliBinary, _ := util.GetCmdFlagOrEnv(cmd, "iac-cli-binary", []string{iac.CLIBinaryEnvName})
+	runtime, err := iac.NewDockerRuntime(gatewayName, network, cliBinary)
 	if err != nil {
 		return nil, err
 	}
