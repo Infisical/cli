@@ -254,6 +254,8 @@ func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 	if canceled.Load() {
 		logger.Info().Msg("IaC: the run was canceled before it started")
 		if err == nil {
+			// The cancel can arrive as the run starts, so it is stopped like any other before being removed.
+			_ = w.runtime.Stop(context.WithoutCancel(ctx), handle, stopGracePeriod)
 			_ = w.runtime.Cleanup(context.WithoutCancel(ctx), handle)
 		}
 		w.report(client, -1, "The run was canceled before it started.")
@@ -363,7 +365,8 @@ func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient
 	}()
 
 	exitCode, err := w.runtime.Wait(ctx, handle)
-	exited.Store(true)
+	// Losing track of the run is not an exit: a cancel must still stop it while its output is drained.
+	exited.Store(err == nil)
 	if ctx.Err() != nil {
 		return
 	}

@@ -635,13 +635,21 @@ func TestWorkerResumesAfterOutputItHadToDrop(t *testing.T) {
 	platform.mu.Lock()
 	platform.failLogs = false
 	platform.mu.Unlock()
+
+	// The worker removes the position once the run is reported, so it is read while the run is still going.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		saved, err := os.ReadFile(filepath.Join(stateDir, "a.uploaded"))
+		if err == nil && string(saved) == strconv.Itoa(total) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("saved %q (%v), the run wrote %d bytes", saved, err, total)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	run.finish(0)
 	platform.waitForResult(t)
-
-	saved, err := os.ReadFile(filepath.Join(stateDir, "a.uploaded"))
-	if err != nil || string(saved) != strconv.Itoa(total) {
-		t.Fatalf("saved %q (%v), the run wrote %d bytes", saved, err, total)
-	}
 }
 
 func TestJobClientDoesNotFollowARedirectToAnotherHost(t *testing.T) {
