@@ -28,6 +28,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -46,6 +47,9 @@ const (
 	maxSourceBytes        = 1024 * 1024 * 1024
 	// Shorter values would mask ordinary words in the output.
 	minMaskedValueLength = 4
+
+	backendOverrideSuffix = "_infisical_backend_override.tf"
+	maxFileNameBytes      = 255
 )
 
 var engineVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$`)
@@ -330,8 +334,20 @@ func writeBackendOverride(workDir string) error {
 			last = entry.Name()
 		}
 	}
+	name := last + backendOverrideSuffix
+	if len(name) > maxFileNameBytes {
+		// The start of the longest name followed by the highest code point still sorts after it.
+		prefix := last[:maxFileNameBytes/2]
+		for !utf8.ValidString(prefix) {
+			prefix = prefix[:len(prefix)-1]
+		}
+		name = prefix + string(utf8.MaxRune) + backendOverrideSuffix
+		if name <= last {
+			return errors.New("a file name in the working directory is too long to add the state configuration after it")
+		}
+	}
 	override := "terraform {\n  backend \"http\" {}\n}\n"
-	return os.WriteFile(filepath.Join(workDir, last+"_infisical_backend_override.tf"), []byte(override), 0o600)
+	return os.WriteFile(filepath.Join(workDir, name), []byte(override), 0o600)
 }
 
 type stateProxy struct {
@@ -487,9 +503,9 @@ func download(ctx context.Context, address string, limit int64) ([]byte, error) 
 	return data, nil
 }
 
-// maskingWriter replaces sensitive variable values and the job token in the engine's output. It holds back output that could be the
-// start of a value, so one split across writes or lines is still caught. It is a safety net, not a boundary: an
-// encoded value passes through.
+// maskingWriter replaces sensitive variable values and the job token in the engine's output. It holds back output
+// that could be the start of a value, so one split across writes or lines is still caught. It is a safety net, not
+// a boundary: an encoded value passes through.
 type maskingWriter struct {
 	out     io.Writer
 	secrets []string
@@ -508,53 +524,60 @@ func newMaskingWriter(out io.Writer, variables []Variable, credentials ...string
 	return &maskingWriter{out: out, secrets: secrets}
 }
 
-func (m *maskingWriter) mask(data []byte) []byte {
-	for _, secret := range m.secrets {
-		data = bytes.ReplaceAll(data, []byte(secret), []byte("***"))
+// scan masks every complete value in data and returns it with how much of data it covers. It stops at the first
+// position where what remains could still grow into a value, unless final.
+func (m *maskingWriter) scan(data []byte, final bool) (masked []byte, consumed int) {
+	longest := 0
+	if len(m.secrets) > 0 {
+		longest = len(m.secrets[0])
 	}
-	return data
-}
-
-// readyLength is how much of data can be written now: everything before a tail that a sensitive value starts
-// with, and never part of a value that is already complete.
-func (m *maskingWriter) readyLength(data []byte) int {
-	cut := len(data)
-	for _, secret := range m.secrets {
-		for size := min(len(secret)-1, len(data)); size > len(data)-cut; size-- {
-			if bytes.HasSuffix(data, []byte(secret[:size])) {
-				cut = len(data) - size
+	for at := 0; at < len(data); {
+		rest := data[at:]
+		if !final && len(rest) < longest {
+			held := false
+			for _, secret := range m.secrets {
+				if len(rest) < len(secret) && strings.HasPrefix(secret, string(rest)) {
+					held = true
+					break
+				}
+			}
+			if held {
+				return masked, at
+			}
+		}
+		matched := 0
+		for _, secret := range m.secrets {
+			if bytes.HasPrefix(rest, []byte(secret)) {
+				matched = len(secret)
 				break
 			}
 		}
-	}
-	for moved := true; moved; {
-		moved = false
-		for _, secret := range m.secrets {
-			from := max(0, cut-len(secret)+1)
-			to := min(len(data), cut+len(secret)-1)
-			if at := bytes.Index(data[from:to], []byte(secret)); at >= 0 && from+at < cut {
-				cut = from + at
-				moved = true
-			}
+		if matched > 0 {
+			masked = append(masked, "***"...)
+			at += matched
+			continue
 		}
+		masked = append(masked, data[at])
+		at++
 	}
-	return cut
+	return masked, len(data)
 }
 
 func (m *maskingWriter) Write(data []byte) (int, error) {
 	m.pending = append(m.pending, data...)
-	ready := m.readyLength(m.pending)
-	if ready == 0 {
+	masked, consumed := m.scan(m.pending, false)
+	m.pending = append([]byte(nil), m.pending[consumed:]...)
+	if len(masked) == 0 {
 		return len(data), nil
 	}
-	_, err := m.out.Write(m.mask(m.pending[:ready]))
-	m.pending = append([]byte(nil), m.pending[ready:]...)
+	_, err := m.out.Write(masked)
 	return len(data), err
 }
 
 func (m *maskingWriter) Flush() {
 	if len(m.pending) > 0 {
-		_, _ = m.out.Write(m.mask(m.pending))
+		masked, _ := m.scan(m.pending, true)
+		_, _ = m.out.Write(masked)
 		m.pending = nil
 	}
 }

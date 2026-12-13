@@ -4,6 +4,7 @@ package iac
 
 import (
 	"context"
+	"errors"
 	"io"
 	"time"
 )
@@ -31,6 +32,9 @@ const (
 	gatewayLabel = "com.infisical.iac.gateway"
 )
 
+// ErrEnvNotSet is returned by Runtime.Env for a run that was started without the variable.
+var ErrEnvNotSet = errors.New("the run was started without that variable")
+
 // RunSpec is everything a runtime needs to start one job. It carries no gateway credential.
 type RunSpec struct {
 	JobID string
@@ -53,15 +57,14 @@ type Runtime interface {
 	// Ready reports why the runtime cannot take jobs, or nil.
 	Ready(ctx context.Context) error
 	Start(ctx context.Context, spec RunSpec) (RunHandle, error)
-	// Logs follows the run's output until it exits. With fromStart false it skips what was already written, which
-	// a previous gateway process has relayed.
+	// Logs follows the run's output until it exits. With fromStart false it skips what was already written.
 	Logs(ctx context.Context, handle RunHandle, fromStart bool) (io.ReadCloser, error)
 	Wait(ctx context.Context, handle RunHandle) (exitCode int, err error)
 	// Stop signals the run and kills it once the grace period ends.
 	Stop(ctx context.Context, handle RunHandle, grace time.Duration) error
 	// List returns this gateway's runs that are still present, for recovery after a restart.
 	List(ctx context.Context) ([]RunHandle, error)
-	// Env reads back one variable the run was started with.
+	// Env reads back one variable the run was started with, or ErrEnvNotSet.
 	Env(ctx context.Context, handle RunHandle, name string) (string, error)
 	Cleanup(ctx context.Context, handle RunHandle) error
 }

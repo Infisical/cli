@@ -5,7 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Infisical/infisical-merge/packages/util"
@@ -18,12 +23,57 @@ const (
 	logFlushInterval  = time.Second
 	logChunkBytes     = 128 * 1024
 	heartbeatInterval = 30 * time.Second
-	stopGracePeriod   = 30 * time.Second
+	// Output held while uploads fail. Past this, new output is dropped rather than held in the gateway's memory.
+	maxPendingLogBytes = 8 * 1024 * 1024
+	logsDroppedNotice  = "\n[Infisical: some output was dropped because it could not be uploaded]\n"
+	envReadAttempts    = 3
+	stopGracePeriod    = 30 * time.Second
 	// A job whose result could not be delivered is left for the platform's lease expiry to end.
 	resultAttempts = 5
 )
 
-var readyRetryDelay = 5 * time.Second
+var (
+	readyRetryDelay   = 5 * time.Second
+	envReadRetryDelay = 2 * time.Second
+)
+
+// heartbeatEvery renews a lease three times within its length, so one lost request does not expire it.
+func heartbeatEvery(leaseSeconds int) time.Duration {
+	if every := time.Duration(leaseSeconds) * time.Second / 3; every > 0 && every < heartbeatInterval {
+		return every
+	}
+	return heartbeatInterval
+}
+
+// slotPool limits how many runs execute at once. Runs recovered after a restart count even past the limit.
+type slotPool struct {
+	slots chan struct{}
+	mu    sync.Mutex
+	over  int
+}
+
+func newSlotPool(size int) *slotPool { return &slotPool{slots: make(chan struct{}, size)} }
+
+func (p *slotPool) acquireNow() {
+	select {
+	case p.slots <- struct{}{}:
+	default:
+		p.mu.Lock()
+		p.over++
+		p.mu.Unlock()
+	}
+}
+
+func (p *slotPool) release() {
+	p.mu.Lock()
+	if p.over > 0 {
+		p.over--
+		p.mu.Unlock()
+		return
+	}
+	p.mu.Unlock()
+	<-p.slots
+}
 
 type WorkerConfig struct {
 	// APIURL ends in /api.
@@ -33,6 +83,8 @@ type WorkerConfig struct {
 	RunAPIURL    string
 	DefaultImage string
 	Concurrency  int
+	// StateDir holds how much of each run's output has been uploaded, so a restarted gateway resumes from there.
+	StateDir string
 }
 
 // Worker claims jobs for one gateway and runs each in its own container.
@@ -54,6 +106,9 @@ func NewWorker(config WorkerConfig, runtime Runtime, gatewayHTTP *resty.Client) 
 	}
 	if config.RunAPIURL == "" {
 		config.RunAPIURL = config.APIURL
+	}
+	if config.StateDir == "" {
+		config.StateDir = filepath.Join(os.TempDir(), "infisical-iac")
 	}
 	headers, err := util.GetInfisicalCustomHeadersMap()
 	if err != nil {
@@ -104,25 +159,25 @@ func (w *Worker) claim(ctx context.Context) (*ClaimedJob, error) {
 
 // Run blocks until ctx ends. Jobs already running are left to finish on their own lease.
 func (w *Worker) Run(ctx context.Context) {
-	slots := make(chan struct{}, w.config.Concurrency)
+	pool := newSlotPool(w.config.Concurrency)
 	var running sync.WaitGroup
 
-	w.recover(ctx, slots, &running)
+	w.recover(ctx, pool, &running)
 
 	for ctx.Err() == nil {
 		select {
-		case slots <- struct{}{}:
+		case pool.slots <- struct{}{}:
 		case <-ctx.Done():
 			continue
 		}
 		w.waitUntilReady(ctx)
 		if ctx.Err() != nil {
-			<-slots
+			pool.release()
 			continue
 		}
 		job, err := w.claim(ctx)
 		if err != nil || job == nil {
-			<-slots
+			pool.release()
 			if err != nil && ctx.Err() == nil {
 				log.Warn().Err(err).Msg("IaC: could not ask Infisical for a job")
 				select {
@@ -135,7 +190,7 @@ func (w *Worker) Run(ctx context.Context) {
 		running.Add(1)
 		go func() {
 			defer running.Done()
-			defer func() { <-slots }()
+			defer pool.release()
 			w.execute(ctx, job)
 		}()
 	}
@@ -156,21 +211,29 @@ func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 		image = *job.Spec.CustomImage
 	}
 	logger.Info().Str("type", job.Spec.Type).Str("image", image).Msg("IaC: starting job")
+	every := heartbeatEvery(job.Spec.LeaseSeconds)
 	// Starting can mean pulling an image, which may take longer than the lease.
+	startCtx, abandonStart := context.WithCancel(ctx)
+	defer abandonStart()
 	started := make(chan struct{})
+	var canceled atomic.Bool
 	go func() {
-		ticker := time.NewTicker(heartbeatInterval)
+		ticker := time.NewTicker(every)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-started:
 				return
 			case <-ticker.C:
-				_, _ = client.Heartbeat(ctx)
+				if stopRequested(client.Heartbeat(ctx)) {
+					canceled.Store(true)
+					abandonStart()
+					return
+				}
 			}
 		}
 	}()
-	handle, err := w.runtime.Start(ctx, RunSpec{
+	handle, err := w.runtime.Start(startCtx, RunSpec{
 		JobID: job.Spec.JobID,
 		Image: image,
 		Args:  []string{"iac", "exec"},
@@ -182,16 +245,56 @@ func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 		},
 	})
 	close(started)
+	if canceled.Load() {
+		logger.Info().Msg("IaC: the run was canceled before it started")
+		if err == nil {
+			_ = w.runtime.Cleanup(context.WithoutCancel(ctx), handle)
+		}
+		w.report(client, -1, "The run was canceled before it started.")
+		return
+	}
 	if err != nil {
 		logger.Error().Err(err).Msg("IaC: could not start the run")
 		w.report(client, -1, "The executor could not start the run: "+err.Error())
 		return
 	}
-	w.follow(ctx, handle, client, true)
+	w.follow(ctx, handle, client, 0, every)
 }
 
-// follow relays a run's output, stops it on request, and reports how it ended.
-func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient, fromStart bool) {
+// stopRequested reads a heartbeat or upload answer: the user canceled, or the platform no longer recognises the job
+// (lease expired, force-unlocked) and nothing it does may land.
+func stopRequested(cancelRequested bool, err error) bool {
+	var refused *statusError
+	return cancelRequested || (errors.As(err, &refused) && refused.Status == 401)
+}
+
+func (w *Worker) positionFile(jobID string) string {
+	return filepath.Join(w.config.StateDir, jobID+".uploaded")
+}
+
+// uploadedBytes is how much of a run's output a previous gateway process uploaded, or -1 when that is not known.
+func (w *Worker) uploadedBytes(jobID string) int64 {
+	data, err := os.ReadFile(w.positionFile(jobID))
+	if err != nil {
+		return -1
+	}
+	uploaded, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil || uploaded < 0 {
+		return -1
+	}
+	return uploaded
+}
+
+func (w *Worker) saveUploadedBytes(jobID string, uploaded int64) {
+	if err := os.MkdirAll(w.config.StateDir, 0o700); err != nil {
+		return
+	}
+	_ = os.WriteFile(w.positionFile(jobID), []byte(strconv.FormatInt(uploaded, 10)), 0o600)
+}
+
+// follow relays a run's output, stops it on request, and reports how it ended. skip is how much of the output is
+// already uploaded, or -1 to relay only what is written from now on.
+func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient, skip int64, every time.Duration) {
 	logger := log.With().Str("jobId", handle.JobID).Logger()
 	// A gateway shutdown must not kill the run mid-apply: the container keeps going and the next start recovers it.
 	runCtx := context.WithoutCancel(ctx)
@@ -202,10 +305,15 @@ func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient
 		if err := w.runtime.Cleanup(runCtx, handle); err != nil {
 			logger.Warn().Err(err).Msg("IaC: could not remove the run's container")
 		}
+		_ = os.Remove(w.positionFile(handle.JobID))
 	}()
 
 	var stopOnce sync.Once
+	var exited atomic.Bool
 	stop := func() {
+		if exited.Load() {
+			return
+		}
 		stopOnce.Do(func() {
 			logger.Info().Msg("IaC: cancel requested, stopping the run")
 			go func() {
@@ -219,24 +327,23 @@ func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient
 	logsDone := make(chan struct{})
 	go func() {
 		defer close(logsDone)
-		w.relayLogs(ctx, handle, client, fromStart, stop)
+		w.relayLogs(ctx, handle, client, skip, stop)
 	}()
 
-	waitDone := make(chan struct{})
+	// The lease is renewed until the result is delivered, not only until the container exits.
+	reported := make(chan struct{})
+	defer close(reported)
 	go func() {
-		ticker := time.NewTicker(heartbeatInterval)
+		ticker := time.NewTicker(every)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-waitDone:
+			case <-reported:
 				return
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				cancelRequested, err := client.Heartbeat(ctx)
-				var refused *statusError
-				// The platform no longer recognises the job (lease expired, force-unlocked): nothing it does may land.
-				if cancelRequested || (errors.As(err, &refused) && refused.Status == 401) {
+				if stopRequested(client.Heartbeat(ctx)) {
 					stop()
 				}
 			}
@@ -244,7 +351,7 @@ func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient
 	}()
 
 	exitCode, err := w.runtime.Wait(ctx, handle)
-	close(waitDone)
+	exited.Store(true)
 	if ctx.Err() != nil {
 		return
 	}
@@ -262,8 +369,8 @@ func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient
 	w.report(client, exitCode, message)
 }
 
-func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobClient, fromStart bool, stop func()) {
-	reader, err := w.runtime.Logs(ctx, handle, fromStart)
+func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobClient, skip int64, stop func()) {
+	reader, err := w.runtime.Logs(ctx, handle, skip >= 0)
 	if err != nil {
 		log.Warn().Err(err).Str("jobId", handle.JobID).Msg("IaC: could not read the run's output")
 		return
@@ -274,10 +381,13 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 	go func() {
 		defer close(chunks)
 		buffer := make([]byte, 32*1024)
+		remaining := max(skip, 0)
 		for {
 			n, readErr := reader.Read(buffer)
-			if n > 0 {
-				chunks <- append([]byte(nil), buffer[:n]...)
+			skipped := int(min(int64(n), remaining))
+			remaining -= int64(skipped)
+			if n > skipped {
+				chunks <- append([]byte(nil), buffer[skipped:n]...)
 			}
 			if readErr != nil {
 				return
@@ -286,24 +396,43 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 	}()
 
 	var pending []byte
+	// read counts the run's output taken so far and held how much of it is still in pending, where it sits ahead
+	// of any notice. Their difference is where a restarted gateway resumes.
+	read, held := max(skip, 0), 0
+	dropping := false
 	flush := func() {
 		for len(pending) > 0 {
 			size := min(len(pending), logChunkBytes)
 			cancelRequested, sendErr := client.AppendLogs(context.WithoutCancel(ctx), pending[:size])
 			if sendErr != nil {
 				log.Warn().Err(sendErr).Str("jobId", handle.JobID).Msg("IaC: could not upload run output")
-				var refused *statusError
-				if errors.As(sendErr, &refused) && refused.Status == 401 {
+				if stopRequested(false, sendErr) {
 					stop()
 					pending = nil
 				}
 				return
 			}
 			pending = pending[size:]
+			held -= min(size, held)
+			w.saveUploadedBytes(handle.JobID, read-int64(held))
 			if cancelRequested {
 				stop()
 			}
 		}
+		dropping = false
+	}
+	hold := func(chunk []byte) {
+		read += int64(len(chunk))
+		if dropping {
+			return
+		}
+		if len(pending)+len(chunk) > maxPendingLogBytes {
+			dropping = true
+			pending = append(pending, logsDroppedNotice...)
+			return
+		}
+		pending = append(pending, chunk...)
+		held += len(chunk)
 	}
 	ticker := time.NewTicker(logFlushInterval)
 	defer ticker.Stop()
@@ -314,7 +443,7 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 				flush()
 				return
 			}
-			pending = append(pending, chunk...)
+			hold(chunk)
 			if len(pending) >= logChunkBytes {
 				flush()
 			}
@@ -343,36 +472,56 @@ func (w *Worker) report(client *JobClient, exitCode int, message string) {
 }
 
 // recover picks up runs a previous gateway process left behind.
-func (w *Worker) recover(ctx context.Context, slots chan struct{}, running *sync.WaitGroup) {
+func (w *Worker) recover(ctx context.Context, pool *slotPool, running *sync.WaitGroup) {
 	handles, err := w.runtime.List(ctx)
 	if err != nil {
 		log.Warn().Err(err).Msg("IaC: could not look for runs left by a previous start")
 		return
 	}
 	for _, handle := range handles {
-		token, err := w.runtime.Env(ctx, handle, JobTokenEnvName)
-		if err != nil {
-			log.Warn().Err(err).Str("jobId", handle.JobID).Msg("IaC: removing a run that cannot be recovered")
+		token, err := w.recoveredToken(ctx, handle)
+		if errors.Is(err, ErrEnvNotSet) {
+			log.Warn().Str("jobId", handle.JobID).Msg("IaC: removing a run that has no job token")
 			_ = w.runtime.Cleanup(ctx, handle)
 			continue
 		}
+		if err != nil {
+			// It may be a healthy apply: Infisical ends it when its lease expires, and the next start looks again.
+			log.Warn().Err(err).Str("jobId", handle.JobID).Msg("IaC: could not inspect a run left by a previous start; leaving it alone")
+			continue
+		}
+		client := w.jobClient(token)
+		pool.acquireNow()
+		running.Add(1)
 		if handle.NeverStarted {
 			log.Warn().Str("jobId", handle.JobID).Msg("IaC: removing a run the previous start never started")
 			_ = w.runtime.Cleanup(ctx, handle)
-			w.report(w.jobClient(token), -1, "The executor restarted before the run started.")
+			go func() {
+				defer running.Done()
+				defer pool.release()
+				w.report(client, -1, "The executor restarted before the run started.")
+			}()
 			continue
 		}
 		log.Info().Str("jobId", handle.JobID).Msg("IaC: resuming a run left by a previous start")
-		running.Add(1)
 		go func() {
 			defer running.Done()
-			// Recovered runs may exceed the concurrency limit until they finish; they hold a slot when one is free.
-			select {
-			case slots <- struct{}{}:
-				defer func() { <-slots }()
-			default:
-			}
-			w.follow(ctx, handle, w.jobClient(token), false)
+			defer pool.release()
+			w.follow(ctx, handle, client, w.uploadedBytes(handle.JobID), heartbeatInterval)
 		}()
+	}
+}
+
+func (w *Worker) recoveredToken(ctx context.Context, handle RunHandle) (token string, err error) {
+	for attempt := 1; ; attempt++ {
+		token, err = w.runtime.Env(ctx, handle, JobTokenEnvName)
+		if err == nil || errors.Is(err, ErrEnvNotSet) || attempt == envReadAttempts {
+			return token, err
+		}
+		select {
+		case <-time.After(envReadRetryDelay):
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 	}
 }

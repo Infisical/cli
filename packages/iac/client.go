@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -52,7 +53,21 @@ type JobClient struct {
 }
 
 func NewJobClient(apiURL, token string) *JobClient {
-	return &JobClient{apiURL: strings.TrimRight(apiURL, "/"), token: token, http: &http.Client{Timeout: 5 * time.Minute}}
+	client := &http.Client{
+		Timeout: 5 * time.Minute,
+		// Go resends custom headers on a redirect, which would hand the job token to wherever it points.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			origin := via[0].URL
+			if req.URL.Scheme != origin.Scheme || req.URL.Host != origin.Host {
+				return errors.New("Infisical redirected the request to another address, which is not followed")
+			}
+			if len(via) >= 5 {
+				return errors.New("Infisical redirected the request too many times")
+			}
+			return nil
+		},
+	}
+	return &JobClient{apiURL: strings.TrimRight(apiURL, "/"), token: token, http: client}
 }
 
 type statusError struct {

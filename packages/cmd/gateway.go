@@ -806,7 +806,7 @@ func iacWorkerConfigFromFlags(cmd *cobra.Command, gatewayName string) (*gatewayv
 		return nil, nil
 	}
 	if runtimeName != iac.RuntimeDocker {
-		return nil, fmt.Errorf("--iac-runtime %q is not supported. The available runtime is %q", runtimeName, iac.RuntimeDocker)
+		return nil, fmt.Errorf("the value of --iac-runtime is not supported. The available runtime is %q", iac.RuntimeDocker)
 	}
 	network, _ := util.GetCmdFlagOrEnv(cmd, "iac-docker-network", []string{iac.DockerNetworkEnvName})
 	runtime, err := iac.NewDockerRuntime(gatewayName, network)
@@ -820,7 +820,7 @@ func iacWorkerConfigFromFlags(cmd *cobra.Command, gatewayName string) (*gatewayv
 		if value := os.Getenv(iac.ConcurrencyEnvName); value != "" {
 			parsed, parseErr := strconv.Atoi(value)
 			if parseErr != nil {
-				return nil, fmt.Errorf("%s must be a number (got %q)", iac.ConcurrencyEnvName, value)
+				return nil, fmt.Errorf("%s must be a number", iac.ConcurrencyEnvName)
 			}
 			concurrency = parsed
 		}

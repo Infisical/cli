@@ -25,7 +25,7 @@ type DockerRuntime struct {
 	// GatewayName scopes List to this gateway when several share a host.
 	GatewayName string
 	Network     string
-	// BinaryPath is the CLI binary mounted read-only into every run.
+	// BinaryPath is the CLI binary copied into every run.
 	BinaryPath string
 	command    string
 }
@@ -33,7 +33,7 @@ type DockerRuntime struct {
 func NewDockerRuntime(gatewayName, network string) (*DockerRuntime, error) {
 	binary, err := os.Executable()
 	if err != nil {
-		return nil, fmt.Errorf("could not locate the infisical binary to mount into runs: %w", err)
+		return nil, fmt.Errorf("could not locate the infisical binary to copy into runs: %w", err)
 	}
 	return &DockerRuntime{GatewayName: gatewayName, Network: network, BinaryPath: binary, command: "docker"}, nil
 }
@@ -64,7 +64,7 @@ func (d *DockerRuntime) Ready(ctx context.Context) error {
 func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, error) {
 	// The image comes from project settings; one starting with a dash would be read as a docker option.
 	if !imagePattern.MatchString(spec.Image) {
-		return RunHandle{}, fmt.Errorf("%q is not a container image reference", spec.Image)
+		return RunHandle{}, errors.New("the image configured for the run is not a container image reference")
 	}
 	// Values go through a file rather than the command line, where any local user could read them from `ps`.
 	envFile, err := os.CreateTemp("", "infisical-iac-env-*")
@@ -90,8 +90,7 @@ func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, err
 		"--label", jobLabel + "=" + spec.JobID,
 		"--label", gatewayLabel + "=" + d.GatewayName,
 		"--env-file", envFile.Name(),
-		// The run gets the CLI binary and nothing else from the host: no Docker socket, no host paths.
-		"--mount", "type=bind,source=" + d.BinaryPath + ",target=" + containerBinaryPath + ",readonly",
+		// The run gets nothing from the host: no Docker socket, no host paths.
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
 		"--pids-limit", "4096",
@@ -106,7 +105,7 @@ func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, err
 
 	if _, err := d.run(ctx, "image", "inspect", "--format", "{{.Id}}", spec.Image); err != nil {
 		if _, pullErr := d.run(ctx, "pull", "--quiet", spec.Image); pullErr != nil {
-			return RunHandle{}, fmt.Errorf("could not pull image %s: %w", spec.Image, pullErr)
+			return RunHandle{}, fmt.Errorf("could not pull the run's image: %w", pullErr)
 		}
 	}
 	id, err := d.run(ctx, args...)
@@ -114,6 +113,12 @@ func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, err
 		return RunHandle{}, err
 	}
 	handle := RunHandle{ID: id, JobID: spec.JobID}
+	// Copied rather than bind-mounted: the daemon resolves a bind source on its own host, which is not where this
+	// binary is when the gateway itself runs in a container.
+	if _, err := d.run(ctx, "cp", d.BinaryPath, id+":"+containerBinaryPath); err != nil {
+		_ = d.Cleanup(context.WithoutCancel(ctx), handle)
+		return RunHandle{}, err
+	}
 	if _, err := d.run(ctx, "start", id); err != nil {
 		_ = d.Cleanup(context.WithoutCancel(ctx), handle)
 		return RunHandle{}, err
@@ -185,7 +190,7 @@ func (d *DockerRuntime) Env(ctx context.Context, handle RunHandle, name string) 
 			return value, nil
 		}
 	}
-	return "", fmt.Errorf("the run has no %s", name)
+	return "", ErrEnvNotSet
 }
 
 func (d *DockerRuntime) Cleanup(ctx context.Context, handle RunHandle) error {

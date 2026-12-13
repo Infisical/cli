@@ -1,12 +1,16 @@
 package iac
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +31,8 @@ type fakePlatform struct {
 	logs              map[string]string
 	results           map[string]map[string]any
 	cancelAfter       string
+	cancelAll         bool
+	failLogs          bool
 	refuseToken       string
 	resultArrived     chan string
 	server            *httptest.Server
@@ -61,6 +67,10 @@ func newFakePlatform(t *testing.T, jobs ...ClaimedJob) *fakePlatform {
 				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Invalid job token"})
 				return
 			}
+			if path == "/logs" && p.failLogs {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
 			if path == "/result" {
 				p.resultProxyHeader = r.Header.Get("X-Proxy-Key")
 			}
@@ -68,7 +78,7 @@ func newFakePlatform(t *testing.T, jobs ...ClaimedJob) *fakePlatform {
 		})
 	}
 	cancelState := func(token string) any {
-		return map[string]bool{"cancelRequested": p.cancelAfter != "" && strings.Contains(p.logs[token], p.cancelAfter)}
+		return map[string]bool{"cancelRequested": p.cancelAll || (p.cancelAfter != "" && strings.Contains(p.logs[token], p.cancelAfter))}
 	}
 	jobRoute("/logs", func(token string, body []byte) any {
 		p.logs[token] += string(body)
@@ -116,7 +126,10 @@ type fakeRuntime struct {
 	runs     map[string]*fakeRun
 	started  chan *fakeRun
 	startErr error
-	notReady atomic.Bool
+	envErr   error
+	// Makes Start wait until it is abandoned, as a stalled image pull does.
+	stallStart bool
+	notReady   atomic.Bool
 }
 
 func newFakeRuntime() *fakeRuntime {
@@ -146,7 +159,11 @@ func (f *fakeRuntime) Ready(context.Context) error {
 	return nil
 }
 
-func (f *fakeRuntime) Start(_ context.Context, spec RunSpec) (RunHandle, error) {
+func (f *fakeRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, error) {
+	if f.stallStart {
+		<-ctx.Done()
+		return RunHandle{}, ctx.Err()
+	}
 	if f.startErr != nil {
 		return RunHandle{}, f.startErr
 	}
@@ -187,9 +204,12 @@ func (f *fakeRuntime) List(context.Context) ([]RunHandle, error) {
 }
 
 func (f *fakeRuntime) Env(_ context.Context, handle RunHandle, name string) (string, error) {
+	if f.envErr != nil {
+		return "", f.envErr
+	}
 	value, ok := f.get(handle).spec.Env[name]
 	if !ok {
-		return "", errors.New("not set")
+		return "", ErrEnvNotSet
 	}
 	return value, nil
 }
@@ -230,6 +250,9 @@ func (f *fakeRuntime) state(jobID string) (stopped, removed bool) {
 func startWorker(t *testing.T, platform *fakePlatform, runtime Runtime, config WorkerConfig) {
 	t.Helper()
 	config.APIURL = platform.server.URL + "/api"
+	if config.StateDir == "" {
+		config.StateDir = t.TempDir()
+	}
 	worker := NewWorker(config, runtime, resty.New().SetAuthToken(gatewayToken))
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -494,5 +517,123 @@ func TestWorkerSendsTheCustomHeadersWithJobRequests(t *testing.T) {
 		if strings.Contains(value, "let-me-in") {
 			t.Fatalf("the run was given the custom header in %s", name)
 		}
+	}
+}
+
+func TestWorkerUploadsOnlyTheOutputAPreviousStartDidNotUpload(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	left := runtime.add(RunSpec{JobID: "old", Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
+	stateDir := t.TempDir()
+	uploaded := "Applying...\n"
+	if err := os.WriteFile(filepath.Join(stateDir, "old.uploaded"), []byte(strconv.Itoa(len(uploaded))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
+
+	_, _ = left.output.Write([]byte(uploaded + "Error: written while the gateway was down\n"))
+	left.finish(1)
+	_, _, logs := platform.waitForResult(t)
+
+	if logs != "Error: written while the gateway was down\n" {
+		t.Fatalf("logs=%q", logs)
+	}
+}
+
+func TestWorkerCountsARecoveredRunAgainstItsConcurrency(t *testing.T) {
+	platform := newFakePlatform(t, job("new"))
+	runtime := newFakeRuntime()
+	left := runtime.add(RunSpec{JobID: "old", Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
+	startWorker(t, platform, runtime, WorkerConfig{Concurrency: 1})
+
+	select {
+	case <-runtime.started:
+		t.Fatal("a job started while the recovered run held the only slot")
+	case <-time.After(300 * time.Millisecond):
+	}
+	left.finish(0)
+	started := waitStarted(t, runtime)
+	started.finish(0)
+
+	if started.spec.JobID != "new" {
+		t.Fatalf("started %s", started.spec.JobID)
+	}
+}
+
+func TestWorkerLeavesALeftoverRunItCannotInspect(t *testing.T) {
+	envReadRetryDelay = time.Millisecond
+	platform := newFakePlatform(t, job("new"))
+	runtime := newFakeRuntime()
+	runtime.add(RunSpec{JobID: "old", Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
+	runtime.envErr = errors.New("the daemon did not answer")
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	// Recovery is over once the worker takes jobs.
+	waitStarted(t, runtime).finish(0)
+	platform.waitForResult(t)
+
+	if _, removed := runtime.state("old"); removed {
+		t.Fatal("a run that could not be inspected was removed")
+	}
+}
+
+func TestWorkerAbandonsAStalledStartWhenTheRunIsCanceled(t *testing.T) {
+	claimed := job("a")
+	claimed.Spec.LeaseSeconds = 1
+	platform := newFakePlatform(t, claimed)
+	platform.cancelAll = true
+	runtime := newFakeRuntime()
+	runtime.stallStart = true
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	_, result, _ := platform.waitForResult(t)
+
+	if result["exitCode"] != float64(-1) || result["errorMessage"] != "The run was canceled before it started." {
+		t.Fatalf("result=%v", result)
+	}
+}
+
+func TestWorkerDropsOutputItCannotUploadInsteadOfHoldingAllOfIt(t *testing.T) {
+	platform := newFakePlatform(t, job("a"))
+	platform.failLogs = true
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	run := waitStarted(t, runtime)
+	chunk := bytes.Repeat([]byte("x"), 1024*1024)
+	for written := 0; written < 2*maxPendingLogBytes; written += len(chunk) {
+		if _, err := run.output.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	platform.mu.Lock()
+	platform.failLogs = false
+	platform.mu.Unlock()
+	run.finish(0)
+	_, result, logs := platform.waitForResult(t)
+
+	if result["exitCode"] != float64(0) || len(logs) > maxPendingLogBytes+len(logsDroppedNotice)+len(chunk) || !strings.Contains(logs, logsDroppedNotice) {
+		t.Fatalf("result=%v, %d bytes of logs", result, len(logs))
+	}
+}
+
+func TestJobClientDoesNotFollowARedirectToAnotherHost(t *testing.T) {
+	var leaked atomic.Value
+	other := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		leaked.Store(r.Header.Get(jobTokenHeader))
+	}))
+	defer other.Close()
+	infisical := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/login", http.StatusTemporaryRedirect)
+	}))
+	defer infisical.Close()
+
+	_, err := NewJobClient(infisical.URL+"/api", "iacjob.a.secret").Heartbeat(context.Background())
+
+	if err == nil || !strings.Contains(err.Error(), "another address") {
+		t.Fatalf("got %v", err)
+	}
+	if token := leaked.Load(); token != nil {
+		t.Fatalf("the other host received the job token %q", token)
 	}
 }
