@@ -108,7 +108,10 @@ func NewWorker(config WorkerConfig, runtime Runtime, gatewayHTTP *resty.Client) 
 		config.RunAPIURL = config.APIURL
 	}
 	if config.StateDir == "" {
-		config.StateDir = filepath.Join(os.TempDir(), "infisical-iac")
+		// Not the shared temporary directory, where another local user could plant the directory or a link in it.
+		if cache, err := os.UserCacheDir(); err == nil {
+			config.StateDir = filepath.Join(cache, "infisical", "iac")
+		}
 	}
 	headers, err := util.GetInfisicalCustomHeadersMap()
 	if err != nil {
@@ -274,6 +277,9 @@ func (w *Worker) positionFile(jobID string) string {
 
 // uploadedBytes is how much of a run's output a previous gateway process uploaded, or -1 when that is not known.
 func (w *Worker) uploadedBytes(jobID string) int64 {
+	if w.config.StateDir == "" {
+		return -1
+	}
 	data, err := os.ReadFile(w.positionFile(jobID))
 	if err != nil {
 		return -1
@@ -286,6 +292,9 @@ func (w *Worker) uploadedBytes(jobID string) int64 {
 }
 
 func (w *Worker) saveUploadedBytes(jobID string, uploaded int64) {
+	if w.config.StateDir == "" {
+		return
+	}
 	if err := os.MkdirAll(w.config.StateDir, 0o700); err != nil {
 		return
 	}
@@ -396,9 +405,9 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 	}()
 
 	var pending []byte
-	// read counts the run's output taken so far and held how much of it is still in pending, where it sits ahead
-	// of any notice. Their difference is where a restarted gateway resumes.
-	read, held := max(skip, 0), 0
+	// sent is where a restarted gateway resumes: the run's output up to there is uploaded or given up on. held is
+	// how much output pending still has, ahead of any notice, and dropped how much was discarded after it.
+	sent, held, dropped := max(skip, 0), 0, int64(0)
 	dropping := false
 	flush := func() {
 		for len(pending) > 0 {
@@ -413,8 +422,14 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 				return
 			}
 			pending = pending[size:]
-			held -= min(size, held)
-			w.saveUploadedBytes(handle.JobID, read-int64(held))
+			output := min(size, held)
+			held -= output
+			sent += int64(output)
+			if held == 0 {
+				sent += dropped
+				dropped = 0
+			}
+			w.saveUploadedBytes(handle.JobID, sent)
 			if cancelRequested {
 				stop()
 			}
@@ -422,12 +437,13 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 		dropping = false
 	}
 	hold := func(chunk []byte) {
-		read += int64(len(chunk))
 		if dropping {
+			dropped += int64(len(chunk))
 			return
 		}
 		if len(pending)+len(chunk) > maxPendingLogBytes {
 			dropping = true
+			dropped += int64(len(chunk))
 			pending = append(pending, logsDroppedNotice...)
 			return
 		}

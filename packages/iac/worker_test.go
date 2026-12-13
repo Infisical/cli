@@ -617,6 +617,33 @@ func TestWorkerDropsOutputItCannotUploadInsteadOfHoldingAllOfIt(t *testing.T) {
 	}
 }
 
+func TestWorkerResumesAfterOutputItHadToDrop(t *testing.T) {
+	platform := newFakePlatform(t, job("a"))
+	platform.failLogs = true
+	runtime := newFakeRuntime()
+	stateDir := t.TempDir()
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
+
+	run := waitStarted(t, runtime)
+	chunk := bytes.Repeat([]byte("x"), 1024*1024)
+	total := 0
+	for ; total < 2*maxPendingLogBytes; total += len(chunk) {
+		if _, err := run.output.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	platform.mu.Lock()
+	platform.failLogs = false
+	platform.mu.Unlock()
+	run.finish(0)
+	platform.waitForResult(t)
+
+	saved, err := os.ReadFile(filepath.Join(stateDir, "a.uploaded"))
+	if err != nil || string(saved) != strconv.Itoa(total) {
+		t.Fatalf("saved %q (%v), the run wrote %d bytes", saved, err, total)
+	}
+}
+
 func TestJobClientDoesNotFollowARedirectToAnotherHost(t *testing.T) {
 	var leaked atomic.Value
 	other := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
