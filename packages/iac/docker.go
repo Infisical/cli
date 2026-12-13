@@ -69,7 +69,8 @@ func requireLinuxBinary(path string) error {
 	if err != nil {
 		return fmt.Errorf("could not read the --iac-cli-binary file: %w", err)
 	}
-	if info.Mode().Perm()&0o111 == 0 {
+	// Windows reports no execute bits, and docker cp from it marks the file executable.
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
 		return fmt.Errorf("the --iac-cli-binary file %s is not executable. Run chmod +x on it", path)
 	}
 	magic := make([]byte, 4)
