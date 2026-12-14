@@ -131,6 +131,8 @@ With `-o json`, the same error is JSON on stderr:
 | `private_key_unavailable` | `--output-private-key-file` or `--include-private-key` for a certificate whose private key isn't in Infisical, such as one issued from a CSR. Nothing is written |
 | `certificate_unavailable` | `cert-manager certificates requests get` (or a wait in `issue` or `renew`) finds the request issued, but its certificate was deleted. Nothing is written |
 | `certificate_not_written` | `cert-manager certificates issue`, `renew`, `get` or `requests get` got the certificate from Infisical but couldn't write an output file, such as a directory it can't write to or a link that stopped resolving while a request waited for approval. Files already written are removed or put back, and the message names any that couldn't be, and any temporary file it couldn't remove. Suggests the command that downloads it again, with the same file flags (a path that can't be shown safely, such as an absolute Windows path, becomes a placeholder) |
+| `ci_broker_not_supported` | `ci-broker start` somewhere it can't run: not Linux, not root, or not a GitHub Actions job. Nothing is changed |
+| `ci_broker_start_failed` | `ci-broker start` couldn't start the broker, such as a failed OIDC login, a secret it can't read, or a firewall rule it couldn't add. The runner's network may be partly closed, so the job should stop |
 | `confirmation_required` | A destructive command ran without a terminal and without `--yes` |
 | `confirmation_declined` | The value typed at the prompt (a slug, or a certificate's common name or ID) didn't match, the prompt was cancelled, or a delete's environment, path or project changed while the prompt was open |
 

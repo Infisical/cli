@@ -320,6 +320,10 @@
     "token": "|string|",
     "yes": "y|bool|false"
   },
+  "infisical ci-broker": {},
+  "infisical ci-broker start": {
+    "config": "|string|"
+  },
   "infisical dynamic-secrets": {
     "env": "|string|dev",
     "output": "o|string|",

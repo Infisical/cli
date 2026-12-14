@@ -1,0 +1,152 @@
+package cmd
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"strings"
+
+	"github.com/Infisical/infisical-merge/packages/broker"
+	"github.com/Infisical/infisical-merge/packages/util"
+	"github.com/posthog/posthog-go"
+	"github.com/spf13/cobra"
+)
+
+const (
+	errCodeCIBrokerNotSupported = "ci_broker_not_supported"
+	errCodeCIBrokerStartFailed  = "ci_broker_start_failed"
+
+	ciBrokerMaxConfigBytes = 1 << 20
+)
+
+func errCIBrokerNotSupported(why string) *util.CLIError {
+	return &util.CLIError{Code: errCodeCIBrokerNotSupported,
+		Message: why + " Run it with sudo -E as the first step of a GitHub Actions job on a Linux runner."}
+}
+
+func errCIBrokerConfigInvalid(cause error) *util.CLIError {
+	return &util.CLIError{Code: errCodeInvalidFlagValue, Cause: cause,
+		Message: fmt.Sprintf("The config from --config can't be used: %s. Fix the config, then start the broker again.", strings.TrimSuffix(cause.Error(), "."))}
+}
+
+func errCIBrokerStartFailed(cause error) *util.CLIError {
+	return &util.CLIError{Code: errCodeCIBrokerStartFailed, Cause: cause,
+		Message: fmt.Sprintf("The CI broker didn't start: %s. The runner's network may be partly closed, so stop the job and read %s.",
+			strings.TrimSuffix(cause.Error(), "."), broker.LogPath)}
+}
+
+var ciBrokerCmd = &cobra.Command{
+	Use:   "ci-broker",
+	Short: "Close a CI runner's network and set Infisical secrets on its outbound requests",
+	Long: `Close a CI runner's network to every host the config doesn't list, and set secrets from Infisical on the
+requests the config names, so the job never holds them.`,
+	Example:               `infisical ci-broker start --config ci-broker.yaml`,
+	DisableFlagsInUseLine: true,
+	Args:                  cobra.NoArgs,
+	Run: func(cmd *cobra.Command, args []string) {
+		cmd.Help()
+	},
+}
+
+var ciBrokerStartCmd = &cobra.Command{
+	Use:   "start",
+	Short: "Start the broker on this runner, then close the runner's network",
+	Long: `Start the broker on this runner, then close the runner's network.
+
+Run it as root, as the first step of the job. It logs in to Infisical with the job's GitHub OIDC token, reads the
+secrets the config names, and from then on rejects every outbound connection except those to the hosts in the
+config. By default it also removes sudo and Docker access from the job user, because either one can undo the rules.
+
+Write the config in the workflow file and pass it on stdin (--config -). A config file is refused on
+pull_request_target and workflow_run events, where the checked-out files can come from an untrusted pull request.`,
+	Example: `# From a file in the repository
+infisical ci-broker start --config ci-broker.yaml
+
+# From the workflow file, on stdin
+infisical ci-broker start --config -`,
+	DisableFlagsInUseLine: true,
+	Args:                  cobra.NoArgs,
+	Run:                   runCIBrokerStart,
+}
+
+// The daemon that `start` launches as its own user. It reads its input on stdin and reports on file descriptor 3.
+var ciBrokerServeCmd = &cobra.Command{
+	Use:    "serve",
+	Short:  "Run the broker daemon",
+	Hidden: true,
+	Args:   cobra.NoArgs,
+	Run: func(cmd *cobra.Command, args []string) {
+		var payload broker.Payload
+		if err := json.NewDecoder(io.LimitReader(os.Stdin, 4*ciBrokerMaxConfigBytes)).Decode(&payload); err != nil {
+			util.HandleError(err, "The broker daemon is started by `infisical ci-broker start`")
+		}
+		if err := broker.Serve(context.Background(), payload, broker.DefaultPorts, os.NewFile(3, "ready"), os.Stdout); err != nil {
+			util.HandleError(err)
+		}
+	},
+}
+
+func runCIBrokerStart(cmd *cobra.Command, args []string) {
+	// start removes sudo and rewrites the firewall, so it must never run on a machine that isn't a CI runner.
+	switch {
+	case runtime.GOOS != "linux":
+		exitWithError(cmd, errCIBrokerNotSupported("The CI broker only runs on Linux."))
+	case os.Getenv("GITHUB_ACTIONS") != "true":
+		exitWithError(cmd, errCIBrokerNotSupported("The CI broker only runs in GitHub Actions, and GITHUB_ACTIONS isn't set."))
+	case os.Geteuid() != 0:
+		exitWithError(cmd, errCIBrokerNotSupported("The CI broker needs root to close the network."))
+	}
+
+	source, _ := cmd.Flags().GetString("config")
+	if source == "" {
+		exitWithError(cmd, errFlagRequired("config", "a config file, or - to read the config from stdin"))
+	}
+	fromFile := source != "-"
+	if err := broker.CheckSource(fromFile, os.Getenv("GITHUB_EVENT_NAME")); err != nil {
+		exitWithError(cmd, errCIBrokerConfigInvalid(err))
+	}
+	input := io.Reader(os.Stdin)
+	if fromFile {
+		file, err := os.Open(source)
+		if err != nil {
+			exitWithError(cmd, errCIBrokerConfigInvalid(err))
+		}
+		defer file.Close()
+		input = file
+	}
+	raw, err := io.ReadAll(io.LimitReader(input, ciBrokerMaxConfigBytes))
+	if err != nil {
+		exitWithError(cmd, errCIBrokerConfigInvalid(err))
+	}
+	cfg, err := broker.ParseConfig(raw)
+	if err != nil {
+		exitWithError(cmd, errCIBrokerConfigInvalid(err))
+	}
+
+	// Before the network closes: the event could not be sent afterwards.
+	Telemetry.CaptureEvent("cli-command:ci-broker start", posthog.NewProperties().
+		Set("openHosts", len(cfg.AllowedHosts)).Set("secretRules", len(cfg.SecretMap)).Set("warn", cfg.Warn).Set("version", util.CLI_VERSION))
+
+	if err := broker.Start(context.Background(), cfg, raw); err != nil {
+		exitWithError(cmd, errCIBrokerStartFailed(err))
+	}
+
+	stderr := cmd.ErrOrStderr()
+	fmt.Fprintf(stderr, "The CI broker is running: %d open hosts, %d secret rules. Its decisions are in %s.\n", len(cfg.AllowedHosts), len(cfg.SecretMap), broker.LogPath)
+	if cfg.Warn {
+		fmt.Fprintln(stderr, "Warn mode is on: connections to closed hosts on ports 80 and 443 are logged and let through.")
+	}
+	if !cfg.Hardening.SudoDisabled() || !cfg.Hardening.DockerDisabled() {
+		fmt.Fprintln(stderr, "The job user keeps sudo or Docker access, so a step with that access can remove the network rules.")
+	}
+}
+
+func init() {
+	ciBrokerStartCmd.Flags().String("config", "", "Path to the broker config, or - to read it from stdin")
+	ciBrokerCmd.AddCommand(ciBrokerStartCmd)
+	ciBrokerCmd.AddCommand(ciBrokerServeCmd)
+	RootCmd.AddCommand(ciBrokerCmd)
+}

@@ -1,0 +1,369 @@
+package broker
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Infisical/infisical-merge/packages/agentproxy"
+)
+
+const (
+	actionAllow  = "allow"
+	actionInject = "inject"
+	actionDeny   = "deny"
+	actionWarn   = "warn"
+	actionError  = "error"
+
+	helloTimeout = 10 * time.Second
+	dialTimeout  = 30 * time.Second
+)
+
+type event struct {
+	Time   string `json:"time"`
+	Action string `json:"action"`
+	Host   string `json:"host,omitempty"`
+	Port   string `json:"port,omitempty"`
+	Method string `json:"method,omitempty"`
+	Path   string `json:"path,omitempty"`
+	Rule   string `json:"rule,omitempty"`
+	Header string `json:"header,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type eventLog struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *eventLog) write(e event) {
+	e.Time = time.Now().UTC().Format(time.RFC3339)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_ = json.NewEncoder(l.w).Encode(e)
+}
+
+type rule struct {
+	raw     string
+	pattern agentproxy.HostPattern
+	header  string // empty: the rule only opens the host
+	value   string
+}
+
+type decision struct {
+	action string
+	rule   *rule
+	host   string
+	scheme string
+}
+
+type decisionKey struct{}
+
+type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
+// Server is the data plane. It decides from the TLS server name or the Host header only, never from the
+// address the client connected to, so it works behind a redirect and behind a DNS answer alike.
+type Server struct {
+	rules       []rule
+	warn        bool
+	ca          *agentproxy.LocalCA
+	dial        DialFunc
+	log         *eventLog
+	proxy       *httputil.ReverseProxy
+	https       *http.Server
+	plain       *http.Server
+	intercepted chan net.Conn
+}
+
+// NewServer builds the rules from the config and the fetched secret values. upstreamTLS is nil outside tests.
+func NewServer(cfg *Config, secrets map[string]string, dial DialFunc, upstreamTLS *tls.Config, logWriter io.Writer) (*Server, error) {
+	ca, err := agentproxy.NewLocalCA()
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{warn: cfg.Warn, ca: ca, dial: dial, log: &eventLog{w: logWriter}, intercepted: make(chan net.Conn)}
+
+	for _, entry := range cfg.SecretMap {
+		pattern, _ := agentproxy.ParseHostPattern(entry.Host)
+		value, err := headerValue(entry.Header, secrets)
+		if err != nil {
+			return nil, err
+		}
+		s.rules = append(s.rules, rule{raw: entry.Host, pattern: pattern, header: entry.Header.Name, value: value})
+	}
+	for _, host := range cfg.AllowedHosts {
+		pattern, _ := agentproxy.ParseHostPattern(host)
+		s.rules = append(s.rules, rule{raw: host, pattern: pattern})
+	}
+
+	s.proxy = &httputil.ReverseProxy{
+		// A custom dialer keeps the transport on HTTP/1.1, and no Proxy means the environment can't reroute it.
+		Transport: &http.Transport{
+			DialContext:         dial,
+			TLSClientConfig:     upstreamTLS,
+			TLSHandshakeTimeout: 15 * time.Second,
+			IdleConnTimeout:     90 * time.Second,
+			MaxIdleConnsPerHost: 16,
+		},
+		// ReverseProxy strips hop-by-hop headers before Rewrite, so `Connection: Authorization` from the
+		// client can't remove the header set here.
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			d := pr.In.Context().Value(decisionKey{}).(decision)
+			pr.Out.URL.Scheme = d.scheme
+			pr.Out.URL.Host = d.host
+			pr.Out.Host = d.host
+			if d.action == actionInject {
+				pr.Out.Header.Set(d.rule.header, d.rule.value)
+			}
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			s.log.write(event{Action: actionError, Host: hostOnly(r.Host), Method: r.Method, Path: r.URL.Path, Reason: err.Error()})
+			http.Error(w, "The Infisical CI broker can't reach this host.", http.StatusBadGateway)
+		},
+	}
+	s.https = &http.Server{Handler: s.handler(true), ReadHeaderTimeout: 30 * time.Second}
+	s.plain = &http.Server{Handler: s.handler(false), ReadHeaderTimeout: 30 * time.Second}
+	go func() { _ = s.https.Serve(chanListener(s.intercepted)) }()
+	return s, nil
+}
+
+func (s *Server) RootPEM() []byte { return s.ca.RootPEM() }
+
+// Open reports whether any rule names the host. The DNS filter answers only for these.
+func (s *Server) Open(host string) bool { return len(s.hostRules(host)) > 0 }
+
+// ServeTLS takes the connections that were meant for port 443.
+func (s *Server) ServeTLS(l net.Listener) error {
+	for {
+		conn, err := l.Accept()
+		if err != nil {
+			return err
+		}
+		go s.handleTLS(conn)
+	}
+}
+
+// ServeHTTP takes the connections that were meant for port 80.
+func (s *Server) ServeHTTP(l net.Listener) error { return s.plain.Serve(l) }
+
+func (s *Server) hostRules(host string) []*rule {
+	var matched []*rule
+	for i := range s.rules {
+		if s.rules[i].pattern.MatchHost(host, "") {
+			matched = append(matched, &s.rules[i])
+		}
+	}
+	return matched
+}
+
+func (s *Server) handleTLS(conn net.Conn) {
+	_ = conn.SetReadDeadline(time.Now().Add(helloTimeout))
+	serverName, hello := peekClientHello(conn)
+	_ = conn.SetReadDeadline(time.Time{})
+
+	host := normalizeHost(serverName)
+	if host == "" {
+		s.log.write(event{Action: actionDeny, Port: "443", Reason: "no TLS server name"})
+		conn.Close()
+		return
+	}
+	rules := s.hostRules(host)
+	intercept := false
+	for _, r := range rules {
+		intercept = intercept || r.header != "" || r.pattern.HasPath()
+	}
+	switch {
+	case intercept:
+		replay := &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(hello), conn)}
+		s.intercepted <- tls.Server(replay, &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			NextProtos: []string{"http/1.1"},
+			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+				leaf, err := s.ca.Leaf(host)
+				return &leaf, err
+			},
+		})
+	case len(rules) > 0:
+		s.log.write(event{Action: actionAllow, Host: host, Port: "443", Rule: rules[0].raw})
+		s.splice(conn, hello, host)
+	case s.warn:
+		s.log.write(event{Action: actionWarn, Host: host, Port: "443"})
+		s.splice(conn, hello, host)
+	default:
+		s.log.write(event{Action: actionDeny, Host: host, Port: "443"})
+		conn.Close()
+	}
+}
+
+// splice connects by name, not to the address the client chose: a false server name sent to an attacker's
+// address reaches the real host.
+func (s *Server) splice(client net.Conn, hello []byte, host string) {
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+	defer cancel()
+	upstream, err := s.dial(ctx, "tcp", net.JoinHostPort(host, "443"))
+	if err != nil {
+		s.log.write(event{Action: actionError, Host: host, Port: "443", Reason: err.Error()})
+		return
+	}
+	defer upstream.Close()
+	if _, err := upstream.Write(hello); err != nil {
+		return
+	}
+	done := make(chan struct{}, 2)
+	pipe := func(dst, src net.Conn) {
+		_, _ = io.Copy(dst, src)
+		if half, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = half.CloseWrite()
+		} else {
+			_ = dst.Close()
+		}
+		done <- struct{}{}
+	}
+	go pipe(upstream, client)
+	go pipe(client, upstream)
+	<-done
+	<-done
+}
+
+func (s *Server) handler(secure bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		host, port, scheme := hostOnly(r.Host), "80", "http"
+		refuse := func(status int, reason string) {
+			s.log.write(event{Action: actionDeny, Host: host, Port: port, Method: r.Method, Path: r.URL.Path, Reason: reason})
+			http.Error(w, "Blocked by the Infisical CI broker: "+reason+".", status)
+		}
+		if secure {
+			port, scheme = "443", "https"
+			// Without this, a request for an open server name could carry another site's Host header.
+			if serverName := normalizeHost(r.TLS.ServerName); host != serverName {
+				host = serverName
+				refuse(http.StatusMisdirectedRequest, "the Host header differs from the TLS server name")
+				return
+			}
+		}
+		// TRACE makes the upstream echo the request, which would hand the set header back to the job.
+		if host == "" || r.Method == http.MethodTrace || r.Method == "TRACK" || !strings.HasPrefix(r.RequestURI, "/") {
+			refuse(http.StatusBadRequest, "the request is not one the broker forwards")
+			return
+		}
+		rules := s.hostRules(host)
+		for _, rule := range rules {
+			if rule.pattern.HasPath() && ambiguousPath(r.RequestURI) {
+				refuse(http.StatusBadRequest, "the path has dot segments or encoded separators, which a path rule can't judge")
+				return
+			}
+		}
+
+		d := decision{action: actionDeny, host: host, scheme: scheme}
+		if s.warn {
+			d.action = actionWarn
+		}
+		for _, rule := range rules {
+			if !rule.pattern.Match(host, "", r.URL.Path) {
+				continue
+			}
+			// A secret is never set on plain HTTP, and a secretMap rule alone does not open port 80.
+			if rule.header != "" && secure {
+				d.action, d.rule = actionInject, rule
+				break
+			}
+			if rule.header == "" && d.rule == nil {
+				d.action, d.rule = actionAllow, rule
+			}
+		}
+
+		e := event{Action: d.action, Host: host, Port: port, Method: r.Method, Path: r.URL.Path}
+		if d.rule != nil {
+			e.Rule, e.Header = d.rule.raw, d.rule.header
+		}
+		s.log.write(e)
+		if d.action == actionDeny {
+			http.Error(w, "Blocked by the Infisical CI broker: "+host+r.URL.Path+" is not open.", http.StatusForbidden)
+			return
+		}
+		s.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), decisionKey{}, d)))
+	}
+}
+
+// ambiguousPath reports a path that the upstream could read differently from the prefix check here, such as
+// /Infisical/../attacker/repo.
+func ambiguousPath(requestURI string) bool {
+	path, _, _ := strings.Cut(requestURI, "?")
+	lower := strings.ToLower(path)
+	for _, encoded := range []string{"%2e", "%2f", "%5c", `\`} {
+		if strings.Contains(lower, encoded) {
+			return true
+		}
+	}
+	for _, segment := range strings.Split(path, "/") {
+		if segment == "." || segment == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeHost(host string) string {
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+func hostOnly(hostport string) string {
+	if host, _, err := net.SplitHostPort(hostport); err == nil {
+		hostport = host
+	}
+	return normalizeHost(hostport)
+}
+
+var errHelloRead = errors.New("client hello read")
+
+// peekClientHello reads the ClientHello without answering it and returns the server name with every byte
+// it took from the connection, so the handshake can be replayed to the real host or to the interceptor.
+func peekClientHello(conn net.Conn) (serverName string, read []byte) {
+	var buf bytes.Buffer
+	_ = tls.Server(readOnlyConn{Conn: conn, r: io.TeeReader(conn, &buf)}, &tls.Config{
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			serverName = hello.ServerName
+			return nil, errHelloRead
+		},
+	}).Handshake()
+	return serverName, buf.Bytes()
+}
+
+type readOnlyConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c readOnlyConn) Read(p []byte) (int, error)     { return c.r.Read(p) }
+func (readOnlyConn) Write(p []byte) (int, error)      { return 0, io.ErrClosedPipe }
+func (readOnlyConn) Close() error                     { return nil }
+func (readOnlyConn) SetWriteDeadline(time.Time) error { return nil }
+
+type prefixConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c *prefixConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+type chanListener chan net.Conn
+
+func (l chanListener) Accept() (net.Conn, error) {
+	conn, ok := <-l
+	if !ok {
+		return nil, net.ErrClosed
+	}
+	return conn, nil
+}
+func (chanListener) Close() error   { return nil }
+func (chanListener) Addr() net.Addr { return &net.TCPAddr{} }

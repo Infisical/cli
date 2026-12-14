@@ -114,6 +114,15 @@ func guardControl(own map[netip.Addr]bool) func(network, address string, c sysca
 	}
 }
 
+// GuardedDialer refuses private, internal and the machine's own addresses, checked on the resolved address.
+func GuardedDialer() (*net.Dialer, error) {
+	own, err := hostAddresses()
+	if err != nil {
+		return nil, err
+	}
+	return &net.Dialer{Control: guardControl(own)}, nil
+}
+
 // Fails rather than guarding with an empty list, which would let requests reach the machine's own addresses.
 func newGuardedUpstreamTransport() (*http.Transport, error) {
 	own, err := hostAddresses()

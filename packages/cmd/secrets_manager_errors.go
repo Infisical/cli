@@ -55,6 +55,7 @@ var errorCodes = append([]string{
 	errCodeAccountNotFound, errCodeApprovalPending, errCodeApprovalRequired, errCodeApprovalNotConfigured, errCodeAccessApproved,
 	errCodeReasonRequired, errCodeMFARequired, errCodeSessionExpired, errCodeCommandNotSupported,
 	errCodeCommandRemoved, errCodeDevicePostureFailed, errCodeDeviceInfoUnavailable, errCodeVerificationCode,
+	errCodeCIBrokerNotSupported, errCodeCIBrokerStartFailed,
 }, certManagerErrorCodes...)
 
 const secretsManagerPrefix = "infisical " + secretsManagerCommandName
