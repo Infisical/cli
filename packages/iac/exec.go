@@ -46,6 +46,7 @@ const (
 	// Largest file accepted out of a source archive or an engine download.
 	maxExtractedFileBytes = 512 * 1024 * 1024
 	maxSourceBytes        = 1024 * 1024 * 1024
+	maxSourceArchiveBytes = 100 * 1024 * 1024
 	// Shorter values would mask ordinary words in the output.
 	minMaskedValueLength = 4
 
@@ -82,7 +83,11 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 	defer os.RemoveAll(root)
 
 	fmt.Fprintf(stdout, "Fetching source for %s...\n", spec.Type)
-	source, err := client.Source(ctx)
+	sourceURL, err := client.SourceURL(ctx)
+	if err != nil {
+		return fmt.Errorf("could not find the source: %w", err)
+	}
+	source, err := download(ctx, sourceURL, maxSourceArchiveBytes)
 	if err != nil {
 		return fmt.Errorf("could not download the source: %w", err)
 	}

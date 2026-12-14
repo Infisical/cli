@@ -9,14 +9,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
 
 const (
 	jobTokenHeader = "x-infisical-iac-job-token"
-	// The largest answer is a repository archive; anything bigger is refused rather than read into memory.
-	maxResponseBytes = maxSourceBytes
+	// The largest answer is a saved plan; anything bigger is refused rather than read into memory.
+	maxResponseBytes = maxExtractedFileBytes
 )
 
 type JobSpec struct {
@@ -162,8 +163,23 @@ func (c *JobClient) ReportResult(ctx context.Context, exitCode int, errorMessage
 	return c.postJSON(ctx, http.MethodPost, "/result", payload, nil)
 }
 
-func (c *JobClient) Source(ctx context.Context) ([]byte, error) {
-	return c.do(ctx, http.MethodGet, "/source", "", nil)
+// SourceURL is where the run's repository archive is downloaded from. It is fetched without the job token.
+func (c *JobClient) SourceURL(ctx context.Context) (string, error) {
+	data, err := c.do(ctx, http.MethodGet, "/source", "", nil)
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return "", err
+	}
+	parsed, err := url.Parse(out.URL)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+		return "", errors.New("Infisical did not say where to download the source from")
+	}
+	return out.URL, nil
 }
 
 func (c *JobClient) Variables(ctx context.Context) ([]Variable, error) {

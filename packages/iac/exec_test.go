@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -447,5 +448,34 @@ func TestMaskingWriterHidesMembersOfSensitiveHclValues(t *testing.T) {
 	}
 	if !strings.Contains(got, "visible-name") {
 		t.Fatalf("a value that is not sensitive was masked: %s", got)
+	}
+}
+
+func TestJobClientReturnsWhereTheSourceIsDownloadedFrom(t *testing.T) {
+	const address = "https://codeload.github.com/acme/infra/legacy.tar.gz/abc123?token=t"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"url": address})
+	}))
+	defer server.Close()
+
+	got, err := NewJobClient(server.URL, "token").SourceURL(context.Background())
+
+	if err != nil || got != address {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestJobClientRefusesASourceAddressThatIsNotHTTPS(t *testing.T) {
+	for _, address := range []string{"", "http://codeload.github.com/acme/infra", "file:///etc/passwd", "codeload.github.com/acme"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]string{"url": address})
+		}))
+
+		_, err := NewJobClient(server.URL, "token").SourceURL(context.Background())
+
+		server.Close()
+		if err == nil {
+			t.Fatalf("%q was accepted", address)
+		}
 	}
 }
