@@ -57,7 +57,7 @@ func TestExtractTarGzDropsTheTopLevelDirectory(t *testing.T) {
 		{name: "acme-infra-abc123/scripts/run.sh", body: "#!/bin/sh", typeflag: tar.TypeReg, mode: 0o755},
 	})
 
-	if err := extractTarGz(archive, dest); err != nil {
+	if err := extractTarGz(bytes.NewReader(archive), dest); err != nil {
 		t.Fatal(err)
 	}
 
@@ -86,7 +86,7 @@ func TestExtractTarGzWritesNothingOutsideTheDestination(t *testing.T) {
 		{name: "top/kept.tf", body: "ok", typeflag: tar.TypeReg},
 	})
 
-	if err := extractTarGz(archive, dest); err != nil {
+	if err := extractTarGz(bytes.NewReader(archive), dest); err != nil {
 		t.Fatal(err)
 	}
 
@@ -114,7 +114,7 @@ func TestExtractTarGzRefusesAnOversizedFile(t *testing.T) {
 	_ = gz.Close()
 	dest := t.TempDir()
 
-	err := extractTarGz(buffer.Bytes(), dest)
+	err := extractTarGz(&buffer, dest)
 
 	if err == nil || !strings.Contains(err.Error(), "too large") {
 		t.Fatalf("expected a size refusal, got %v", err)

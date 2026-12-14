@@ -46,7 +46,6 @@ const (
 	// Largest file accepted out of a source archive or an engine download.
 	maxExtractedFileBytes = 512 * 1024 * 1024
 	maxSourceBytes        = 1024 * 1024 * 1024
-	maxSourceArchiveBytes = 100 * 1024 * 1024
 	// Shorter values would mask ordinary words in the output.
 	minMaskedValueLength = 4
 
@@ -87,12 +86,15 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("could not find the source: %w", err)
 	}
-	source, err := download(ctx, sourceURL, maxSourceArchiveBytes)
+	// Unpacked as it arrives, so the archive is never held in memory. What is written to disk is what is bounded.
+	source, err := openDownload(ctx, sourceURL)
 	if err != nil {
 		return fmt.Errorf("could not download the source: %w", err)
 	}
 	sourceDir := filepath.Join(root, "source")
-	if err := extractTarGz(source, sourceDir); err != nil {
+	err = extractTarGz(source, sourceDir)
+	source.Close()
+	if err != nil {
 		return fmt.Errorf("could not unpack the source: %w", err)
 	}
 	workDir, err := resolveInside(sourceDir, spec.WorkingDirectory)
@@ -240,8 +242,8 @@ func resolveInside(root, relative string) (string, error) {
 
 // extractTarGz unpacks a repository archive, dropping the single top-level directory hosts wrap it in. Links and
 // anything that would land outside dest are skipped.
-func extractTarGz(archive []byte, dest string) error {
-	gz, err := gzip.NewReader(bytes.NewReader(archive))
+func extractTarGz(archive io.Reader, dest string) error {
+	gz, err := gzip.NewReader(archive)
 	if err != nil {
 		return err
 	}
@@ -533,7 +535,8 @@ func resolveEngine(ctx context.Context, spec JobSpec, binDir string, out io.Writ
 	return "", fmt.Errorf("the %s %s download does not contain the %s binary", binary, spec.EngineVersion, binary)
 }
 
-func download(ctx context.Context, address string, limit int64) ([]byte, error) {
+// openDownload starts a download and leaves reading it to the caller, who closes it.
+func openDownload(ctx context.Context, address string) (io.ReadCloser, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return nil, err
@@ -547,11 +550,20 @@ func download(ctx context.Context, address string, limit int64) ([]byte, error) 
 		}
 		return nil, err
 	}
-	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		response.Body.Close()
 		return nil, fmt.Errorf("%s answered %d", request.URL.Host, response.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	return response.Body, nil
+}
+
+func download(ctx context.Context, address string, limit int64) ([]byte, error) {
+	body, err := openDownload(ctx, address)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if err != nil {
 		return nil, err
 	}
