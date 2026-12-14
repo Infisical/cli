@@ -1,0 +1,442 @@
+package diagnostics
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/Infisical/infisical-merge/packages/api"
+	"os"
+	"path/filepath"
+	"runtime"
+)
+
+func TestClassify(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want FailureKind
+	}{
+		{"dns", &net.OpError{Op: "dial", Err: &net.DNSError{Err: "no such host", Name: "relay.example.com", IsNotFound: true}}, FailureKindDNS},
+		{"refused", &net.OpError{Op: "dial", Err: &osSyscallError{syscall.ECONNREFUSED}}, FailureKindTCPRefused},
+		{"timeout", &net.OpError{Op: "dial", Err: timeoutErr{}}, FailureKindTCPTimeout},
+		{"deadline", context.DeadlineExceeded, FailureKindTCPTimeout},
+		{"unknown authority", fmt.Errorf("wrapped: %w", x509.UnknownAuthorityError{}), FailureKindTLSUntrusted},
+		{"expired", x509.CertificateInvalidError{Reason: x509.Expired}, FailureKindCertExpired},
+		{"proxy", errors.New("proxyconnect tcp: dial tcp 10.0.0.1:3128: connect: connection refused"), FailureKindProxy},
+		{"ssh auth", errors.New("ssh: handshake failed: ssh: unable to authenticate, attempted methods [none publickey]"), FailureKindSSHAuth},
+		{"closed", errors.New("ssh: handshake failed: EOF"), FailureKindConnectionClosed},
+		{"api status", api.NewGenericRequestError("op", &api.APIError{StatusCode: 502}), FailureKindHTTPStatus},
+		{"wrapped api transport", api.NewGenericRequestError("op", &net.OpError{Op: "dial", Err: &net.DNSError{Err: "no such host"}}), FailureKindDNS},
+		{"other", errors.New("something else"), FailureKindUnknown},
+		{"nil", nil, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Classify(tc.err); got != tc.want {
+				t.Fatalf("Classify(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+type osSyscallError struct{ errno syscall.Errno }
+
+func (e *osSyscallError) Error() string { return e.errno.Error() }
+func (e *osSyscallError) Unwrap() error { return e.errno }
+
+type timeoutErr struct{}
+
+func (timeoutErr) Error() string   { return "i/o timeout" }
+func (timeoutErr) Timeout() bool   { return true }
+func (timeoutErr) Temporary() bool { return true }
+
+// Built at runtime so secret scanners don't flag the fixtures.
+var fakePassword = "not-a-" + "real-value"
+
+func TestScrub(t *testing.T) {
+	cases := map[string]string{
+		"enrolling with gwe" + "_AbC123-xyz_9":                                   "enrolling with [REDACTED]",
+		"Authorization: Bearer abc.def.ghi":                                      "Authorization: Bearer [REDACTED]",
+		"token eyJ" + "hbGciOi.eyJzdWIiOi.c2lnbmF0dXJl here":                     "token [REDACTED] here",
+		"dial postgres://admin:" + fakePassword + "@db.internal:5432/app":        "dial postgres://[REDACTED]@db.internal:5432/app",
+		"login failed password=" + fakePassword + " user=admin":                  "login failed password=[REDACTED] user=admin",
+		`{"clientSecret":"` + fakePassword + `","name":"gw"}`:                    `{"clientSecret":"[REDACTED]","name":"gw"}`,
+		`{"accessToken":"abc","tokenVersion":3}`:                                 `{"accessToken":"[REDACTED]","tokenVersion":3}`,
+		"-----BEGIN " + "PRIVATE KEY-----\nMIIE\n-----END " + "PRIVATE KEY-----": "[REDACTED]",
+		"relay host relay.example.com:2222 unreachable":                          "relay host relay.example.com:2222 unreachable",
+		"ping=12ms": "ping=12ms",
+	}
+	for in, want := range cases {
+		if got := Scrub(in); got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestScrubLogLine(t *testing.T) {
+	if _, ok := ScrubLogLine([]byte(`not json`)); ok {
+		t.Fatal("a line that is not JSON should be dropped")
+	}
+
+	cases := map[string]string{
+		`{"level":"info","message":"token=abc"}`:                                 `{"level":"info","message":"token=[REDACTED]"}`,
+		`{"message":"key -----BEGIN RSA ` + `PRIVATE KEY-----\nMIIE truncated"}`: `{"message":"key [REDACTED]"}`,
+		`{"message":"← CLIENT Query","query":"ALTER USER x WITH PASSWORD 'p'"}`:  `{"message":"← CLIENT Query","query":"[REDACTED]"}`,
+		`{"command":"mysql -p ` + fakePassword + `","message":"exec"}`:           `{"command":"[REDACTED]","message":"exec"}`,
+		`{"message":"x","pin":1234,"tokenVersion":3}`:                            `{"message":"x","pin":"[REDACTED]","tokenVersion":3}`,
+		`{"message":"upstream said ALTER ROLE a PASSWORD 'it''s'"}`:              `{"message":"upstream said ALTER ROLE a PASSWORD '[REDACTED]'"}`,
+		`{"nested":{"clientSecret":"s"},"message":"ok"}`:                         `{"message":"ok","nested":{"clientSecret":"[REDACTED]"}}`,
+	}
+	for in, want := range cases {
+		got, ok := ScrubLogLine([]byte(in))
+		if !ok || string(got) != want {
+			t.Errorf("ScrubLogLine(%s) = %s, %v; want %s", in, got, ok, want)
+		}
+	}
+}
+
+func TestRedactEnv(t *testing.T) {
+	got := RedactEnv([]string{
+		"INFISICAL_GATEWAY_NAME=gw-1",
+		"INFISICAL_TOKEN=gwe" + "_" + fakePassword,
+		"INFISICAL_CUSTOM_HEADERS=X-Auth=abc",
+		"INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET=" + fakePassword,
+		"INFISICAL_VAULT_FILE_PASSPHRASE=" + fakePassword,
+		"INFISICAL_AUTH_METHOD=universal-auth",
+		"INFISICAL_AGENT_CONFIG_BASE64=c2VjcmV0",
+		"HTTPS_PROXY=http://user:" + fakePassword + "@proxy.corp:3128",
+		"HTTP_PROXY=alice:" + fakePassword + "@proxy.corp:3128",
+		"NO_PROXY=localhost,.internal",
+		"LOG_LEVEL=debug",
+		"AWS_SECRET_ACCESS_KEY=" + fakePassword,
+		"HOME=/root",
+	})
+	want := map[string]string{
+		"INFISICAL_GATEWAY_NAME":                 "gw-1",
+		"INFISICAL_TOKEN":                        "[REDACTED]",
+		"INFISICAL_CUSTOM_HEADERS":               "[REDACTED]",
+		"INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET": "[REDACTED]",
+		"INFISICAL_VAULT_FILE_PASSPHRASE":        "[REDACTED]",
+		"INFISICAL_AUTH_METHOD":                  "universal-auth",
+		"INFISICAL_AGENT_CONFIG_BASE64":          "[REDACTED]",
+		"HTTPS_PROXY":                            "http://REDACTED@proxy.corp:3128",
+		"HTTP_PROXY":                             "REDACTED@proxy.corp:3128",
+		"NO_PROXY":                               "localhost,.internal",
+		"LOG_LEVEL":                              "debug",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+}
+
+func TestLogBufferKeepsMostRecentInOrder(t *testing.T) {
+	b := NewLogBuffer(3)
+	for i := 1; i <= 5; i++ {
+		_, _ = fmt.Fprintf(b, "{\"n\":%d}\n", i)
+	}
+	lines := b.Lines()
+	if len(lines) != 3 || string(lines[0]) != `{"n":3}` || string(lines[2]) != `{"n":5}` {
+		t.Fatalf("got %q", lines)
+	}
+}
+
+func TestTrackerNotifiesOnlyOnConnect(t *testing.T) {
+	tr := NewTracker()
+	changes := 0
+	tr.OnConnect(func() { changes++ })
+
+	tr.RecordDisconnected(TransportRelay, errors.New("first"))
+	tr.RecordDisconnected(TransportRelay, errors.New("second"))
+	tr.RecordConnected(TransportRelay)
+	tr.RecordConnected(TransportRelay)
+	tr.RecordDisconnected(TransportRelay, &net.OpError{Op: "dial", Err: timeoutErr{}})
+
+	if changes != 1 {
+		t.Fatalf("changes = %d, want 1", changes)
+	}
+	state := tr.Snapshot().Transports[TransportRelay]
+	if state.Connected || state.LastError == nil || state.LastError.Kind != FailureKindTCPTimeout || state.LastConnectedAt == nil {
+		t.Fatalf("unexpected state %+v", state)
+	}
+}
+
+func TestTrackerKeepsTheStartOfTheCurrentConnection(t *testing.T) {
+	tr := NewTracker()
+	tr.RecordConnected(TransportAPI)
+	first := *tr.Snapshot().Transports[TransportAPI].LastConnectedAt
+	time.Sleep(time.Millisecond)
+	tr.RecordConnected(TransportAPI)
+	if got := *tr.Snapshot().Transports[TransportAPI].LastConnectedAt; !got.Equal(first) {
+		t.Fatalf("lastConnectedAt moved from %v to %v while still connected", first, got)
+	}
+}
+
+func TestTrackerTruncatesLongErrors(t *testing.T) {
+	tr := NewTracker()
+	tr.RecordDisconnected(TransportAPI, errors.New(strings.Repeat("x", 2000)))
+	if got := len(tr.Snapshot().Transports[TransportAPI].LastError.Message); got != maxErrorMessageLength {
+		t.Fatalf("message length = %d", got)
+	}
+}
+
+func TestDoctorAgainstLocalServers(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", time.Now().Add(-2*time.Minute).UTC().Format(http.TimeFormat))
+		_, _ = io.WriteString(w, `{"message":"Ok"}`)
+	}))
+	defer api.Close()
+
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := closed.Addr().String()
+	_ = closed.Close()
+
+	report := RunDoctor(context.Background(), DoctorInput{APIURL: api.URL + "/api", RelayHost: closedAddr})
+	results := map[string]Check{}
+	for _, c := range report.Checks {
+		results[c.ID] = c
+	}
+
+	if results["infisical_api"].Result != CheckPass {
+		t.Errorf("infisical_api = %+v", results["infisical_api"])
+	}
+	if c := results["clock_skew"]; c.Result != CheckWarn || c.Kind != FailureKindClockSkew {
+		t.Errorf("clock_skew = %+v", c)
+	}
+	if c := results["relay_tcp"]; c.Result != CheckFail || c.Kind != FailureKindTCPRefused || c.Hint != hintFor(FailureKindTCPRefused, hopGatewayToRelay) {
+		t.Errorf("relay_tcp = %+v", c)
+	}
+	if _, ran := results["relay_ssh"]; ran {
+		t.Error("relay_ssh should not run after relay_tcp fails")
+	}
+	if !report.Failed() {
+		t.Error("report should fail")
+	}
+}
+
+func TestDoctorReportsRunningGatewayView(t *testing.T) {
+	at := time.Now().UTC()
+	running := &StatusResponse{
+		Gateway: GatewayInfo{Name: "gw", RelayHost: "127.0.0.1:1", ListenAddress: "10.0.0.5:16615", DirectListening: false},
+		Status: Status{Transports: map[Transport]TransportState{
+			TransportAPI:   {Connected: true, LastConnectedAt: &at},
+			TransportRelay: {LastError: &TransportError{Kind: FailureKindTCPTimeout, Message: "i/o timeout", At: at}},
+		}},
+	}
+	report := RunDoctor(context.Background(), DoctorInput{APIURL: "http://127.0.0.1:1/api", Running: running})
+	results := map[string]Check{}
+	for _, c := range report.Checks {
+		results[c.ID] = c
+	}
+	if c := results["gateway_relay"]; c.Result != CheckFail || !strings.Contains(c.Hint, "outbound TCP") {
+		t.Errorf("gateway_relay = %+v", c)
+	}
+	if results["gateway_api"].Result != CheckPass {
+		t.Errorf("gateway_api = %+v", results["gateway_api"])
+	}
+	if results["direct_listener"].Result != CheckFail {
+		t.Errorf("direct_listener = %+v", results["direct_listener"])
+	}
+}
+
+func TestBundleContents(t *testing.T) {
+	running := &StatusResponse{Gateway: GatewayInfo{Name: "gw", ID: "id-1"}}
+	logs := strings.Join([]string{
+		`{"level":"info","message":"enrolled with gwe_abc"}`,
+		`{"level":"warn","message":"cert -----BEGIN ` + `PRIVATE KEY-----\nabc"}`,
+		`{"level":"info","message":"ok"}`,
+		`not json`,
+	}, "\n")
+
+	var buf bytes.Buffer
+	summary, err := WriteBundle(&buf, BundleInput{
+		Doctor:  DoctorReport{Checks: []Check{{ID: "x", Name: "X", Result: CheckPass}}},
+		Running: running,
+		Logs:    []byte(logs),
+		Environ: []string{"INFISICAL_TOKEN=gwe" + "_" + fakePassword, "LOG_LEVEL=info"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.LogLines != 3 || summary.DroppedLogLines != 1 {
+		t.Fatalf("summary = %+v", summary)
+	}
+
+	reader, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents := map[string]string{}
+	for _, f := range reader.File {
+		rc, _ := f.Open()
+		data, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		contents[f.Name] = string(data)
+	}
+	for _, name := range []string{"MANIFEST.txt", "doctor.json", "doctor.txt", "host.json", "env.json", "status.json", "logs.jsonl"} {
+		if _, ok := contents[name]; !ok {
+			t.Errorf("bundle is missing %s", name)
+		}
+	}
+	for name, content := range contents {
+		if strings.Contains(content, "gwe_abc") || strings.Contains(content, "BEGIN PRIVATE KEY") {
+			t.Errorf("%s leaks a secret: %s", name, content)
+		}
+	}
+}
+
+func TestDoctorStopsAtTheFirstFailedHop(t *testing.T) {
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := closed.Addr().String()
+	_ = closed.Close()
+
+	report := RunDoctor(context.Background(), DoctorInput{APIURL: "http://" + closedAddr + "/api"})
+	results := map[string]Check{}
+	for _, c := range report.Checks {
+		results[c.ID] = c
+	}
+
+	if c := results["infisical_tcp"]; c.Result != CheckFail || c.Kind != FailureKindTCPRefused {
+		t.Errorf("infisical_tcp = %+v", c)
+	}
+	if c := results["infisical_api"]; c.Result != CheckSkip {
+		t.Errorf("infisical_api = %+v", c)
+	}
+	if _, ran := results["clock_skew"]; ran {
+		t.Error("clock_skew should not run when Infisical is unreachable")
+	}
+}
+
+func TestSocketDiscovery(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a non-root unix user")
+	}
+	t.Setenv("HOME", t.TempDir())
+	base, err := os.MkdirTemp("/tmp", "gwd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	oldBase := shortSocketBase
+	shortSocketBase = base
+	t.Cleanup(func() { shortSocketBase = oldBase })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go ServeSocket(ctx, "gw-a", func() StatusResponse {
+		return StatusResponse{Gateway: GatewayInfo{Name: "gw-a"}}
+	}, NewLogBuffer(10))
+
+	var path string
+	for i := 0; i < 50 && path == ""; i++ {
+		path, _ = FindSocket("gw-a")
+		time.Sleep(20 * time.Millisecond)
+	}
+	if path == "" {
+		t.Fatal("the running gateway's socket was not found")
+	}
+	info, statErr := os.Stat(path)
+	if statErr != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("socket mode = %v, %v", info.Mode().Perm(), statErr)
+	}
+
+	stale := filepath.Join(filepath.Dir(path), socketPrefix+"crashed"+socketSuffix)
+	if err := os.WriteFile(stale, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := FindSocket(""); err != nil || found != path {
+		t.Fatalf("FindSocket(\"\") = %q, %v; a stale socket should be ignored", found, err)
+	}
+	status, err := NewSocketClient(path).Status()
+	if err != nil || status.Gateway.Name != "gw-a" {
+		t.Fatalf("status = %+v, %v", status, err)
+	}
+	if _, err := FindSocket("gw-b"); !errors.Is(err, ErrNoRunningGateway) {
+		t.Fatalf("FindSocket(gw-b) err = %v", err)
+	}
+}
+
+func TestSocketPathStaysShort(t *testing.T) {
+	path := socketPathIn("/"+strings.Repeat("d", 80), strings.Repeat("long-gateway-name", 4))
+	if len(path) > maxSocketPathLength || !strings.HasSuffix(path, socketSuffix) {
+		t.Fatalf("path %q is too long", path)
+	}
+}
+
+func TestCheckPrivateDirRefusesSharedDirs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permissions")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if checkPrivateDir(dir) == nil {
+		t.Fatal("a world-writable directory should be refused")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDoctorRunningGatewayChecks(t *testing.T) {
+	soon := time.Now().Add(18 * time.Hour)
+	running := &StatusResponse{
+		Gateway: GatewayInfo{Name: "gw", ListenAddress: "gw.example.com:16498", BindAddress: "0.0.0.0:16499", DirectListening: true, ServerCertificateNotAfter: &soon},
+		Status: Status{
+			Transports:          map[Transport]TransportState{TransportAPI: {Connected: true}},
+			InfisicalProbeError: &TransportError{Kind: FailureKindUnknown, Message: "connect ECONNREFUSED 10.0.0.1:16498", At: time.Now()},
+		},
+	}
+	t.Setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
+	report := RunDoctor(context.Background(), DoctorInput{APIURL: "https://infisical.invalid/api", Running: running})
+	results := map[string]Check{}
+	for _, c := range report.Checks {
+		results[c.ID] = c
+	}
+	if c := results["infisical_to_gateway"]; c.Result != CheckFail || !strings.Contains(c.Hint, "gw.example.com:16498") {
+		t.Errorf("infisical_to_gateway = %+v", c)
+	}
+	if results["direct_bind_port"].Result != CheckWarn {
+		t.Errorf("direct_bind_port = %+v", results["direct_bind_port"])
+	}
+	if results["server_certificate"].Result != CheckPass {
+		t.Errorf("a certificate with 18h left is normal: %+v", results["server_certificate"])
+	}
+	if results["infisical_dns"].Result != CheckSkip {
+		t.Errorf("DNS should be left to the proxy: %+v", results["infisical_dns"])
+	}
+	if report.Summary.Failed == 0 || !report.Failed() {
+		t.Errorf("summary = %+v", report.Summary)
+	}
+
+	missing := RunDoctor(context.Background(), DoctorInput{APIURL: "https://infisical.invalid/api", RequestedName: "gw-x"})
+	if missing.Checks[0].ID != "gateway_running" || missing.Checks[0].Result != CheckFail {
+		t.Errorf("a named gateway that is not running should fail: %+v", missing.Checks[0])
+	}
+}

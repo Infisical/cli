@@ -1,0 +1,225 @@
+package cmd
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/Infisical/infisical-merge/packages/config"
+	gatewayv2 "github.com/Infisical/infisical-merge/packages/gateway-v2"
+	"github.com/Infisical/infisical-merge/packages/gateway-v2/diagnostics"
+	"github.com/Infisical/infisical-merge/packages/util"
+	"github.com/spf13/cobra"
+)
+
+var gatewayDoctorCmd = &cobra.Command{
+	Use:   "doctor [name]",
+	Short: "Check this host's connection to Infisical and the gateway's relay",
+	Long: `Check this host's connection to Infisical and the gateway's relay, one hop at a time, and print what to fix.
+
+Run it on the gateway's host, or inside its container. When a gateway is running, doctor also reports that gateway's
+own view of each connection, including whether Infisical could connect back to it. It needs no token and works even
+when the gateway cannot reach Infisical. It exits with status 1 when a check fails.`,
+	Example: `infisical gateway doctor
+  infisical gateway doctor my-gateway
+  infisical gateway doctor --domain=https://infisical.example.com --relay-host=relay.example.com`,
+	DisableFlagsInUseLine: true,
+	Args:                  cobra.MaximumNArgs(1),
+	Run: func(cmd *cobra.Command, args []string) {
+		output, _ := cmd.Flags().GetString("output")
+		if !strings.EqualFold(output, "json") && !strings.EqualFold(output, "text") {
+			exitWithError(cmd, &util.CLIError{Code: errCodeInvalidFlagValue,
+				Message: "--output must be text or json.",
+				Next:    []util.NextStep{{Purpose: "To print the checks as JSON", Command: cmd.CommandPath() + " -o json"}}})
+		}
+
+		report, _, _, err := runGatewayDoctor(cmd, args)
+		if err != nil {
+			exitWithError(cmd, err)
+		}
+
+		if strings.EqualFold(output, "json") {
+			encoder := json.NewEncoder(cmd.OutOrStdout())
+			encoder.SetIndent("", "  ")
+			_ = encoder.Encode(report)
+		} else {
+			fmt.Fprint(cmd.OutOrStdout(), diagnostics.RenderDoctor(report))
+		}
+
+		if report.Failed() {
+			exitProcess(1)
+		}
+	},
+}
+
+var gatewayDiagnosticsCmd = &cobra.Command{
+	Use:   "diagnostics [name]",
+	Short: "Write a diagnostics bundle to attach to a support ticket",
+	Long: `Write a zip with the results of infisical gateway doctor, the running gateway's recent logs and its view of each
+connection, host details and this command's environment variables that a gateway reads. Tokens, keys, passwords,
+credentials and the queries and commands run against targets are removed, and MANIFEST.txt in the zip describes each
+file. Nothing is uploaded.
+
+Run it on the gateway's host, or inside its container.`,
+	Example: `infisical gateway diagnostics
+  infisical gateway diagnostics my-gateway --output-file=/tmp/gateway-diagnostics.zip`,
+	DisableFlagsInUseLine: true,
+	Args:                  cobra.MaximumNArgs(1),
+	Run: func(cmd *cobra.Command, args []string) {
+		report, running, runningErr, err := runGatewayDoctor(cmd, args)
+		if err != nil {
+			exitWithError(cmd, err)
+		}
+
+		gatewayName := ""
+		if len(args) == 1 {
+			gatewayName = args[0]
+		} else if running != nil {
+			gatewayName = running.Gateway.Name
+		}
+
+		path, _ := cmd.Flags().GetString("output-file")
+		pathGiven := path != ""
+		if !pathGiven {
+			path = diagnostics.DefaultBundleName(gatewayName)
+		}
+
+		var logs []byte
+		if running != nil {
+			socketPath, _ := diagnostics.FindSocket(running.Gateway.Name)
+			if socketPath != "" {
+				logs, err = diagnostics.NewSocketClient(socketPath).Logs()
+				if err != nil {
+					util.PrintWarningWithWriter(fmt.Sprintf("Unable to read the gateway's logs: %v. The bundle has no logs.", err), cmd.ErrOrStderr())
+				}
+			}
+		}
+
+		file, err := diagnostics.CreateBundleFile(path)
+		if err != nil && !pathGiven {
+			// The working directory of a container or service is often read-only.
+			path = filepath.Join(os.TempDir(), path)
+			file, err = diagnostics.CreateBundleFile(path)
+		}
+		if err != nil {
+			exitWithError(cmd, &util.CLIError{Code: errCodeInvalidFlagValue, Cause: err,
+				Message: fmt.Sprintf("Unable to create %s: %s.", quotedPath(path), pathErrorReason(err)),
+				Next:    []util.NextStep{bundleElsewhere(cmd)}})
+		}
+
+		summary, writeErr := diagnostics.WriteBundle(file, diagnostics.BundleInput{
+			Doctor:     report,
+			Running:    running,
+			RunningErr: runningErr,
+			Logs:       logs,
+			Environ:    os.Environ(),
+		})
+		if writeErr == nil {
+			diagnostics.ChownToSudoUser(file)
+		}
+		closeErr := file.Close()
+		if writeErr != nil || closeErr != nil {
+			_ = os.Remove(path)
+			bundleErr := errors.Join(writeErr, closeErr)
+			exitWithError(cmd, &util.CLIError{Code: errCodeInvalidFlagValue, Cause: bundleErr,
+				Message: fmt.Sprintf("Unable to write %s: %s.", quotedPath(path), pathErrorReason(bundleErr)),
+				Next:    []util.NextStep{bundleElsewhere(cmd)}})
+		}
+
+		absolute, _ := filepath.Abs(path)
+		out := cmd.ErrOrStderr()
+		fmt.Fprintf(out, "Wrote %s\n", absolute)
+		fmt.Fprintf(out, "  Files: %s\n", strings.Join(summary.Files, ", "))
+		if running != nil {
+			fmt.Fprintf(out, "  Logs: %d lines", summary.LogLines)
+			if summary.DroppedLogLines > 0 {
+				fmt.Fprintf(out, " (%d dropped because they were not JSON)", summary.DroppedLogLines)
+			}
+			fmt.Fprintln(out)
+		} else {
+			fmt.Fprintf(out, "  No running gateway found (%s), so the bundle has no logs or live status.\n", runningErr)
+		}
+		fmt.Fprintln(out, "Review MANIFEST.txt in the zip, then attach the file to your support ticket. Nothing was uploaded.")
+	},
+}
+
+func runGatewayDoctor(cmd *cobra.Command, args []string) (diagnostics.DoctorReport, *diagnostics.StatusResponse, string, error) {
+	gatewayName := ""
+	if len(args) == 1 {
+		gatewayName = args[0]
+	}
+
+	running, runningErr, err := findRunningGateway(cmd, gatewayName)
+	if err != nil {
+		return diagnostics.DoctorReport{}, nil, "", err
+	}
+
+	apiURL := config.INFISICAL_URL
+	apiURLSource := "--domain"
+	if !config.INFISICAL_DOMAIN_EXPLICITLY_SET {
+		apiURLSource = "the CLI default; pass --domain to check your instance"
+		switch {
+		case running != nil && running.Gateway.Domain != "":
+			apiURL = running.Gateway.Domain
+			apiURLSource = "the running gateway"
+		case gatewayName != "":
+			if stored, _ := gatewayv2.LoadStoredDomain(gatewayName); stored != "" {
+				apiURL = stored
+				apiURLSource = "the gateway's stored configuration"
+			}
+		}
+	}
+
+	relayHost, _ := cmd.Flags().GetString("relay-host")
+	report := diagnostics.RunDoctor(cmd.Context(), diagnostics.DoctorInput{
+		APIURL:        util.AppendAPIEndpoint(apiURL),
+		APIURLSource:  apiURLSource,
+		RelayHost:     relayHost,
+		RequestedName: gatewayName,
+		Running:       running,
+		RunningErr:    runningErr,
+	})
+	return report, running, runningErr, nil
+}
+
+func findRunningGateway(cmd *cobra.Command, gatewayName string) (*diagnostics.StatusResponse, string, error) {
+	socketPath, err := diagnostics.FindSocket(gatewayName)
+	var multiple *diagnostics.MultipleGatewaysError
+	switch {
+	case errors.As(err, &multiple):
+		return nil, "", &util.CLIError{Code: errCodeInvalidArgument,
+			Message: fmt.Sprintf("More than one gateway runs on this host (%s), so name the one to check.", strings.Join(multiple.Names, ", ")),
+			Next: []util.NextStep{{Purpose: "To check one of them",
+				Command: cmd.CommandPath() + " " + util.SuggestedValue(multiple.Names[0], "name")}}}
+	case err != nil:
+		return nil, fmt.Sprintf("no gateway socket in %s", diagnostics.SearchedDirs()), nil
+	}
+
+	status, err := diagnostics.NewSocketClient(socketPath).Status()
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), "permission denied") {
+			return nil, fmt.Sprintf("%s is not readable by this user; run as the gateway's user, usually with sudo", socketPath), nil
+		}
+		return nil, fmt.Sprintf("%s did not answer: %v", socketPath, err), nil
+	}
+	return status, "", nil
+}
+
+func init() {
+	gatewayDoctorCmd.Flags().String("relay-host", "", "relay host to check, as host or host:port; overrides the running gateway's relay")
+	gatewayDoctorCmd.Flags().StringP("output", "o", "text", "output format: text or json")
+
+	gatewayDiagnosticsCmd.Flags().String("relay-host", "", "relay host to check, as host or host:port; overrides the running gateway's relay")
+	gatewayDiagnosticsCmd.Flags().String("output-file", "", "path of the zip to write (defaults to infisical-gateway-diagnostics-<name>-<time>.zip in the current directory)")
+
+	gatewayCmd.AddCommand(gatewayDoctorCmd)
+	gatewayCmd.AddCommand(gatewayDiagnosticsCmd)
+}
+
+func bundleElsewhere(cmd *cobra.Command) util.NextStep {
+	return util.NextStep{Purpose: "To write the bundle somewhere else",
+		Command: cmd.CommandPath() + " --output-file=" + filepath.Join(os.TempDir(), "infisical-gateway-diagnostics.zip")}
+}
