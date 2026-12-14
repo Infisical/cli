@@ -2,6 +2,10 @@
 
 package diagnostics
 
+import "os"
+
 func checkPrivateDir(string) error { return nil }
 
-func ChownToSudoUser(string) {}
+func ChownToSudoUser(*os.File) {}
+
+func isTrustedSocket(string) bool { return true }

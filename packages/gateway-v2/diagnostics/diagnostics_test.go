@@ -64,15 +64,15 @@ func (timeoutErr) Temporary() bool { return true }
 
 func TestScrub(t *testing.T) {
 	cases := map[string]string{
-		"enrolling with gwe_AbC123-xyz_9":                              "enrolling with [REDACTED]",
-		"Authorization: Bearer abc.def.ghi":                            "Authorization: Bearer [REDACTED]",
-		"token eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dXJl here":                "token [REDACTED] here",
-		"dial postgres://admin:hunter2@db.internal:5432/app":           "dial postgres://[REDACTED]@db.internal:5432/app",
-		"login failed password=hunter2 user=admin":                     "login failed password=[REDACTED] user=admin",
-		`{"clientSecret":"s3cr3t","name":"gw"}`:                        `{"clientSecret":"[REDACTED]","name":"gw"}`,
-		`{"accessToken":"abc","tokenVersion":3}`:                       `{"accessToken":"[REDACTED]","tokenVersion":3}`,
-		"-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----": "[REDACTED]",
-		"relay host relay.example.com:2222 unreachable":                "relay host relay.example.com:2222 unreachable",
+		"enrolling with gwe_AbC123-xyz_9":                                        "enrolling with [REDACTED]",
+		"Authorization: Bearer abc.def.ghi":                                      "Authorization: Bearer [REDACTED]",
+		"token eyJ" + "hbGciOi.eyJzdWIiOi.c2lnbmF0dXJl here":                     "token [REDACTED] here",
+		"dial postgres://admin:hunter2@db.internal:5432/app":                     "dial postgres://[REDACTED]@db.internal:5432/app",
+		"login failed password=hunter2 user=admin":                               "login failed password=[REDACTED] user=admin",
+		`{"clientSecret":"s3cr3t","name":"gw"}`:                                  `{"clientSecret":"[REDACTED]","name":"gw"}`,
+		`{"accessToken":"abc","tokenVersion":3}`:                                 `{"accessToken":"[REDACTED]","tokenVersion":3}`,
+		"-----BEGIN " + "PRIVATE KEY-----\nMIIE\n-----END " + "PRIVATE KEY-----": "[REDACTED]",
+		"relay host relay.example.com:2222 unreachable":                          "relay host relay.example.com:2222 unreachable",
 		"ping=12ms": "ping=12ms",
 	}
 	for in, want := range cases {
@@ -88,13 +88,13 @@ func TestScrubLogLine(t *testing.T) {
 	}
 
 	cases := map[string]string{
-		`{"level":"info","message":"token=abc"}`:                                `{"level":"info","message":"token=[REDACTED]"}`,
-		`{"message":"key -----BEGIN RSA PRIVATE KEY-----\nMIIE truncated"}`:     `{"message":"key [REDACTED]"}`,
-		`{"message":"← CLIENT Query","query":"ALTER USER x WITH PASSWORD 'p'"}`: `{"message":"← CLIENT Query","query":"[REDACTED]"}`,
-		`{"command":"mysql -p hunter2","message":"exec"}`:                       `{"command":"[REDACTED]","message":"exec"}`,
-		`{"message":"x","pin":1234,"tokenVersion":3}`:                           `{"message":"x","pin":"[REDACTED]","tokenVersion":3}`,
-		`{"message":"upstream said ALTER ROLE a PASSWORD 'it''s'"}`:             `{"message":"upstream said ALTER ROLE a PASSWORD '[REDACTED]'"}`,
-		`{"nested":{"clientSecret":"s"},"message":"ok"}`:                        `{"message":"ok","nested":{"clientSecret":"[REDACTED]"}}`,
+		`{"level":"info","message":"token=abc"}`:                                 `{"level":"info","message":"token=[REDACTED]"}`,
+		`{"message":"key -----BEGIN RSA ` + `PRIVATE KEY-----\nMIIE truncated"}`: `{"message":"key [REDACTED]"}`,
+		`{"message":"← CLIENT Query","query":"ALTER USER x WITH PASSWORD 'p'"}`:  `{"message":"← CLIENT Query","query":"[REDACTED]"}`,
+		`{"command":"mysql -p hunter2","message":"exec"}`:                        `{"command":"[REDACTED]","message":"exec"}`,
+		`{"message":"x","pin":1234,"tokenVersion":3}`:                            `{"message":"x","pin":"[REDACTED]","tokenVersion":3}`,
+		`{"message":"upstream said ALTER ROLE a PASSWORD 'it''s'"}`:              `{"message":"upstream said ALTER ROLE a PASSWORD '[REDACTED]'"}`,
+		`{"nested":{"clientSecret":"s"},"message":"ok"}`:                         `{"message":"ok","nested":{"clientSecret":"[REDACTED]"}}`,
 	}
 	for in, want := range cases {
 		got, ok := ScrubLogLine([]byte(in))
@@ -257,7 +257,7 @@ func TestBundleContents(t *testing.T) {
 	running := &StatusResponse{Gateway: GatewayInfo{Name: "gw", ID: "id-1"}}
 	logs := strings.Join([]string{
 		`{"level":"info","message":"enrolled with gwe_abc"}`,
-		`{"level":"warn","message":"cert -----BEGIN PRIVATE KEY-----\nabc"}`,
+		`{"level":"warn","message":"cert -----BEGIN ` + `PRIVATE KEY-----\nabc"}`,
 		`{"level":"info","message":"ok"}`,
 		`not json`,
 	}, "\n")

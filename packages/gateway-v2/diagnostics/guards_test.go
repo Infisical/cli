@@ -1,0 +1,28 @@
+package diagnostics
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestScrubLogLineRedactsSessionErrors(t *testing.T) {
+	out, ok := ScrubLogLine([]byte(`{"level":"debug","sessionID":"s1","error":"invalid input syntax for type integer: \"confidential-value\"","notice":"value confidential-value","message":"→ SERVER ErrorResponse"}`))
+	if !ok || strings.Contains(string(out), "confidential-value") {
+		t.Fatalf("target data survived scrubbing: %s", out)
+	}
+	out, ok = ScrubLogLine([]byte(`{"level":"warn","error":"dial tcp 10.0.0.1:2222: connect: connection refused"}`))
+	if !ok || !strings.Contains(string(out), "connection refused") {
+		t.Fatalf("a gateway error outside a session should be kept: %s", out)
+	}
+}
+
+func TestDisplayNameHidesUnsafeNames(t *testing.T) {
+	if got := displayName("my-gateway"); got != `"my-gateway"` {
+		t.Fatalf("displayName(my-gateway) = %s", got)
+	}
+	for _, name := range []string{"", "pass word", "abc$def", strings.Repeat("a", 65)} {
+		if got := displayName(name); got != "" {
+			t.Fatalf("displayName(%q) echoed the name: %s", name, got)
+		}
+	}
+}

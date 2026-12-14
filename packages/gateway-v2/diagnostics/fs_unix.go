@@ -5,6 +5,7 @@ package diagnostics
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"syscall"
 )
@@ -31,14 +32,60 @@ func checkPrivateDir(dir string) error {
 	return nil
 }
 
-func ChownToSudoUser(path string) {
+func sudoUID() (int, bool) {
 	if os.Geteuid() != 0 {
+		return 0, false
+	}
+	uid, err := strconv.Atoi(os.Getenv("SUDO_UID"))
+	return uid, err == nil
+}
+
+func ownerOf(info os.FileInfo) (int, bool) {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return int(stat.Uid), true
+}
+
+// Another local user can plant a socket in a /tmp directory, so only sockets this user, root or the sudo caller own count.
+func isTrustedSocket(path string) bool {
+	trusted := map[int]bool{os.Geteuid(): true, 0: true}
+	if uid, ok := sudoUID(); ok {
+		trusted[uid] = true
+	}
+	dirInfo, err := os.Lstat(filepath.Dir(path))
+	if err != nil || !dirInfo.IsDir() || dirInfo.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	if owner, ok := ownerOf(dirInfo); !ok || !trusted[owner] {
+		return false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	owner, ok := ownerOf(info)
+	return ok && trusted[owner]
+}
+
+// Chowns the open file rather than its path, and only into a directory the sudo caller owns, so no symlink or
+// privileged location can be handed to them.
+func ChownToSudoUser(file *os.File) {
+	uid, ok := sudoUID()
+	if !ok {
 		return
 	}
-	uid, uidErr := strconv.Atoi(os.Getenv("SUDO_UID"))
-	gid, gidErr := strconv.Atoi(os.Getenv("SUDO_GID"))
-	if uidErr != nil || gidErr != nil {
+	gid, err := strconv.Atoi(os.Getenv("SUDO_GID"))
+	if err != nil {
 		return
 	}
-	_ = os.Chown(path, uid, gid)
+	dirInfo, err := os.Lstat(filepath.Dir(file.Name()))
+	if err != nil || !dirInfo.IsDir() {
+		return
+	}
+	if owner, ok := ownerOf(dirInfo); !ok || owner != uid {
+		return
+	}
+	_ = file.Chown(uid, gid)
 }

@@ -32,7 +32,8 @@ when the gateway cannot reach Infisical. It exits with status 1 when a check fai
 		output, _ := cmd.Flags().GetString("output")
 		if !strings.EqualFold(output, "json") && !strings.EqualFold(output, "text") {
 			exitWithError(cmd, &util.CLIError{Code: errCodeInvalidFlagValue,
-				Message: fmt.Sprintf("--output must be text or json, not %q.", output)})
+				Message: "--output must be text or json.",
+				Next:    []util.NextStep{{Purpose: "To print the checks as JSON", Command: cmd.CommandPath() + " -o json"}}})
 		}
 
 		report, _, _, err := runGatewayDoctor(cmd, args)
@@ -105,7 +106,8 @@ Run it on the gateway's host, or inside its container.`,
 		}
 		if err != nil {
 			exitWithError(cmd, &util.CLIError{Code: errCodeInvalidFlagValue, Cause: err,
-				Message: fmt.Sprintf("Unable to create %s: %v. Pass a path that does not exist yet in a directory you can write to with --output-file.", path, err)})
+				Message: fmt.Sprintf("Unable to create %s: %s.", quotedPath(path), pathErrorReason(err)),
+				Next:    []util.NextStep{bundleElsewhere(cmd)}})
 		}
 
 		summary, writeErr := diagnostics.WriteBundle(file, diagnostics.BundleInput{
@@ -115,14 +117,17 @@ Run it on the gateway's host, or inside its container.`,
 			Logs:       logs,
 			Environ:    os.Environ(),
 		})
+		if writeErr == nil {
+			diagnostics.ChownToSudoUser(file)
+		}
 		closeErr := file.Close()
 		if writeErr != nil || closeErr != nil {
 			_ = os.Remove(path)
 			bundleErr := errors.Join(writeErr, closeErr)
 			exitWithError(cmd, &util.CLIError{Code: errCodeInvalidFlagValue, Cause: bundleErr,
-				Message: fmt.Sprintf("Unable to write %s: %v. Pass another path with --output-file.", path, bundleErr)})
+				Message: fmt.Sprintf("Unable to write %s: %s.", quotedPath(path), pathErrorReason(bundleErr)),
+				Next:    []util.NextStep{bundleElsewhere(cmd)}})
 		}
-		diagnostics.ChownToSudoUser(path)
 
 		absolute, _ := filepath.Abs(path)
 		out := cmd.ErrOrStderr()
@@ -212,4 +217,9 @@ func init() {
 
 	gatewayCmd.AddCommand(gatewayDoctorCmd)
 	gatewayCmd.AddCommand(gatewayDiagnosticsCmd)
+}
+
+func bundleElsewhere(cmd *cobra.Command) util.NextStep {
+	return util.NextStep{Purpose: "To write the bundle somewhere else",
+		Command: cmd.CommandPath() + " --output-file=" + filepath.Join(os.TempDir(), "infisical-gateway-diagnostics.zip")}
 }

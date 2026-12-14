@@ -48,6 +48,8 @@ type GatewayInfo struct {
 type StatusResponse struct {
 	Gateway GatewayInfo `json:"gateway"`
 	Status  Status      `json:"status"`
+	// Kept out of Status, which the heartbeat sends and older Infisical releases read strictly.
+	HeartbeatAcceptedAt *time.Time `json:"heartbeatAcceptedAt,omitempty"`
 }
 
 const rootSocketDir = "/var/run/infisical"
@@ -80,8 +82,19 @@ func searchDirs() []string {
 		if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
 			dirs = append(dirs, filepath.Join(u.HomeDir, ".infisical", "run"))
 		}
+		if uid := os.Getenv("SUDO_UID"); uid != "" {
+			dirs = append(dirs, filepath.Join(shortSocketBase, "infisical-"+uid))
+		}
 	}
-	return dirs
+	seen := map[string]bool{}
+	unique := dirs[:0]
+	for _, dir := range dirs {
+		if !seen[dir] {
+			seen[dir] = true
+			unique = append(unique, dir)
+		}
+	}
+	return unique
 }
 
 func socketName(gatewayName string) string {
@@ -195,6 +208,9 @@ func FindSocket(gatewayName string) (string, error) {
 				}
 				continue
 			}
+			if !isTrustedSocket(path) {
+				continue
+			}
 			if isLive(path) {
 				return path, nil
 			}
@@ -212,7 +228,7 @@ func FindSocket(gatewayName string) (string, error) {
 	for _, dir := range searchDirs() {
 		matches, _ := filepath.Glob(filepath.Join(dir, socketPrefix+"*"+socketSuffix))
 		for _, match := range matches {
-			if isLive(match) {
+			if isTrustedSocket(match) && isLive(match) {
 				live = append(live, match)
 			}
 		}

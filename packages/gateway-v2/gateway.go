@@ -68,6 +68,8 @@ const heartbeatKickMinInterval = 30 * time.Second
 
 const clockSkewMaxRoundTrip = 2 * time.Second
 
+const bindFailureReportTimeout = 10 * time.Second
+
 var errRelayConnectionClosed = errors.New("the relay closed the connection")
 
 // Kept off the heartbeat because that handler probes back through the relay and writes to the
@@ -879,8 +881,17 @@ func (g *Gateway) startDirectListener(ctx context.Context, fatal chan<- error) e
 	listener, err := net.Listen("tcp", bindAddress)
 	if err != nil {
 		g.diagnostics.RecordDisconnected(diagnostics.TransportDirect, err)
-		// The gateway exits next, so this is the only chance to tell Infisical why.
-		_ = g.sendHeartbeat(nil)
+		// The gateway exits next, so this is the only chance to tell Infisical why; a stalled API must not hold up the exit.
+		reported := make(chan struct{})
+		go func() {
+			_ = g.sendHeartbeat(nil)
+			close(reported)
+		}()
+		select {
+		case <-reported:
+		case <-ctx.Done():
+		case <-time.After(bindFailureReportTimeout):
+		}
 		return fmt.Errorf("failed to listen for direct gateway connections on %s: %w", bindAddress, err)
 	}
 
@@ -1768,5 +1779,5 @@ func (g *Gateway) DiagnosticsStatus() diagnostics.StatusResponse {
 			}
 		}
 	}
-	return diagnostics.StatusResponse{Gateway: info, Status: g.diagnostics.Snapshot()}
+	return diagnostics.StatusResponse{Gateway: info, Status: g.diagnostics.Snapshot(), HeartbeatAcceptedAt: g.diagnostics.HeartbeatAcceptedAt()}
 }

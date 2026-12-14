@@ -63,6 +63,7 @@ type Tracker struct {
 	deployMode DeployMode
 	clockSkew  *int64
 	probeError *TransportError
+	acceptedAt *time.Time
 	transports map[Transport]*TransportState
 	onConnect  func()
 }
@@ -130,9 +131,21 @@ func (t *Tracker) RecordInfisicalProbe(message string) {
 	defer t.mu.Unlock()
 	if message == "" {
 		t.probeError = nil
+		now := time.Now().UTC()
+		t.acceptedAt = &now
 		return
 	}
 	t.probeError = &TransportError{Kind: FailureKindUnknown, Message: truncate(Scrub(message)), At: time.Now().UTC()}
+}
+
+func (t *Tracker) HeartbeatAcceptedAt() *time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.acceptedAt == nil {
+		return nil
+	}
+	at := *t.acceptedAt
+	return &at
 }
 
 func (t *Tracker) RecordClockSkew(skew time.Duration) {

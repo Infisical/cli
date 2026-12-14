@@ -208,7 +208,10 @@ func checkRunning(in DoctorInput) Check {
 		c.Detail = "No running gateway found on this host, so only network checks ran."
 		if in.RequestedName != "" {
 			c.Result = CheckFail
-			c.Detail = fmt.Sprintf("No gateway named %q is running on this host", in.RequestedName)
+			c.Detail = "No gateway with that name is running on this host"
+			if shown := displayName(in.RequestedName); shown != "" {
+				c.Detail = fmt.Sprintf("No gateway named %s is running on this host", shown)
+			}
 		}
 		if in.RunningErr != "" {
 			c.Detail += " (" + in.RunningErr + ")."
@@ -485,12 +488,12 @@ func checkInfisicalProbe(running *StatusResponse) Check {
 		} else {
 			c.Hint += " Check the Gateway to relay result, and that Infisical can reach the relay."
 		}
-	case running.Status.Transports[TransportAPI].Connected:
+	case running.HeartbeatAcceptedAt != nil:
 		c.Result = CheckPass
-		c.Detail = "Infisical accepted the gateway's last heartbeat, so it can connect back."
+		c.Detail = fmt.Sprintf("Infisical accepted the gateway's heartbeat at %s, so it could connect back.", running.HeartbeatAcceptedAt.Format(time.RFC3339))
 	default:
 		c.Result = CheckSkip
-		c.Detail = "The gateway has not reached Infisical yet."
+		c.Detail = "Infisical has not accepted a heartbeat from the gateway yet."
 	}
 	return c
 }
@@ -553,4 +556,17 @@ func failed(c Check, err error, h hop, target string) Check {
 		c.Hint = fmt.Sprintf("Check that this host can reach %s.", target)
 	}
 	return c
+}
+
+// A name typed on the command line can be a pasted secret, so only a plain gateway name is echoed.
+func displayName(name string) string {
+	if len(name) == 0 || len(name) > 64 {
+		return ""
+	}
+	for _, r := range name {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return ""
+		}
+	}
+	return fmt.Sprintf("%q", name)
 }

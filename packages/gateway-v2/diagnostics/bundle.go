@@ -32,6 +32,7 @@ func WriteBundle(w io.Writer, in BundleInput) (BundleSummary, error) {
 	summary := BundleSummary{}
 
 	doctor := in.Doctor
+	doctor.APIURL = Scrub(doctor.APIURL)
 	doctor.Checks = make([]Check, len(in.Doctor.Checks))
 	for i, c := range in.Doctor.Checks {
 		c.Detail = Scrub(c.Detail)
@@ -52,7 +53,7 @@ func WriteBundle(w io.Writer, in BundleInput) (BundleSummary, error) {
 		logs, kept, dropped := scrubLogs(in.Logs)
 		summary.LogLines = kept
 		summary.DroppedLogLines = dropped
-		files = append(files, bundleFile{name: "logs.jsonl", description: fmt.Sprintf("The gateway's last %d log lines, one JSON event per line, with tokens, keys, passwords, credentials in URLs and the queries and commands run against targets replaced by [REDACTED]. %d lines that were not JSON were dropped.", kept, dropped), content: logs})
+		files = append(files, bundleFile{name: "logs.jsonl", description: fmt.Sprintf("The gateway's last %d log lines, one JSON event per line, with tokens, keys, passwords, credentials in URLs, and the queries, commands and target error messages from sessions replaced by [REDACTED]. %d lines that were not JSON were dropped.", kept, dropped), content: logs})
 	}
 
 	manifest := buildManifest(in, files)

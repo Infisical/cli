@@ -35,8 +35,10 @@ func Scrub(text string) string {
 // Fields that carry what a user ran against a target (SQL, shell commands), which can hold passwords in any form.
 var targetDataLogFields = map[string]bool{
 	"query": true, "command": true, "cmd": true, "statement": true, "sql": true, "args": true, "params": true,
-	"body": true, "payload": true,
+	"body": true, "payload": true, "notice": true, "detail": true, "hint": true,
 }
+
+var sessionLogFields = []string{"sessionID", "sessionId", "session_id"}
 
 var secretKeySuffixes = []string{
 	"secret", "password", "passwd", "passphrase", "pwd", "token", "apikey", "api_key", "accesskey", "access_key",
@@ -82,6 +84,15 @@ func ScrubLogLine(line []byte) ([]byte, bool) {
 	}
 	for k, v := range event {
 		event[k] = scrubValue(k, v)
+	}
+	// Inside a session, an error can quote the target's data, such as a value a database refused.
+	for _, field := range sessionLogFields {
+		if _, ok := event[field]; ok {
+			if _, hasErr := event["error"]; hasErr {
+				event["error"] = redacted
+			}
+			break
+		}
 	}
 	out, err := json.Marshal(event)
 	if err != nil {
