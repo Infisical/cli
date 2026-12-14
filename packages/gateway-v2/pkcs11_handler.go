@@ -253,7 +253,7 @@ func wrapPkcs11(module Pkcs11Module, bodyBudget *semaphore.Weighted, fn pkcs11Ha
 			if errors.As(err, &p11Err) {
 				log.Error().Str("code", string(p11Err.Code)).Str("errorMessage", p11Err.Message).Msg("pkcs11: op handler returned typed error")
 				message := safeMessageForCode(p11Err.Code)
-				if p11Err.Code == Pkcs11ErrBadRequest {
+				if p11Err.Code == Pkcs11ErrBadRequest || p11Err.Code == Pkcs11ErrMechanismInvalid {
 					message = p11Err.Message
 				}
 				writeErrorResponse(w, statusForCode(p11Err.Code), p11Err.Code, message)
@@ -363,15 +363,15 @@ func handleSign(module Pkcs11Module, env *pkcs11RequestEnvelope) (any, error) {
 	if len(data) > maxSignDataBytes {
 		return nil, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "Data too large for signing"}
 	}
+	if len(p.Context) > base64.StdEncoding.EncodedLen(maxContextBytes) {
+		return nil, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "context is longer than 255 bytes"}
+	}
 	context, err := base64.StdEncoding.DecodeString(p.Context)
 	if err != nil {
 		return nil, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "context is not valid base64"}
 	}
 	if len(context) > maxContextBytes {
 		return nil, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "context is longer than 255 bytes"}
-	}
-	if len(context) > 0 && p.Mechanism != mechanismMlDsa {
-		return nil, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "context is only supported with CKM_ML_DSA"}
 	}
 	publicKeyDer, err := base64.StdEncoding.DecodeString(p.PublicKey)
 	if err != nil {

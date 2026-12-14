@@ -26,7 +26,7 @@ func mechanismHash(mechanism string) (crypto.Hash, error) {
 	case "CKM_RSA_PKCS", "CKM_ECDSA":
 		return 0, nil
 	}
-	return 0, &Pkcs11Error{Code: Pkcs11ErrMechanismInvalid, Message: fmt.Sprintf("Unsupported mechanism %q", mechanism)}
+	return 0, &Pkcs11Error{Code: Pkcs11ErrMechanismInvalid, Message: fmt.Sprintf("Unsupported mechanism %.64q", mechanism)}
 }
 
 const (

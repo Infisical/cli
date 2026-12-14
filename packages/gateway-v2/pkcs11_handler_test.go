@@ -45,6 +45,7 @@ func TestParseKeyRef(t *testing.T) {
 type noopPkcs11Module struct {
 	signCalled  *bool
 	signContext *[]byte
+	signErr     error
 }
 
 func (noopPkcs11Module) Test(string, []byte) (SlotInfo, error) { return SlotInfo{}, nil }
@@ -59,7 +60,7 @@ func (m noopPkcs11Module) Sign(_ string, _ []byte, _ KeyRef, _ string, _ []byte,
 	if m.signContext != nil {
 		*m.signContext = context
 	}
-	return SignResult{}, nil
+	return SignResult{}, m.signErr
 }
 func (noopPkcs11Module) FindPrivateKeys(string, []byte, string) ([]KeyInfo, error) { return nil, nil }
 func (noopPkcs11Module) SupportsMlDsa() bool                                       { return false }
@@ -133,13 +134,21 @@ func TestSignRejectsInvalidContext(t *testing.T) {
 	for _, tc := range []struct{ name, params, message string }{
 		{"bad base64", `{"keyLabel":"ca-key","mechanism":"CKM_ML_DSA","data":"ZGF0YQ==","context":"not base64!"}`, "context is not valid base64"},
 		{"too long", `{"keyLabel":"ca-key","mechanism":"CKM_ML_DSA","data":"ZGF0YQ==","context":"` + base64.StdEncoding.EncodeToString(make([]byte, maxContextBytes+1)) + `"}`, "context is longer than 255 bytes"},
-		{"wrong mechanism", `{"keyLabel":"ca-key","mechanism":"CKM_ECDSA_SHA384","data":"ZGF0YQ==","context":"Q09NUFNJRw=="}`, "context is only supported with CKM_ML_DSA"},
 	} {
 		signCalled := false
 		code, resp := serveSign(t, noopPkcs11Module{signCalled: &signCalled}, tc.params)
 		if signCalled || code != http.StatusBadRequest || resp.Error.Message != tc.message {
 			t.Fatalf("%s: unexpected response %d %+v (signed: %v)", tc.name, code, resp.Error, signCalled)
 		}
+	}
+}
+
+func TestSignKeepsTheMechanismInvalidMessage(t *testing.T) {
+	message := "The HSM does not support the requested signing parameters, such as an ML-DSA signing context"
+	module := noopPkcs11Module{signErr: &Pkcs11Error{Code: Pkcs11ErrMechanismInvalid, Message: message}}
+	code, resp := serveSign(t, module, `{"keyLabel":"ca-key","mechanism":"CKM_ML_DSA","data":"ZGF0YQ==","context":"Q09NUFNJRw=="}`)
+	if code != http.StatusBadRequest || resp.Error.Message != message {
+		t.Fatalf("expected the mechanism_invalid message to reach the caller, got %d %+v", code, resp.Error)
 	}
 }
 

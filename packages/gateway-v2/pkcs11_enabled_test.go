@@ -4,7 +4,9 @@ package gatewayv2
 
 import (
 	"encoding/binary"
-	"errors"
+	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/miekg/pkcs11"
@@ -47,11 +49,22 @@ func TestMlDsaKeyPairTemplatesSetParameterSet(t *testing.T) {
 }
 
 func TestResolveMechanismMlDsa(t *testing.T) {
-	code, params, err := resolveMechanism(mechanismMlDsa, false)
+	code, params, free, err := resolveMechanism(mechanismMlDsa, false, nil)
 	if err != nil || code != ckmMlDsa || params != nil {
 		t.Fatalf("CKM_ML_DSA must resolve to the pure mechanism with no parameters, got %x %v %v", code, params, err)
 	}
-	_, _, err = resolveMechanism(mechanismMlDsa, true)
+	free()
+	_, _, _, err = resolveMechanism(mechanismMlDsa, true, nil)
+	expectCode(t, err, Pkcs11ErrBadRequest)
+}
+
+func TestResolveMechanismContext(t *testing.T) {
+	code, params, free, err := resolveMechanism(mechanismMlDsa, false, []byte("COMPSIG"))
+	if err != nil || code != ckmMlDsa || len(params) == 0 {
+		t.Fatalf("CKM_ML_DSA with a context must resolve to the context parameters, got %x %v %v", code, params, err)
+	}
+	free()
+	_, _, _, err = resolveMechanism("CKM_ECDSA_SHA384", false, []byte("COMPSIG"))
 	expectCode(t, err, Pkcs11ErrBadRequest)
 }
 
@@ -93,6 +106,9 @@ func TestMlDsaAttributeReadErrorKeepsDeviceFailures(t *testing.T) {
 }
 
 func TestMlDsaContextParamsLayout(t *testing.T) {
+	if runtime.GOOS == "windows" || strconv.IntSize != 64 {
+		t.Skip("asserts the 64-bit Unix layout; Windows packs CK_ULONG as 4 bytes")
+	}
 	params, free := mlDsaContextParams([]byte("COMPSIG"))
 	defer free()
 	if len(params) != 24 {
@@ -110,8 +126,13 @@ func TestMlDsaContextParamsLayout(t *testing.T) {
 }
 
 func TestSignParamRejectionIsReportedAsUnsupported(t *testing.T) {
-	var p11Err *Pkcs11Error
-	if err := mapPkcs11SignError(pkcs11.Error(pkcs11.CKR_MECHANISM_PARAM_INVALID)); !errors.As(err, &p11Err) || p11Err.Code != Pkcs11ErrMechanismInvalid {
-		t.Fatalf("a rejected ML-DSA context must surface as mechanism_invalid, got %v", err)
+	expectCode(t, mapPkcs11SignError(pkcs11.Error(pkcs11.CKR_MECHANISM_PARAM_INVALID)), Pkcs11ErrMechanismInvalid)
+}
+
+func TestUnsupportedMechanismMessageIsBounded(t *testing.T) {
+	_, err := mechanismCode(strings.Repeat("A", 4096), false)
+	expectCode(t, err, Pkcs11ErrMechanismInvalid)
+	if len(err.Error()) > 128 {
+		t.Fatalf("the message must not echo the whole mechanism name, got %d bytes", len(err.Error()))
 	}
 }
