@@ -143,6 +143,8 @@ type credentialRefresher interface {
 type sessionCache struct {
 	resolver     sessionResolver
 	pollInterval func() time.Duration
+	// What logs call this process: "proxy", or "MCP gateway" when serveMCPGateway runs it.
+	runningAs string
 
 	// Concurrent misses for one session share a single resolve rather than each posting to Infisical.
 	inflight singleflight.Group
@@ -193,6 +195,7 @@ func newSessionCache(resolver sessionResolver, pollInterval func() time.Duration
 	return &sessionCache{
 		resolver:        resolver,
 		pollInterval:    pollInterval,
+		runningAs:       runningAs(false),
 		entries:         make(map[string]*sessionEntry),
 		tokens:          make(map[string]string),
 		refused:         make(map[string]refusedEntry),
@@ -638,7 +641,7 @@ func (c *sessionCache) handleRefreshFailure(key string, err error) {
 	// Both drop the entry at once: a rejected proxy token is the operator's kill switch, so nothing cached
 	// may outlive it. Only the reason logged differs.
 	if isProxyTokenRejected(err) {
-		log.Warn().Err(err).Str("sessionId", entry.sessionID).Msg("agent-vault: Infisical rejected this proxy's token, dropping the session")
+		log.Warn().Err(err).Str("sessionId", entry.sessionID).Msg("agent-vault: Infisical rejected this " + c.runningAs + "'s token, dropping the session")
 		c.forgetLocked(key, true)
 		return
 	}

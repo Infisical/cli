@@ -509,6 +509,10 @@ func serve(opts Options, s startup) error {
 			return err
 		}
 		ps.mcpCache = newSessionCache(mcpResolver, ps.pollInterval)
+		for _, c := range []*sessionCache{ps.cache, ps.mcpCache} {
+			c.runningAs = runningAs(true)
+		}
+		ps.sessionLogs.runningAs = runningAs(true)
 		ps.mcp = newMCPEndpoint(ps)
 		return serveMCPGateway(opts, s, ps)
 	}
