@@ -1083,3 +1083,33 @@ func TestFilterKeepsTheNamesAnErrorStatesButNotTheKeyValues(t *testing.T) {
 		"collection: crm.scores index: [MASKED] dup key: { rank: [MASKED] }", str(out, "errmsg"))
 	require.True(t, isNull(t, out, "keyValue", "rank"))
 }
+
+func TestFilterHidesValuesInTheErrorOfAnExplainedQuery(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name")})
+	command := marshal(t, bson.D{
+		{Key: "explain", Value: bson.D{
+			{Key: "find", Value: "customers"},
+			{Key: "filter", Value: bson.D{{Key: "$expr", Value: bson.D{{Key: "$eq", Value: bson.A{
+				bson.D{{Key: "$toInt", Value: "$ssn"}}, int32(1),
+			}}}}}},
+			{Key: "comment", Value: "123 45 6789"},
+		}},
+		{Key: "verbosity", Value: "executionStats"},
+	})
+	reply := marshal(t, bson.D{
+		{Key: "queryPlanner", Value: bson.D{{Key: "namespace", Value: "crm.customers"}}},
+		{Key: "executionStats", Value: bson.D{
+			{Key: "executionSuccess", Value: false},
+			{Key: "errorMessage", Value: "Failed to parse number '123-45-6789' in $convert with no onError value: " +
+				"Did not consume whole string."},
+			{Key: "errorCode", Value: int32(241)},
+		}},
+		{Key: "ok", Value: 1.0},
+	})
+
+	out, _, err := f.filterReply("explain", "crm", command, reply)
+	require.NoError(t, err)
+	require.Equal(t, "Failed to parse number '[MASKED]' in $convert with no onError value: Did not consume whole string.",
+		str(out, "executionStats", "errorMessage"))
+	require.Equal(t, "crm.customers", str(out, "queryPlanner", "namespace"))
+}

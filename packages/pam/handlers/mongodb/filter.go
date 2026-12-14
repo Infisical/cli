@@ -158,9 +158,14 @@ func (f *responseFilter) filterReply(cmdName, dbName string, command, reply bson
 			}
 		case elem.Key == "errmsg", elem.Key == "keyValue", elem.Key == "errInfo", replyProtocolFields[elem.Key]:
 			// filterError masks the error fields below, and drivers act on the protocol ones.
-		case f.masker != nil:
-			// Any other field can quote stored values, such as getLog's lines or the query in an explain plan.
-			body[i].Value = f.maskStrings(elem.Value)
+		default:
+			if f.rules != nil {
+				body[i].Value = maskErrorMessages(elem.Value)
+			}
+			if f.masker != nil {
+				// Any other field can quote stored values, such as getLog's lines or the query in an explain plan.
+				body[i].Value = f.maskStrings(body[i].Value)
+			}
 		}
 	}
 	body = f.filterError(body)
@@ -483,6 +488,28 @@ func (f *responseFilter) maskStrings(value any) any {
 	case bson.A:
 		for i, element := range v {
 			v[i] = f.maskStrings(element)
+		}
+		return v
+	}
+	return value
+}
+
+// maskErrorMessages hides the values in the errorMessage that an explain plan's execution stats give for a query that
+// failed while running, which can quote any document the query read.
+func maskErrorMessages(value any) any {
+	switch v := value.(type) {
+	case bson.D:
+		for i, elem := range v {
+			if message, ok := elem.Value.(string); ok && elem.Key == "errorMessage" {
+				v[i].Value = masking.MaskMessage(message)
+			} else {
+				v[i].Value = maskErrorMessages(elem.Value)
+			}
+		}
+		return v
+	case bson.A:
+		for i, element := range v {
+			v[i] = maskErrorMessages(element)
 		}
 		return v
 	}
