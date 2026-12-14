@@ -16,6 +16,7 @@ import (
 	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/Infisical/infisical-merge/packages/config"
 	gatewayv2 "github.com/Infisical/infisical-merge/packages/gateway-v2"
+	"github.com/Infisical/infisical-merge/packages/gateway-v2/diagnostics"
 	"github.com/Infisical/infisical-merge/packages/pam/session"
 	"github.com/Infisical/infisical-merge/packages/util"
 	"github.com/go-resty/resty/v2"
@@ -118,6 +119,9 @@ var gatewayStartCmd = &cobra.Command{
 		return gatewayv2.MaybeExecPkcs11Launcher(pkcs11ModulePath, os.Args)
 	},
 	Run: func(cmd *cobra.Command, args []string) {
+		logBuffer := diagnostics.NewLogBuffer(diagnostics.DefaultLogBufferLines)
+		teeLogs(logBuffer)
+
 		enrollMethod, _ := cmd.Flags().GetString("enroll-method")
 		// Fall back to env var for systemd-managed runs where flags aren't set.
 		if enrollMethod == "" {
@@ -459,6 +463,8 @@ var gatewayStartCmd = &cobra.Command{
 
 		ctx, cancelCmd := context.WithCancel(cmd.Context())
 		defer cancelCmd()
+
+		go diagnostics.ServeSocket(ctx, gatewayName, gatewayInstance.DiagnosticsStatus, logBuffer)
 
 		go func() {
 			<-sigCh

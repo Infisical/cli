@@ -383,15 +383,26 @@ func initLogOutput() {
 	switch strings.ToLower(format) {
 	case "json":
 		// Raw JSON output - zerolog default without ConsoleWriter
+		logOutput = w
 		log.Logger = zerolog.New(w).With().Timestamp().Logger()
 	case "plain":
 		// Plain text without colors
-		log.Logger = log.Output(GetLoggerConfig(w, true))
+		logOutput = GetLoggerConfig(w, true)
+		log.Logger = log.Output(logOutput)
 	default: // "console"
 		// Colored console output, disable only if explicitly requested via NO_COLOR
 		noColor := shouldDisableColor()
-		log.Logger = log.Output(GetLoggerConfig(w, noColor))
+		logOutput = GetLoggerConfig(w, noColor)
+		log.Logger = log.Output(logOutput)
 	}
+}
+
+// The writer initLogOutput chose, kept so a command can copy its log events elsewhere as well.
+var logOutput io.Writer = os.Stderr
+
+// teeLogs also sends every log event, as raw zerolog JSON, to extra.
+func teeLogs(extra io.Writer) {
+	log.Logger = log.Logger.Output(zerolog.MultiLevelWriter(logOutput, extra))
 }
 
 // shouldDisableColor returns true if ANSI color codes should be disabled.
