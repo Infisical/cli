@@ -253,6 +253,7 @@ func (p *PostgresProxy) noticeNulledValues() {
 
 func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.BackendMessage {
 	if ready, ok := msg.(*pgproto3.ReadyForQuery); ok {
+		p.started = true
 		p.discarding = false
 		p.resetRowCount()
 		p.countedPortal = nil
@@ -529,20 +530,30 @@ func (p *PostgresProxy) maskErrorFields(e *pgproto3.ErrorResponse) {
 	}
 }
 
-// maskMessageWords hides the values a message quotes, keeping the server's own words and the client's. A message
-// raised inside a function says where it ran, and its text and object names can be anything the function built,
-// such as a RAISE of each row it read, so it keeps only the server's words.
+// maskMessageWords hides the values a message quotes, keeping the server's own words and the names of the objects
+// it's about. The client's words count only when the message can't quote a row: the server points at a position in a
+// statement it couldn't make sense of, it couldn't read a bind parameter, it refused access to an object that exists,
+// or the session hasn't started. Any other message can quote a row, and a client could send guesses at the row's
+// values to have them shown. A message raised inside a function says where it ran, and its text and object names can
+// be anything the function built, such as a RAISE of each row it read, so it keeps only the server's words.
 func (p *PostgresProxy) maskMessageWords(e *pgproto3.ErrorResponse) {
 	text := []*string{&e.Message, &e.Detail, &e.Hint, &e.Where, &e.InternalQuery}
 	names := []*string{&e.SchemaName, &e.TableName, &e.ColumnName, &e.DataTypeName, &e.ConstraintName}
 	var known []masking.KnownWords
 	if !raisedInsideFunction(e.Where) {
-		// The objects the error is about, such as a violated constraint, which the catalogs show anyway.
+		// The objects the error is about, such as a violated constraint and its key's columns, which the catalogs
+		// show anyway.
 		objects := masking.KnownWords{}
 		for _, name := range names {
 			objects.Add(*name)
 		}
-		known = []masking.KnownWords{p.sent.knownWords(), p.startupWords, objects}
+		if key := keyColumns.FindStringSubmatch(e.Detail); key != nil {
+			objects.Add(key[1])
+		}
+		known = []masking.KnownWords{objects}
+		if e.Position != 0 || readingParameter(e.Where) || e.Code == "42501" || !p.started {
+			known = append(known, p.sent.knownWords(), p.startupWords)
+		}
 	} else {
 		text = append(text, names...)
 	}
@@ -554,16 +565,32 @@ func (p *PostgresProxy) maskMessageWords(e *pgproto3.ErrorResponse) {
 	}
 }
 
-// Parsing a bind parameter or JSON text adds a line to where a message came from, as each function it ran in does.
+// Reading a bind parameter or JSON text adds a line to where a message came from, as each function it ran in does.
 // Any other line counts as a function's.
-var parseContextLine = regexp.MustCompile(`^(?:(?:unnamed portal|portal ".*") parameter \$\d+(?: = .*)?|JSON data, line \d+: .*)$`)
+var (
+	parameterContextLine = regexp.MustCompile(`^(?:unnamed portal|portal ".*") parameter \$\d+(?: = .*)?$`)
+	jsonContextLine      = regexp.MustCompile(`^JSON data, line \d+: .*$`)
+)
+
+// An integrity error's detail starts with the columns of the violated key, as in "Key (ssn)=(...) already exists.",
+// which come from the constraint rather than a row.
+var keyColumns = regexp.MustCompile(`^Key \((.+?)\)=\(`)
 
 func raisedInsideFunction(where string) bool {
 	if where == "" {
 		return false
 	}
 	for _, line := range strings.Split(where, "\n") {
-		if !parseContextLine.MatchString(line) {
+		if !parameterContextLine.MatchString(line) && !jsonContextLine.MatchString(line) {
+			return true
+		}
+	}
+	return false
+}
+
+func readingParameter(where string) bool {
+	for _, line := range strings.Split(where, "\n") {
+		if parameterContextLine.MatchString(line) {
 			return true
 		}
 	}

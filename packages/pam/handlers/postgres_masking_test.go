@@ -343,6 +343,7 @@ func newColumnProxy(t *testing.T, mode string, maxRows int, rules ...string) *Po
 		t.Fatal(err)
 	}
 	p := NewPostgresProxy(PostgresProxyConfig{ColumnRules: columnRules, MaxRows: maxRows})
+	p.started = true
 	p.catalog = &stubCatalog{tables: map[uint32]*pgTable{
 		usersOID:   {schema: "public", name: "users", columns: map[int16]string{1: "id", 2: "ssn", 3: "email"}},
 		pgStatsOID: {schema: "pg_catalog", name: "pg_stats", columns: map[int16]string{1: "most_common_vals", 2: "null_frac"}},
@@ -827,17 +828,33 @@ func TestColumnMaskingHidesValuesInErrorsButNotWhatTheClientSent(t *testing.T) {
 	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
 	cases := []struct {
 		client        []pgproto3.FrontendMessage
+		code          string
+		position      int32
+		where         string
 		message, want string
 	}{
+		{
+			client:  []pgproto3.FrontendMessage{&pgproto3.Query{String: "SELECT * FROM payroll"}},
+			code:    "42501",
+			message: "permission denied for table payroll",
+			want:    "permission denied for table payroll",
+		},
 		{
 			client:  []pgproto3.FrontendMessage{&pgproto3.Query{String: "SELECT ssn::int FROM users"}},
 			message: `invalid input syntax for type integer: "123-45-6789"`,
 			want:    `invalid input syntax for type integer: "[MASKED]"`,
 		},
 		{
-			client:  []pgproto3.FrontendMessage{&pgproto3.Query{String: "SELECT * FROM NoSuchTable"}},
-			message: `relation "nosuchtable" does not exist`,
-			want:    `relation "nosuchtable" does not exist`,
+			// The server read the value from a row, which guesses sent along with the statement can't reveal.
+			client:  []pgproto3.FrontendMessage{&pgproto3.Query{String: "/* 123 45 6789 */ SELECT ssn::int FROM users"}},
+			message: `invalid input syntax for type integer: "123-45-6789"`,
+			want:    `invalid input syntax for type integer: "[MASKED]"`,
+		},
+		{
+			client:   []pgproto3.FrontendMessage{&pgproto3.Query{String: "SELECT * FROM NoSuchTable"}},
+			position: 15,
+			message:  `relation "nosuchtable" does not exist`,
+			want:     `relation "nosuchtable" does not exist`,
 		},
 		{
 			client: []pgproto3.FrontendMessage{
@@ -846,17 +863,41 @@ func TestColumnMaskingHidesValuesInErrorsButNotWhatTheClientSent(t *testing.T) {
 				&pgproto3.Execute{},
 				&pgproto3.Sync{},
 			},
+			where:   "unnamed portal parameter $1 = '...'",
 			message: `invalid input syntax for type integer: "abc"`,
 			want:    `invalid input syntax for type integer: "abc"`,
 		},
 	}
 	for _, c := range cases {
+		code := c.code
+		if code == "" {
+			code = "22P02"
+		}
 		forwarded := answer(p, c.client,
-			&pgproto3.ErrorResponse{Severity: "ERROR", Code: "22P02", Message: c.message},
+			&pgproto3.ErrorResponse{Severity: "ERROR", Code: code, Message: c.message, Position: c.position, Where: c.where},
 			&pgproto3.ReadyForQuery{TxStatus: 'I'})
 		if got := forwarded[0].(*pgproto3.ErrorResponse).Message; got != c.want {
 			t.Fatalf("message %q, want %q", got, c.want)
 		}
+	}
+}
+
+func TestColumnMaskingKeepsWhatTheClientSentInAnErrorBeforeTheSessionStarts(t *testing.T) {
+	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
+	p.started = false
+	p.startupWords = masking.NewKnownWords("prod_db")
+	const refused = `database "prod_db" does not exist`
+	_, forwarded := relay(p, nil, []pgproto3.BackendMessage{&pgproto3.ErrorResponse{Severity: "FATAL", Code: "3D000", Message: refused}})
+	if got := forwarded[0].(*pgproto3.ErrorResponse).Message; got != refused {
+		t.Fatalf("message %q before the session started", got)
+	}
+
+	_, forwarded = relay(p, nil, []pgproto3.BackendMessage{
+		&pgproto3.ReadyForQuery{TxStatus: 'I'},
+		&pgproto3.ErrorResponse{Severity: "ERROR", Code: "22P02", Message: `invalid input syntax for type integer: "prod_db"`},
+	})
+	if got := forwarded[1].(*pgproto3.ErrorResponse).Message; got != `invalid input syntax for type integer: "[MASKED]"` {
+		t.Fatalf("message %q once the session started", got)
 	}
 }
 
@@ -910,6 +951,7 @@ func TestColumnMaskingKeepsWhatTheClientSentInAValueThatFailsToParse(t *testing.
 	}
 	cases := []struct {
 		client                 []pgproto3.FrontendMessage
+		position               int32
 		message, detail, where string
 		want, wantDetail       string
 	}{
@@ -921,11 +963,21 @@ func TestColumnMaskingKeepsWhatTheClientSentInAValueThatFailsToParse(t *testing.
 		},
 		{
 			client:     []pgproto3.FrontendMessage{&pgproto3.Query{String: `SELECT '{"k": qzork}'::jsonb`}},
+			position:   8,
 			message:    "invalid input syntax for type json",
 			detail:     `Token "qzork" is invalid.`,
 			where:      `JSON data, line 1: {"k": qzork...`,
 			want:       "invalid input syntax for type json",
 			wantDetail: `Token "qzork" is invalid.`,
+		},
+		{
+			// The same error about a row's value has no position in the statement.
+			client:     []pgproto3.FrontendMessage{&pgproto3.Query{String: `SELECT note::jsonb FROM users -- qzork`}},
+			message:    "invalid input syntax for type json",
+			detail:     `Token "qzork" is invalid.`,
+			where:      `JSON data, line 1: {"k": qzork...`,
+			want:       "invalid input syntax for type json",
+			wantDetail: `Token "[MASKED]" is invalid.`,
 		},
 		{
 			// A domain's check can run a function on the parameter.
@@ -937,7 +989,8 @@ func TestColumnMaskingKeepsWhatTheClientSentInAValueThatFailsToParse(t *testing.
 	}
 	for _, c := range cases {
 		forwarded := answer(p, c.client,
-			&pgproto3.ErrorResponse{Severity: "ERROR", Code: "22P02", Message: c.message, Detail: c.detail, Where: c.where},
+			&pgproto3.ErrorResponse{Severity: "ERROR", Code: "22P02", Message: c.message, Detail: c.detail, Where: c.where,
+				Position: c.position},
 			&pgproto3.ReadyForQuery{TxStatus: 'I'})
 		e := forwarded[0].(*pgproto3.ErrorResponse)
 		if e.Message != c.want || e.Detail != c.wantDetail {

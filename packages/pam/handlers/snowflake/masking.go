@@ -194,13 +194,30 @@ func (p *SnowflakeProxy) maskError(err error, statement string, bindings json.Ra
 	}
 	masked := *sfErr
 	if p.config.ColumnRules != nil {
-		masked.message = masking.MaskMessage(masked.message, statementWords(statement, bindings), errorPositions(masked.message))
+		var known []masking.KnownWords
+		if aboutTheStatement(masked.message, statement) {
+			known = []masking.KnownWords{statementWords(statement, bindings), errorPositions(masked.message)}
+		}
+		masked.message = masking.MaskMessage(masked.message, known...)
 	}
 	if masker != nil {
 		masked.message = masker.MaskString(masked.message)
 	}
 	return &masked
 }
+
+// aboutTheStatement reports whether an error can quote only the statement and its bindings, so their words can show:
+// Snowflake compiles a statement before it reads any rows. Any other error can quote a row, and a client could send
+// guesses at the row's values to have them shown. Snowflake also compiles SQL that a statement builds as it runs, in
+// a procedure, a scripting block or EXECUTE IMMEDIATE, and fills in session variables, which can hold a row's
+// values, so a statement that does either is treated as reading rows.
+func aboutTheStatement(message, statement string) bool {
+	return strings.HasPrefix(message, "SQL compilation error") && !buildsSQL.MatchString(statement)
+}
+
+// Session variables ($name, GETVARIABLE), Snowflake's own functions (SYSTEM$...) and the ways a statement runs
+// other SQL.
+var buildsSQL = regexp.MustCompile(`(?i)\$[a-z_]|\b(?:execute\s+immediate|call|begin|declare|getvariable)\b`)
 
 // statementWordsLimit bounds how much of a statement and its bindings is read for words, since a statement can bind
 // many rows.

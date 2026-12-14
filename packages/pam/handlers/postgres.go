@@ -64,6 +64,8 @@ type PostgresProxy struct {
 	catalog        pgCatalog
 	sent           pgSentText
 	startupWords   masking.KnownWords
+	// started is set by the first ReadyForQuery, before which the server has run no statement.
+	started bool
 }
 
 type PendingRequest struct {

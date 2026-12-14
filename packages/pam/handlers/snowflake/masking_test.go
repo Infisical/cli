@@ -202,15 +202,39 @@ func TestColumnMaskingHidesValuesInErrorsButNotWhatTheClientSent(t *testing.T) {
 			want:      "Numeric value '[MASKED]' is not recognized",
 		},
 		{
+			// Guesses sent along with the statement can't reveal a value read from a row.
+			statement: "/* 123 45 6789 */ SELECT ssn::number FROM users",
+			message:   "Numeric value '123-45-6789' is not recognized",
+			want:      "Numeric value '[MASKED]' is not recognized",
+		},
+		{
+			// An error while the statement runs can't tell a bound value from a row's.
+			statement: "SELECT ?::number",
+			bindings:  `{"1": {"type": "TEXT", "value": "abc"}}`,
+			message:   "Numeric value 'abc' is not recognized",
+			want:      "Numeric value '[MASKED]' is not recognized",
+		},
+		{
 			statement: "SELECT * FORM users",
 			message:   "SQL compilation error:\nsyntax error line 1 at position 9 unexpected 'FORM'.",
 			want:      "SQL compilation error:\nsyntax error line 1 at position 9 unexpected 'FORM'.",
 		},
 		{
-			statement: "SELECT ?::number",
-			bindings:  `{"1": {"type": "TEXT", "value": "abc"}}`,
-			message:   "Numeric value 'abc' is not recognized",
-			want:      "Numeric value 'abc' is not recognized",
+			statement: "SELECT * FROM IDENTIFIER(?)",
+			bindings:  `{"1": {"type": "TEXT", "value": "nosuchtable"}}`,
+			message:   "SQL compilation error:\nObject 'NOSUCHTABLE' does not exist or not authorized.",
+			want:      "SQL compilation error:\nObject 'NOSUCHTABLE' does not exist or not authorized.",
+		},
+		{
+			// A session variable can hold a row's value, which reaches the compiler.
+			statement: "SELECT * FROM IDENTIFIER($v) -- 123 45 6789",
+			message:   "SQL compilation error:\nObject '123-45-6789' does not exist or not authorized.",
+			want:      "SQL compilation error:\nObject '[MASKED]' does not exist or not authorized.",
+		},
+		{
+			statement: "EXECUTE IMMEDIATE (SELECT 'SELECT * FROM ' || ssn FROM users) -- 123 45 6789",
+			message:   "SQL compilation error:\nObject '123-45-6789' does not exist or not authorized.",
+			want:      "SQL compilation error:\nObject '[MASKED]' does not exist or not authorized.",
 		},
 	}
 	for _, c := range cases {
@@ -230,7 +254,7 @@ func TestColumnMaskingReadsTheWordsOfAStatementOnlyUpToTheLimit(t *testing.T) {
 	bindings, err := json.Marshal(map[string]any{"1": map[string]any{"type": "TEXT", "value": values}})
 	require.NoError(t, err)
 
-	masked := proxy.maskError(&snowflakeError{code: "100038", message: "Numeric value 'qznearword' or 'qzfarword' is not recognized"},
+	masked := proxy.maskError(&snowflakeError{code: "002003", message: "SQL compilation error:\nObject 'qznearword' or 'qzfarword' does not exist"},
 		"INSERT INTO users (note) VALUES (?)", bindings)
-	require.Equal(t, "Numeric value 'qznearword' or '[MASKED]' is not recognized", masked.Error())
+	require.Equal(t, "SQL compilation error:\nObject 'qznearword' or '[MASKED]' does not exist", masked.Error())
 }
