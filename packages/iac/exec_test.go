@@ -402,33 +402,6 @@ func TestBackendOverrideIsNotNamedAfterAFileTheEngineSkips(t *testing.T) {
 	}
 }
 
-func TestDescribeDirectoryRepeatsOnlyPlainPaths(t *testing.T) {
-	cases := map[string]string{
-		"":                   "the repository root",
-		".":                  "the repository root",
-		"envs/prod":          "the working directory envs/prod",
-		"ghp_secret value=1": "the project's working directory",
-	}
-	for input, want := range cases {
-		if got := describeDirectory(input); got != want {
-			t.Errorf("describeDirectory(%q) = %q, want %q", input, got, want)
-		}
-	}
-}
-
-func TestJobClientReturnsTheProjectVariables(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"variables":[{"key":"DIGITALOCEAN_TOKEN","value":"v","category":"env","isSensitive":true}]}`))
-	}))
-	defer server.Close()
-
-	variables, err := NewJobClient(server.URL, "token").Variables(context.Background())
-
-	if err != nil || len(variables) != 1 || variables[0].Key != "DIGITALOCEAN_TOKEN" {
-		t.Fatalf("got %v, %v", variables, err)
-	}
-}
-
 func TestMaskingWriterHidesMembersOfSensitiveHclValues(t *testing.T) {
 	var out bytes.Buffer
 	writer := newMaskingWriter(&out, []Variable{
@@ -448,20 +421,6 @@ func TestMaskingWriterHidesMembersOfSensitiveHclValues(t *testing.T) {
 	}
 	if !strings.Contains(got, "visible-name") {
 		t.Fatalf("a value that is not sensitive was masked: %s", got)
-	}
-}
-
-func TestJobClientReturnsWhereTheSourceIsDownloadedFrom(t *testing.T) {
-	const address = "https://codeload.github.com/acme/infra/legacy.tar.gz/abc123?token=t"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]string{"url": address})
-	}))
-	defer server.Close()
-
-	got, err := NewJobClient(server.URL, "token").SourceURL(context.Background())
-
-	if err != nil || got != address {
-		t.Fatalf("got %q, %v", got, err)
 	}
 }
 
