@@ -60,7 +60,17 @@ secrets the config names, and from then on rejects every outbound connection exc
 config. By default it also removes sudo and Docker access from the job user, because either one can undo the rules.
 
 Write the config in the workflow file and pass it on stdin (--config -). A config file is refused on
-pull_request_target and workflow_run events, where the checked-out files can come from an untrusted pull request.`,
+pull_request_target and workflow_run events, where the checked-out files can come from an untrusted pull request.
+
+Limits:
+  - Every step of the job can still ask GitHub for an OIDC token of its own. The broker keeps the job away from
+    Infisical, so the step can't use that token from the runner. But a step that can send data out, through an
+    open host or through the job log of a public repository, lets someone log in to Infisical from another
+    machine and read the secrets this identity can read. To prevent that, set the machine identity's trusted IPs
+    to the fixed addresses of your runners, and open only hosts you control, by their exact names.
+  - With hardening.disableSudo or hardening.disableDocker set to false, the job user can remove the network rules.
+  - Steps that run before this command are not restricted.
+  - Only ports 80 and 443 can be opened.`,
 	Example: `# From a file in the repository
 infisical ci-broker start --config ci-broker.yaml
 

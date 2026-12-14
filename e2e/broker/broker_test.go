@@ -261,7 +261,9 @@ func TestBroker_StopsWhenASecretIsMissing(t *testing.T) {
 	setup := setupBroker(t, ctx)
 
 	ready := startDaemon(t, ctx, setup.config("/NO_SUCH_SECRET"), setup.issuer.token(t, oidcSubject))
-	require.Contains(t, ready.Error, "/NO_SUCH_SECRET")
+	// The error names the config field, never the reference: a secret can be put there by mistake.
+	require.Contains(t, ready.Error, "secretMap[0].header.bearer")
+	require.NotContains(t, ready.Error, "NO_SUCH_SECRET")
 	require.Empty(t, ready.CAPEM)
 }
 

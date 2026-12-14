@@ -2,8 +2,10 @@ package broker
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 
+	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/Infisical/infisical-merge/packages/util"
 	"golang.org/x/net/http/httpguts"
 )
@@ -12,18 +14,23 @@ import (
 // when jobs run long enough for that to matter.
 func fetchSecrets(token string, cfg *Config) (map[string]string, error) {
 	values := map[string]string{}
-	for _, ref := range cfg.secretRefs() {
-		folder, key, err := splitRef(ref)
+	for _, named := range cfg.secretRefs() {
+		folder, key, err := splitRef(named.ref)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s %w", named.field, err)
 		}
 		secret, _, err := util.GetSinglePlainTextSecretByNameV3(token, cfg.Infisical.ProjectID, cfg.Infisical.Environment, folder, key)
 		if err != nil {
-			// A reference is a path, but someone can put a secret there by mistake, so it is printed only
-			// when it looks like a path.
-			return nil, fmt.Errorf("can't read the secret %s: %w", util.SuggestedValue(ref, "secret-reference"), err)
+			// The error names the config field and nothing else. Someone can put a secret where a reference
+			// belongs, and the API error repeats the reference in its request URL.
+			reason := "Infisical could not be reached"
+			var apiErr *api.APIError
+			if errors.As(err, &apiErr) {
+				reason = fmt.Sprintf("Infisical answered with status %d", apiErr.StatusCode)
+			}
+			return nil, fmt.Errorf("can't read the secret that %s names: %s", named.field, reason)
 		}
-		values[ref] = secret.Value
+		values[named.ref] = secret.Value
 	}
 	return values, nil
 }

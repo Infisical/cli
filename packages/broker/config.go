@@ -15,7 +15,6 @@ import (
 	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/agentproxy"
-	"github.com/Infisical/infisical-merge/packages/util"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
 	"gopkg.in/yaml.v3"
@@ -109,7 +108,7 @@ func ReadConfig(r io.Reader) ([]byte, error) {
 // Config errors name the field and the problem, never the content: a secret that someone put in the wrong
 // field must not reach the CI log. That includes the YAML library's own errors, which quote the value.
 var (
-	yamlUnknownKey = regexp.MustCompile(`^line (\d+): field (\S+) not found in type`)
+	yamlUnknownKey = regexp.MustCompile(`^line (\d+): field .* not found in type`)
 	yamlLine       = regexp.MustCompile(`line (\d+)`)
 )
 
@@ -124,7 +123,8 @@ func safeYAMLError(err error) error {
 	problems := make([]string, 0, len(typeErr.Errors))
 	for _, problem := range typeErr.Errors {
 		if m := yamlUnknownKey.FindStringSubmatch(problem); m != nil {
-			problems = append(problems, fmt.Sprintf("line %s: unknown key %s", m[1], util.SuggestedValue(m[2], "key")))
+			// Not the key: it is arbitrary text, and a secret can look like an identifier.
+			problems = append(problems, fmt.Sprintf("line %s: unknown key", m[1]))
 		} else if m := yamlLine.FindStringSubmatch(problem); m != nil {
 			problems = append(problems, fmt.Sprintf("line %s: a key or a value is not valid here", m[1]))
 		} else {
@@ -295,14 +295,15 @@ func splitRef(ref string) (folder, key string, err error) {
 	return path.Dir(ref), path.Base(ref), nil
 }
 
-func (c *Config) secretRefs() []string {
+// secretRefs returns each reference once, with the config field that names it first.
+func (c *Config) secretRefs() []namedRef {
 	seen := map[string]bool{}
-	var refs []string
-	for _, rule := range c.SecretMap {
+	var refs []namedRef
+	for i, rule := range c.SecretMap {
 		for _, named := range rule.Header.refs() {
 			if !seen[named.ref] {
 				seen[named.ref] = true
-				refs = append(refs, named.ref)
+				refs = append(refs, namedRef{field: fmt.Sprintf("secretMap[%d].header.%s", i, named.field), ref: named.ref})
 			}
 		}
 	}

@@ -2,9 +2,12 @@ package broker
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/Infisical/infisical-merge/packages/config"
 	"golang.org/x/net/idna"
 )
 
@@ -37,7 +40,7 @@ func TestParseConfig(t *testing.T) {
 	if cfg.Infisical.Domain != defaultDomain || !cfg.Hardening.SudoDisabled() || !cfg.Hardening.DockerDisabled() {
 		t.Errorf("defaults not applied: %+v", cfg)
 	}
-	if refs := cfg.secretRefs(); len(refs) != 2 || refs[0] != "/services/ci/DOCKER_USERNAME" {
+	if refs := cfg.secretRefs(); len(refs) != 2 || refs[0].ref != "/services/ci/DOCKER_USERNAME" || refs[1].field != "secretMap[0].header.basic.password" {
 		t.Errorf("secret refs = %v", refs)
 	}
 	if folder, key, _ := splitRef("/services/ci/DOCKER_TOKEN"); folder != "/services/ci" || key != "DOCKER_TOKEN" {
@@ -50,7 +53,7 @@ func TestParseConfig(t *testing.T) {
 
 func TestParseConfigRejects(t *testing.T) {
 	cases := map[string]struct{ from, to, want string }{
-		"unknown key":          {"allowedHosts:", "alowedHosts:", "alowedHosts"},
+		"unknown key":          {"allowedHosts:", "alowedHosts:", "line 10: unknown key"},
 		"missing auth method":  {"  method: oidc\n", "", "auth.method is required"},
 		"unsupported method":   {"method: oidc", "method: universal-auth", "not a supported method"},
 		"missing identity":     {"    identityId: 3f1c2a3e-0000-4000-8000-000000000000\n", "    audience: x\n", "identityId"},
@@ -86,36 +89,81 @@ func TestParseConfigRejects(t *testing.T) {
 }
 
 // Someone can put a secret in the wrong field. The error goes to the CI log, so it must name the field and
-// never repeat what the field holds. That includes the YAML library's errors, which quote the value.
+// never repeat what the field holds. That includes the YAML library's errors, which quote the value. Each case
+// runs with several forms of secret, because a secret can look like an identifier.
 func TestConfigErrorsNeverRepeatContent(t *testing.T) {
-	const password = "hunter2!"
-	cases := map[string]struct{ from, to, want string }{
-		"a literal as a secret reference": {"username: /services/ci/DOCKER_USERNAME", "username: " + password, "secretMap[0].header.basic.username"},
-		"a scalar where a block belongs":  {"      basic:\n        username: /services/ci/DOCKER_USERNAME\n        password: /services/ci/DOCKER_PASSWORD\n", "      basic: " + password + "\n", "line 17"},
-		"credentials in a host URL":       {"host: auth.docker.io/token*", "host: https://deploy:" + password + "@auth.docker.io", "secretMap[0].host"},
-		"a header line as the name":       {"name: Authorization", `name: "Authorization: Bearer ` + password + `"`, "secretMap[0].header.name"},
-		"a literal in a typed field":      {"version: 1", "version: " + password, "line 2"},
-		"a literal as the auth method":    {"method: oidc", "method: " + password, "auth.method"},
-		"a literal as an open host":       {"github.com/Infisical/*", "user:" + password + "@github.com", "allowedHosts[1]"},
-		"a literal as a key":              {"allowedHosts:", `"` + password + `":`, "unknown key <key>"},
-		"broken YAML":                     {"version: 1", "version: [" + password, "not valid YAML"},
+	passwords := map[string]string{
+		"with punctuation":   "hunter2!",
+		"letters and digits": "hunter2",
+		"a UUID":             "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d",
+	}
+	type leak struct {
+		from string
+		to   func(password string) string
+		want string
+	}
+	cases := map[string]leak{
+		"a literal as a secret reference": {"username: /services/ci/DOCKER_USERNAME", func(p string) string { return "username: " + p }, "secretMap[0].header.basic.username"},
+		"a scalar where a block belongs": {"      basic:\n        username: /services/ci/DOCKER_USERNAME\n        password: /services/ci/DOCKER_PASSWORD\n",
+			func(p string) string { return "      basic: " + p + "\n" }, "line 17"},
+		"credentials in a host URL":    {"host: auth.docker.io/token*", func(p string) string { return "host: https://deploy:" + p + "@auth.docker.io" }, "secretMap[0].host"},
+		"a header line as the name":    {"name: Authorization", func(p string) string { return `name: "Authorization: Bearer ` + p + `"` }, "secretMap[0].header.name"},
+		"a literal in a typed field":   {"version: 1", func(p string) string { return "version: " + p }, "line 2"},
+		"a literal as the auth method": {"method: oidc", func(p string) string { return "method: " + p }, "auth.method"},
+		"a literal as an open host":    {"github.com/Infisical/*", func(p string) string { return "user:" + p + "@github.com" }, "allowedHosts[1]"},
+		"a literal as a key":           {"allowedHosts:", func(p string) string { return `"` + p + `":` }, "line 10: unknown key"},
+		"broken YAML":                  {"version: 1", func(p string) string { return "version: [" + p }, "not valid YAML"},
 	}
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			if !strings.Contains(validConfig, tc.from) {
-				t.Fatalf("the base config has no %q", tc.from)
-			}
-			_, err := ParseConfig([]byte(strings.Replace(validConfig, tc.from, tc.to, 1)))
-			if err == nil {
-				t.Fatal("the config was accepted")
-			}
-			if strings.Contains(err.Error(), "hunter2") {
-				t.Errorf("the error repeats the content: %v", err)
-			}
-			if !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("error = %v, want it to name %q", err, tc.want)
-			}
-		})
+		for form, password := range passwords {
+			t.Run(name+"/"+form, func(t *testing.T) {
+				if !strings.Contains(validConfig, tc.from) {
+					t.Fatalf("the base config has no %q", tc.from)
+				}
+				_, err := ParseConfig([]byte(strings.Replace(validConfig, tc.from, tc.to(password), 1)))
+				if err == nil {
+					t.Fatal("the config was accepted")
+				}
+				if strings.Contains(err.Error(), strings.TrimSuffix(password, "!")) {
+					t.Errorf("the error repeats the content: %v", err)
+				}
+				if !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("error = %v, want it to name %q", err, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// A secret that starts with a slash passes as a reference, so the broker asks Infisical for it. Neither the
+// broker's message nor the API error, which holds the request URL, may bring it into the log.
+func TestUnreadableSecretIsNamedByItsField(t *testing.T) {
+	const literal = "/x8Abc123def"
+	infisical := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprintf(w, `{"statusCode":404,"error":"NotFound","message":"Secret with name '%s' not found"}`, r.URL.Path)
+	}))
+	defer infisical.Close()
+	previous := config.INFISICAL_URL
+	config.INFISICAL_URL = infisical.URL + "/api"
+	defer func() { config.INFISICAL_URL = previous }()
+
+	cfg, err := ParseConfig([]byte(strings.Replace(validConfig, "password: /services/ci/DOCKER_PASSWORD", "password: "+literal, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = fetchSecrets("token", cfg)
+	if err == nil {
+		t.Fatal("the fetch succeeded")
+	}
+	for _, part := range []string{literal, "x8Abc123def", "DOCKER_USERNAME"} {
+		if strings.Contains(err.Error(), part) {
+			t.Errorf("the error repeats a reference: %v", err)
+		}
+	}
+	if !strings.Contains(err.Error(), "secretMap[0].header.basic.username") || !strings.Contains(err.Error(), "status 404") {
+		t.Errorf("error = %v, want the field and the status", err)
 	}
 }
 
