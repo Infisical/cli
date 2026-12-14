@@ -2,6 +2,7 @@ package broker
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -16,11 +17,18 @@ const dnsTimeout = 5 * time.Second
 // dnsFilter answers only for open hosts, so a closed name never reaches a resolver. That closes DNS as a
 // way to send data out.
 type dnsFilter struct {
-	open     func(host string) bool
-	warn     bool
+	open func(host string) bool
+	warn bool
+	// Stays closed in warn mode too. See Server.infisicalHost.
+	never    string
 	upstream string
 	log      *eventLog
+	// Each UDP query takes a slot while it waits for the resolver. Without a bound, a job that sends queries
+	// faster than the resolver answers would grow the daemon until the kernel stops it.
+	slots chan struct{}
 }
+
+const maxDNSQueries = 512
 
 func (d *dnsFilter) serveUDP(pc net.PacketConn) error {
 	// A redirected query came to an address of this machine. The reply must leave from that same address,
@@ -29,11 +37,23 @@ func (d *dnsFilter) serveUDP(pc net.PacketConn) error {
 	if err := conn.SetControlMessage(ipv4.FlagDst, true); err != nil {
 		return err
 	}
+	if d.slots == nil {
+		d.slots = make(chan struct{}, maxDNSQueries)
+	}
 	buf := make([]byte, 4096)
 	for {
 		n, received, addr, err := conn.ReadFrom(buf)
 		if err != nil {
-			return err
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			time.Sleep(5 * time.Millisecond)
+			continue
+		}
+		select {
+		case d.slots <- struct{}{}:
+		default:
+			continue // full: the client asks again
 		}
 		var from *ipv4.ControlMessage
 		if received != nil {
@@ -41,6 +61,7 @@ func (d *dnsFilter) serveUDP(pc net.PacketConn) error {
 		}
 		query := append([]byte(nil), buf[:n]...)
 		go func() {
+			defer func() { <-d.slots }()
 			if response := d.answer(query, "udp"); response != nil {
 				_, _ = conn.WriteTo(response, from, addr)
 			}
@@ -49,26 +70,20 @@ func (d *dnsFilter) serveUDP(pc net.PacketConn) error {
 }
 
 func (d *dnsFilter) serveTCP(l net.Listener) error {
-	for {
-		conn, err := l.Accept()
-		if err != nil {
-			return err
-		}
-		go func() {
-			defer conn.Close()
-			for {
-				_ = conn.SetDeadline(time.Now().Add(dnsTimeout))
-				query, err := readDNSFrame(conn)
-				if err != nil {
-					return
-				}
-				response := d.answer(query, "tcp")
-				if response == nil || writeDNSFrame(conn, response) != nil {
-					return
-				}
+	return acceptLoop(l, func(conn net.Conn) {
+		defer conn.Close()
+		for {
+			_ = conn.SetDeadline(time.Now().Add(dnsTimeout))
+			query, err := readDNSFrame(conn)
+			if err != nil {
+				return
 			}
-		}()
-	}
+			response := d.answer(query, "tcp")
+			if response == nil || writeDNSFrame(conn, response) != nil {
+				return
+			}
+		}
+	})
 }
 
 func (d *dnsFilter) answer(query []byte, network string) []byte {
@@ -89,8 +104,11 @@ func (d *dnsFilter) answer(query []byte, network string) []byte {
 	}
 
 	host := normalizeHost(question.Name.String())
+	if !validHostName(host) {
+		return dnsReply(header, question, dnsmessage.RCodeRefused)
+	}
 	if !d.open(host) {
-		if !d.warn {
+		if !d.warn || host == d.never {
 			d.log.write(event{Action: actionDeny, Host: host, Port: "53"})
 			return dnsReply(header, question, dnsmessage.RCodeRefused)
 		}

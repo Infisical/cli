@@ -79,11 +79,12 @@ jobs:
         uses: actions/setup-go@7b8cf10d4e4a01d4992d18a89f4d7dc5a3e6d6f4 # v4.3.0
         with:
           go-version: "1.26.11"
-      - name: Build the test binary
+      - name: Build the CLI and the test binary
         run: |
           mkdir -p "$RUNNER_TEMP/broker"
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/broker/infisical" .
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/broker/broker.test" ./packages/broker
-      - name: Firewall, DNS filter, Docker daemon and containers
+      - name: Start, firewall, DNS filter, Docker daemon and containers
         run: .github/scripts/broker-firewall-test.sh "$RUNNER_TEMP/broker"
       # No docker login runs. Docker Hub can only refuse the wrong credentials if the broker set them on the
       # daemon's token request.
@@ -91,3 +92,5 @@ jobs:
         run: .github/scripts/broker-firewall-test.sh "$RUNNER_TEMP/broker"
         env:
           BROKER_TEST_DOCKER_AUTH: "1"
+      - name: Start refuses a machine whose uplink has a bridge name
+        run: .github/scripts/broker-firewall-test.sh "$RUNNER_TEMP/broker" TestStartRefusesABridgeUplink

@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/agentproxy"
+	"github.com/Infisical/infisical-merge/packages/agentvault"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
 	"gopkg.in/yaml.v3"
@@ -184,19 +185,13 @@ func (c *Config) validate() error {
 	}
 	// Every step of the job can ask GitHub for an OIDC token of its own. That token is only worth something
 	// at Infisical, so the job must never reach Infisical. The broker reaches it as its own user.
-	// The name is compared in the form the proxy compares: lower case, no trailing dot, ASCII. Any other form
-	// would let a rule pass this check and still open the host at run time.
-	infisicalHost := "app.infisical.com"
-	if u, err := url.Parse(c.Infisical.Domain); err == nil && u.Hostname() != "" {
-		infisicalHost = normalizeHost(u.Hostname())
-		if !isASCII(infisicalHost) {
-			if infisicalHost, err = idna.Lookup.ToASCII(infisicalHost); err != nil {
-				return errors.New("infisical.domain has a host name that is not valid")
-			}
-		}
+	infisicalHost, err := c.infisicalHost()
+	if err != nil {
+		return err
 	}
 	opensInfisical := func(raw string) bool {
-		pattern, ok := agentproxy.ParseHostPattern(raw)
+		host, _, _ := splitRule(raw)
+		pattern, ok := agentproxy.ParseHostPattern(host)
 		return ok && pattern.MatchHost(infisicalHost, "")
 	}
 	for i, host := range c.AllowedHosts {
@@ -218,8 +213,8 @@ func (c *Config) validate() error {
 		// Several rules can set different headers on one host. Two that set the same header on the same
 		// host and path can't both apply, so that is a mistake in the config. Only the host is compared
 		// without case: the proxy matches the path with exact case, so /API and /api are two rules.
-		host, path, _ := strings.Cut(rule.Host, "/")
-		key := strings.ToLower(host) + "/" + path + "\n" + http.CanonicalHeaderKey(rule.Header.Name)
+		host, path, _ := splitRule(rule.Host)
+		key := strings.ToLower(host) + path + "\n" + http.CanonicalHeaderKey(rule.Header.Name)
 		if first, found := sameHeader[key]; found {
 			return fmt.Errorf("secretMap[%d] sets the same header on the same host as secretMap[%d]", i, first)
 		}
@@ -228,8 +223,55 @@ func (c *Config) validate() error {
 	return nil
 }
 
+// infisicalHost is the host of infisical.domain in the form the proxy compares: lower case, no trailing dot,
+// ASCII. Any other form would let a rule pass the check in validate and still open the host at run time.
+func (c *Config) infisicalHost() (string, error) {
+	host := "app.infisical.com"
+	if u, err := url.Parse(c.Infisical.Domain); err == nil && u.Hostname() != "" {
+		host = normalizeHost(u.Hostname())
+		if !isASCII(host) {
+			if host, err = idna.Lookup.ToASCII(host); err != nil {
+				return "", errors.New("infisical.domain has a host name that is not valid")
+			}
+		}
+	}
+	return host, nil
+}
+
+// splitRule splits a rule such as "example.com/v1/users*" into its host and its path. The path is a prefix
+// that ends on a segment boundary: /v1/users matches /v1/users and /v1/users/7, and never /v1/users-export.
+// The final "*" and a final "/" are optional and change nothing. An empty path means every path.
+func splitRule(raw string) (host, path string, hasPath bool) {
+	host, rest, found := strings.Cut(raw, "/")
+	if !found {
+		return host, "", false
+	}
+	return host, strings.TrimRight(strings.TrimSuffix("/"+rest, "*"), "/"), true
+}
+
+// validHostName accepts what a DNS name or an IPv4 address can hold. A server name comes from the job, and
+// a string such as "::ffff:101:101%a.example.com" is an address in disguise: it matches *.example.com, and a
+// dialer reads it as 1.1.1.1.
+func validHostName(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func validateHostPattern(raw string) error {
-	host, _, _ := strings.Cut(raw, "/")
+	host, path, hasPath := splitRule(raw)
 	switch {
 	case host == "" || strings.ContainsAny(raw, " ,\t"):
 		return errors.New("is not a host")
@@ -244,8 +286,15 @@ func validateHostPattern(raw string) error {
 	case strings.Contains(strings.TrimPrefix(host, "*."), "*"):
 		return errors.New("has a wildcard that is not the first label (*.example.com)")
 	}
-	if _, ok := agentproxy.ParseHostPattern(raw); !ok {
+	if _, ok := agentproxy.ParseHostPattern(host); !ok || !validHostName(strings.TrimPrefix(host, "*.")) {
 		return errors.New("is not a host")
+	}
+	// The proxy compares the path of a request in its escaped form, byte for byte. So the rule's path must be
+	// in that form too, and must not be one that servers read in different ways.
+	if hasPath && path != "" {
+		if u, err := url.Parse("http://host" + path); err != nil || u.EscapedPath() != path || agentvault.IsAmbiguousPath(path) || strings.ContainsAny(path, "?#*") {
+			return errors.New("has a path that is not in the plain form a URL shows it in (no dot segments, no ';', no '*' except at the end)")
+		}
 	}
 	return nil
 }
@@ -313,8 +362,17 @@ func (c *Config) secretRefs() []namedRef {
 // CheckSource refuses a config file on events where the workflow is trusted but the working tree can hold
 // files from an untrusted pull request. An inline config comes from the workflow file itself.
 func CheckSource(fromFile bool, githubEvent string) error {
-	if fromFile && (githubEvent == "pull_request_target" || githubEvent == "workflow_run") {
-		return fmt.Errorf("a config file is not read on a %s event, because the checked-out files can come from an untrusted pull request", githubEvent)
+	if !fromFile || fileConfigEvents[githubEvent] {
+		return nil
 	}
-	return nil
+	if githubEvent == "" {
+		return errors.New("GITHUB_EVENT_NAME is not set, so the broker can't tell if the checked-out files are trusted; keep the environment with sudo -E, or pass the config on stdin with --config -")
+	}
+	return errors.New("a config file is only read on push, pull_request, workflow_dispatch, schedule, merge_group and release events; on any other event the checked-out files can come from an untrusted source, so pass the config on stdin with --config -")
+}
+
+// The events on which the checked-out tree is the commit the workflow itself came from. A list of bad events
+// would miss the next one: issue_comment, for example, runs the default branch's workflow for anyone's comment.
+var fileConfigEvents = map[string]bool{
+	"push": true, "pull_request": true, "workflow_dispatch": true, "schedule": true, "merge_group": true, "release": true,
 }

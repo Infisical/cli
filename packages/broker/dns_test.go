@@ -125,9 +125,40 @@ func TestDNSFilter(t *testing.T) {
 		t.Errorf("a non-query opcode: code %v, relayed %v", code, relayed.Load() != before)
 	}
 
+	// A name that is not a host name is never relayed, open or not.
+	before = relayed.Load()
+	if code, _ := parse(filter.answer(dnsQuery(t, "a%b.open.test.", dnsmessage.TypeA), "udp")); code != dnsmessage.RCodeRefused || relayed.Load() != before {
+		t.Errorf("a name with a character no host name has: code %v", code)
+	}
+
 	filter.warn = true
 	if code, answers := parse(filter.answer(dnsQuery(t, "other.test.", dnsmessage.TypeA), "udp")); code != dnsmessage.RCodeSuccess || answers != 1 {
 		t.Errorf("warn mode: code %v, %d answers", code, answers)
+	}
+	// Warn mode never opens the Infisical host.
+	filter.never = "infisical.test"
+	before = relayed.Load()
+	if code, _ := parse(filter.answer(dnsQuery(t, "Infisical.Test.", dnsmessage.TypeA), "udp")); code != dnsmessage.RCodeRefused || relayed.Load() != before {
+		t.Errorf("the Infisical host in warn mode: code %v", code)
+	}
+}
+
+func TestBridgeUplink(t *testing.T) {
+	const header = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+	route := func(iface, destination, mask string) string {
+		return iface + "\t" + destination + "\t0101A8C0\t0003\t0\t0\t0\t" + mask + "\t0\t0\t0\n"
+	}
+	cases := map[string]string{
+		header + route("eth0", "00000000", "00000000") + route("docker0", "000011AC", "0000FFFF"):   "",
+		header + route("br-ext", "00000000", "00000000") + route("docker0", "000011AC", "0000FFFF"): "br-ext",
+		header + route("docker0", "00000000", "00000000"):                                           "docker0",
+		header + route("eth0", "00000000", "00000000") + route("br-1a2b", "000012AC", "0000FFFF"):   "",
+		"": "",
+	}
+	for routes, want := range cases {
+		if got := bridgeUplink(routes); got != want {
+			t.Errorf("bridgeUplink = %q, want %q for:\n%s", got, want, routes)
+		}
 	}
 }
 
@@ -145,6 +176,9 @@ func TestParseResolvConf(t *testing.T) {
 func TestFirewallRules(t *testing.T) {
 	v4, v6 := FirewallRules(999, DefaultPorts, "DOCKER-USER")
 	var b strings.Builder
+	for _, rule := range InputRules(DefaultPorts) {
+		b.WriteString("iptables " + strings.Join(rule, " ") + "\n")
+	}
 	for _, rule := range v4 {
 		b.WriteString("iptables " + strings.Join(rule, " ") + "\n")
 	}

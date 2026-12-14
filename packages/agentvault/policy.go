@@ -210,6 +210,16 @@ func matchesPrefix(escaped string, prefixes []string) bool {
 	return false
 }
 
+// NormalizedRequestPath returns the request's path in the escaped form that a proxy sends upstream, and
+// reports whether an upstream could read that form differently from a byte comparison against a prefix. It
+// fixes the request's URL to that form, so what is judged here is what is sent. Judging the raw request line
+// instead misses bytes that Go escapes on the way out, such as a raw overlong dot.
+func NormalizedRequestPath(req *http.Request) (escaped string, ambiguous bool) {
+	normalizeRequestTarget(req.URL)
+	escaped = requestPath(req)
+	return escaped, isAmbiguousPath(escaped)
+}
+
 // IsAmbiguousPath reports an escaped request path that an upstream could read differently from a byte
 // comparison against a prefix, such as /allowed/..;/admin.
 func IsAmbiguousPath(escaped string) bool { return isAmbiguousPath(escaped) }

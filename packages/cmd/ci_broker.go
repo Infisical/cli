@@ -70,7 +70,14 @@ Limits:
     to the fixed addresses of your runners, and open only hosts you control, by their exact names.
   - With hardening.disableSudo or hardening.disableDocker set to false, the job user can remove the network rules.
   - Steps that run before this command are not restricted.
-  - Only ports 80 and 443 can be opened.`,
+  - Only ports 80 and 443 can be opened.
+  - Removing sudo does not make every runner image safe from a job that wants root. GitHub-hosted images
+    leave system directories such as /usr/share writable by every user, and this command does not change
+    that. A job that gets root can remove the network rules and read the secrets from the broker's memory.
+  - Use a runner that is thrown away after the job. This command removes sudo for good, and the broker and
+    the network rules stay until the machine restarts, so a later job on the same machine would use them.
+  - A path in a rule is matched as whole segments: example.com/v1/users covers /v1/users and /v1/users/7,
+    and not /v1/users-export.`,
 	Example: `# From a file in the repository
 infisical ci-broker start --config ci-broker.yaml
 

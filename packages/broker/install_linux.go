@@ -32,6 +32,14 @@ func lockDown() {
 // Start sets up the runner: it starts the daemon, trusts its CA, closes the network and removes the job
 // user's ways to undo that. It must run as root, before any step the job doesn't trust.
 func Start(ctx context.Context, cfg *Config, rawConfig []byte) error {
+	// First, before anything is changed: on such a machine the rules could not close the network.
+	routes, err := os.ReadFile("/proc/net/route")
+	if err != nil {
+		return err
+	}
+	if iface := bridgeUplink(string(routes)); iface != "" {
+		return fmt.Errorf("this machine's default route uses the interface %s, and the broker treats interfaces named docker0 or br-* as container bridges, so it can't close this network", iface)
+	}
 	jwt, err := GitHubOIDCToken(ctx, cfg.Auth.OIDC.Audience)
 	if err != nil {
 		return err
@@ -49,6 +57,11 @@ func Start(ctx context.Context, cfg *Config, rawConfig []byte) error {
 	if err != nil {
 		return err
 	}
+	// Before the daemon exists. From its first moment it listens on every interface, and a request to its
+	// port gets the secrets set on it, so the ports are closed to other machines first.
+	if err := applyRules("iptables", InputRules(DefaultPorts)); err != nil {
+		return err
+	}
 
 	daemon, caPEM, err := startDaemon(Payload{Config: rawConfig, JWT: jwt, DNSUpstream: upstream}, uid, gid)
 	if err != nil {
@@ -59,6 +72,15 @@ func Start(ctx context.Context, cfg *Config, rawConfig []byte) error {
 		return err
 	}
 	return daemon.Release()
+}
+
+func applyRules(command string, rules [][]string) error {
+	for _, rule := range rules {
+		if err := run(command, append([]string{"-w"}, rule...)...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func closeRunner(cfg *Config, caPEM string, uid int) error {
@@ -80,16 +102,12 @@ func closeRunner(cfg *Config, caPEM string, uid int) error {
 		forwardChain = "DOCKER-USER"
 	}
 	v4, v6 := FirewallRules(uid, DefaultPorts, forwardChain)
-	for _, rule := range v4 {
-		if err := run("iptables", append([]string{"-w"}, rule...)...); err != nil {
-			return err
-		}
+	if err := applyRules("iptables", v4); err != nil {
+		return err
 	}
 	if _, err := os.Stat("/proc/net/if_inet6"); err == nil {
-		for _, rule := range v6 {
-			if err := run("ip6tables", append([]string{"-w"}, rule...)...); err != nil {
-				return err
-			}
+		if err := applyRules("ip6tables", v6); err != nil {
+			return err
 		}
 	}
 

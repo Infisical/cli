@@ -241,15 +241,65 @@ func TestReadConfigRefusesAnOversizedConfig(t *testing.T) {
 }
 
 func TestCheckSource(t *testing.T) {
-	for _, event := range []string{"pull_request_target", "workflow_run"} {
+	// A file is only read on events where the checked-out tree is the workflow's own commit. An event that
+	// is missing from the list, or not set at all, is refused: the guard must not depend on a list of bad ones.
+	for _, event := range []string{"pull_request_target", "workflow_run", "issue_comment", "discussion_comment", ""} {
 		if CheckSource(true, event) == nil {
-			t.Errorf("a config file was accepted on %s", event)
+			t.Errorf("a config file was accepted on the event %q", event)
 		}
 		if err := CheckSource(false, event); err != nil {
-			t.Errorf("an inline config was refused on %s: %v", event, err)
+			t.Errorf("an inline config was refused on the event %q: %v", event, err)
 		}
 	}
-	if err := CheckSource(true, "push"); err != nil {
-		t.Errorf("a config file was refused on push: %v", err)
+	for _, event := range []string{"push", "pull_request", "workflow_dispatch", "schedule", "merge_group", "release"} {
+		if err := CheckSource(true, event); err != nil {
+			t.Errorf("a config file was refused on %s: %v", event, err)
+		}
+	}
+}
+
+func TestRulePaths(t *testing.T) {
+	// The final "*" and "/" are optional. All four forms are one rule: /v1/users and everything below it.
+	for _, raw := range []string{"example.com/v1/users", "example.com/v1/users/", "example.com/v1/users*", "example.com/v1/users/*"} {
+		host, path, hasPath := splitRule(raw)
+		if host != "example.com" || path != "/v1/users" || !hasPath {
+			t.Errorf("splitRule(%q) = %q, %q, %v", raw, host, path, hasPath)
+		}
+		if err := validateHostPattern(raw); err != nil {
+			t.Errorf("%q was refused: %v", raw, err)
+		}
+	}
+	if _, path, hasPath := splitRule("example.com/*"); path != "" || !hasPath {
+		t.Errorf("example.com/* must mean every path, got %q", path)
+	}
+	// A path that servers read in different ways, or that is not in the form a URL shows, can't be a rule.
+	for _, raw := range []string{"example.com/a b", "example.com/a/../b", "example.com/a;b", "example.com/a*b/c", "example.com/a//b", "example.com/a%2Fb", "example.com/a?x=1"} {
+		if err := validateHostPattern(raw); err == nil {
+			t.Errorf("the rule %q was accepted", raw)
+		}
+	}
+	// The same path in two forms is the same rule, so the same header twice is a mistake.
+	second := "  - host: auth.docker.io/token/\n    header:\n      name: Authorization\n      value: /services/ci/OTHER\n"
+	if _, err := ParseConfig([]byte(validConfig + second)); err == nil || !strings.Contains(err.Error(), "sets the same header") {
+		t.Errorf("/token* and /token/ with the same header: error = %v", err)
+	}
+}
+
+// A server name comes from the job. Only what a DNS name can hold may reach the rules and the dialer.
+func TestValidHostName(t *testing.T) {
+	for _, host := range []string{"example.com", "a-b.example.com", "_dmarc.example.com", "localhost", "1.2.3.4", "xn--bcher-kva.example"} {
+		if !validHostName(host) {
+			t.Errorf("%q was refused", host)
+		}
+	}
+	for _, host := range []string{"", "::ffff:101:101%a.example.com", "[::1]", "a..b", ".example.com", "example.com.", "a b.com", "exa/mple.com", "user@example.com", "*.example.com", "gíthub.com", strings.Repeat("a", 254)} {
+		if validHostName(host) {
+			t.Errorf("%q was accepted", host)
+		}
+	}
+	for _, raw := range []string{"::ffff:101:101%a.example.com", "exa_mple.com/x y"} {
+		if validateHostPattern(raw) == nil {
+			t.Errorf("the rule %q was accepted", raw)
+		}
 	}
 }

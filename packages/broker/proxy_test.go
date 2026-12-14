@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -13,9 +14,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
-
-	"github.com/Infisical/infisical-merge/packages/agentvault"
+	"time"
 )
 
 // The httptest certificate is valid for example.com, so that is the open host in these tests.
@@ -50,8 +51,9 @@ func (s *syncBuffer) String() string {
 }
 
 func echo(w http.ResponseWriter, r *http.Request) {
-	fmt.Fprintf(w, "path=%s auth=%q app=%q upgrade=%q connection=%q settings=%q", r.URL.Path, r.Header.Get("Authorization"),
-		r.Header.Get("X-App-Key"), r.Header.Get("Upgrade"), r.Header.Get("Connection"), r.Header.Get("HTTP2-Settings"))
+	fmt.Fprintf(w, "path=%s auth=%q app=%q upgrade=%q connection=%q settings=%q original=%q rewrite=%q", r.URL.Path, r.Header.Get("Authorization"),
+		r.Header.Get("X-App-Key"), r.Header.Get("Upgrade"), r.Header.Get("Connection"), r.Header.Get("HTTP2-Settings"),
+		r.Header.Get("X-Original-URL"), r.Header.Get("X-Rewrite-URL"))
 }
 
 func newHarness(t *testing.T, cfg *Config, secrets map[string]string) *harness {
@@ -146,6 +148,33 @@ func (h *harness) rawBody(request string) (int, string) {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(body)
+}
+
+// rawPlain sends a request to the port 80 side.
+func (h *harness) rawPlain(request string) (int, string) {
+	h.t.Helper()
+	conn, err := net.Dial("tcp", h.httpAddr)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprint(conn, request)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+
+func (h *harness) noDial(what string) {
+	h.t.Helper()
+	select {
+	case address := <-h.dialed:
+		h.t.Errorf("%s: the broker dialed %s", what, address)
+	default:
+	}
 }
 
 func baseConfig() *Config {
@@ -288,6 +317,9 @@ func TestPathRule(t *testing.T) {
 		"/Infisical/..;/attacker", "/Infisical/..;x=1/attacker", "/Infisical/%2e%2e%3b/attacker",
 		// An upstream that decodes twice, one that reads an overlong dot, and one that merges slashes.
 		"/Infisical/%252e%252e/attacker", "/Infisical/%c0%ae%c0%ae/attacker", "/Infisical//attacker", "/Infisical/..%20/attacker",
+		// The overlong dot as raw bytes. The request line has no escape to refuse, but Go sends these bytes
+		// upstream as %C0%AE, so the check must judge the form that is sent.
+		"/Infisical/\xc0\xae\xc0\xae/attacker",
 	} {
 		if status := h.raw("GET " + path + " HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n"); status != 400 {
 			t.Errorf("%s returned %d, want 400", path, status)
@@ -311,6 +343,119 @@ func TestInterceptedRequestIsChecked(t *testing.T) {
 	}
 	if status := h.raw("GET http://" + testHost + "/token HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n"); status != 400 {
 		t.Errorf("an absolute-form target returned %d, want 400", status)
+	}
+}
+
+// A path rule covers whole segments. A plain prefix would open /InfisicalEvil for the rule /Infisical, and
+// would send a secret meant for /v1/users to /v1/users-export.
+func TestPathRuleEndsOnASegment(t *testing.T) {
+	for _, pattern := range []string{"/Infisical", "/Infisical/", "/Infisical*", "/Infisical/*"} {
+		cfg := baseConfig()
+		cfg.AllowedHosts = []string{testHost + pattern}
+		h := newHarness(t, cfg, nil)
+		client := h.client(true)
+		for path, want := range map[string]int{"/Infisical": 200, "/Infisical/cli": 200, "/InfisicalEvil/repo": 403, "/Infisical-x": 403, "/infisical/cli": 403} {
+			if status, _, _ := h.get(client, "https://"+testHost+path); status != want {
+				t.Errorf("rule %s, path %s: status %d, want %d", pattern, path, status, want)
+			}
+		}
+	}
+
+	cfg := baseConfig()
+	cfg.SecretMap = []SecretRule{{Host: testHost + "/v1/users", Header: &HeaderAction{Name: "Authorization", Bearer: "/ci/TOKEN"}}}
+	h := newHarness(t, cfg, map[string]string{"/ci/TOKEN": "s3cret"})
+	if status, body, _ := h.get(h.client(true), "https://"+testHost+"/v1/users/7"); status != 200 || !strings.Contains(body, `auth="Bearer s3cret"`) {
+		t.Errorf("a path below the rule: status %d, body %q", status, body)
+	}
+	if status, body, _ := h.get(h.client(true), "https://"+testHost+"/v1/users-export/all"); status != 403 || strings.Contains(body, "s3cret") {
+		t.Errorf("/v1/users-export/all: status %d, body %q, want 403 and no secret", status, body)
+	}
+}
+
+// Some servers route on these headers and not on the request path.
+func TestPathOverrideHeadersAreRemoved(t *testing.T) {
+	cfg, secrets := secretConfig()
+	h := newHarness(t, cfg, secrets)
+	status, body := h.rawBody("GET /token HTTP/1.1\r\nHost: " + testHost + "\r\nX-Original-URL: /admin\r\nX-Rewrite-URL: /admin\r\n\r\n")
+	if status != 200 || !strings.Contains(body, `original="" rewrite=""`) {
+		t.Errorf("status %d, body %q, want both headers removed", status, body)
+	}
+}
+
+// Warn mode lets closed hosts through so that a team can build its host list. The Infisical host is the
+// exception: a step can get an OIDC token of its own, and with that host open it could log in.
+func TestWarnModeKeepsTheInfisicalHostClosed(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Warn = true
+	cfg.Infisical.Domain = "https://" + strings.ToUpper(testHost) + "."
+	h := newHarness(t, cfg, nil)
+	if _, _, err := h.get(h.client(false), "https://"+testHost+"/api/v1/auth/oidc-auth/login"); err == nil {
+		t.Error("warn mode opened the Infisical host on port 443")
+	}
+	if status, _ := h.rawPlain("GET /api HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n"); status != 403 {
+		t.Errorf("warn mode on port 80: status %d, want 403", status)
+	}
+	h.noDial("the Infisical host in warn mode")
+	if !strings.Contains(h.log.String(), `"action":"deny"`) || strings.Contains(h.log.String(), `"action":"warn"`) {
+		t.Errorf("log: %s", h.log.String())
+	}
+}
+
+// "::ffff:101:101%a.example.com" matches *.example.com as text, and a dialer reads it as the address 1.1.1.1.
+func TestAServerNameThatIsNotAHostNameIsRefused(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AllowedHosts = []string{"*.example.com"}
+	h := newHarness(t, cfg, nil)
+	for _, host := range []string{"::ffff:101:101%a.example.com", "[::ffff:101:101%25a.example.com]", "a/b.example.com"} {
+		if status, _ := h.rawPlain("GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n"); status != 400 {
+			t.Errorf("Host %q: status %d, want 400", host, status)
+		}
+	}
+	h.noDial("a server name that is not a host name")
+	if status, _ := h.rawPlain("GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n"); status != 200 {
+		t.Errorf("a real name under the wildcard: status %d, want 200", status)
+	}
+}
+
+type flakyListener struct {
+	net.Listener
+	failures int
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.failures > 0 {
+		l.failures--
+		return nil, syscall.EMFILE
+	}
+	return l.Listener.Accept()
+}
+
+// A job can make accept fail with "too many open files". If the loop returned, the daemon would exit.
+func TestAcceptLoopSurvivesErrors(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- acceptLoop(&flakyListener{Listener: inner, failures: 3}, func(conn net.Conn) { conn.Close(); got <- struct{}{} })
+	}()
+	conn, err := net.Dial("tcp", inner.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	select {
+	case <-got:
+	case err := <-done:
+		t.Fatalf("the loop returned after an accept error: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no connection was accepted after the errors")
+	}
+	inner.Close()
+	if err := <-done; !errors.Is(err, net.ErrClosed) {
+		t.Errorf("after close: %v", err)
 	}
 }
 
@@ -361,16 +506,26 @@ func TestBasicHeaderValue(t *testing.T) {
 	}
 }
 
-// The broker is the one user the firewall exempts, so it must not become a route to internal addresses.
+// The broker is the one user the firewall exempts, so it must not become a route to internal addresses. This
+// tests the dialer that the daemon really uses, with a listener that would answer: with a plain dialer in
+// its place, the first case connects.
 func TestUpstreamDialRefusesInternalAddresses(t *testing.T) {
-	dialer, err := agentvault.GuardedDialer()
+	local, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, address := range []string{"169.254.169.254:443", "10.0.0.1:443", "127.0.0.1:443", "168.63.129.16:80"} {
-		if conn, err := dialer.DialContext(context.Background(), "tcp4", address); err == nil {
+	defer local.Close()
+	dial, err := upstreamDialer("127.0.0.1:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, address := range []string{local.Addr().String(), "169.254.169.254:443", "10.0.0.1:443", "168.63.129.16:80", "[::ffff:127.0.0.1]:" + strings.TrimPrefix(local.Addr().String(), "127.0.0.1:")} {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		conn, err := dial(ctx, "tcp", address)
+		cancel()
+		if err == nil {
 			conn.Close()
-			t.Errorf("the dialer connected to %s", address)
+			t.Errorf("the daemon's dialer connected to %s", address)
 		}
 	}
 }

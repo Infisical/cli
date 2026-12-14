@@ -55,9 +55,30 @@ func (l *eventLog) write(e event) {
 
 type rule struct {
 	raw     string
-	pattern agentproxy.HostPattern
+	host    agentproxy.HostPattern
+	path    string // a prefix that ends on a segment boundary; empty: every path
+	hasPath bool   // the rule names a path, so the host is intercepted and its paths are judged
 	header  string // empty: the rule only opens the host
 	value   string
+}
+
+func newRule(raw string) rule {
+	host, path, hasPath := splitRule(raw)
+	pattern, _ := agentproxy.ParseHostPattern(host)
+	return rule{raw: raw, host: pattern, path: path, hasPath: hasPath && path != ""}
+}
+
+// matchesPath compares the escaped path byte for byte, and only on a segment boundary: /v1/users covers
+// /v1/users/7 and never /v1/users-export.
+func (r *rule) matchesPath(escaped string) bool {
+	if r.path == "" {
+		return true
+	}
+	if !strings.HasPrefix(escaped, r.path) {
+		return false
+	}
+	rest := escaped[len(r.path):]
+	return rest == "" || rest[0] == '/'
 }
 
 type decision struct {
@@ -75,15 +96,18 @@ type DialFunc func(ctx context.Context, network, address string) (net.Conn, erro
 // Server is the data plane. It decides from the TLS server name or the Host header only, never from the
 // address the client connected to, so it works behind a redirect and behind a DNS answer alike.
 type Server struct {
-	rules       []rule
-	warn        bool
-	ca          *agentproxy.LocalCA
-	dial        DialFunc
-	log         *eventLog
-	proxy       *httputil.ReverseProxy
-	https       *http.Server
-	plain       *http.Server
-	intercepted chan net.Conn
+	rules []rule
+	warn  bool
+	// Warn mode lets a closed host through, but never this one: a step can get an OIDC token of its own,
+	// and Infisical is the one place where that token is worth something.
+	infisicalHost string
+	ca            *agentproxy.LocalCA
+	dial          DialFunc
+	log           *eventLog
+	proxy         *httputil.ReverseProxy
+	https         *http.Server
+	plain         *http.Server
+	intercepted   chan net.Conn
 }
 
 // NewServer builds the rules from the config and the fetched secret values. upstreamTLS is nil outside tests.
@@ -92,19 +116,23 @@ func NewServer(cfg *Config, secrets map[string]string, dial DialFunc, upstreamTL
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{warn: cfg.Warn, ca: ca, dial: dial, log: &eventLog{w: logWriter}, intercepted: make(chan net.Conn)}
+	infisicalHost, err := cfg.infisicalHost()
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{warn: cfg.Warn, infisicalHost: infisicalHost, ca: ca, dial: dial, log: &eventLog{w: logWriter}, intercepted: make(chan net.Conn)}
 
 	for _, entry := range cfg.SecretMap {
-		pattern, _ := agentproxy.ParseHostPattern(entry.Host)
 		value, err := headerValue(entry.Header, secrets)
 		if err != nil {
 			return nil, err
 		}
-		s.rules = append(s.rules, rule{raw: entry.Host, pattern: pattern, header: entry.Header.Name, value: value})
+		r := newRule(entry.Host)
+		r.header, r.value = entry.Header.Name, value
+		s.rules = append(s.rules, r)
 	}
 	for _, host := range cfg.AllowedHosts {
-		pattern, _ := agentproxy.ParseHostPattern(host)
-		s.rules = append(s.rules, rule{raw: host, pattern: pattern})
+		s.rules = append(s.rules, newRule(host))
 	}
 
 	s.proxy = &httputil.ReverseProxy{
@@ -134,14 +162,18 @@ func NewServer(cfg *Config, secrets map[string]string, dial DialFunc, upstreamTL
 				pr.Out.Header.Del("Connection")
 			}
 			pr.Out.Header.Del("HTTP2-Settings")
+			// Some servers and frameworks route on these headers and not on the path, so a request for an
+			// open path could ask for a closed one.
+			pr.Out.Header.Del("X-Original-URL")
+			pr.Out.Header.Del("X-Rewrite-URL")
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			s.log.write(event{Action: actionError, Host: hostOnly(r.Host), Method: r.Method, Path: r.URL.Path, Reason: err.Error()})
 			http.Error(w, "The Infisical CI broker can't reach this host.", http.StatusBadGateway)
 		},
 	}
-	s.https = &http.Server{Handler: s.handler(true), ReadHeaderTimeout: 30 * time.Second}
-	s.plain = &http.Server{Handler: s.handler(false), ReadHeaderTimeout: 30 * time.Second}
+	s.https = &http.Server{Handler: s.handler(true), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
+	s.plain = &http.Server{Handler: s.handler(false), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
 	go func() { _ = s.https.Serve(chanListener(s.intercepted)) }()
 	return s, nil
 }
@@ -152,13 +184,24 @@ func (s *Server) RootPEM() []byte { return s.ca.RootPEM() }
 func (s *Server) Open(host string) bool { return len(s.hostRules(host)) > 0 }
 
 // ServeTLS takes the connections that were meant for port 443.
-func (s *Server) ServeTLS(l net.Listener) error {
+func (s *Server) ServeTLS(l net.Listener) error { return acceptLoop(l, s.handleTLS) }
+
+// acceptLoop keeps accepting through errors such as "too many open files", which a job can cause with many
+// idle connections. If it returned, the daemon would exit and leave its ports to any other process.
+func acceptLoop(l net.Listener, handle func(net.Conn)) error {
+	var delay time.Duration
 	for {
 		conn, err := l.Accept()
 		if err != nil {
-			return err
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+			time.Sleep(delay)
+			continue
 		}
-		go s.handleTLS(conn)
+		delay = 0
+		go handle(conn)
 	}
 }
 
@@ -168,7 +211,7 @@ func (s *Server) ServeHTTP(l net.Listener) error { return s.plain.Serve(l) }
 func (s *Server) hostRules(host string) []*rule {
 	var matched []*rule
 	for i := range s.rules {
-		if s.rules[i].pattern.MatchHost(host, "") {
+		if s.rules[i].host.MatchHost(host, "") {
 			matched = append(matched, &s.rules[i])
 		}
 	}
@@ -181,15 +224,15 @@ func (s *Server) handleTLS(conn net.Conn) {
 	_ = conn.SetReadDeadline(time.Time{})
 
 	host := normalizeHost(serverName)
-	if host == "" {
-		s.log.write(event{Action: actionDeny, Port: "443", Reason: "no TLS server name"})
+	if !validHostName(host) {
+		s.log.write(event{Action: actionDeny, Port: "443", Reason: "no TLS server name, or one that is not a host name"})
 		conn.Close()
 		return
 	}
 	rules := s.hostRules(host)
 	intercept := false
 	for _, r := range rules {
-		intercept = intercept || r.header != "" || r.pattern.HasPath()
+		intercept = intercept || r.header != "" || r.hasPath
 	}
 	switch {
 	case intercept:
@@ -205,7 +248,7 @@ func (s *Server) handleTLS(conn net.Conn) {
 	case len(rules) > 0:
 		s.log.write(event{Action: actionAllow, Host: host, Port: "443", Rule: rules[0].raw})
 		s.splice(conn, hello, host)
-	case s.warn:
+	case s.warn && host != s.infisicalHost:
 		s.log.write(event{Action: actionWarn, Host: host, Port: "443"})
 		s.splice(conn, hello, host)
 	default:
@@ -265,27 +308,30 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 		// Upper-cased first, as Agent Vault does: some servers match the method without case, so a lowercase
 		// "trace" would walk past an exact comparison.
 		method := strings.ToUpper(r.Method)
-		if host == "" || method == http.MethodTrace || method == "TRACK" || !strings.HasPrefix(r.RequestURI, "/") {
+		if !validHostName(host) || method == http.MethodTrace || method == "TRACK" || !strings.HasPrefix(r.RequestURI, "/") {
 			refuse(http.StatusBadRequest, "the request is not one the broker forwards")
 			return
 		}
+		// The path is judged in the escaped form that goes upstream, not as the job wrote it: Go escapes
+		// some raw bytes on the way out, and a check of the request line would never see that form.
+		escaped, ambiguous := agentvault.NormalizedRequestPath(r)
 		rules := s.hostRules(host)
 		for _, rule := range rules {
-			if rule.pattern.HasPath() && ambiguousPath(r.RequestURI) {
+			if rule.hasPath && ambiguous {
 				refuse(http.StatusBadRequest, "the path has dot segments or encoded separators, which a path rule can't judge")
 				return
 			}
 		}
 
 		d := decision{action: actionDeny, host: host, scheme: scheme}
-		if s.warn {
+		if s.warn && host != s.infisicalHost {
 			d.action = actionWarn
 		}
 		// Every matching secret rule applies, so one host can get several headers. When two rules name the
 		// same header (their host patterns overlap), the first one in the config wins.
 		set := map[string]bool{}
 		for _, rule := range rules {
-			if !rule.pattern.Match(host, "", r.URL.Path) {
+			if !rule.matchesPath(escaped) {
 				continue
 			}
 			switch name := http.CanonicalHeaderKey(rule.header); {
@@ -319,13 +365,6 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 		}
 		s.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), decisionKey{}, d)))
 	}
-}
-
-// ambiguousPath reports a path that the upstream could read differently from the prefix check here, such as
-// /Infisical/../attacker/repo or /Infisical/..;/attacker. The check is Agent Vault's, so the two stay equal.
-func ambiguousPath(requestURI string) bool {
-	path, _, _ := strings.Cut(requestURI, "?")
-	return agentvault.IsAmbiguousPath(path)
 }
 
 func normalizeHost(host string) string {

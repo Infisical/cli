@@ -10,6 +10,7 @@ import (
 	"github.com/Infisical/infisical-merge/packages/agentvault"
 	"github.com/Infisical/infisical-merge/packages/config"
 	"github.com/Infisical/infisical-merge/packages/util"
+	"golang.org/x/net/netutil"
 )
 
 // LogPath holds one JSON line per decision. It has hosts and paths, never a secret value.
@@ -63,37 +64,57 @@ func prepare(ctx context.Context, payload Payload, ports Ports, logWriter io.Wri
 	return listen(cfg, secrets, payload.DNSUpstream, ports, logWriter)
 }
 
-func listen(cfg *Config, secrets map[string]string, dnsUpstream string, ports Ports, logWriter io.Writer) ([]byte, func() error, error) {
+// upstreamDialer is the only way out of the daemon. The firewall lets the daemon's user through, so this
+// dialer is what keeps the daemon from becoming a route to this machine, to its private network or to a
+// cloud metadata address.
+func upstreamDialer(dnsUpstream string) (DialFunc, error) {
 	dialer, err := agentvault.GuardedDialer()
 	if err != nil {
-		return nil, nil, fmt.Errorf("can't read this machine's network addresses: %w", err)
+		return nil, fmt.Errorf("can't read this machine's network addresses: %w", err)
 	}
 	dialer.Timeout = dialTimeout
 	// The system resolver would send the broker's lookups through its own DNS filter.
 	dialer.Resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{Timeout: dnsTimeout}).DialContext(ctx, network, dnsUpstream)
 	}}
-	dial := func(ctx context.Context, _, address string) (net.Conn, error) {
+	return func(ctx context.Context, _, address string) (net.Conn, error) {
 		return dialer.DialContext(ctx, "tcp4", address)
-	}
+	}, nil
+}
 
+// A job can open connections and leave them idle. The limit keeps the daemon inside its descriptor and memory
+// budget; past it, new connections wait, which only slows the job that caused it.
+const maxConnections = 2048
+
+func listen(cfg *Config, secrets map[string]string, dnsUpstream string, ports Ports, logWriter io.Writer) ([]byte, func() error, error) {
+	dial, err := upstreamDialer(dnsUpstream)
+	if err != nil {
+		return nil, nil, err
+	}
 	server, err := NewServer(cfg, secrets, dial, nil, logWriter)
 	if err != nil {
 		return nil, nil, err
 	}
-	filter := &dnsFilter{open: server.Open, warn: cfg.Warn, upstream: dnsUpstream, log: server.log}
+	filter := &dnsFilter{open: server.Open, warn: cfg.Warn, never: server.infisicalHost, upstream: dnsUpstream, log: server.log}
 
 	// All interfaces: a redirect from a container arrives on the bridge address. The firewall closes these
-	// ports to anything outside the machine.
-	tlsListener, err := net.Listen("tcp4", fmt.Sprintf(":%d", ports.TLS))
+	// ports to anything outside the machine, and it does so before the daemon starts.
+	listenTCP := func(port int) (net.Listener, error) {
+		l, err := net.Listen("tcp4", fmt.Sprintf(":%d", port))
+		if err != nil {
+			return nil, err
+		}
+		return netutil.LimitListener(l, maxConnections), nil
+	}
+	tlsListener, err := listenTCP(ports.TLS)
 	if err != nil {
 		return nil, nil, err
 	}
-	httpListener, err := net.Listen("tcp4", fmt.Sprintf(":%d", ports.HTTP))
+	httpListener, err := listenTCP(ports.HTTP)
 	if err != nil {
 		return nil, nil, err
 	}
-	dnsListener, err := net.Listen("tcp4", fmt.Sprintf(":%d", ports.DNS))
+	dnsListener, err := listenTCP(ports.DNS)
 	if err != nil {
 		return nil, nil, err
 	}
