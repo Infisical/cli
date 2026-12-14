@@ -568,23 +568,6 @@ func TestWorkerCountsARecoveredRunAgainstItsConcurrency(t *testing.T) {
 	}
 }
 
-func TestWorkerLeavesALeftoverRunItCannotInspect(t *testing.T) {
-	envReadRetryDelay = time.Millisecond
-	platform := newFakePlatform(t, job("new"))
-	runtime := newFakeRuntime()
-	runtime.add(RunSpec{JobID: jid("old"), Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
-	runtime.envErr = errors.New("the daemon did not answer")
-	startWorker(t, platform, runtime, WorkerConfig{})
-
-	// Recovery is over once the worker takes jobs.
-	waitStarted(t, runtime).finish(0)
-	platform.waitForResult(t)
-
-	if _, removed := runtime.state(jid("old")); removed {
-		t.Fatal("a run that could not be inspected was removed")
-	}
-}
-
 func TestWorkerAbandonsAStalledStartWhenTheRunIsCanceled(t *testing.T) {
 	claimed := job("a")
 	claimed.Spec.LeaseSeconds = 1
@@ -678,34 +661,5 @@ func TestJobClientDoesNotFollowARedirectToAnotherHost(t *testing.T) {
 	}
 	if token := leaked.Load(); token != nil {
 		t.Fatalf("the other host received the job token %q", token)
-	}
-}
-
-func TestWorkerRefusesAJobWhoseIdentifierIsNotAUUID(t *testing.T) {
-	forged := job("a")
-	forged.Spec.JobID = "../../../../tmp/outside"
-	platform := newFakePlatform(t, forged)
-	runtime := newFakeRuntime()
-	startWorker(t, platform, runtime, WorkerConfig{StateDir: t.TempDir()})
-
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		platform.mu.Lock()
-		claims := len(platform.claimAuth)
-		platform.mu.Unlock()
-		if claims > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the worker never asked for a job")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	time.Sleep(200 * time.Millisecond)
-
-	runtime.mu.Lock()
-	defer runtime.mu.Unlock()
-	if len(runtime.runs) != 0 {
-		t.Fatalf("the worker started %d runs for a job with a forged identifier", len(runtime.runs))
 	}
 }

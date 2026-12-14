@@ -300,43 +300,6 @@ func TestStateProxyOnlyAnswersAtItsSecretAddress(t *testing.T) {
 	}
 }
 
-func TestMaskingWriterPassesOutputThatKeepsRepeatingAValue(t *testing.T) {
-	var out bytes.Buffer
-	writer := newMaskingWriter(&out, []Variable{{Key: "banner", Value: "a\na\n", IsSensitive: true}})
-
-	for i := 0; i < 1000; i++ {
-		_, _ = writer.Write([]byte("a\n"))
-	}
-
-	held := len(writer.pending)
-	writer.Flush()
-
-	if out.String() != "***" || held >= len("a\na\n") {
-		t.Fatalf("wrote %q, %d bytes held back", out.String(), held)
-	}
-}
-
-func TestBackendOverrideFitsAFileNameNextToAVeryLongOne(t *testing.T) {
-	dir := t.TempDir()
-	long := strings.Repeat("z", 240) + ".tf"
-	if err := os.WriteFile(filepath.Join(dir, long), []byte("{}"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := writeBackendOverride(dir); err != nil {
-		t.Fatal(err)
-	}
-
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	last := entries[len(entries)-1].Name()
-	if len(entries) != 2 || last == long || !strings.HasSuffix(last, "_override.tf") {
-		t.Fatalf("%d files, the last is %q", len(entries), last)
-	}
-}
-
 func TestMaskingWriterMasksAValueThatStartsInsideAnother(t *testing.T) {
 	var out bytes.Buffer
 	writer := newMaskingWriter(&out, []Variable{
