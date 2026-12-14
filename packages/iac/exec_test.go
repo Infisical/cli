@@ -479,3 +479,15 @@ func TestJobClientRefusesASourceAddressThatIsNotHTTPS(t *testing.T) {
 		}
 	}
 }
+
+func TestDownloadKeepsTheAddressOutOfItsError(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	address := server.URL + "/acme/infra?token=download-secret"
+	server.Close()
+
+	_, err := download(context.Background(), address, 1024)
+
+	if err == nil || strings.Contains(err.Error(), "download-secret") {
+		t.Fatalf("got %v", err)
+	}
+}

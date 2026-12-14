@@ -540,6 +540,11 @@ func download(ctx context.Context, address string, limit int64) ([]byte, error) 
 	}
 	response, err := (&http.Client{Timeout: 5 * time.Minute}).Do(request)
 	if err != nil {
+		// The client's error repeats the address, and a source address carries a download token in its query.
+		var failure *url.Error
+		if errors.As(err, &failure) {
+			return nil, fmt.Errorf("%s could not be reached: %w", request.URL.Host, failure.Err)
+		}
 		return nil, err
 	}
 	defer response.Body.Close()
