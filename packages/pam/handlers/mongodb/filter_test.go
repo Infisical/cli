@@ -996,25 +996,94 @@ func TestFilterHidesValuesInErrorsButNotWhatTheRequestSent(t *testing.T) {
 		bson.D{{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(40324)}, {Key: "errmsg", Value: "Unrecognized pipeline stage name: '$lokup'"}})
 	require.Equal(t, "Unrecognized pipeline stage name: '$lokup'", str(out, "errmsg"))
 
-	// A $merge copies documents the request never named, so the key that collided is the source's value.
+	// On MongoDB 8.0 and older, an update's error doesn't say it read documents, and the key that collided can hold
+	// values from fields the request never named.
+	out = fail(
+		bson.D{{Key: "update", Value: "customers"}, {Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "name", Value: "Ana"}}},
+			{Key: "u", Value: bson.A{bson.D{{Key: "$set", Value: bson.D{
+				{Key: "email", Value: "$ssn"}, {Key: "joined", Value: int32(2024)},
+			}}}}},
+		}}}},
+		bson.D{{Key: "n", Value: int32(0)}, {Key: "ok", Value: 1.0}, {Key: "writeErrors", Value: bson.A{bson.D{
+			{Key: "index", Value: int32(0)}, {Key: "code", Value: int32(11000)},
+			{Key: "errmsg", Value: `E11000 duplicate key error collection: crm.customers index: email_1 dup key: { email: "123-45-6789" }`},
+			{Key: "keyValue", Value: bson.D{
+				{Key: "email", Value: "123-45-6789"}, {Key: "joined", Value: int32(2024)}, {Key: "pin", Value: int32(4321)},
+				{Key: "rank", Value: int32(1)},
+			}},
+		}}}})
+	require.Equal(t, `E11000 duplicate key error collection: crm.customers index: [MASKED] dup key: { email: "[MASKED]" }`,
+		str(out, "writeErrors", "0", "errmsg"))
+	require.Equal(t, masking.Placeholder, str(out, "writeErrors", "0", "keyValue", "email"))
+	require.EqualValues(t, 2024, out.Lookup("writeErrors", "0", "keyValue", "joined").Int32(), "the request sent this number")
+	require.True(t, isNull(t, out, "writeErrors", "0", "keyValue", "pin"), "a placeholder would change the field's type")
+	require.True(t, isNull(t, out, "writeErrors", "0", "keyValue", "rank"), "the request's array indexes aren't numbers it sent")
+
+	// A $merge copies documents the request never named, and its error says it read them.
 	out = fail(
 		bson.D{{Key: "aggregate", Value: "customers"}, {Key: "pipeline", Value: bson.A{
 			bson.D{{Key: "$project", Value: bson.D{{Key: "_id", Value: "$ssn"}, {Key: "joined", Value: int32(2024)}}}},
 			bson.D{{Key: "$merge", Value: bson.D{{Key: "into", Value: "dupes"}, {Key: "whenMatched", Value: "fail"}}}},
 		}}},
 		bson.D{
-			{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(11000)},
-			{Key: "errmsg", Value: `E11000 duplicate key error collection: crm.dupes index: _id_ dup key: { _id: "123-45-6789" }`},
-			{Key: "keyValue", Value: bson.D{
-				{Key: "_id", Value: "123-45-6789"}, {Key: "joined", Value: int32(2024)}, {Key: "pin", Value: int32(4321)},
-				{Key: "rank", Value: int32(1)},
-			}},
+			{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(11000)}, {Key: "codeName", Value: "DuplicateKey"},
+			{Key: "errmsg", Value: "Executor error during aggregate command on namespace: crm.customers :: caused by :: " +
+				"$merge failed due to a DuplicateKey error :: caused by :: Plan executor error during update :: caused by :: " +
+				`E11000 duplicate key error collection: crm.dupes index: _id_ dup key: { _id: "123-45-6789" }`},
+			{Key: "keyPattern", Value: bson.D{{Key: "_id", Value: int32(1)}}},
+			{Key: "keyValue", Value: bson.D{{Key: "_id", Value: "123-45-6789"}, {Key: "joined", Value: int32(2024)}}},
 		})
-	require.Equal(t, `E11000 duplicate key error collection: crm.dupes index: _id_ dup key: { _id: "[MASKED]" }`, str(out, "errmsg"))
+	require.Equal(t, "Executor error during aggregate command on namespace: crm.customers :: caused by :: "+
+		"$merge failed due to a DuplicateKey error :: caused by :: Plan executor error during update :: caused by :: "+
+		`E11000 duplicate key error collection: [MASKED] index: _id_ dup key: { _id: "[MASKED]" }`, str(out, "errmsg"))
 	require.Equal(t, masking.Placeholder, str(out, "keyValue", "_id"))
-	require.EqualValues(t, 2024, out.Lookup("keyValue", "joined").Int32(), "the request sent this number")
-	require.True(t, isNull(t, out, "keyValue", "pin"), "a placeholder would change the field's type")
-	require.True(t, isNull(t, out, "keyValue", "rank"), "the request's array indexes aren't numbers it sent")
+	require.True(t, isNull(t, out, "keyValue", "joined"), "the error can quote a document holding the number the request sent")
+}
+
+func TestFilterShowsNoneOfTheRequestsWordsInAnErrorFromReadingDocuments(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name")})
+	// Guesses at a document's values, each of which an error quoting the value would show if the guess were right.
+	guesses := bson.E{Key: "comment", Value: "123 45 6789 ana acme com"}
+	for _, tc := range []struct {
+		command bson.D
+		errmsg  string
+		want    string
+	}{
+		{
+			bson.D{{Key: "find", Value: "customers"}, guesses},
+			"Executor error during find command: crm.customers :: caused by :: Failed to parse number '123-45-6789' in $convert",
+			"Executor error during find command: crm.customers :: caused by :: Failed to parse number '[MASKED]' in $convert",
+		},
+		{
+			bson.D{{Key: "getMore", Value: int64(42)}, {Key: "collection", Value: "customers"}, guesses},
+			`Executor error during getMore :: caused by :: $mergeObjects requires object inputs, but input "ana@acme.com" is of type string`,
+			`Executor error during getMore :: caused by :: $mergeObjects requires object inputs, but input "[MASKED]" is of type string`,
+		},
+		{
+			bson.D{{Key: "aggregate", Value: "customers"}, guesses},
+			"PlanExecutor error during aggregation :: caused by :: Failed to parse number '123-45-6789' in $convert",
+			"PlanExecutor error during aggregation :: caused by :: Failed to parse number '[MASKED]' in $convert",
+		},
+		{
+			// MongoDB 8.0 and older don't mark a count's errors.
+			bson.D{{Key: "count", Value: "customers"}, guesses},
+			"Failed to parse number '123-45-6789' in $convert",
+			"Failed to parse number '[MASKED]' in $convert",
+		},
+		{
+			bson.D{{Key: "createIndexes", Value: "customers"}, guesses},
+			"Index build failed: 6d131f68-9910-4f70-ab5e-613f2962adc0: Collection crm.customers ( dbc4c684-be2a-4663-9b58-c52c0930c052 ) " +
+				`:: caused by :: Can't extract geo keys: { _id: 7, name: "Ana", ssn: "123-45-6789" }  Point must only contain numeric elements`,
+			"Index build failed: 6d131f68-9910-4f70-ab5e-613f2962adc0: Collection crm.customers ( dbc4c684-be2a-4663-9b58-c52c0930c052 ) " +
+				`:: caused by :: Can't extract geo keys: { _id: [MASKED], name: "[MASKED]", [MASKED]: "[MASKED]" }  Point must only contain numeric elements`,
+		},
+	} {
+		reply := marshal(t, bson.D{{Key: "ok", Value: 0.0}, {Key: "code", Value: int32(241)}, {Key: "errmsg", Value: tc.errmsg}})
+		out, _, err := f.filterReply(tc.command[0].Key, "crm", marshal(t, tc.command), reply)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, str(out, "errmsg"), tc.command[0].Key)
+	}
 }
 
 func TestFilterKeepsTheDocumentsAnInsertSendsInAnError(t *testing.T) {

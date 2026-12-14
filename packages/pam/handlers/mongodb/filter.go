@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -519,6 +520,11 @@ func maskErrorMessages(value any) any {
 // filterError masks the parts of an error document that can quote a value: the message, and the colliding key and
 // validation details a write error carries.
 func (f *responseFilter) filterError(doc bson.D) bson.D {
+	// The request's words, which an error about the request quotes back, such as a mistyped field.
+	var sent []masking.KnownWords
+	if f.rules != nil && !f.readDocuments(doc) {
+		sent = []masking.KnownWords{f.requestWords()}
+	}
 	for i, elem := range doc {
 		switch elem.Key {
 		case "errmsg":
@@ -527,7 +533,9 @@ func (f *responseFilter) filterError(doc bson.D) bson.D {
 				continue
 			}
 			if f.rules != nil {
-				message = masking.MaskMessage(message, f.requestWords(), errorWords(doc))
+				head := documentErrorHead.FindString(message)
+				known := append([]masking.KnownWords{errorWords(doc)}, sent...)
+				message = head + masking.MaskMessage(message[len(head):], known...)
 			}
 			if f.masker != nil {
 				message = f.masker.MaskString(message)
@@ -537,7 +545,7 @@ func (f *responseFilter) filterError(doc bson.D) bson.D {
 			value := elem.Value
 			if f.rules != nil {
 				// The key can come from documents the request never named, such as those a $merge copies.
-				value = f.maskUnsentValues(value)
+				value = maskUnknownValues(value, sent)
 			}
 			doc[i].Value = f.walkValue(value, "", "", nil, masking.FieldVisible, false)
 		case "errInfo":
@@ -550,6 +558,30 @@ func (f *responseFilter) filterError(doc bson.D) bson.D {
 		}
 	}
 	return doc
+}
+
+// documentError marks an error MongoDB raised while reading stored documents, which can quote any of them, as in
+// "Executor error during find command: shop.users :: caused by :: Failed to parse number '123-45-6789' ...". An index
+// build reads every document in its collection.
+var documentError = regexp.MustCompile(`(?i)executor error during|index build failed`)
+
+// documentErrorHead matches the start of such an error up to its cause, naming only the command, its namespace and
+// ids.
+var documentErrorHead = regexp.MustCompile(`(?i)^(?:(?:plan ?)?executor error during|index build failed:)[^\n]*? :: caused by :: `)
+
+// readDocuments reports whether an error came from reading stored documents. A client could send guesses at their
+// values with the request, so such an error shows none of the request's words. MongoDB 8.0 and older mark neither a
+// count's errors nor most writes', but an account that can write can copy a value somewhere visible anyway.
+func (f *responseFilter) readDocuments(doc bson.D) bool {
+	if strings.EqualFold(getCommandName(f.command), "count") {
+		return true
+	}
+	for _, elem := range doc {
+		if message, ok := elem.Value.(string); ok && elem.Key == "errmsg" && documentError.MatchString(message) {
+			return true
+		}
+	}
+	return false
 }
 
 // errorWords returns the names an error states outside its message, which the message repeats: its code name and the
@@ -573,29 +605,29 @@ func errorWords(doc bson.D) masking.KnownWords {
 	return words
 }
 
-// maskUnsentValues hides the values the request didn't send, as MaskMessage does for the message quoting them.
-func (f *responseFilter) maskUnsentValues(value any) any {
+// maskUnknownValues hides the values that aren't made of known words, as MaskMessage does for the message quoting them.
+func maskUnknownValues(value any, known []masking.KnownWords) any {
 	switch v := value.(type) {
 	case nil:
 		return nil
 	case bson.D:
 		for i, elem := range v {
-			v[i].Value = f.maskUnsentValues(elem.Value)
+			v[i].Value = maskUnknownValues(elem.Value, known)
 		}
 		return v
 	case bson.A:
 		for i, element := range v {
-			v[i] = f.maskUnsentValues(element)
+			v[i] = maskUnknownValues(element, known)
 		}
 		return v
 	case string:
-		return masking.MaskMessage(v, f.requestWords())
+		return masking.MaskMessage(v, known...)
 	}
 	raw, err := bson.Marshal(bson.D{{Key: "v", Value: value}})
 	if err != nil {
 		return nil
 	}
-	if text := requestValueText(bson.Raw(raw).Lookup("v")); masking.MaskMessage(text, f.requestWords()) != text {
+	if text := requestValueText(bson.Raw(raw).Lookup("v")); masking.MaskMessage(text, known...) != text {
 		// A placeholder would change the field's type.
 		return nil
 	}
