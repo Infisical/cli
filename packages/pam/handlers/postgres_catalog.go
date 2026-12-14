@@ -85,11 +85,19 @@ func wholeRowMasked(rules *masking.ColumnRules, table *pgTable) bool {
 }
 
 func columnHidden(rules *masking.ColumnRules, table *pgTable, column string) bool {
-	if rules.ShowOnly() && isReadableCatalog(table, column) {
-		return false
+	if rules.ShowOnly() {
+		if isReadableCatalog(table, column) {
+			return false
+		}
+	} else if table.schema == "pg_catalog" && slices.Contains(pgStatisticsCatalogs, table.name) {
+		return true
 	}
 	return rules.Hides([]string{table.schema, table.name, column})
 }
+
+// Statistics hold sample values of every column, listed ones included, and a result doesn't say which column a
+// sample came from.
+var pgStatisticsCatalogs = []string{"pg_stats", "pg_stats_ext", "pg_stats_ext_exprs", "pg_statistic", "pg_statistic_ext_data"}
 
 // Clients read the system catalogs to describe tables, but these columns hold sample values of user columns,
 // other sessions' query text, or secrets kept in settings, in foreign data wrapper options, or in code such as

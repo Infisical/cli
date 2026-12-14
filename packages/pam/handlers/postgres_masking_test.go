@@ -490,17 +490,19 @@ func TestColumnMaskingLeavesEmptyValuesEmpty(t *testing.T) {
 	}
 }
 
-func TestColumnMaskingShowOnlyKeepsCatalogsButNotStatistics(t *testing.T) {
-	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id")
-	forwarded := simpleQuery(p,
-		&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
-			sourcedField("relname", pgClassOID, 1, pgtype.NameOID),
-			sourcedField("most_common_vals", pgStatsOID, 1, pgtype.TextOID),
-		}},
-		dataRow([]byte("users"), []byte("{123-45-6789}")))
-	row := forwarded[1].(*pgproto3.DataRow)
-	if string(row.Values[0]) != "users" || string(row.Values[1]) != masking.Placeholder {
-		t.Fatalf("row %q", row.Values)
+func TestColumnMaskingKeepsCatalogsButNotStatistics(t *testing.T) {
+	for _, mode := range []string{masking.ColumnModeShowOnlyListed, masking.ColumnModeMaskListed} {
+		p := newColumnProxy(t, mode, 0, "public.users.id")
+		forwarded := simpleQuery(p,
+			&pgproto3.RowDescription{Fields: []pgproto3.FieldDescription{
+				sourcedField("relname", pgClassOID, 1, pgtype.NameOID),
+				sourcedField("most_common_vals", pgStatsOID, 1, pgtype.TextOID),
+			}},
+			dataRow([]byte("users"), []byte("{123-45-6789}")))
+		row := forwarded[1].(*pgproto3.DataRow)
+		if string(row.Values[0]) != "users" || string(row.Values[1]) != masking.Placeholder {
+			t.Errorf("%s mode: row %q", mode, row.Values)
+		}
 	}
 }
 
