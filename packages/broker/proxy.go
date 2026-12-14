@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Infisical/infisical-merge/packages/agentproxy"
+	"github.com/Infisical/infisical-merge/packages/agentvault"
 )
 
 const (
@@ -61,7 +62,8 @@ type rule struct {
 
 type decision struct {
 	action string
-	rule   *rule
+	allow  *rule
+	inject []*rule
 	host   string
 	scheme string
 }
@@ -121,9 +123,17 @@ func NewServer(cfg *Config, secrets map[string]string, dial DialFunc, upstreamTL
 			pr.Out.URL.Scheme = d.scheme
 			pr.Out.URL.Host = d.host
 			pr.Out.Host = d.host
-			if d.action == actionInject {
-				pr.Out.Header.Set(d.rule.header, d.rule.value)
+			for _, rule := range d.inject {
+				pr.Out.Header.Set(rule.header, rule.value)
 			}
+			// ReverseProxy puts the client's Upgrade headers back and, after a 101, copies bytes that this
+			// handler never sees. A WebSocket only talks to the endpoint its handshake named. Any other
+			// upgrade, such as h2c, would carry new requests past the path rules.
+			if !strings.EqualFold(pr.Out.Header.Get("Upgrade"), "websocket") {
+				pr.Out.Header.Del("Upgrade")
+				pr.Out.Header.Del("Connection")
+			}
+			pr.Out.Header.Del("HTTP2-Settings")
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			s.log.write(event{Action: actionError, Host: hostOnly(r.Host), Method: r.Method, Path: r.URL.Path, Reason: err.Error()})
@@ -268,24 +278,37 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 		if s.warn {
 			d.action = actionWarn
 		}
+		// Every matching secret rule applies, so one host can get several headers. When two rules name the
+		// same header (their host patterns overlap), the first one in the config wins.
+		set := map[string]bool{}
 		for _, rule := range rules {
 			if !rule.pattern.Match(host, "", r.URL.Path) {
 				continue
 			}
+			switch name := http.CanonicalHeaderKey(rule.header); {
+			case rule.header == "":
+				if d.allow == nil {
+					d.allow = rule
+				}
 			// A secret is never set on plain HTTP, and a secretMap rule alone does not open port 80.
-			if rule.header != "" && secure {
-				d.action, d.rule = actionInject, rule
-				break
-			}
-			if rule.header == "" && d.rule == nil {
-				d.action, d.rule = actionAllow, rule
+			case secure && !set[name]:
+				set[name] = true
+				d.inject = append(d.inject, rule)
 			}
 		}
-
 		e := event{Action: d.action, Host: host, Port: port, Method: r.Method, Path: r.URL.Path}
-		if d.rule != nil {
-			e.Rule, e.Header = d.rule.raw, d.rule.header
+		var matched, headers []string
+		for _, rule := range d.inject {
+			matched, headers = append(matched, rule.raw), append(headers, rule.header)
 		}
+		switch {
+		case len(d.inject) > 0:
+			d.action = actionInject
+		case d.allow != nil:
+			d.action = actionAllow
+			matched = []string{d.allow.raw}
+		}
+		e.Action, e.Rule, e.Header = d.action, strings.Join(matched, ","), strings.Join(headers, ",")
 		s.log.write(e)
 		if d.action == actionDeny {
 			http.Error(w, "Blocked by the Infisical CI broker: "+host+r.URL.Path+" is not open.", http.StatusForbidden)
@@ -296,21 +319,10 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 }
 
 // ambiguousPath reports a path that the upstream could read differently from the prefix check here, such as
-// /Infisical/../attacker/repo.
+// /Infisical/../attacker/repo or /Infisical/..;/attacker. The check is Agent Vault's, so the two stay equal.
 func ambiguousPath(requestURI string) bool {
 	path, _, _ := strings.Cut(requestURI, "?")
-	lower := strings.ToLower(path)
-	for _, encoded := range []string{"%2e", "%2f", "%5c", `\`} {
-		if strings.Contains(lower, encoded) {
-			return true
-		}
-	}
-	for _, segment := range strings.Split(path, "/") {
-		if segment == "." || segment == ".." {
-			return true
-		}
-	}
-	return false
+	return agentvault.IsAmbiguousPath(path)
 }
 
 func normalizeHost(host string) string {

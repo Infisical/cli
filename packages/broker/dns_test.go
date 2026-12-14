@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"bytes"
 	"io"
 	"net"
 	"os"
@@ -30,6 +31,7 @@ func TestDNSFilter(t *testing.T) {
 	}
 	defer upstream.Close()
 	var relayed atomic.Int32
+	var lastQuery atomic.Value
 	go func() {
 		buf := make([]byte, 4096)
 		for {
@@ -38,6 +40,7 @@ func TestDNSFilter(t *testing.T) {
 				return
 			}
 			relayed.Add(1)
+			lastQuery.Store(append([]byte(nil), buf[:n]...))
 			var parser dnsmessage.Parser
 			header, _ := parser.Start(buf[:n])
 			question, _ := parser.Question()
@@ -79,6 +82,47 @@ func TestDNSFilter(t *testing.T) {
 	}
 	if relayed.Load() != before {
 		t.Error("a closed name reached the upstream resolver")
+	}
+
+	// A query for an open name with other data attached: an extra record and an EDNS option.
+	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 9, RecursionDesired: true})
+	name := dnsmessage.MustNewName("open.test.")
+	_ = builder.StartQuestions()
+	_ = builder.Question(dnsmessage.Question{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET})
+	_ = builder.StartAdditionals()
+	_ = builder.TXTResource(dnsmessage.ResourceHeader{Name: name, Class: dnsmessage.ClassINET}, dnsmessage.TXTResource{TXT: []string{"smuggled-in-a-record"}})
+	var opt dnsmessage.ResourceHeader
+	_ = opt.SetEDNS0(4096, dnsmessage.RCodeSuccess, false)
+	_ = builder.OPTResource(opt, dnsmessage.OPTResource{Options: []dnsmessage.Option{{Code: 65001, Data: []byte("smuggled-in-an-option")}}})
+	loaded, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, answers := parse(filter.answer(loaded, "udp")); code != dnsmessage.RCodeSuccess || answers != 1 {
+		t.Errorf("a query with extra data: code %v, %d answers", code, answers)
+	}
+	sent := lastQuery.Load().([]byte)
+	if bytes.Contains(sent, []byte("smuggled")) {
+		t.Errorf("the resolver received the client's extra data: %q", sent)
+	}
+	var sentParser dnsmessage.Parser
+	if _, err := sentParser.Start(sent); err != nil {
+		t.Fatal(err)
+	}
+	if question, _ := sentParser.Question(); question.Name.String() != "open.test." || question.Type != dnsmessage.TypeA {
+		t.Errorf("the resolver received another question: %v", question)
+	}
+	_ = sentParser.SkipAllQuestions()
+	if size := clientUDPSize(&sentParser); size != 1232 {
+		t.Errorf("the rebuilt query has EDNS size %d, want 1232", size)
+	}
+
+	// Only standard queries are relayed.
+	update := dnsQuery(t, "open.test.", dnsmessage.TypeA)
+	update[2] |= 5 << 3 // opcode UPDATE
+	before = relayed.Load()
+	if code, _ := parse(filter.answer(update, "udp")); code != dnsmessage.RCodeNotImplemented || relayed.Load() != before {
+		t.Errorf("a non-query opcode: code %v, relayed %v", code, relayed.Load() != before)
 	}
 
 	filter.warn = true

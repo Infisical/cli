@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/agentproxy"
+	"github.com/Infisical/infisical-merge/packages/util"
 	"golang.org/x/net/http/httpguts"
 	"gopkg.in/yaml.v3"
 )
@@ -74,15 +77,60 @@ type BasicAuth struct {
 	Password string `yaml:"password"`
 }
 
-func (h *HeaderAction) refs() []string {
+type namedRef struct{ field, ref string }
+
+func (h *HeaderAction) refs() []namedRef {
 	switch {
 	case h.Basic != nil:
-		return []string{h.Basic.Username, h.Basic.Password}
+		return []namedRef{{"basic.username", h.Basic.Username}, {"basic.password", h.Basic.Password}}
 	case h.Bearer != "":
-		return []string{h.Bearer}
+		return []namedRef{{"bearer", h.Bearer}}
 	default:
-		return []string{h.Value}
+		return []namedRef{{"value", h.Value}}
 	}
+}
+
+const maxConfigBytes = 1 << 20
+
+// ReadConfig refuses a config over the size limit. Reading only the start of it could drop later rules and
+// still parse.
+func ReadConfig(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxConfigBytes+1))
+	if err != nil {
+		return nil, errors.New("the config can't be read")
+	}
+	if len(data) > maxConfigBytes {
+		return nil, fmt.Errorf("the config is larger than %d bytes", maxConfigBytes)
+	}
+	return data, nil
+}
+
+// Config errors name the field and the problem, never the content: a secret that someone put in the wrong
+// field must not reach the CI log. That includes the YAML library's own errors, which quote the value.
+var (
+	yamlUnknownKey = regexp.MustCompile(`^line (\d+): field (\S+) not found in type`)
+	yamlLine       = regexp.MustCompile(`line (\d+)`)
+)
+
+func safeYAMLError(err error) error {
+	var typeErr *yaml.TypeError
+	if !errors.As(err, &typeErr) {
+		if m := yamlLine.FindStringSubmatch(err.Error()); m != nil {
+			return fmt.Errorf("line %s is not valid YAML", m[1])
+		}
+		return errors.New("the config is not valid YAML")
+	}
+	problems := make([]string, 0, len(typeErr.Errors))
+	for _, problem := range typeErr.Errors {
+		if m := yamlUnknownKey.FindStringSubmatch(problem); m != nil {
+			problems = append(problems, fmt.Sprintf("line %s: unknown key %s", m[1], util.SuggestedValue(m[2], "key")))
+		} else if m := yamlLine.FindStringSubmatch(problem); m != nil {
+			problems = append(problems, fmt.Sprintf("line %s: a key or a value is not valid here", m[1]))
+		} else {
+			problems = append(problems, "a key or a value is not valid")
+		}
+	}
+	return errors.New(strings.Join(problems, "; "))
 }
 
 // ParseConfig rejects unknown keys: a misspelled key must stop the broker, not change what it enforces.
@@ -94,7 +142,7 @@ func ParseConfig(data []byte) (*Config, error) {
 		if errors.Is(err, io.EOF) {
 			return nil, errors.New("the config is empty")
 		}
-		return nil, err
+		return nil, safeYAMLError(err)
 	}
 	if err := decoder.Decode(new(yaml.Node)); !errors.Is(err, io.EOF) {
 		return nil, errors.New("the config has more than one YAML document")
@@ -120,7 +168,7 @@ func (c *Config) validate() error {
 			return errors.New("auth.oidc.identityId is required")
 		}
 	default:
-		return fmt.Errorf("auth.method %q is not supported (supported: %s)", c.Auth.Method, AuthMethodOIDC)
+		return fmt.Errorf("auth.method is not a supported method (supported: %s)", AuthMethodOIDC)
 	}
 	if c.Infisical.ProjectID == "" || c.Infisical.Environment == "" {
 		return errors.New("infisical.projectId and infisical.environment are required")
@@ -133,15 +181,39 @@ func (c *Config) validate() error {
 			return errors.New("infisical.domain must be an https:// URL (http:// only for localhost)")
 		}
 	}
+	// Every step of the job can ask GitHub for an OIDC token of its own. That token is only worth something
+	// at Infisical, so the job must never reach Infisical. The broker reaches it as its own user.
+	infisicalHost := "app.infisical.com"
+	if u, err := url.Parse(c.Infisical.Domain); err == nil && u.Hostname() != "" {
+		infisicalHost = u.Hostname()
+	}
+	opensInfisical := func(raw string) bool {
+		pattern, ok := agentproxy.ParseHostPattern(raw)
+		return ok && pattern.MatchHost(infisicalHost, "")
+	}
 	for i, host := range c.AllowedHosts {
 		if err := validateHostPattern(host); err != nil {
-			return fmt.Errorf("allowedHosts[%d]: %w", i, err)
+			return fmt.Errorf("allowedHosts[%d] %w", i, err)
+		}
+		if opensInfisical(host) {
+			return fmt.Errorf("allowedHosts[%d] opens the Infisical host to the job; remove it, the broker reaches Infisical itself", i)
 		}
 	}
+	sameHeader := map[string]int{}
 	for i, rule := range c.SecretMap {
 		if err := rule.validate(); err != nil {
-			return fmt.Errorf("secretMap[%d]: %w", i, err)
+			return fmt.Errorf("secretMap[%d].%w", i, err)
 		}
+		if opensInfisical(rule.Host) {
+			return fmt.Errorf("secretMap[%d].host opens the Infisical host to the job; remove the rule, the broker reaches Infisical itself", i)
+		}
+		// Several rules can set different headers on one host. Two that set the same header on the same
+		// host can't both apply, so that is a mistake in the config.
+		key := strings.ToLower(rule.Host) + "\n" + http.CanonicalHeaderKey(rule.Header.Name)
+		if first, found := sameHeader[key]; found {
+			return fmt.Errorf("secretMap[%d] sets the same header on the same host as secretMap[%d]", i, first)
+		}
+		sameHeader[key] = i
 	}
 	return nil
 }
@@ -150,28 +222,28 @@ func validateHostPattern(raw string) error {
 	host, _, _ := strings.Cut(raw, "/")
 	switch {
 	case host == "" || strings.ContainsAny(raw, " ,\t"):
-		return fmt.Errorf("%q is not a host", raw)
+		return errors.New("is not a host")
 	case strings.Contains(host, ":"):
-		return fmt.Errorf("%q has a scheme or a port; write only the host, and a path if you need one", raw)
+		return errors.New("has a scheme or a port; write only the host, and a path if you need one")
 	case strings.Contains(strings.TrimPrefix(host, "*."), "*"):
-		return fmt.Errorf("%q: a wildcard is only valid as the first label (*.example.com)", raw)
+		return errors.New("has a wildcard that is not the first label (*.example.com)")
 	}
 	if _, ok := agentproxy.ParseHostPattern(raw); !ok {
-		return fmt.Errorf("%q is not a host", raw)
+		return errors.New("is not a host")
 	}
 	return nil
 }
 
 func (r SecretRule) validate() error {
 	if err := validateHostPattern(r.Host); err != nil {
-		return err
+		return fmt.Errorf("host %w", err)
 	}
 	h := r.Header
 	if h == nil {
-		return errors.New("a rule needs a header block")
+		return errors.New("header is required: a rule needs a header block")
 	}
 	if !httpguts.ValidHeaderFieldName(h.Name) {
-		return fmt.Errorf("header.name %q is not a header name", h.Name)
+		return errors.New("header.name is not a header name")
 	}
 	set := 0
 	for _, present := range []bool{h.Value != "", h.Bearer != "", h.Basic != nil} {
@@ -182,9 +254,9 @@ func (r SecretRule) validate() error {
 	if set != 1 {
 		return errors.New("header needs exactly one of value, bearer or basic")
 	}
-	for _, ref := range h.refs() {
-		if _, _, err := splitRef(ref); err != nil {
-			return err
+	for _, named := range h.refs() {
+		if _, _, err := splitRef(named.ref); err != nil {
+			return fmt.Errorf("header.%s %w", named.field, err)
 		}
 	}
 	return nil
@@ -193,7 +265,7 @@ func (r SecretRule) validate() error {
 // splitRef splits "/services/ci/DOCKER_TOKEN" into the folder "/services/ci" and the key "DOCKER_TOKEN".
 func splitRef(ref string) (folder, key string, err error) {
 	if !strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") {
-		return "", "", fmt.Errorf("secret reference %q must look like /<path>/<KEY>", ref)
+		return "", "", errors.New("must be a reference to a secret in Infisical, like /<path>/<KEY>, not the secret itself")
 	}
 	return path.Dir(ref), path.Base(ref), nil
 }
@@ -202,10 +274,10 @@ func (c *Config) secretRefs() []string {
 	seen := map[string]bool{}
 	var refs []string
 	for _, rule := range c.SecretMap {
-		for _, ref := range rule.Header.refs() {
-			if !seen[ref] {
-				seen[ref] = true
-				refs = append(refs, ref)
+		for _, named := range rule.Header.refs() {
+			if !seen[named.ref] {
+				seen[named.ref] = true
+				refs = append(refs, named.ref)
 			}
 		}
 	}

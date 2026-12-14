@@ -50,7 +50,8 @@ func (s *syncBuffer) String() string {
 }
 
 func echo(w http.ResponseWriter, r *http.Request) {
-	fmt.Fprintf(w, "path=%s auth=%q", r.URL.Path, r.Header.Get("Authorization"))
+	fmt.Fprintf(w, "path=%s auth=%q app=%q upgrade=%q connection=%q settings=%q", r.URL.Path, r.Header.Get("Authorization"),
+		r.Header.Get("X-App-Key"), r.Header.Get("Upgrade"), r.Header.Get("Connection"), r.Header.Get("HTTP2-Settings"))
 }
 
 func newHarness(t *testing.T, cfg *Config, secrets map[string]string) *harness {
@@ -124,6 +125,12 @@ func (h *harness) get(client *http.Client, url string, headers ...string) (int, 
 // raw sends a request line the Go client would normalize, over TLS to an intercepted host.
 func (h *harness) raw(request string) int {
 	h.t.Helper()
+	status, _ := h.rawBody(request)
+	return status
+}
+
+func (h *harness) rawBody(request string) (int, string) {
+	h.t.Helper()
 	roots := x509.NewCertPool()
 	roots.AppendCertsFromPEM(h.server.RootPEM())
 	conn, err := tls.Dial("tcp", h.tlsAddr, &tls.Config{RootCAs: roots, ServerName: testHost})
@@ -136,7 +143,9 @@ func (h *harness) raw(request string) int {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	return resp.StatusCode
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
 }
 
 func baseConfig() *Config {
@@ -216,6 +225,36 @@ func TestSecretIsSetOnAMatchingRequest(t *testing.T) {
 	}
 }
 
+// A service can need two credentials, such as an API key and an application key.
+func TestEveryMatchingSecretRuleApplies(t *testing.T) {
+	cfg := baseConfig()
+	cfg.SecretMap = []SecretRule{
+		{Host: testHost + "/token*", Header: &HeaderAction{Name: "Authorization", Bearer: "/ci/TOKEN"}},
+		{Host: testHost, Header: &HeaderAction{Name: "X-App-Key", Value: "/ci/APP"}},
+		// The host pattern overlaps the first rule's and names the same header: the first rule wins.
+		{Host: testHost, Header: &HeaderAction{Name: "authorization", Value: "/ci/LATER"}},
+	}
+	h := newHarness(t, cfg, map[string]string{"/ci/TOKEN": "s3cret", "/ci/APP": "app-key", "/ci/LATER": "later"})
+
+	status, body, err := h.get(h.client(true), "https://"+testHost+"/token")
+	if err != nil || status != 200 || !strings.Contains(body, `auth="Bearer s3cret" app="app-key"`) {
+		t.Fatalf("status %d, body %q, err %v: want both headers, with the first rule's Authorization", status, body, err)
+	}
+	if !strings.Contains(h.log.String(), `"header":"Authorization,X-App-Key"`) {
+		t.Errorf("the log does not name both headers: %s", h.log.String())
+	}
+	for _, value := range []string{"s3cret", "app-key", "later"} {
+		if strings.Contains(h.log.String(), value) {
+			t.Errorf("the log holds the secret %q", value)
+		}
+	}
+
+	// Outside the first rule's path, only the rules without a path apply.
+	if _, body, _ := h.get(h.client(true), "https://"+testHost+"/other"); !strings.Contains(body, `auth="later" app="app-key"`) {
+		t.Errorf("body %q: want the rules that match this path", body)
+	}
+}
+
 func TestNoSecretOnPlainHTTP(t *testing.T) {
 	cfg, secrets := secretConfig()
 	h := newHarness(t, cfg, secrets)
@@ -243,7 +282,13 @@ func TestPathRule(t *testing.T) {
 	if status, _, _ := h.get(client, "https://"+testHost+"/attacker/repo"); status != 403 {
 		t.Errorf("a closed path returned %d, want 403", status)
 	}
-	for _, path := range []string{"/Infisical/../attacker/repo", "/Infisical/%2e%2e/attacker", "/Infisical/..%2Fattacker", `/Infisical/..\attacker`} {
+	for _, path := range []string{
+		"/Infisical/../attacker/repo", "/Infisical/%2e%2e/attacker", "/Infisical/..%2Fattacker", `/Infisical/..\attacker`,
+		// Tomcat and Spring drop the ;part and then resolve the dots.
+		"/Infisical/..;/attacker", "/Infisical/..;x=1/attacker", "/Infisical/%2e%2e%3b/attacker",
+		// An upstream that decodes twice, one that reads an overlong dot, and one that merges slashes.
+		"/Infisical/%252e%252e/attacker", "/Infisical/%c0%ae%c0%ae/attacker", "/Infisical//attacker", "/Infisical/..%20/attacker",
+	} {
 		if status := h.raw("GET " + path + " HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n"); status != 400 {
 			t.Errorf("%s returned %d, want 400", path, status)
 		}
@@ -261,6 +306,28 @@ func TestInterceptedRequestIsChecked(t *testing.T) {
 	}
 	if status := h.raw("GET http://" + testHost + "/token HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n"); status != 400 {
 		t.Errorf("an absolute-form target returned %d, want 400", status)
+	}
+}
+
+// After a 101 the reverse proxy copies bytes that the handler never sees. An h2c upgrade would carry new
+// requests past the path rules, so only a WebSocket upgrade reaches the upstream.
+func TestOnlyWebSocketUpgradesReachTheUpstream(t *testing.T) {
+	cfg, secrets := secretConfig()
+	h := newHarness(t, cfg, secrets)
+
+	status, body := h.rawBody("GET /token HTTP/1.1\r\nHost: " + testHost + "\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n")
+	if status != 200 || !strings.Contains(body, `upgrade="" connection="" settings=""`) || !strings.Contains(body, `auth="Bearer s3cret"`) {
+		t.Errorf("an h2c upgrade: status %d, body %q, want a plain request with no upgrade headers", status, body)
+	}
+	// The settings header alone, outside the Connection list, must not get through either.
+	if _, body := h.rawBody("GET /token HTTP/1.1\r\nHost: " + testHost + "\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n\r\n"); !strings.Contains(body, `upgrade="" connection="" settings=""`) {
+		t.Errorf("an h2c upgrade with a loose settings header: body %q", body)
+	}
+	if _, body := h.rawBody("GET /token HTTP/1.1\r\nHost: " + testHost + "\r\nConnection: Upgrade\r\nUpgrade: websocket, h2c\r\n\r\n"); !strings.Contains(body, `upgrade=""`) {
+		t.Errorf("a list of upgrades: body %q", body)
+	}
+	if _, body := h.rawBody("GET /token HTTP/1.1\r\nHost: " + testHost + "\r\nConnection: Upgrade\r\nUpgrade: WebSocket\r\n\r\n"); !strings.Contains(body, `upgrade="WebSocket" connection="Upgrade"`) {
+		t.Errorf("a WebSocket upgrade was not passed on: body %q", body)
 	}
 }
 

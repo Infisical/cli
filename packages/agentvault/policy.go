@@ -210,6 +210,10 @@ func matchesPrefix(escaped string, prefixes []string) bool {
 	return false
 }
 
+// IsAmbiguousPath reports an escaped request path that an upstream could read differently from a byte
+// comparison against a prefix, such as /allowed/..;/admin.
+func IsAmbiguousPath(escaped string) bool { return isAmbiguousPath(escaped) }
+
 func isAmbiguousPath(escaped string) bool {
 	// Tomcat and Spring strip ;params before normalising, so /repos/..;/admin resolves to /admin upstream
 	// while reading as an ordinary segment here. IIS reads '\' as a separator.

@@ -19,7 +19,9 @@ func fetchSecrets(token string, cfg *Config) (map[string]string, error) {
 		}
 		secret, _, err := util.GetSinglePlainTextSecretByNameV3(token, cfg.Infisical.ProjectID, cfg.Infisical.Environment, folder, key)
 		if err != nil {
-			return nil, fmt.Errorf("can't read the secret %s: %w", ref, err)
+			// A reference is a path, but someone can put a secret there by mistake, so it is printed only
+			// when it looks like a path.
+			return nil, fmt.Errorf("can't read the secret %s: %w", util.SuggestedValue(ref, "secret-reference"), err)
 		}
 		values[ref] = secret.Value
 	}

@@ -52,18 +52,17 @@ func integrationCfg(t *testing.T) *Config {
 }
 
 // TestRunnerIntegration applies the real firewall rules and removes sudo, so it only runs when asked, as
-// root, in a machine that is thrown away afterwards. The Docker image has a Docker daemon, so the test also
-// covers the daemon and containers:
-//
-//	GOOS=linux CGO_ENABLED=0 go test -c -o /tmp/w/broker.test ./packages/broker
-//	docker run --rm --privileged --entrypoint sh -v /tmp/w:/w docker:27-dind -c 'apk add -q curl ca-certificates shadow;
-//	  (dockerd >/dev/null 2>&1 &); until docker info >/dev/null 2>&1; do sleep 1; done; cp /w/broker.test /usr/local/bin/;
-//	  INFISICAL_CI_BROKER_INTEGRATION=1 broker.test -test.run TestRunnerIntegration -test.v'
+// root, in a machine that is thrown away afterwards. .github/scripts/broker-firewall-test.sh runs it that way,
+// in a container that has a Docker daemon, so the test also covers the daemon and containers.
 //
 // It needs the internet, and it skips the Infisical login: the daemon gets fixed secrets.
 func TestRunnerIntegration(t *testing.T) {
-	if os.Getenv("INFISICAL_CI_BROKER_INTEGRATION") != "1" || os.Geteuid() != 0 {
+	if os.Getenv("INFISICAL_CI_BROKER_INTEGRATION") != "1" {
 		t.Skip("set INFISICAL_CI_BROKER_INTEGRATION=1 and run as root in a throwaway container")
+	}
+	// A skip here would let a CI job that asked for this test pass without it.
+	if os.Geteuid() != 0 {
+		t.Fatal("the integration test needs root")
 	}
 	cfg := integrationCfg(t)
 	resolvConf, _ := os.ReadFile("/etc/resolv.conf")

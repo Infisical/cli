@@ -84,6 +84,9 @@ func (d *dnsFilter) answer(query []byte, network string) []byte {
 	if _, err := parser.Question(); err != dnsmessage.ErrSectionDone {
 		return dnsReply(header, question, dnsmessage.RCodeFormatError)
 	}
+	if header.OpCode != 0 {
+		return dnsReply(header, question, dnsmessage.RCodeNotImplemented)
+	}
 
 	host := normalizeHost(question.Name.String())
 	if !d.open(host) {
@@ -98,7 +101,13 @@ func (d *dnsFilter) answer(query []byte, network string) []byte {
 	if question.Type != dnsmessage.TypeA || question.Class != dnsmessage.ClassINET {
 		return dnsReply(header, question, dnsmessage.RCodeSuccess)
 	}
-	response, err := d.relay(query, network)
+	// The resolver gets a new query that holds only the checked question. The client's own packet could
+	// carry other data in its extra records or EDNS options.
+	outgoing, err := rebuildQuery(header, question, clientUDPSize(&parser))
+	if err != nil {
+		return dnsReply(header, question, dnsmessage.RCodeFormatError)
+	}
+	response, err := d.relay(outgoing, network)
 	if err != nil {
 		d.log.write(event{Action: actionError, Host: host, Port: "53", Reason: err.Error()})
 		return dnsReply(header, question, dnsmessage.RCodeServerFailure)
@@ -128,6 +137,50 @@ func (d *dnsFilter) relay(query []byte, network string) ([]byte, error) {
 		return nil, err
 	}
 	return buf[:n], nil
+}
+
+// clientUDPSize returns the UDP payload size from the client's EDNS record, or 0 when the client sent none.
+// It reads nothing else from the records after the question.
+func clientUDPSize(parser *dnsmessage.Parser) uint16 {
+	if parser.SkipAllAnswers() != nil || parser.SkipAllAuthorities() != nil {
+		return 0
+	}
+	for {
+		record, err := parser.AdditionalHeader()
+		if err != nil {
+			return 0
+		}
+		if record.Type == dnsmessage.TypeOPT {
+			return uint16(record.Class)
+		}
+		if parser.SkipAdditional() != nil {
+			return 0
+		}
+	}
+}
+
+func rebuildQuery(client dnsmessage.Header, question dnsmessage.Question, udpSize uint16) ([]byte, error) {
+	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: client.ID, RecursionDesired: client.RecursionDesired})
+	if err := builder.StartQuestions(); err != nil {
+		return nil, err
+	}
+	if err := builder.Question(question); err != nil {
+		return nil, err
+	}
+	// A client that sent EDNS gets an EDNS record with a size only, so a large answer still fits in UDP.
+	if udpSize > 0 {
+		var opt dnsmessage.ResourceHeader
+		if err := opt.SetEDNS0(int(min(max(udpSize, 512), 1232)), dnsmessage.RCodeSuccess, false); err != nil {
+			return nil, err
+		}
+		if err := builder.StartAdditionals(); err != nil {
+			return nil, err
+		}
+		if err := builder.OPTResource(opt, dnsmessage.OPTResource{}); err != nil {
+			return nil, err
+		}
+	}
+	return builder.Finish()
 }
 
 func dnsReply(query dnsmessage.Header, question dnsmessage.Question, code dnsmessage.RCode) []byte {

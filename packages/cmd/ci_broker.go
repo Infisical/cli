@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -18,8 +19,6 @@ import (
 const (
 	errCodeCIBrokerNotSupported = "ci_broker_not_supported"
 	errCodeCIBrokerStartFailed  = "ci_broker_start_failed"
-
-	ciBrokerMaxConfigBytes = 1 << 20
 )
 
 func errCIBrokerNotSupported(why string) *util.CLIError {
@@ -80,7 +79,7 @@ var ciBrokerServeCmd = &cobra.Command{
 	Args:   cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
 		var payload broker.Payload
-		if err := json.NewDecoder(io.LimitReader(os.Stdin, 4*ciBrokerMaxConfigBytes)).Decode(&payload); err != nil {
+		if err := json.NewDecoder(io.LimitReader(os.Stdin, 8<<20)).Decode(&payload); err != nil {
 			util.HandleError(err, "The broker daemon is started by `infisical ci-broker start`")
 		}
 		if err := broker.Serve(context.Background(), payload, broker.DefaultPorts, os.NewFile(3, "ready"), os.Stdout); err != nil {
@@ -112,12 +111,17 @@ func runCIBrokerStart(cmd *cobra.Command, args []string) {
 	if fromFile {
 		file, err := os.Open(source)
 		if err != nil {
-			exitWithError(cmd, errCIBrokerConfigInvalid(err))
+			// Not the path: a config pasted into --config by mistake would be printed with its contents.
+			var pathErr *os.PathError
+			if errors.As(err, &pathErr) {
+				err = pathErr.Err
+			}
+			exitWithError(cmd, errCIBrokerConfigInvalid(fmt.Errorf("the config file can't be opened (%w)", err)))
 		}
 		defer file.Close()
 		input = file
 	}
-	raw, err := io.ReadAll(io.LimitReader(input, ciBrokerMaxConfigBytes))
+	raw, err := broker.ReadConfig(input)
 	if err != nil {
 		exitWithError(cmd, errCIBrokerConfigInvalid(err))
 	}
@@ -135,7 +139,11 @@ func runCIBrokerStart(cmd *cobra.Command, args []string) {
 	}
 
 	stderr := cmd.ErrOrStderr()
-	fmt.Fprintf(stderr, "The CI broker is running: %d open hosts, %d secret rules. Its decisions are in %s.\n", len(cfg.AllowedHosts), len(cfg.SecretMap), broker.LogPath)
+	if silent, _ := cmd.Flags().GetBool("silent"); !silent {
+		fmt.Fprintf(stderr, "The CI broker is running: %d open hosts, %d secret rules. Its decisions are in %s.\n", len(cfg.AllowedHosts), len(cfg.SecretMap), broker.LogPath)
+	}
+	// These two are not tips: each says the runner is less closed than the default. Like the domain warning
+	// in root.go, they print even under --silent.
 	if cfg.Warn {
 		fmt.Fprintln(stderr, "Warn mode is on: connections to closed hosts on ports 80 and 443 are logged and let through.")
 	}
