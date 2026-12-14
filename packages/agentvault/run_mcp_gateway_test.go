@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,7 +29,6 @@ func mcpGatewayBootstrapResponse() api.AgentVaultProxyBootstrapResponse {
 			AllowedHosts:  "a.example.com",
 			PollInterval:  30,
 			MCP: &api.AgentVaultProxyMCPConfig{
-				Enabled:             true,
 				PublicURL:           "https://mcp.acme.com",
 				AuthorizationServer: "https://app.infisical.com",
 			},
@@ -172,7 +172,7 @@ func TestMCPGatewayLoadsNoCaAndDropsTheTrafficPolicy(t *testing.T) {
 	if s.ca != nil || s.saver == nil {
 		t.Fatalf("got ca %v, saver %v", s.ca, s.saver)
 	}
-	if s.state.Config.TrafficPolicy != "" || s.state.Config.AllowedHosts != "" || !s.state.Config.MCP.Enabled {
+	if s.state.Config.TrafficPolicy != "" || s.state.Config.AllowedHosts != "" || s.state.Config.MCP.PublicURL != "https://mcp.acme.com" {
 		t.Fatalf("unexpected settings: %+v", s.state.Config)
 	}
 	assertNoCaFiles(t, dataDir)
@@ -197,8 +197,20 @@ func TestMCPGatewayRefusesSettingsWithoutAPublicURL(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(res)
 	})
 	_, _, err := loadFromProxyToken("pxt", nil, true)
-	if err == nil || err.Error() != "Infisical sent no usable MCP gateway settings. Check that SITE_URL is set to an https:// address on the Infisical server, and that --domain points at that Infisical" {
+	if err == nil || err.Error() != "Infisical sent no MCP gateway settings. Check that SITE_URL is set to an https:// address on the Infisical server, and that --domain points at that Infisical" {
 		t.Fatalf("an MCP gateway without a public URL got %v", err)
+	}
+}
+
+func TestMCPGatewayStartNamesWhatIsWrongWithItsSettings(t *testing.T) {
+	res := mcpGatewayBootstrapResponse()
+	res.Config.MCP.PublicURL = "http://mcp.acme.com"
+	fakeBootstrap(t, func(w http.ResponseWriter, _ int32, _ api.AgentVaultProxyBootstrapRequest) {
+		_ = json.NewEncoder(w).Encode(res)
+	})
+	_, _, err := loadFromProxyToken("pxt", nil, true)
+	if err == nil || err.Error() != "the MCP gateway can't use its settings in Infisical because its public URL isn't an https origin without a path" {
+		t.Fatalf("an MCP gateway with an http public URL got %v", err)
 	}
 }
 
@@ -291,5 +303,39 @@ func TestMCPGatewayServesOnlyTheMCPListener(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the MCP gateway kept running after its token was rejected")
+	}
+}
+
+func TestMCPGatewayHeartbeatWarnsOnceAboutUnusableSettings(t *testing.T) {
+	var body atomic.Value
+	body.Store(`{"config":{"pollInterval":30,"mcp":{"publicUrl":"http://mcp.acme.com","authorizationServer":"https://app.infisical.com"}}}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body.Load().(string)))
+	}))
+	t.Cleanup(srv.Close)
+	prev := config.INFISICAL_URL
+	config.INFISICAL_URL = srv.URL
+	t.Cleanup(func() { config.INFISICAL_URL = prev })
+	logs := captureLogs(t)
+
+	current := ProxyConfig{PollInterval: 30, MCP: MCPConfig{PublicURL: "https://mcp.acme.com", AuthorizationServer: "https://app.infisical.com"}}
+	ps := &proxyServer{opts: Options{ProxyToken: func() string { return "tok" }, MCP: &MCPEndpointOptions{}}, config: current}
+	ps.cache = newSessionCache(&stubResolver{err: errSessionGone}, ps.pollInterval)
+
+	ps.tick(nil)
+	ps.tick(nil)
+	const badURL = "the MCP gateway can't use its settings in Infisical because its public URL isn't an https origin without a path, so the MCP gateway keeps its current ones."
+	if n := strings.Count(logs.String(), badURL); n != 1 {
+		t.Fatalf("warned %d times about the public URL:\n%s", n, logs.String())
+	}
+	if got := ps.currentConfig(); got != current {
+		t.Fatalf("unusable settings were applied: %+v", got)
+	}
+
+	body.Store(`{"config":{"pollInterval":30,"mcp":null}}`)
+	ps.tick(nil)
+	if !strings.Contains(logs.String(), "Infisical sent no MCP gateway settings, so the MCP gateway keeps its current ones. Check that SITE_URL is set to an https:// address on the Infisical server") {
+		t.Fatalf("no warning about missing settings:\n%s", logs.String())
 	}
 }

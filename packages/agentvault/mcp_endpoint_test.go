@@ -283,7 +283,7 @@ func newMCPTestEndpoint(t *testing.T, upstream *fakeMCPServer, services ...*reso
 	ps.mcp = newMCPEndpoint(ps)
 	server := httptest.NewServer(ps.mcp)
 	t.Cleanup(server.Close)
-	cfg := MCPConfig{Enabled: true, PublicURL: server.URL, AuthorizationServer: "https://app.infisical.com"}
+	cfg := MCPConfig{PublicURL: server.URL, AuthorizationServer: "https://app.infisical.com"}
 	ps.setConfig(ProxyConfig{TrafficPolicy: TrafficPolicyAnyHost, PollInterval: 60, MCP: cfg})
 	return &mcpTestEndpoint{ps: ps, server: server, resolver: resolver, cfg: cfg}
 }

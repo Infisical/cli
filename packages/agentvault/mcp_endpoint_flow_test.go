@@ -797,29 +797,38 @@ func TestMCPEndpointBlockedOrgIsAnsweredInJSONRPCAndResumesOnceLifted(t *testing
 }
 
 func TestCheckedMCPConfig(t *testing.T) {
-	valid := MCPConfig{Enabled: true, PublicURL: "https://mcp.acme.com", AuthorizationServer: "https://app.infisical.com"}
-	if checkedMCPConfig(valid) != valid {
-		t.Fatal("a valid config was changed")
+	valid := MCPConfig{PublicURL: "https://mcp.acme.com", AuthorizationServer: "https://app.infisical.com"}
+	if usable, problem := checkedMCPConfig(valid); !usable || problem != "" {
+		t.Fatalf("a valid config was refused: %q", problem)
 	}
-	if got := checkedMCPConfig(MCPConfig{Enabled: true, PublicURL: "http://127.0.0.1:8080", AuthorizationServer: "http://localhost:8080"}); !got.Enabled {
+	if usable, _ := checkedMCPConfig(MCPConfig{PublicURL: "http://127.0.0.1:8080", AuthorizationServer: "http://localhost:8080"}); !usable {
 		t.Fatal("http on loopback is allowed")
 	}
-	for name, cfg := range map[string]MCPConfig{
-		"http":        {Enabled: true, PublicURL: "http://mcp.acme.com", AuthorizationServer: "https://app.infisical.com"},
-		"path":        {Enabled: true, PublicURL: "https://mcp.acme.com/mcp", AuthorizationServer: "https://app.infisical.com"},
-		"slash":       {Enabled: true, PublicURL: "https://mcp.acme.com/", AuthorizationServer: "https://app.infisical.com"},
-		"userinfo":    {Enabled: true, PublicURL: "https://a@mcp.acme.com", AuthorizationServer: "https://app.infisical.com"},
-		"query":       {Enabled: true, PublicURL: "https://mcp.acme.com?x", AuthorizationServer: "https://app.infisical.com"},
-		"bad issuer":  {Enabled: true, PublicURL: "https://mcp.acme.com", AuthorizationServer: "ftp://x"},
-		"no issuer":   {Enabled: true, PublicURL: "https://mcp.acme.com"},
-		"upper host?": {Enabled: true, PublicURL: "HTTPS://mcp.acme.com", AuthorizationServer: "https://app.infisical.com"},
+	if usable, problem := checkedMCPConfig(MCPConfig{}); usable || problem != "" {
+		t.Fatalf("no settings = %v %q", usable, problem)
+	}
+	const badURL = "its public URL isn't an https origin without a path"
+	const badIssuer = "its authorization server isn't an https URL"
+	for name, tc := range map[string]struct {
+		cfg     MCPConfig
+		problem string
+	}{
+		"http":        {MCPConfig{PublicURL: "http://mcp.acme.com", AuthorizationServer: "https://app.infisical.com"}, badURL},
+		"path":        {MCPConfig{PublicURL: "https://mcp.acme.com/mcp", AuthorizationServer: "https://app.infisical.com"}, badURL},
+		"slash":       {MCPConfig{PublicURL: "https://mcp.acme.com/", AuthorizationServer: "https://app.infisical.com"}, badURL},
+		"userinfo":    {MCPConfig{PublicURL: "https://a@mcp.acme.com", AuthorizationServer: "https://app.infisical.com"}, badURL},
+		"query":       {MCPConfig{PublicURL: "https://mcp.acme.com?x", AuthorizationServer: "https://app.infisical.com"}, badURL},
+		"no url":      {MCPConfig{AuthorizationServer: "https://app.infisical.com"}, badURL},
+		"bad issuer":  {MCPConfig{PublicURL: "https://mcp.acme.com", AuthorizationServer: "ftp://x"}, badIssuer},
+		"no issuer":   {MCPConfig{PublicURL: "https://mcp.acme.com"}, badIssuer},
+		"upper host?": {MCPConfig{PublicURL: "HTTPS://mcp.acme.com", AuthorizationServer: "https://app.infisical.com"}, badURL},
 	} {
-		if checkedMCPConfig(cfg).Enabled {
-			t.Errorf("%s: served", name)
+		if usable, problem := checkedMCPConfig(tc.cfg); usable || problem != tc.problem {
+			t.Errorf("%s: usable %v, problem %q", name, usable, problem)
 		}
 	}
 	cfg := proxyConfigFrom(api.AgentVaultProxyConfig{TrafficPolicy: TrafficPolicyAnyHost, PollInterval: 60,
-		MCP: &api.AgentVaultProxyMCPConfig{Enabled: true, PublicURL: valid.PublicURL, AuthorizationServer: valid.AuthorizationServer}})
+		MCP: &api.AgentVaultProxyMCPConfig{PublicURL: valid.PublicURL, AuthorizationServer: valid.AuthorizationServer}})
 	if cfg.MCP != valid {
 		t.Fatalf("heartbeat config = %+v", cfg.MCP)
 	}

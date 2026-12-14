@@ -132,7 +132,22 @@ func usableConfig(c ProxyConfig, gateway bool) (ProxyConfig, bool) {
 		return c, usableProxyConfig(c)
 	}
 	c.TrafficPolicy, c.AllowedHosts = "", ""
-	return c, c.PollInterval > 0 && checkedMCPConfig(c.MCP).Enabled
+	usable, _ := checkedMCPConfig(c.MCP)
+	return c, c.PollInterval > 0 && usable
+}
+
+const mcpSiteURLHint = "Check that SITE_URL is set to an https:// address on the Infisical server"
+
+// Why Infisical's settings can't start or update an MCP gateway. The hint is set only when Infisical sent no MCP
+// settings at all, which is what an Infisical without an https SITE_URL does.
+func mcpSettingsProblem(c ProxyConfig) (problem, hint string) {
+	if _, invalid := checkedMCPConfig(c.MCP); invalid != "" {
+		return "the MCP gateway can't use its settings in Infisical because " + invalid, ""
+	}
+	if c.MCP == (MCPConfig{}) {
+		return "Infisical sent no MCP gateway settings", mcpSiteURLHint
+	}
+	return "Infisical sent MCP gateway settings without a poll interval", ""
 }
 
 type startup struct {
@@ -387,8 +402,11 @@ func loadFromProxyToken(proxyToken string, own *OwnCa, gateway bool) (persistedS
 	config, ok := usableConfig(proxyConfigFrom(res.Config), gateway)
 	switch {
 	case gateway && !ok:
-		return persistedState{}, nil, errors.New(
-			"Infisical sent no usable MCP gateway settings. Check that SITE_URL is set to an https:// address on the Infisical server, and that --domain points at that Infisical")
+		problem, hint := mcpSettingsProblem(config)
+		if hint == "" {
+			return persistedState{}, nil, errors.New(problem)
+		}
+		return persistedState{}, nil, fmt.Errorf("%s. %s, and that --domain points at that Infisical", problem, hint)
 	case !ok:
 		return persistedState{}, nil, fmt.Errorf(
 			"Infisical's answer carried no usable proxy settings (trafficPolicy %q, pollInterval %d). Check that --domain points at Infisical and not at something answering in its place",
@@ -453,8 +471,6 @@ func serve(opts Options, s startup) error {
 	if config.PollInterval <= 0 {
 		config.PollInterval = 60
 	}
-	// Saved settings are checked like ones that arrive, so a file edited by hand can't point the endpoint elsewhere.
-	config.MCP = checkedMCPConfig(config.MCP)
 
 	ps := &proxyServer{
 		opts:      opts,
@@ -479,12 +495,6 @@ func serve(opts Options, s startup) error {
 		return err
 	}
 	ps.cache = newSessionCache(resolver, ps.pollInterval)
-	mcpResolver, err := newMCPResolver(opts.ProxyToken)
-	if err != nil {
-		return err
-	}
-	ps.mcpCache = newSessionCache(mcpResolver, ps.pollInterval)
-	ps.mcp = newMCPEndpoint(ps)
 
 	shipper, err := newSessionLogShipper(opts.ProxyToken)
 	if err != nil {
@@ -494,6 +504,12 @@ func serve(opts Options, s startup) error {
 	ps.usage = newUsageReporter(sendUsageReports(opts.ProxyToken), sendFinalUsageReports(opts.ProxyToken))
 
 	if opts.isMCPGateway() {
+		mcpResolver, err := newMCPResolver(opts.ProxyToken)
+		if err != nil {
+			return err
+		}
+		ps.mcpCache = newSessionCache(mcpResolver, ps.pollInterval)
+		ps.mcp = newMCPEndpoint(ps)
 		return serveMCPGateway(opts, s, ps)
 	}
 
@@ -618,12 +634,10 @@ func serve(opts Options, s startup) error {
 		closeSocks()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		ps.mcp.close()
 		_ = front.Shutdown(ctx)
 		ps.cache.closeNative(nativeShutdownWait)
 		ps.closeReporting(ps.closeSessionLogs)
 		ps.cache.close()
-		ps.mcpCache.close()
 	}
 
 	select {
@@ -811,10 +825,20 @@ func (ps *proxyServer) tick(st stateSaver) (tokenRejected bool) {
 			log.Warn().Err(hbErr).Msg("agent-vault: heartbeat failed")
 		} else {
 			next, ok := usableConfig(proxyConfigFrom(res.Config), ps.opts.isMCPGateway())
+			if ok {
+				ps.lastMCPSettingsProblem = ""
+			}
 			switch {
 			case !ok && ps.opts.isMCPGateway():
-				log.Warn().
-					Msg("agent-vault: Infisical sent no usable MCP gateway settings, so the MCP gateway keeps its current ones. Check that SITE_URL is set to an https:// address on the Infisical server")
+				// Infisical sends the same settings on every heartbeat until someone fixes them.
+				if problem, hint := mcpSettingsProblem(next); problem != ps.lastMCPSettingsProblem {
+					ps.lastMCPSettingsProblem = problem
+					message := "agent-vault: " + problem + ", so the MCP gateway keeps its current ones."
+					if hint != "" {
+						message += " " + hint
+					}
+					log.Warn().Msg(message)
+				}
 			case !ok:
 				log.Warn().
 					Str("trafficPolicy", next.TrafficPolicy).

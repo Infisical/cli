@@ -119,6 +119,8 @@ type proxyServer struct {
 	// the file gone and write it back without the token. Only tick touches it after Start.
 	persisted persistedState
 	legacy    bool
+	// The last unusable MCP gateway settings the heartbeat warned about, so a problem is logged once, not every poll.
+	lastMCPSettingsProblem string
 
 	saturationOnce sync.Once
 

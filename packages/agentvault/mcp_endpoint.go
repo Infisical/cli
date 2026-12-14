@@ -84,39 +84,27 @@ func proxyConfigFrom(wire api.AgentVaultProxyConfig) ProxyConfig {
 		PollInterval:  wire.PollInterval,
 	}
 	if wire.MCP != nil {
-		cfg.MCP = checkedMCPConfig(MCPConfig{
-			Enabled:             wire.MCP.Enabled,
+		cfg.MCP = MCPConfig{
 			PublicURL:           wire.MCP.PublicURL,
 			AuthorizationServer: wire.MCP.AuthorizationServer,
-		})
+		}
 	}
 	return cfg
 }
 
-var lastInvalidMCPConfig atomic.Value
-
-// checkedMCPConfig turns the endpoint off when its settings can't be served safely: the public URL has to be an
-// https origin (http only on loopback) and the authorization server an https URL, each used exactly as sent.
-func checkedMCPConfig(cfg MCPConfig) MCPConfig {
-	if !cfg.Enabled {
-		return MCPConfig{}
-	}
-	problem := ""
+// checkedMCPConfig reports an MCP gateway's settings unusable when they can't be served safely: the public URL has
+// to be an https origin (http only on loopback) and the authorization server an https URL, each used exactly as
+// sent. The problem is empty when Infisical sent no MCP settings at all, and otherwise says what is wrong.
+func checkedMCPConfig(cfg MCPConfig) (usable bool, problem string) {
 	switch {
+	case cfg == MCPConfig{}:
+		return false, ""
 	case !validMCPOrigin(cfg.PublicURL):
-		problem = "its public URL isn't an https origin without a path"
+		return false, "its public URL isn't an https origin without a path"
 	case !validAuthorizationServer(cfg.AuthorizationServer):
-		problem = "its authorization server isn't an https URL"
+		return false, "its authorization server isn't an https URL"
 	}
-	if problem == "" {
-		return cfg
-	}
-	key := cfg.PublicURL + "\x00" + cfg.AuthorizationServer
-	if last, _ := lastInvalidMCPConfig.Load().(string); last != key {
-		lastInvalidMCPConfig.Store(key)
-		log.Error().Msgf("agent-vault: the MCP gateway's settings in Infisical can't be served because %s, so it keeps serving with its previous settings until they're fixed", problem)
-	}
-	return MCPConfig{}
+	return true, ""
 }
 
 func validMCPOrigin(raw string) bool {
@@ -151,9 +139,9 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// mcpEndpoint is the proxy's MCP server for apps it doesn't run. Toward clients it keeps no state: every request
-// is authenticated and resolved on its own, and the only per-user state is upstream, keyed by the Agent Vault
-// session Infisical resolved the token to.
+// mcpEndpoint is the MCP gateway's server for apps the customer doesn't run. Toward clients it keeps no state:
+// every request is authenticated and resolved on its own, and the only per-user state is upstream, keyed by the
+// Agent Vault session Infisical resolved the token to.
 type mcpEndpoint struct {
 	ps        *proxyServer
 	budget    *mcpMissBudget
@@ -241,7 +229,7 @@ func mcpTLSConfig(cert *ListenerCert) *tls.Config {
 	}
 }
 
-// listenMCP opens the endpoint's port. The port is local: turning the endpoint on in Infisical can't open one.
+// listenMCP opens the MCP gateway's port.
 func listenMCP(opts *MCPEndpointOptions) (net.Listener, error) {
 	addr := net.JoinHostPort(opts.ListenHost, strconv.Itoa(opts.Port))
 	raw, err := net.Listen("tcp", addr)
@@ -262,8 +250,8 @@ func (e *mcpEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Set before any refusal: the server drains an unread body after the handler returns, and a client that never
 	// sends it would otherwise hold the connection with no deadline. readBody clears it once the body is in.
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(mcpBodyReadTimeout))
-	// The forward proxy drains first during shutdown; a call started now could change something upstream and
-	// lose its reply when the process exits, and the app's retry would make the change twice.
+	// Shutdown refuses new calls first and then waits for the running ones: a call started now could change
+	// something upstream and lose its reply when the process exits, and the app's retry would make the change twice.
 	select {
 	case <-e.closing:
 		e.writeUnavailable(w, "The MCP gateway is shutting down. Try again in a moment.", mcpUnavailableRetry)
@@ -273,12 +261,8 @@ func (e *mcpEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cfg := e.ps.currentConfig().MCP
 	// The server sets no write timeout, for long tool calls. Everything else answers at once, so a client that stops
 	// reading gets the same limit as on the endpoint's own replies.
-	if !cfg.Enabled || r.URL.Path != mcpEndpointPath {
+	if r.URL.Path != mcpEndpointPath {
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(streamIdleTimeout))
-	}
-	if !cfg.Enabled {
-		http.NotFound(w, r)
-		return
 	}
 	switch r.URL.Path {
 	case mcpEndpointPath:
@@ -415,7 +399,7 @@ func (e *mcpEndpoint) serveMCP(w http.ResponseWriter, r *http.Request, cfg MCPCo
 		return
 	}
 	// The body may have taken a while: a call must not go out after the public URL moved.
-	if now := e.ps.currentConfig().MCP; !now.Enabled || now.PublicURL != cfg.PublicURL {
+	if now := e.ps.currentConfig().MCP; now.PublicURL != cfg.PublicURL {
 		entry.status, entry.reason = http.StatusNotFound, "public URL changed in Infisical"
 		http.NotFound(w, r)
 		return
@@ -466,7 +450,7 @@ func (e *mcpEndpoint) readBody(w http.ResponseWriter, r *http.Request, uploader 
 		return nil, noop, &mcpHTTPError{status: http.StatusUnsupportedMediaType, code: jsonrpcInvalidRequest, message: "Send the message uncompressed."}
 	}
 	if r.ContentLength > mcpMaxRequestBody {
-		return nil, noop, &mcpHTTPError{status: http.StatusRequestEntityTooLarge, code: jsonrpcInvalidRequest, message: fmt.Sprintf("The message is larger than the %d MiB this endpoint accepts.", mcpMaxRequestBody>>20)}
+		return nil, noop, &mcpHTTPError{status: http.StatusRequestEntityTooLarge, code: jsonrpcInvalidRequest, message: fmt.Sprintf("The message is larger than the %d MiB this MCP gateway accepts.", mcpMaxRequestBody>>20)}
 	}
 	budget := &sessionShare{shared: e.buffered, shares: e.uploads, session: uploader}
 	body, release, err := readWithBudget(r.Body, mcpMaxRequestBody, budget, false)
@@ -476,7 +460,7 @@ func (e *mcpEndpoint) readBody(w http.ResponseWriter, r *http.Request, uploader 
 	}
 	switch {
 	case errors.Is(err, errMCPBodyTooLarge):
-		return nil, release, &mcpHTTPError{status: http.StatusRequestEntityTooLarge, code: jsonrpcInvalidRequest, message: fmt.Sprintf("The message is larger than the %d MiB this endpoint accepts.", mcpMaxRequestBody>>20)}
+		return nil, release, &mcpHTTPError{status: http.StatusRequestEntityTooLarge, code: jsonrpcInvalidRequest, message: fmt.Sprintf("The message is larger than the %d MiB this MCP gateway accepts.", mcpMaxRequestBody>>20)}
 	case errors.Is(err, errMCPBusy):
 		return nil, release, &mcpHTTPError{status: http.StatusServiceUnavailable, code: jsonrpcInternalError, message: mcpBusyText}
 	case err != nil:

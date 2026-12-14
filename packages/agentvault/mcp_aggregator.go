@@ -126,7 +126,7 @@ func (rc *mcpRequestCtx) instructions() string {
 	}
 	_, notes := endpointServices(rc.found.services)
 	if len(notes) > 0 {
-		text += " Not available through this endpoint: " + strings.Join(notes, "; ") + "."
+		text += " Not available through this MCP gateway: " + strings.Join(notes, "; ") + "."
 	}
 	return text
 }
@@ -187,7 +187,7 @@ func failureOf(x mcpExchange) mcpFailure {
 	}
 	switch {
 	case x.verdict.refusal != nil:
-		f.class = "refused by the proxy"
+		f.class = "refused by the MCP gateway"
 	case x.outcome.upstreamAuth != nil:
 		f.class = "credential refused"
 	case x.verdict.code != "" && x.verdict.code != errorCodeUpstreamUnreachable:
@@ -237,7 +237,7 @@ func replyErrorClass(err error) string {
 	case errors.Is(err, errMCPBodyTooLarge):
 		return "reply too large"
 	case errors.Is(err, errMCPBusy):
-		return "proxy busy"
+		return "MCP gateway busy"
 	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()):
 		return "timeout"
 	case errors.Is(err, context.Canceled):

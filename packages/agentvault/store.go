@@ -59,7 +59,6 @@ type ProxyConfig struct {
 // MCPConfig is an MCP gateway's settings in Infisical. Comparable, so a heartbeat that changes nothing changes
 // nothing.
 type MCPConfig struct {
-	Enabled bool `json:"enabled"`
 	// The origin apps reach the endpoint at, exactly as Infisical sent it. The MCP URL is this plus /mcp.
 	PublicURL           string `json:"publicUrl"`
 	AuthorizationServer string `json:"authorizationServer"`

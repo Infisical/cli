@@ -14,7 +14,7 @@ import (
 // A selector, not a second credential: the proxy's own bearer token is what authorizes the call.
 const AgentVaultSessionHeader = "X-Infisical-Agent-Session"
 
-// The other selector: the access token an app sent the proxy's MCP endpoint, which Infisical checks and maps to
+// The other selector: the access token an app sent the MCP gateway, which Infisical checks and maps to
 // the session it signed in to. Sent only to Infisical.
 const AgentVaultAccessTokenHeader = "X-Infisical-Agent-Vault-Access-Token"
 
@@ -27,7 +27,6 @@ type AgentVaultProxyConfig struct {
 }
 
 type AgentVaultProxyMCPConfig struct {
-	Enabled             bool   `json:"enabled"`
 	PublicURL           string `json:"publicUrl"`
 	AuthorizationServer string `json:"authorizationServer"`
 }

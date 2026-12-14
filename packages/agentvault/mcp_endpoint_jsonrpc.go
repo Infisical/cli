@@ -167,7 +167,7 @@ func parseInboundMCP(body []byte) (*inboundMCP, *mcpHTTPError) {
 		switch key {
 		case "jsonrpc", "id", "method", "params":
 		case "result", "error":
-			return nil, mcpBadRequest(jsonrpcInvalidRequest, "This endpoint doesn't accept JSON-RPC responses.")
+			return nil, mcpBadRequest(jsonrpcInvalidRequest, "This MCP gateway doesn't accept JSON-RPC responses.")
 		default:
 			return nil, mcpBadRequest(jsonrpcInvalidRequest, "The message has a member JSON-RPC doesn't define.")
 		}
