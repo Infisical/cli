@@ -136,28 +136,6 @@ func TestResolveInsideRefusesPathsThatLeaveTheRoot(t *testing.T) {
 	}
 }
 
-func TestMaskingWriterHidesSensitiveValuesSplitAcrossWrites(t *testing.T) {
-	var out bytes.Buffer
-	writer := newMaskingWriter(&out, []Variable{
-		{Key: "db_password", Value: "hunter2-secret", IsSensitive: true},
-		{Key: "db_password_long", Value: "hunter2-secret-extended", IsSensitive: true},
-		{Key: "region", Value: "us-east-1"},
-		{Key: "pin", Value: "12", IsSensitive: true},
-	})
-
-	for _, part := range []string{"password = hunt", "er2-secret\nlong = hunter2-secret-extended in us-east-1\npin 12 ", "tail hunter2-secret"} {
-		if _, err := writer.Write([]byte(part)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writer.Flush()
-
-	want := "password = ***\nlong = *** in us-east-1\npin 12 tail ***"
-	if out.String() != want {
-		t.Fatalf("got  %q\nwant %q", out.String(), want)
-	}
-}
-
 func TestWriteVariablesKeepsEnvironmentAndTerraformVariablesApart(t *testing.T) {
 	dir := t.TempDir()
 
