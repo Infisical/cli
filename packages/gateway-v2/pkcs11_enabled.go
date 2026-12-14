@@ -510,13 +510,18 @@ func findObject(ctx *pkcs11.Ctx, session pkcs11.SessionHandle, key KeyRef, class
 	return objs[0], true, nil
 }
 
-func (m *pkcs11ModuleImpl) Sign(slotLabel string, pin []byte, key KeyRef, mechanism string, data []byte, isDigest bool, expectedPublicKey crypto.PublicKey) (SignResult, error) {
+func (m *pkcs11ModuleImpl) Sign(slotLabel string, pin []byte, key KeyRef, mechanism string, data []byte, context []byte, isDigest bool, expectedPublicKey crypto.PublicKey) (SignResult, error) {
 	log.Debug().Str("keyLabel", key.Label).Str("mech", mechanism).Int("dataLen", len(data)).Msg("pkcs11.Sign: enter")
 	var result SignResult
 	err := m.withSession(slotLabel, pin, func(_ uint, session pkcs11.SessionHandle) error {
 		mechCode, params, err := resolveMechanism(mechanism, isDigest)
 		if err != nil {
 			return err
+		}
+		if len(context) > 0 {
+			contextParams, freeContext := mlDsaContextParams(context)
+			defer freeContext()
+			params = contextParams
 		}
 		if mechanism == "CKM_RSA_PKCS" {
 			if err := validateRsaPkcs1DigestInfo(data); err != nil {
@@ -744,6 +749,8 @@ func mapPkcs11SignError(err error) error {
 			return &Pkcs11Error{Code: Pkcs11ErrKeyNotFound, Message: "The HSM rejected the key handle"}
 		case pkcs11.CKR_MECHANISM_INVALID, pkcs11.CKR_KEY_TYPE_INCONSISTENT:
 			return &Pkcs11Error{Code: Pkcs11ErrMechanismInvalid, Message: "The HSM does not support the requested signing algorithm"}
+		case pkcs11.CKR_MECHANISM_PARAM_INVALID:
+			return &Pkcs11Error{Code: Pkcs11ErrMechanismInvalid, Message: "The HSM does not support the requested signing parameters, such as an ML-DSA signing context"}
 		}
 		if isDeviceUnavailable(e) {
 			return &Pkcs11Error{Code: Pkcs11ErrDriverUnavailable, Message: "Driver unavailable"}

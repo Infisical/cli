@@ -4,6 +4,7 @@ package gatewayv2
 
 import (
 	"encoding/binary"
+	"errors"
 	"testing"
 
 	"github.com/miekg/pkcs11"
@@ -88,5 +89,29 @@ func TestMlDsaAttributeReadErrorKeepsDeviceFailures(t *testing.T) {
 	}
 	if got := mlDsaAttributeReadError(pkcs11.Error(pkcs11.CKR_DEVICE_REMOVED), nil); got != nil {
 		t.Fatalf("non ML-DSA requests keep their existing behaviour, got %v", got)
+	}
+}
+
+func TestMlDsaContextParamsLayout(t *testing.T) {
+	params, free := mlDsaContextParams([]byte("COMPSIG"))
+	defer free()
+	if len(params) != 24 {
+		t.Fatalf("CK_SIGN_ADDITIONAL_CONTEXT must be 24 bytes on 64-bit Unix, got %d", len(params))
+	}
+	if hedge := binary.LittleEndian.Uint64(params[0:8]); hedge != 0 {
+		t.Fatalf("hedgeVariant must be CKH_HEDGE_PREFERRED, got %d", hedge)
+	}
+	if binary.LittleEndian.Uint64(params[8:16]) == 0 {
+		t.Fatal("pContext must point at the context bytes")
+	}
+	if n := binary.LittleEndian.Uint64(params[16:24]); n != 7 {
+		t.Fatalf("ulContextLen must be 7, got %d", n)
+	}
+}
+
+func TestSignParamRejectionIsReportedAsUnsupported(t *testing.T) {
+	var p11Err *Pkcs11Error
+	if err := mapPkcs11SignError(pkcs11.Error(pkcs11.CKR_MECHANISM_PARAM_INVALID)); !errors.As(err, &p11Err) || p11Err.Code != Pkcs11ErrMechanismInvalid {
+		t.Fatalf("a rejected ML-DSA context must surface as mechanism_invalid, got %v", err)
 	}
 }

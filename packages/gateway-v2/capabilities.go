@@ -18,4 +18,6 @@ const CapabilityWindowsCertificateScan = "windowsCertificateScan"
 
 const CapabilityPkcs11MlDsa = "pkcs11MlDsa"
 
+const CapabilityPkcs11MlDsaContext = "pkcs11MlDsaContext"
+
 const CapabilityAdcsKerberos = "adcsKerberos"

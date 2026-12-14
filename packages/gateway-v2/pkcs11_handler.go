@@ -289,6 +289,7 @@ type signParams struct {
 	Mechanism string `json:"mechanism"`
 	Data      string `json:"data"`
 	IsDigest  bool   `json:"isDigest"`
+	Context   string `json:"context"`
 }
 
 type keyRefParams struct {
@@ -300,6 +301,7 @@ const (
 	maxKeyLabelLen   = 256
 	maxKeyIDBytes    = 128
 	maxSignDataBytes = 16 * 1024 * 1024
+	maxContextBytes  = 255
 )
 
 func handleTest(module Pkcs11Module, env *pkcs11RequestEnvelope) (any, error) {
@@ -361,6 +363,16 @@ func handleSign(module Pkcs11Module, env *pkcs11RequestEnvelope) (any, error) {
 	if len(data) > maxSignDataBytes {
 		return nil, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "Data too large for signing"}
 	}
+	context, err := base64.StdEncoding.DecodeString(p.Context)
+	if err != nil {
+		return nil, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "context is not valid base64"}
+	}
+	if len(context) > maxContextBytes {
+		return nil, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "context is longer than 255 bytes"}
+	}
+	if len(context) > 0 && p.Mechanism != mechanismMlDsa {
+		return nil, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "context is only supported with CKM_ML_DSA"}
+	}
 	publicKeyDer, err := base64.StdEncoding.DecodeString(p.PublicKey)
 	if err != nil {
 		return nil, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "publicKey is not valid base64"}
@@ -371,7 +383,7 @@ func handleSign(module Pkcs11Module, env *pkcs11RequestEnvelope) (any, error) {
 			return nil, err
 		}
 	}
-	signed, err := module.Sign(env.SlotLabel, env.PIN, key, p.Mechanism, data, p.IsDigest, expectedPublicKey)
+	signed, err := module.Sign(env.SlotLabel, env.PIN, key, p.Mechanism, data, context, p.IsDigest, expectedPublicKey)
 	if err != nil {
 		return nil, err
 	}
