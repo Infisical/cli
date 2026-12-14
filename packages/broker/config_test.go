@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"golang.org/x/net/idna"
 )
 
 const validConfig = `
@@ -59,6 +61,9 @@ func TestParseConfigRejects(t *testing.T) {
 		"bad secret reference": {"/services/ci/DOCKER_USERNAME", "DOCKER_USERNAME", "secretMap[0].header.basic.username must be a reference"},
 		"plain http domain":    {"  projectId: proj", "  projectId: proj\n  domain: http://infisical.internal", "https://"},
 		"wrong version":        {"version: 1", "version: 2", "version"},
+		"host with a last dot": {"github.com/Infisical/*", "github.com./Infisical/*", "allowedHosts[1] ends with a dot"},
+		"host not in ASCII":    {"github.com/Infisical/*", "gíthub.com", "allowedHosts[1] has characters outside ASCII"},
+		"secret host last dot": {"host: auth.docker.io/token*", "host: auth.docker.io.", "secretMap[0].host ends with a dot"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -138,6 +143,17 @@ func TestConfigNeverOpensTheInfisicalHost(t *testing.T) {
 		"a self-hosted domain":   {"  projectId: proj\n  environment: prod\nallowedHosts:\n", "  projectId: proj\n  environment: prod\n  domain: https://secrets.example.com\nallowedHosts:\n  - secrets.example.com\n"},
 		"as a secret rule":       {"host: auth.docker.io/token*", "host: app.infisical.com"},
 	}
+	// The same host written in another form: the proxy compares names in lower case, with no trailing dot and
+	// in ASCII, so the check must do the same.
+	const scope = "  projectId: proj\n  environment: prod\nallowedHosts:\n"
+	punycode, err := idna.Lookup.ToASCII("sécrets.example.com")
+	if err != nil || !strings.HasPrefix(punycode, "xn--") {
+		t.Fatalf("punycode = %q, err %v", punycode, err)
+	}
+	cases["a trailing dot on the domain"] = [2]string{scope, "  projectId: proj\n  environment: prod\n  domain: https://secrets.example.com.\nallowedHosts:\n  - secrets.example.com\n"}
+	cases["a unicode domain"] = [2]string{scope, "  projectId: proj\n  environment: prod\n  domain: https://sécrets.example.com\nallowedHosts:\n  - " + punycode + "\n"}
+	cases["an upper case domain"] = [2]string{scope, "  projectId: proj\n  environment: prod\n  domain: https://Secrets.Example.COM.\nallowedHosts:\n  - secrets.example.com\n"}
+
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			if !strings.Contains(validConfig, tc[0]) {

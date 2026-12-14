@@ -17,6 +17,7 @@ import (
 	"github.com/Infisical/infisical-merge/packages/agentproxy"
 	"github.com/Infisical/infisical-merge/packages/util"
 	"golang.org/x/net/http/httpguts"
+	"golang.org/x/net/idna"
 	"gopkg.in/yaml.v3"
 )
 
@@ -183,9 +184,16 @@ func (c *Config) validate() error {
 	}
 	// Every step of the job can ask GitHub for an OIDC token of its own. That token is only worth something
 	// at Infisical, so the job must never reach Infisical. The broker reaches it as its own user.
+	// The name is compared in the form the proxy compares: lower case, no trailing dot, ASCII. Any other form
+	// would let a rule pass this check and still open the host at run time.
 	infisicalHost := "app.infisical.com"
 	if u, err := url.Parse(c.Infisical.Domain); err == nil && u.Hostname() != "" {
-		infisicalHost = u.Hostname()
+		infisicalHost = normalizeHost(u.Hostname())
+		if !isASCII(infisicalHost) {
+			if infisicalHost, err = idna.Lookup.ToASCII(infisicalHost); err != nil {
+				return errors.New("infisical.domain has a host name that is not valid")
+			}
+		}
 	}
 	opensInfisical := func(raw string) bool {
 		pattern, ok := agentproxy.ParseHostPattern(raw)
@@ -223,6 +231,12 @@ func validateHostPattern(raw string) error {
 	switch {
 	case host == "" || strings.ContainsAny(raw, " ,\t"):
 		return errors.New("is not a host")
+	// The proxy compares a name without a trailing dot and in ASCII, so a rule in another form would never
+	// match: it would be dead, and the check that keeps the Infisical host closed could not see it.
+	case strings.HasSuffix(host, "."):
+		return errors.New("ends with a dot; write the host without it")
+	case !isASCII(host):
+		return errors.New("has characters outside ASCII; write the host in its punycode form (xn--...)")
 	case strings.Contains(host, ":"):
 		return errors.New("has a scheme or a port; write only the host, and a path if you need one")
 	case strings.Contains(strings.TrimPrefix(host, "*."), "*"):
@@ -232,6 +246,15 @@ func validateHostPattern(raw string) error {
 		return errors.New("is not a host")
 	}
 	return nil
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 func (r SecretRule) validate() error {
