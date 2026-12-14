@@ -216,8 +216,10 @@ func (c *Config) validate() error {
 			return fmt.Errorf("secretMap[%d].host opens the Infisical host to the job; remove the rule, the broker reaches Infisical itself", i)
 		}
 		// Several rules can set different headers on one host. Two that set the same header on the same
-		// host can't both apply, so that is a mistake in the config.
-		key := strings.ToLower(rule.Host) + "\n" + http.CanonicalHeaderKey(rule.Header.Name)
+		// host and path can't both apply, so that is a mistake in the config. Only the host is compared
+		// without case: the proxy matches the path with exact case, so /API and /api are two rules.
+		host, path, _ := strings.Cut(rule.Host, "/")
+		key := strings.ToLower(host) + "/" + path + "\n" + http.CanonicalHeaderKey(rule.Header.Name)
 		if first, found := sameHeader[key]; found {
 			return fmt.Errorf("secretMap[%d] sets the same header on the same host as secretMap[%d]", i, first)
 		}

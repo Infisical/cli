@@ -131,6 +131,15 @@ func TestSecretRulesForOneHost(t *testing.T) {
 	if _, err := ParseConfig([]byte(validConfig + fmt.Sprintf(second, "authorization"))); err == nil || !strings.Contains(err.Error(), "secretMap[1] sets the same header") {
 		t.Errorf("two rules that set the same header on one host: error = %v", err)
 	}
+	// The proxy matches the host without case and the path with exact case, and so does this check.
+	otherHostCase := strings.Replace(fmt.Sprintf(second, "Authorization"), "auth.docker.io", "AUTH.Docker.io", 1)
+	if _, err := ParseConfig([]byte(validConfig + otherHostCase)); err == nil || !strings.Contains(err.Error(), "sets the same header") {
+		t.Errorf("the same rule with the host in another case: error = %v", err)
+	}
+	otherPathCase := strings.Replace(fmt.Sprintf(second, "Authorization"), "/token*", "/TOKEN*", 1)
+	if cfg, err := ParseConfig([]byte(validConfig + otherPathCase)); err != nil || len(cfg.SecretMap) != 2 {
+		t.Errorf("two rules whose paths differ only in case were refused: %v", err)
+	}
 }
 
 // A step can get an OIDC token of its own from GitHub, so the job must not be able to reach Infisical with it.
