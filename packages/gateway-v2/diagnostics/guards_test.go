@@ -26,3 +26,10 @@ func TestDisplayNameHidesUnsafeNames(t *testing.T) {
 		}
 	}
 }
+
+func TestScrubLogLineStripsURLQueries(t *testing.T) {
+	out, ok := ScrubLogLine([]byte(`{"message":"gcp request","url":"https://storage.googleapis.com/b/o?X-Goog-Signature=abcdef&key=xyz"}`))
+	if !ok || strings.Contains(string(out), "abcdef") || strings.Contains(string(out), "xyz") || !strings.Contains(string(out), "storage.googleapis.com/b/o") {
+		t.Fatalf("the URL query survived scrubbing: %s", out)
+	}
+}

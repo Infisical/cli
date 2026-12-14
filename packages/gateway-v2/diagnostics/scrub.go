@@ -55,12 +55,25 @@ func isSecretKey(key string) bool {
 	return false
 }
 
+var urlLogFields = map[string]bool{"url": true, "uri": true, "requesturl": true, "request_url": true}
+
+// Query strings can carry API keys and signed-URL signatures under any name.
+func stripQuery(raw string) string {
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		return raw[:i] + "?" + redacted
+	}
+	return raw
+}
+
 func scrubValue(key string, value any) any {
 	if targetDataLogFields[strings.ToLower(key)] || isSecretKey(key) {
 		return redacted
 	}
 	switch v := value.(type) {
 	case string:
+		if urlLogFields[strings.ToLower(key)] {
+			v = stripQuery(v)
+		}
 		return Scrub(v)
 	case map[string]any:
 		for k, inner := range v {
