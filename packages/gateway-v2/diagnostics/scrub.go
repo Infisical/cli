@@ -116,7 +116,8 @@ func ScrubLogLine(line []byte) ([]byte, bool) {
 
 var (
 	secretNameWords = []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIAL", "PRIVATE", "COOKIE", "JWT"}
-	secretNameParts = map[string]bool{"KEY": true, "PIN": true, "PASS": true, "PWD": true, "HEADERS": true}
+	// An encoded value (such as INFISICAL_AGENT_CONFIG_BASE64) hides whatever it holds from Scrub.
+	secretNameParts = map[string]bool{"KEY": true, "PIN": true, "PASS": true, "PWD": true, "HEADERS": true, "BASE64": true}
 )
 
 var proxyEnvNames = map[string]bool{
