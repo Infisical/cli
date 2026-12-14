@@ -69,8 +69,7 @@ func isTrustedSocket(path string) bool {
 	return ok && trusted[owner]
 }
 
-// Chowns the open file rather than its path, and only into a directory the sudo caller owns, so no symlink or
-// privileged location can be handed to them.
+// Chowns the open file rather than its path, so no symlink or privileged location can be handed to the caller.
 func ChownToSudoUser(file *os.File) {
 	uid, ok := sudoUID()
 	if !ok {
@@ -84,7 +83,10 @@ func ChownToSudoUser(file *os.File) {
 	if err != nil || !dirInfo.IsDir() {
 		return
 	}
-	if owner, ok := ownerOf(dirInfo); !ok || owner != uid {
+	// A sticky shared directory such as /tmp is safe too: the file was created exclusively, and nobody else can replace it.
+	owner, ok := ownerOf(dirInfo)
+	sharedSticky := dirInfo.Mode()&os.ModeSticky != 0 && dirInfo.Mode().Perm()&0o002 != 0
+	if !ok || (owner != uid && !sharedSticky) {
 		return
 	}
 	_ = file.Chown(uid, gid)
