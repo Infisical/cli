@@ -301,8 +301,13 @@ func TestInterceptedRequestIsChecked(t *testing.T) {
 	if status := h.raw("GET /token HTTP/1.1\r\nHost: other.test\r\n\r\n"); status != http.StatusMisdirectedRequest {
 		t.Errorf("a Host that differs from the server name returned %d, want 421", status)
 	}
-	if status := h.raw("TRACE /token HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n"); status != 400 {
-		t.Errorf("TRACE returned %d, want 400", status)
+	// The upstream in this test echoes the Authorization header, as a server does for TRACE. Some servers
+	// match the method without case, so every spelling must stop at the broker.
+	for _, method := range []string{"TRACE", "trace", "Trace", "tRaCe", "TRACK", "track"} {
+		status, body := h.rawBody(method + " /token HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n")
+		if status != 400 || strings.Contains(body, "s3cret") {
+			t.Errorf("%s returned %d, body %q, want 400 and no secret", method, status, body)
+		}
 	}
 	if status := h.raw("GET http://" + testHost + "/token HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n"); status != 400 {
 		t.Errorf("an absolute-form target returned %d, want 400", status)

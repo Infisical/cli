@@ -261,8 +261,11 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 				return
 			}
 		}
-		// TRACE makes the upstream echo the request, which would hand the set header back to the job.
-		if host == "" || r.Method == http.MethodTrace || r.Method == "TRACK" || !strings.HasPrefix(r.RequestURI, "/") {
+		// TRACE and TRACK make the upstream echo the request, which would hand the set header back to the job.
+		// Upper-cased first, as Agent Vault does: some servers match the method without case, so a lowercase
+		// "trace" would walk past an exact comparison.
+		method := strings.ToUpper(r.Method)
+		if host == "" || method == http.MethodTrace || method == "TRACK" || !strings.HasPrefix(r.RequestURI, "/") {
 			refuse(http.StatusBadRequest, "the request is not one the broker forwards")
 			return
 		}
