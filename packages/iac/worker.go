@@ -297,15 +297,19 @@ func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 	}()
 	// Without a saved position a restart cannot tell that none of the run's output was uploaded.
 	w.saveUploadedBytes(job.Spec.JobID, 0)
+	env := map[string]string{
+		JobSpecEnvName: string(specJSON),
+		APIURLEnvName:  w.config.RunAPIURL,
+		"HOME":         "/workspace",
+	}
+	if !deadline.IsZero() {
+		env[DeadlineEnvName] = strconv.FormatInt(deadline.Unix(), 10)
+	}
 	handle, err := w.runtime.Start(startCtx, RunSpec{
 		JobID: job.Spec.JobID,
 		Image: image,
 		Args:  []string{"iac", "exec"},
-		Env: map[string]string{
-			JobSpecEnvName: string(specJSON),
-			APIURLEnvName:  w.config.RunAPIURL,
-			"HOME":         "/workspace",
-		},
+		Env:   env,
 		Token: job.Token,
 	})
 	close(started)
@@ -689,14 +693,13 @@ func (w *Worker) recover(ctx context.Context, pool *slotPool, running *sync.Wait
 		}
 		log.Info().Str("jobId", handle.JobID).Msg("IaC: resuming a run left by a previous start")
 		every := w.recoveredHeartbeatInterval(ctx, handle)
+		deadline := w.recoveredDeadline(ctx, handle)
 		go func() {
 			defer running.Done()
 			defer pool.release()
 			// The lease went unrenewed while the gateway was down, so it is renewed before the first tick.
 			stopNow := stopRequested(heartbeat(ctx, client, every))
-			// No deadline of its own: how long the run went on while the gateway was down is not known here, and
-			// Infisical still stops it through the heartbeat.
-			w.follow(ctx, handle, client, w.uploadedBytes(handle.JobID), every, stopNow, time.Time{})
+			w.follow(ctx, handle, client, w.uploadedBytes(handle.JobID), every, stopNow, deadline)
 		}()
 	}
 }
@@ -707,6 +710,20 @@ func (w *Worker) recoveredHeartbeatInterval(ctx context.Context, handle RunHandl
 		return heartbeatEvery(spec.LeaseSeconds)
 	}
 	return heartbeatInterval
+}
+
+// A run started by a gateway that did not record its limit has none here, and Infisical still stops it through the
+// heartbeat. A limit that passed while the gateway was down stops the run as soon as it is followed.
+func (w *Worker) recoveredDeadline(ctx context.Context, handle RunHandle) time.Time {
+	raw, err := w.runtime.Env(ctx, handle, DeadlineEnvName)
+	if err != nil {
+		return time.Time{}
+	}
+	seconds, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || seconds <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(seconds, 0)
 }
 
 func (w *Worker) recoveredToken(ctx context.Context, handle RunHandle) (token string, err error) {

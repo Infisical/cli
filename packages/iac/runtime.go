@@ -24,6 +24,8 @@ const (
 	// Read by `infisical iac exec` inside the run container.
 	JobSpecEnvName = "INFISICAL_IAC_JOB_SPEC"
 	APIURLEnvName  = "INFISICAL_IAC_API_URL"
+	// The run's time limit as a Unix time, read back by the gateway after a restart. The run cannot change it.
+	DeadlineEnvName = "INFISICAL_IAC_DEADLINE"
 
 	// The job token is the only credential a run gets. It is handed over as a file `infisical iac exec` deletes before
 	// anything else starts: an environment variable would stay readable at /proc/1/environ for the whole run.

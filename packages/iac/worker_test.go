@@ -473,6 +473,45 @@ func TestWorkerResumesARunLeftByAPreviousStart(t *testing.T) {
 	runtime.waitRemoved(t, jid("old"))
 }
 
+func TestWorkerStopsAResumedRunAtTheTimeLimitItWasStartedWith(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	runtime.add(RunSpec{
+		JobID: jid("old"),
+		Token: "iacjob.old.secret",
+		Env:   map[string]string{DeadlineEnvName: strconv.FormatInt(time.Now().Add(-time.Minute).Unix(), 10)},
+	})
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	_, result, _ := platform.waitForResult(t)
+
+	if stopped, _ := runtime.state(jid("old")); !stopped {
+		t.Fatal("the resumed run was not stopped at its time limit")
+	}
+	if result["exitCode"] != float64(143) {
+		t.Fatalf("result = %v", result)
+	}
+}
+
+func TestWorkerRecordsTheTimeLimitOnTheRun(t *testing.T) {
+	limited := job("a")
+	limited.Spec.MaxDurationSeconds = 3600
+	platform := newFakePlatform(t, limited)
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	run := waitStarted(t, runtime)
+	recorded, err := strconv.ParseInt(run.spec.Env[DeadlineEnvName], 10, 64)
+	if err != nil {
+		t.Fatalf("no time limit recorded: %v", err)
+	}
+	if until := time.Until(time.Unix(recorded, 0)); until < 59*time.Minute || until > time.Hour {
+		t.Fatalf("recorded time limit is %s away", until)
+	}
+	run.finish(0)
+	platform.waitForResult(t)
+}
+
 func TestWorkerRemovesALeftoverRunItHasNoTokenFor(t *testing.T) {
 	platform := newFakePlatform(t)
 	runtime := newFakeRuntime()
