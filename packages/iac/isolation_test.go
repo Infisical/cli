@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -275,30 +276,141 @@ func TestDockerRuntimeTakesNoRunsWhenItCannotBlockTheMetadataAddress(t *testing.
 	}
 }
 
-func TestDockerRuntimeRemovesItsRulesWhenMetadataAccessIsAllowed(t *testing.T) {
+func firewallCalls(t *testing.T, calls, flag string) []string {
+	t.Helper()
+	var matching []string
+	for _, call := range readLines(t, calls) {
+		if strings.Contains(call, " "+flag+" ") {
+			matching = append(matching, call)
+		}
+	}
+	return matching
+}
+
+func TestDockerRuntimeGivesGatewaysThatAllowMetadataAccessANetworkOfTheirOwn(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("with no --iac-cli-binary the runtime copies the running binary, which is only possible on Linux")
+	}
+	blocking, err := NewDockerRuntime("gw-a", "", "", ResourceLimits{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowing, err := NewDockerRuntime("gw-b", "", "", ResourceLimits{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if blocking.Network != DefaultRunNetwork || blocking.bridgeName != runBridgeName {
+		t.Fatalf("a gateway that blocks the address uses %q on %q", blocking.Network, blocking.bridgeName)
+	}
+	if allowing.Network != MetadataRunNetwork || allowing.bridgeName != metadataBridgeName {
+		t.Fatalf("a gateway that allows the address uses %q on %q", allowing.Network, allowing.bridgeName)
+	}
+	named, err := NewDockerRuntime("gw-c", "runs", "", ResourceLimits{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if named.Network != "runs" || named.ownsNetwork {
+		t.Fatalf("a named network became %q (owned: %v)", named.Network, named.ownsNetwork)
+	}
+}
+
+func TestDockerRuntimeCreatesItsOwnNetworkWithItsBridgeName(t *testing.T) {
+	dir := t.TempDir()
+	script := `#!/bin/sh
+echo "$@" >> "` + dir + `/calls"
+if [ "$1 $2" = "network inspect" ]; then exit 1; fi
+`
+	docker := filepath.Join(dir, "docker")
+	if err := os.WriteFile(docker, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeFirewall(t, "")
+	runtime := &DockerRuntime{Network: MetadataRunNetwork, bridgeName: metadataBridgeName, ownsNetwork: true, AllowMetadataAccess: true, command: docker}
+
+	if err := runtime.prepareNetwork(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(strings.Join(readLines(t, filepath.Join(dir, "calls")), "\n"), "network create --driver bridge --opt com.docker.network.bridge.name="+metadataBridgeName+" "+MetadataRunNetwork) {
+		t.Fatalf("calls:\n%s", strings.Join(readLines(t, filepath.Join(dir, "calls")), "\n"))
+	}
+}
+
+func TestDockerRuntimeThatAllowsMetadataAccessNeverTouchesTheFirewallOnItsOwnNetwork(t *testing.T) {
 	docker, _ := fakeDocker(t, loopbackBridgeNetwork)
 	calls := fakeFirewall(t, "")
-	blocked := &DockerRuntime{Network: "runs", command: docker}
-	if err := blocked.prepareNetwork(context.Background()); err != nil {
+	blocking := &DockerRuntime{Network: DefaultRunNetwork, bridgeName: runBridgeName, ownsNetwork: true, command: docker}
+	if err := blocking.prepareNetwork(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	allowed := &DockerRuntime{Network: "runs", AllowMetadataAccess: true, command: docker}
+	before := len(readLines(t, calls))
+	allowing := &DockerRuntime{Network: MetadataRunNetwork, bridgeName: metadataBridgeName, ownsNetwork: true, AllowMetadataAccess: true, command: docker}
 
-	if err := allowed.prepareNetwork(context.Background()); err != nil {
+	for range 3 {
+		if err := allowing.prepareNetwork(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if after := readLines(t, calls); len(after) != before {
+		t.Fatalf("the gateway that allows the address called the firewall:\n%s", strings.Join(after[before:], "\n"))
+	}
+	if err := blocking.prepareNetwork(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if inserted := firewallCalls(t, calls, "-I"); len(inserted) != 2 {
+		t.Fatalf("the blocking gateway's rules were removed and added again:\n%s", strings.Join(inserted, "\n"))
+	}
+}
+
+func TestDockerRuntimeThatAllowsMetadataAccessRefusesANamedNetworkThatBlocksIt(t *testing.T) {
+	docker, dir := fakeDocker(t, loopbackBridgeNetwork)
+	calls := fakeFirewall(t, "")
+	blocking := &DockerRuntime{Network: "runs", command: docker}
+	if err := blocking.prepareNetwork(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	allowing := &DockerRuntime{GatewayName: "gw", Network: "runs", BinaryPath: "/bin/true", AllowMetadataAccess: true, command: docker}
+
+	_, err := allowing.Start(context.Background(), RunSpec{JobID: jid("a"), Image: "alpine", Token: "t"})
+
+	if err == nil || !strings.Contains(err.Error(), "--iac-docker-network") || !strings.Contains(err.Error(), MetadataRunNetwork) {
+		t.Fatalf("got %v", err)
+	}
+	if removed := firewallCalls(t, calls, "-D"); len(removed) != 0 {
+		t.Fatalf("the gateway removed rules itself:\n%s", strings.Join(removed, "\n"))
+	}
+	if strings.Contains(strings.Join(readLines(t, filepath.Join(dir, "calls")), "\n"), "create ") {
+		t.Fatal("a run was created anyway")
+	}
+	if err := allowing.Ready(context.Background()); err == nil {
+		t.Fatal("the gateway reported itself ready to take runs")
+	}
+
+	// The commands in the error remove exactly the block, so the operator can paste them.
+	_, commands, _ := strings.Cut(err.Error(), "remove it with:\n")
+	for _, command := range strings.Split(commands, "\n") {
+		if output, runErr := exec.Command("sh", "-c", strings.TrimSpace(command)).CombinedOutput(); runErr != nil {
+			t.Fatalf("%s: %v: %s", command, runErr, output)
+		}
+	}
+	if err := allowing.prepareNetwork(context.Background()); err != nil {
+		t.Fatalf("the network still blocks the address after the commands ran: %v", err)
+	}
+}
+
+func TestDockerRuntimeThatAllowsMetadataAccessUsesANamedNetworkThatDoesNotBlockIt(t *testing.T) {
+	docker, _ := fakeDocker(t, loopbackBridgeNetwork)
+	calls := fakeFirewall(t, "")
+	allowing := &DockerRuntime{Network: "runs", AllowMetadataAccess: true, command: docker}
+
+	if err := allowing.prepareNetwork(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 
-	var removed int
-	for _, call := range readLines(t, calls) {
-		if strings.Contains(call, " -I ") && !strings.HasPrefix(call, "iptables ") {
-			t.Fatalf("unexpected rule: %s", call)
-		}
-		if strings.Contains(call, " -D ") {
-			removed++
-		}
-	}
-	if removed != 2 {
-		t.Fatalf("removed %d rules:\n%s", removed, strings.Join(readLines(t, calls), "\n"))
+	if changed := append(firewallCalls(t, calls, "-I"), firewallCalls(t, calls, "-D")...); len(changed) != 0 {
+		t.Fatalf("the firewall was changed:\n%s", strings.Join(changed, "\n"))
 	}
 }
 

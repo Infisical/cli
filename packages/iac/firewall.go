@@ -9,8 +9,6 @@ import (
 	"os/exec"
 	"strings"
 	"time"
-
-	"github.com/rs/zerolog/log"
 )
 
 // AWS, GCP and Azure hand the host's cloud credentials to anything that asks their metadata address. A run executes
@@ -53,9 +51,12 @@ func (d *DockerRuntime) prepareNetwork(ctx context.Context) error {
 		}
 	}
 	if d.AllowMetadataAccess {
-		// Rules a start without the flag added would otherwise keep blocking the role the operator now wants runs to use.
-		d.unblockMetadata(ctx)
-		return nil
+		// The gateway never removes these rules: another gateway's runs on the same network may rely on them. Its own
+		// network has none, and a network the operator named is refused while it has some.
+		if d.ownsNetwork {
+			return nil
+		}
+		return d.refuseBlockedNetwork(ctx)
 	}
 	if err := d.blockMetadata(ctx); err != nil {
 		return fmt.Errorf("runs could reach this host's cloud metadata address (169.254.169.254), which hands out the host's cloud credentials, and the gateway could not block it: %w. Run the gateway as root on the Docker host so it can add the firewall rules, or start it with --iac-allow-metadata-access to let runs reach that address", err)
@@ -67,7 +68,7 @@ func (d *DockerRuntime) ensureNetwork(ctx context.Context) error {
 	if _, err := d.run(ctx, "network", "inspect", "--format", "{{.Id}}", d.Network); err == nil {
 		return nil
 	}
-	_, err := d.run(ctx, "network", "create", "--driver", "bridge", "--opt", "com.docker.network.bridge.name="+runBridgeName, d.Network)
+	_, err := d.run(ctx, "network", "create", "--driver", "bridge", "--opt", "com.docker.network.bridge.name="+d.bridgeName, d.Network)
 	if err == nil {
 		return nil
 	}
@@ -102,22 +103,39 @@ func (d *DockerRuntime) blockMetadata(ctx context.Context) error {
 	return nil
 }
 
-func (d *DockerRuntime) unblockMetadata(ctx context.Context) {
+// refuseBlockedNetwork stops a gateway that allows metadata access from using a network the operator named while that
+// network blocks the address. Another gateway on the host may have blocked it for its own runs, and only the operator
+// knows whether any still needs the rules, so the error gives the commands that remove them instead of running them.
+func (d *DockerRuntime) refuseBlockedNetwork(ctx context.Context) error {
 	bridge, _, err := d.runsBridge(ctx)
 	if err != nil {
-		return
+		// Traffic that does not pass through this host's firewall cannot be held back by rules in it.
+		return nil
 	}
+	var removals []string
 	for _, destination := range metadataDestinations {
 		for _, chain := range metadataChains {
 			rule := metadataRule(bridge, destination.cidr)
-			for firewall(ctx, destination.command, append([]string{"-C", chain}, rule...)...) == nil {
-				if err := firewall(ctx, destination.command, append([]string{"-D", chain}, rule...)...); err != nil {
-					log.Warn().Err(err).Msg("IaC: could not remove the firewall rule that keeps runs from the cloud metadata address")
-					break
-				}
+			if firewall(ctx, destination.command, append([]string{"-C", chain}, rule...)...) == nil {
+				removals = append(removals, "  "+shellCommand(append([]string{destination.command, "-w", "5", "-D", chain}, rule...)))
 			}
 		}
 	}
+	if len(removals) == 0 {
+		return nil
+	}
+	return fmt.Errorf("the %s network blocks the cloud metadata address, which another gateway on this host may rely on to keep its runs from this host's cloud credentials, so this gateway, started with --iac-allow-metadata-access, takes no runs on it. Name a network no gateway blocks with --iac-docker-network, or leave it unset for the gateway to use its own (%s). If no gateway on this host needs the block, remove it with:\n%s", d.Network, MetadataRunNetwork, strings.Join(removals, "\n"))
+}
+
+func shellCommand(args []string) string {
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		if strings.ContainsAny(arg, " :'\"") {
+			arg = "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+		}
+		quoted[i] = arg
+	}
+	return strings.Join(quoted, " ")
 }
 
 func metadataRule(bridge, cidr string) []string {

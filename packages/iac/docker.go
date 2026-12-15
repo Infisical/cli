@@ -35,11 +35,14 @@ const minRunMemoryBytes = 512 * 1024 * 1024
 // At the root because docker cp needs the destination's directory to exist, and a custom image guarantees no other.
 const containerBinaryPath = "/infisical-iac"
 
-// The network the gateway creates for runs when none is named. Its bridge gets a fixed name so the firewall rules that
-// keep runs from the cloud metadata address can name it.
+// The networks the gateway creates for runs when none is named, with fixed bridge names so the firewall rules that keep
+// runs from the cloud metadata address can name them. Those rules hold for every run on a network, whichever gateway
+// started it, so gateways that let runs reach the address get a network of their own instead of removing them.
 const (
-	DefaultRunNetwork = "infisical-iac"
-	runBridgeName     = "infisical-iac0"
+	DefaultRunNetwork  = "infisical-iac"
+	runBridgeName      = "infisical-iac0"
+	MetadataRunNetwork = "infisical-iac-metadata"
+	metadataBridgeName = "infisical-iac1"
 )
 
 // DockerRuntime drives the local Docker (or Podman) daemon through its CLI, so the gateway needs no daemon client
@@ -54,6 +57,7 @@ type DockerRuntime struct {
 	// sets --iac-allow-metadata-access, for runs meant to use the host's role.
 	AllowMetadataAccess bool
 	ownsNetwork         bool
+	bridgeName          string
 	networkOnce         sync.Once
 	networkLock         chan struct{}
 	command             string
@@ -112,8 +116,12 @@ func NewDockerRuntime(gatewayName, network, binaryPath string, limits ResourceLi
 		return nil, errors.New("--iac-docker-network cannot be host or container:<name>: runs would share the network of the host or of another container. Name a bridge network, or leave it unset for the gateway to create one")
 	}
 	ownsNetwork := network == ""
+	var bridgeName string
 	if ownsNetwork {
-		network = DefaultRunNetwork
+		network, bridgeName = DefaultRunNetwork, runBridgeName
+		if allowMetadataAccess {
+			network, bridgeName = MetadataRunNetwork, metadataBridgeName
+		}
 	}
 	if binaryPath == "" {
 		if runtime.GOOS != "linux" {
@@ -142,6 +150,7 @@ func NewDockerRuntime(gatewayName, network, binaryPath string, limits ResourceLi
 		Limits:              limits,
 		AllowMetadataAccess: allowMetadataAccess,
 		ownsNetwork:         ownsNetwork,
+		bridgeName:          bridgeName,
 		command:             "docker",
 	}, nil
 }
