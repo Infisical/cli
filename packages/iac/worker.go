@@ -531,14 +531,14 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 	dropping := false
 	var retryAt time.Time
 	var retryDelay time.Duration
-	flush := func() (attempted bool) {
+	flush := func(sendCtx context.Context) (attempted bool) {
 		if time.Now().Before(retryAt) {
 			return false
 		}
 		for len(pending) > 0 {
 			attempted = true
 			size := min(len(pending), logChunkBytes)
-			cancelRequested, sendErr := client.AppendLogs(context.WithoutCancel(ctx), pending[:size])
+			cancelRequested, sendErr := client.AppendLogs(sendCtx, pending[:size])
 			if sendErr != nil {
 				log.Warn().Err(sendErr).Str("jobId", handle.JobID).Msg("IaC: could not upload run output")
 				if stopRequested(false, sendErr) {
@@ -595,6 +595,8 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 				// Nothing reads the output again once the run is removed, so the last of it is retried, each attempt
 				// waiting out the server's back-off so none is spent on a request it would refuse.
 				giveUpAt := time.Now().Add(finalLogBudget)
+				finalCtx, cancelFinal := context.WithDeadline(context.WithoutCancel(ctx), giveUpAt)
+				defer cancelFinal()
 				for attempts := 0; len(pending) > 0 && attempts < finalLogAttempts; {
 					wait := time.Until(retryAt)
 					if attempts > 0 {
@@ -606,7 +608,7 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 						}
 						time.Sleep(wait)
 					}
-					if flush() {
+					if flush(finalCtx) {
 						attempts++
 					}
 				}
@@ -614,10 +616,10 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 			}
 			hold(chunk)
 			if len(pending) >= logChunkBytes {
-				flush()
+				flush(context.WithoutCancel(ctx))
 			}
 		case <-ticker.C:
-			flush()
+			flush(context.WithoutCancel(ctx))
 		}
 	}
 }
