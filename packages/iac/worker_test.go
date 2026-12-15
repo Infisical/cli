@@ -211,9 +211,19 @@ func (f *fakeRuntime) Env(_ context.Context, handle RunHandle, name string) (str
 	}
 	value, ok := f.get(handle).spec.Env[name]
 	if !ok {
-		return "", ErrEnvNotSet
+		return "", ErrNotRecorded
 	}
 	return value, nil
+}
+
+func (f *fakeRuntime) Token(_ context.Context, handle RunHandle) (string, error) {
+	if f.envErr != nil {
+		return "", f.envErr
+	}
+	if token := f.get(handle).spec.Token; token != "" {
+		return token, nil
+	}
+	return "", ErrNotRecorded
 }
 
 func (f *fakeRuntime) Cleanup(_ context.Context, handle RunHandle) error {
@@ -331,9 +341,13 @@ func TestWorkerNeverGivesTheRunTheGatewayCredential(t *testing.T) {
 		if strings.Contains(value, gatewayToken) {
 			t.Fatalf("%s carries the gateway's token into the run", name)
 		}
+		// An environment variable stays readable at /proc/1/environ for the whole run.
+		if strings.Contains(value, "iacjob.a.secret") {
+			t.Fatalf("%s carries the job token in the run's environment", name)
+		}
 	}
-	if run.spec.Env[JobTokenEnvName] != "iacjob.a.secret" {
-		t.Fatalf("the run got job token %q", run.spec.Env[JobTokenEnvName])
+	if run.spec.Token != "iacjob.a.secret" {
+		t.Fatalf("the run got job token %q", run.spec.Token)
 	}
 	platform.mu.Lock()
 	defer platform.mu.Unlock()
@@ -436,7 +450,7 @@ func TestWorkerRunsNoMoreJobsAtOnceThanItsConcurrency(t *testing.T) {
 func TestWorkerResumesARunLeftByAPreviousStart(t *testing.T) {
 	platform := newFakePlatform(t)
 	runtime := newFakeRuntime()
-	left := runtime.add(RunSpec{JobID: jid("old"), Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
+	left := runtime.add(RunSpec{JobID: jid("old"), Token: "iacjob.old.secret"})
 	startWorker(t, platform, runtime, WorkerConfig{})
 
 	_, _ = left.output.Write([]byte("Apply complete!\n"))
@@ -472,7 +486,7 @@ func TestDockerRuntimeRefusesAnImageThatWouldBeReadAsAnOption(t *testing.T) {
 func TestWorkerReportsALeftoverRunThatNeverStartedAsFailed(t *testing.T) {
 	platform := newFakePlatform(t)
 	runtime := newFakeRuntime()
-	left := runtime.add(RunSpec{JobID: jid("created"), Env: map[string]string{JobTokenEnvName: "iacjob.created.secret"}})
+	left := runtime.add(RunSpec{JobID: jid("created"), Token: "iacjob.created.secret"})
 	left.neverStarted = true
 	// What `docker wait` answers for a container that was never started.
 	left.exit <- 0
@@ -531,7 +545,7 @@ func TestWorkerSendsTheCustomHeadersWithJobRequests(t *testing.T) {
 func TestWorkerUploadsOnlyTheOutputAPreviousStartDidNotUpload(t *testing.T) {
 	platform := newFakePlatform(t)
 	runtime := newFakeRuntime()
-	left := runtime.add(RunSpec{JobID: jid("old"), Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
+	left := runtime.add(RunSpec{JobID: jid("old"), Token: "iacjob.old.secret"})
 	stateDir := t.TempDir()
 	uploaded := "Applying...\n"
 	if err := os.WriteFile(filepath.Join(stateDir, jid("old")+".uploaded"), []byte(strconv.Itoa(len(uploaded))), 0o600); err != nil {
@@ -551,7 +565,7 @@ func TestWorkerUploadsOnlyTheOutputAPreviousStartDidNotUpload(t *testing.T) {
 func TestWorkerCountsARecoveredRunAgainstItsConcurrency(t *testing.T) {
 	platform := newFakePlatform(t, job("new"))
 	runtime := newFakeRuntime()
-	left := runtime.add(RunSpec{JobID: jid("old"), Env: map[string]string{JobTokenEnvName: "iacjob.old.secret"}})
+	left := runtime.add(RunSpec{JobID: jid("old"), Token: "iacjob.old.secret"})
 	startWorker(t, platform, runtime, WorkerConfig{Concurrency: 1})
 
 	select {

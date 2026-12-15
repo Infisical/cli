@@ -391,6 +391,7 @@
     "enroll-method": "|string|",
     "gateway-id": "|string|",
     "gcp-auth-type": "|string|",
+    "iac-allow-metadata-access": "|bool|false",
     "iac-api-url": "|string|",
     "iac-cli-binary": "|string|",
     "iac-concurrency": "|int|1",

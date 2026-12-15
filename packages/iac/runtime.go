@@ -19,11 +19,16 @@ const (
 	CLIBinaryEnvName     = "INFISICAL_IAC_CLI_BINARY"
 	MemoryEnvName        = "INFISICAL_IAC_MEMORY"
 	CPUsEnvName          = "INFISICAL_IAC_CPUS"
+	AllowMetadataEnvName = "INFISICAL_IAC_ALLOW_METADATA_ACCESS"
 
-	// Read by `infisical iac exec` inside the run container. The job token is the only credential a run gets.
-	JobTokenEnvName = "INFISICAL_IAC_JOB_TOKEN"
-	JobSpecEnvName  = "INFISICAL_IAC_JOB_SPEC"
-	APIURLEnvName   = "INFISICAL_IAC_API_URL"
+	// Read by `infisical iac exec` inside the run container.
+	JobSpecEnvName = "INFISICAL_IAC_JOB_SPEC"
+	APIURLEnvName  = "INFISICAL_IAC_API_URL"
+
+	// The job token is the only credential a run gets. It is handed over as a file `infisical iac exec` deletes before
+	// anything else starts: an environment variable would stay readable at /proc/1/environ for the whole run.
+	JobTokenDir  = "/infisical-iac-job"
+	JobTokenPath = JobTokenDir + "/token"
 
 	// Needs a C library the CLI binary can run on, CA certificates and git (for modules).
 	DefaultImage = "buildpack-deps:bookworm-scm"
@@ -34,11 +39,12 @@ const (
 
 	CapabilityIacRuns = "iacRuns"
 
-	jobLabel     = "com.infisical.iac.job-id"
-	gatewayLabel = "com.infisical.iac.gateway"
+	jobLabel      = "com.infisical.iac.job-id"
+	gatewayLabel  = "com.infisical.iac.gateway"
+	jobTokenLabel = "com.infisical.iac.job-token"
 )
 
-var ErrEnvNotSet = errors.New("the run was started without that variable")
+var ErrNotRecorded = errors.New("the run was started without that value")
 
 // RunSpec is everything a runtime needs to start one job. It carries no gateway credential.
 type RunSpec struct {
@@ -47,6 +53,8 @@ type RunSpec struct {
 	// Appended to the CLI binary's path inside the container.
 	Args []string
 	Env  map[string]string
+	// Delivered at JobTokenPath, never in Env, and kept where the gateway can read it back after a restart.
+	Token string
 }
 
 type RunHandle struct {
@@ -69,5 +77,7 @@ type Runtime interface {
 	// List returns this gateway's runs that are still present, for recovery after a restart.
 	List(ctx context.Context) ([]RunHandle, error)
 	Env(ctx context.Context, handle RunHandle, name string) (string, error)
+	// Token reads back the job token the run was started with, from somewhere processes inside the run cannot see.
+	Token(ctx context.Context, handle RunHandle) (string, error)
 	Cleanup(ctx context.Context, handle RunHandle) error
 }

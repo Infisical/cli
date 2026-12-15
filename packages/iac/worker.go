@@ -47,6 +47,10 @@ var (
 	runtimeLostAfter   = time.Minute
 	envReadRetryDelay  = 2 * time.Second
 	finalLogRetryDelay = 2 * time.Second
+
+	// Infisical holds an empty claim open for 25 seconds. An empty answer that comes sooner (a proxy that cuts long
+	// requests, or a server that stops holding) would otherwise have every idle gateway ask in a tight loop.
+	minEmptyClaimInterval = 5 * time.Second
 )
 
 // heartbeatEvery renews a lease three times within its length, so one lost request does not expire it.
@@ -205,13 +209,21 @@ func (w *Worker) Run(ctx context.Context) {
 			pool.release()
 			continue
 		}
+		asked := time.Now()
 		job, err := w.claim(ctx)
 		if err != nil || job == nil {
 			pool.release()
-			if err != nil && ctx.Err() == nil {
+			if ctx.Err() != nil {
+				continue
+			}
+			wait := minEmptyClaimInterval - time.Since(asked)
+			if err != nil {
 				log.Warn().Err(err).Msg("IaC: could not ask Infisical for a job")
+				wait = claimRetryDelay
+			}
+			if wait > 0 {
 				select {
-				case <-time.After(claimRetryDelay):
+				case <-time.After(wait):
 				case <-ctx.Done():
 				}
 			}
@@ -270,11 +282,11 @@ func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 		Image: image,
 		Args:  []string{"iac", "exec"},
 		Env: map[string]string{
-			JobTokenEnvName: job.Token,
-			JobSpecEnvName:  string(specJSON),
-			APIURLEnvName:   w.config.RunAPIURL,
-			"HOME":          "/workspace",
+			JobSpecEnvName: string(specJSON),
+			APIURLEnvName:  w.config.RunAPIURL,
+			"HOME":         "/workspace",
 		},
+		Token: job.Token,
 	})
 	close(started)
 	if canceled.Load() {
@@ -588,7 +600,7 @@ func (w *Worker) recover(ctx context.Context, pool *slotPool, running *sync.Wait
 			continue
 		}
 		token, err := w.recoveredToken(ctx, handle)
-		if errors.Is(err, ErrEnvNotSet) {
+		if errors.Is(err, ErrNotRecorded) {
 			log.Warn().Str("jobId", handle.JobID).Msg("IaC: removing a run that has no job token")
 			_ = w.runtime.Cleanup(ctx, handle)
 			continue
@@ -633,8 +645,8 @@ func (w *Worker) recoveredHeartbeatInterval(ctx context.Context, handle RunHandl
 
 func (w *Worker) recoveredToken(ctx context.Context, handle RunHandle) (token string, err error) {
 	for attempt := 1; ; attempt++ {
-		token, err = w.runtime.Env(ctx, handle, JobTokenEnvName)
-		if err == nil || errors.Is(err, ErrEnvNotSet) || attempt == envReadAttempts {
+		token, err = w.runtime.Token(ctx, handle)
+		if err == nil || errors.Is(err, ErrNotRecorded) || attempt == envReadAttempts {
 			return token, err
 		}
 		select {

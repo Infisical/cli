@@ -1,6 +1,7 @@
 package iac
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/rs/zerolog/log"
 	"time"
@@ -32,6 +34,13 @@ const minRunMemoryBytes = 512 * 1024 * 1024
 // At the root because docker cp needs the destination's directory to exist, and a custom image guarantees no other.
 const containerBinaryPath = "/infisical-iac"
 
+// The network the gateway creates for runs when none is named. Its bridge gets a fixed name so the firewall rules that
+// keep runs from the cloud metadata address can name it.
+const (
+	DefaultRunNetwork = "infisical-iac"
+	runBridgeName     = "infisical-iac0"
+)
+
 // DockerRuntime drives the local Docker (or Podman) daemon through its CLI, so the gateway needs no daemon client
 // library and works with whatever socket the `docker` command is configured for.
 type DockerRuntime struct {
@@ -40,7 +49,12 @@ type DockerRuntime struct {
 	Network     string
 	BinaryPath  string
 	Limits      ResourceLimits
-	command     string
+	// Lets runs reach the cloud metadata address, and with it the host's cloud credentials. Off unless the operator
+	// sets --iac-allow-metadata-access, for runs meant to use the host's role.
+	AllowMetadataAccess bool
+	ownsNetwork         bool
+	networkMu           sync.Mutex
+	command             string
 }
 
 // ResourceLimits caps what one run can take from the host. A run executes code from a repository, so without them it
@@ -75,8 +89,18 @@ func ParseResourceLimits(memory, cpus string) (ResourceLimits, error) {
 }
 
 // NewDockerRuntime copies binaryPath into every run, or the running binary when it is empty. Runs are Linux
-// containers, so a gateway on another operating system has to be given a Linux build.
-func NewDockerRuntime(gatewayName, network, binaryPath string, limits ResourceLimits) (*DockerRuntime, error) {
+// containers, so a gateway on another operating system has to be given a Linux build. With no network named, runs join
+// one the gateway creates.
+func NewDockerRuntime(gatewayName, network, binaryPath string, limits ResourceLimits, allowMetadataAccess bool) (*DockerRuntime, error) {
+	// Either would put repository code in a network namespace no rule of the gateway's can separate from the host's
+	// cloud credentials and local services.
+	if network == "host" || strings.HasPrefix(network, "container:") {
+		return nil, fmt.Errorf("--iac-docker-network cannot be %q: runs would share the network of the host or of another container. Name a bridge network, or leave it unset for the gateway to create one", network)
+	}
+	ownsNetwork := network == ""
+	if ownsNetwork {
+		network = DefaultRunNetwork
+	}
 	if binaryPath == "" {
 		if runtime.GOOS != "linux" {
 			return nil, fmt.Errorf("infrastructure runs execute in Linux containers, and this gateway runs on %s. Set --iac-cli-binary to a Linux build of the Infisical CLI that matches the Docker daemon's architecture", runtime.GOOS)
@@ -97,7 +121,15 @@ func NewDockerRuntime(gatewayName, network, binaryPath string, limits ResourceLi
 		}
 		binaryPath = resolved
 	}
-	return &DockerRuntime{GatewayName: gatewayName, Network: network, BinaryPath: binaryPath, Limits: limits, command: "docker"}, nil
+	return &DockerRuntime{
+		GatewayName:         gatewayName,
+		Network:             network,
+		BinaryPath:          binaryPath,
+		Limits:              limits,
+		AllowMetadataAccess: allowMetadataAccess,
+		ownsNetwork:         ownsNetwork,
+		command:             "docker",
+	}, nil
 }
 
 func requireLinuxBinary(path string) error {
@@ -124,8 +156,13 @@ func requireLinuxBinary(path string) error {
 func (d *DockerRuntime) Name() string { return RuntimeDocker }
 
 func (d *DockerRuntime) run(ctx context.Context, args ...string) (string, error) {
+	return d.runWithInput(ctx, nil, args...)
+}
+
+func (d *DockerRuntime) runWithInput(ctx context.Context, stdin io.Reader, args ...string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, d.command, args...)
+	cmd.Stdin = stdin
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -141,7 +178,7 @@ func (d *DockerRuntime) Ready(ctx context.Context) error {
 	if _, err := d.run(ctx, "version", "--format", "{{.Server.Version}}"); err != nil {
 		return fmt.Errorf("the Docker daemon is not reachable: %w", err)
 	}
-	return nil
+	return d.prepareNetwork(ctx)
 }
 
 func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, error) {
@@ -151,6 +188,17 @@ func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, err
 	// The image comes from project settings; one starting with a dash would be read as a docker option.
 	if !imagePattern.MatchString(spec.Image) {
 		return RunHandle{}, errors.New("the image configured for the run is not a container image reference")
+	}
+	if spec.Token == "" {
+		return RunHandle{}, errors.New("the run has no job token")
+	}
+	// Checked before every run, not only at start: a reboot or a firewall reload drops the rules.
+	if err := d.prepareNetwork(ctx); err != nil {
+		return RunHandle{}, err
+	}
+	tokenFile, err := jobTokenArchive(spec.Token)
+	if err != nil {
+		return RunHandle{}, err
 	}
 	// Values go through a file rather than the command line, where any local user could read them from `ps`.
 	envFile, err := os.CreateTemp("", "infisical-iac-env-*")
@@ -175,6 +223,8 @@ func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, err
 		"create",
 		"--label", jobLabel + "=" + spec.JobID,
 		"--label", gatewayLabel + "=" + d.GatewayName,
+		// Where the gateway reads the token back after a restart. Labels are not visible from inside the container.
+		"--label", jobTokenLabel + "=" + spec.Token,
 		"--env-file", envFile.Name(),
 		// The run gets nothing from the host: no Docker socket, no host paths.
 		"--cap-drop", "ALL",
@@ -194,9 +244,7 @@ func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, err
 		"--log-opt", "max-file=3",
 		"--workdir", "/workspace",
 		"--entrypoint", containerBinaryPath,
-	}
-	if d.Network != "" {
-		args = append(args, "--network", d.Network)
+		"--network", d.Network,
 	}
 	args = append(args, spec.Image)
 	args = append(args, spec.Args...)
@@ -214,6 +262,11 @@ func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, err
 	// Copied rather than bind-mounted: the daemon resolves a bind source on its own host, which is not where this
 	// binary is when the gateway itself runs in a container.
 	if _, err := d.run(ctx, "cp", d.BinaryPath, id+":"+containerBinaryPath); err != nil {
+		_ = d.Cleanup(context.WithoutCancel(ctx), handle)
+		return RunHandle{}, err
+	}
+	// Streamed from memory, so the token is never written to the gateway's disk.
+	if _, err := d.runWithInput(ctx, bytes.NewReader(tokenFile), "cp", "-", id+":/"); err != nil {
 		_ = d.Cleanup(context.WithoutCancel(ctx), handle)
 		return RunHandle{}, err
 	}
@@ -306,7 +359,44 @@ func (d *DockerRuntime) Env(ctx context.Context, handle RunHandle, name string) 
 			return value, nil
 		}
 	}
-	return "", ErrEnvNotSet
+	return "", ErrNotRecorded
+}
+
+func (d *DockerRuntime) Token(ctx context.Context, handle RunHandle) (string, error) {
+	out, err := d.run(ctx, "inspect", "--format", "{{json .Config.Labels}}", handle.ID)
+	if err != nil {
+		return "", err
+	}
+	var labels map[string]string
+	if err := json.Unmarshal([]byte(out), &labels); err != nil {
+		return "", err
+	}
+	if token := labels[jobTokenLabel]; token != "" {
+		return token, nil
+	}
+	return "", ErrNotRecorded
+}
+
+// jobTokenArchive is the token file as `docker cp -` takes it. The image decides the run's user, so the directory
+// lets any user delete the file; `infisical iac exec` does so before it starts anything else.
+func jobTokenArchive(token string) ([]byte, error) {
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	directory := &tar.Header{Typeflag: tar.TypeDir, Name: strings.TrimPrefix(JobTokenDir, "/") + "/", Mode: 0o777}
+	if err := writer.WriteHeader(directory); err != nil {
+		return nil, err
+	}
+	file := &tar.Header{Typeflag: tar.TypeReg, Name: strings.TrimPrefix(JobTokenPath, "/"), Mode: 0o444, Size: int64(len(token))}
+	if err := writer.WriteHeader(file); err != nil {
+		return nil, err
+	}
+	if _, err := writer.Write([]byte(token)); err != nil {
+		return nil, err
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	return archive.Bytes(), nil
 }
 
 func (d *DockerRuntime) Cleanup(ctx context.Context, handle RunHandle) error {

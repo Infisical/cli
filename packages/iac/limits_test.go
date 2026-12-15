@@ -52,10 +52,12 @@ func TestDockerRuntimeStartsRunsWithTheirResourceLimits(t *testing.T) {
 		GatewayName: "gw",
 		BinaryPath:  "/bin/true",
 		Limits:      ResourceLimits{Memory: "3g", CPUs: "1.5"},
-		command:     docker,
+		// The network and firewall are covered by their own tests.
+		AllowMetadataAccess: true,
+		command:             docker,
 	}
 
-	if _, err := runtime.Start(context.Background(), RunSpec{JobID: jid("limited"), Image: "alpine"}); err != nil {
+	if _, err := runtime.Start(context.Background(), RunSpec{JobID: jid("limited"), Image: "alpine", Token: "iacjob.limited.secret"}); err != nil {
 		t.Fatal(err)
 	}
 

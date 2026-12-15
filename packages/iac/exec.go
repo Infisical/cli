@@ -62,17 +62,22 @@ var engineVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$`
 // Exec runs one job from inside its container: it fetches the source and variables with the job token, runs the
 // engine against Infisical's state backend, and uploads the plan. Its exit status is the job's.
 func Exec(ctx context.Context, stdout io.Writer) error {
-	token := os.Getenv(JobTokenEnvName)
 	apiURL := os.Getenv(APIURLEnvName)
-	var spec JobSpec
-	if token == "" || apiURL == "" {
+	if apiURL == "" {
 		return errors.New("this command runs inside an Infisical infrastructure run and cannot be started by hand")
 	}
+	// Before anything else: everything this process starts runs as the same user, and could otherwise read its memory.
+	if err := isolateFromChildren(); err != nil {
+		return err
+	}
+	token, err := takeJobToken(JobTokenPath)
+	if err != nil {
+		return err
+	}
+	var spec JobSpec
 	if err := json.Unmarshal([]byte(os.Getenv(JobSpecEnvName)), &spec); err != nil {
 		return fmt.Errorf("the job description is not readable: %w", err)
 	}
-	// The engine and anything it starts do not need the token in their environment.
-	os.Unsetenv(JobTokenEnvName)
 	os.Unsetenv(JobSpecEnvName)
 
 	ctx, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
@@ -144,6 +149,8 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 		if err := cmd.Start(); err != nil {
 			return err
 		}
+		// Repository code can leave a process behind that rewrites the plan file or the engine once the engine exits.
+		defer endStrays()
 		done := make(chan error, 1)
 		go func() { done <- cmd.Wait() }()
 		select {
@@ -164,6 +171,11 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 	}
 
 	engine, err := resolveEngine(ctx, spec, filepath.Join(root, "bin"), masked)
+	if err != nil {
+		return err
+	}
+	// The engine file is writable by the run's code, which could make `show` describe a plan other than the one saved.
+	engineDigest, err := fileDigest(engine)
 	if err != nil {
 		return err
 	}
@@ -205,6 +217,9 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
+		if digest, err := fileDigest(engine); err != nil || digest != engineDigest {
+			return errors.New("the engine binary changed during the run, so its description of the plan cannot be trusted")
+		}
 		showCtx, stopShow := context.WithCancel(ctx)
 		defer stopShow()
 		planJSON := &cappedBuffer{limit: maxPlanBytes - len(planFile), onExceeded: stopShow}
@@ -237,6 +252,40 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 	default:
 		return fmt.Errorf("unknown job type %q", spec.Type)
 	}
+}
+
+func fileDigest(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	digest := sha256.New()
+	if _, err := io.Copy(digest, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+// takeJobToken reads the token the gateway copied in and deletes it. It runs before this process starts anything, so
+// nothing else in the container sees the file.
+func takeJobToken(path string) (string, error) {
+	token, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", errors.New("this run was started without a job token. The gateway and the Infisical CLI copied into runs (--iac-cli-binary) must be the same version")
+	}
+	if err != nil {
+		return "", fmt.Errorf("could not read the job token: %w", err)
+	}
+	if err := os.Remove(path); err != nil {
+		return "", fmt.Errorf("could not delete the job token file, so the run's code could read it: %w", err)
+	}
+	// The directory sits at the root, which a non-root run user cannot remove entries from; an empty one is harmless.
+	_ = os.Remove(filepath.Dir(path))
+	if len(token) == 0 {
+		return "", errors.New("this run was started with an empty job token")
+	}
+	return string(token), nil
 }
 
 // ExitCode maps an Exec error to the process exit status, passing the engine's own through.

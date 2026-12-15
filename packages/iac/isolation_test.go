@@ -1,0 +1,311 @@
+package iac
+
+import (
+	"archive/tar"
+
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeDocker writes a docker command that records its arguments, keeps the tar it is given on `cp -` and the env
+// file it is given on `create`, and answers `network inspect` with network.
+func fakeDocker(t *testing.T, network string) (command, dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "network.json"), []byte(network), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+echo "$@" >> "` + dir + `/calls"
+case "$1 $2" in
+  "network inspect") cat "` + dir + `/network.json" ;;
+  "cp -") cat > "` + dir + `/token.tar" ;;
+esac
+if [ "$1" = create ]; then
+  while [ $# -gt 0 ]; do
+    if [ "$1" = --env-file ]; then cp "$2" "` + dir + `/env"; fi
+    shift
+  done
+  echo container-id
+fi
+`
+	command = filepath.Join(dir, "docker")
+	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return command, dir
+}
+
+// fakeFirewall puts iptables and ip6tables on PATH that record their arguments. A rule is reported present once added,
+// and every call fails when failWith is set.
+func fakeFirewall(t *testing.T, failWith string) (calls string) {
+	t.Helper()
+	dir := t.TempDir()
+	calls = filepath.Join(dir, "calls")
+	script := `#!/bin/sh
+echo "$(basename "$0") $@" >> "` + calls + `"
+if [ -n "` + failWith + `" ]; then echo "` + failWith + `" >&2; exit 4; fi
+rule=$(echo "$@" | sed -e 's/^-w 5 -[CID] \([A-Z-]*\)\( 1\)\{0,1\} /\1 /')
+if [ "$3" = -C ]; then grep -qxF "$(basename "$0") $rule" "` + dir + `/rules" 2>/dev/null; exit $?; fi
+if [ "$3" = -D ]; then grep -vxF "$(basename "$0") $rule" "` + dir + `/rules" > "` + dir + `/rules.new"; mv "` + dir + `/rules.new" "` + dir + `/rules"; exit 0; fi
+echo "$(basename "$0") $rule" >> "` + dir + `/rules"
+`
+	for _, name := range []string{"iptables", "ip6tables"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return calls
+}
+
+func readLines(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSpace(string(data)), "\n")
+}
+
+func TestDockerRuntimeHandsTheJobTokenOverAsAFileNotAnEnvironmentVariable(t *testing.T) {
+	docker, dir := fakeDocker(t, "")
+	runtime := &DockerRuntime{GatewayName: "gw", BinaryPath: "/bin/true", AllowMetadataAccess: true, command: docker}
+
+	_, err := runtime.Start(context.Background(), RunSpec{
+		JobID: jid("a"), Image: "alpine", Env: map[string]string{JobSpecEnvName: "{}"}, Token: "iacjob.a.secret",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env, err := os.ReadFile(filepath.Join(dir, "env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(env), "iacjob.a.secret") {
+		t.Fatalf("the token was passed in the run's environment: %s", env)
+	}
+	calls := strings.Join(readLines(t, filepath.Join(dir, "calls")), "\n")
+	if !strings.Contains(calls, "--label "+jobTokenLabel+"=iacjob.a.secret") {
+		t.Fatalf("the token is not kept where the gateway can read it back after a restart:\n%s", calls)
+	}
+	if !strings.Contains(calls, "cp - container-id:/") {
+		t.Fatalf("the token file was not copied in:\n%s", calls)
+	}
+
+	archive, err := os.Open(filepath.Join(dir, "token.tar"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	reader := tar.NewReader(archive)
+	entries := map[string]int64{}
+	var content []byte
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries[header.Name] = header.Mode
+		if header.Typeflag == tar.TypeReg {
+			content, _ = io.ReadAll(reader)
+		}
+	}
+	// Any run user must be able to delete the file, so the directory is writable by all.
+	if entries["infisical-iac-job/"] != 0o777 || entries["infisical-iac-job/token"] != 0o444 {
+		t.Fatalf("entries = %v", entries)
+	}
+	if string(content) != "iacjob.a.secret" {
+		t.Fatalf("token file holds %q", content)
+	}
+}
+
+func TestDockerRuntimeReadsTheTokenBackFromTheContainerLabel(t *testing.T) {
+	dir := t.TempDir()
+	docker := filepath.Join(dir, "docker")
+	script := "#!/bin/sh\necho '{\"" + jobTokenLabel + "\":\"iacjob.a.secret\",\"other\":\"x\"}'\n"
+	if err := os.WriteFile(docker, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runtime := &DockerRuntime{command: docker}
+
+	token, err := runtime.Token(context.Background(), RunHandle{ID: "container-id"})
+
+	if err != nil || token != "iacjob.a.secret" {
+		t.Fatalf("token=%q err=%v", token, err)
+	}
+	if err := os.WriteFile(docker, []byte("#!/bin/sh\necho '{}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.Token(context.Background(), RunHandle{ID: "container-id"}); !errors.Is(err, ErrNotRecorded) {
+		t.Fatalf("a run without a token label gave %v", err)
+	}
+}
+
+func TestTakeJobTokenDeletesTheFileBeforeAnythingElseCanReadIt(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "infisical-iac-job")
+	if err := os.Mkdir(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "token")
+	if err := os.WriteFile(path, []byte("iacjob.a.secret"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	token, err := takeJobToken(path)
+
+	if err != nil || token != "iacjob.a.secret" {
+		t.Fatalf("token=%q err=%v", token, err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the token file is still there: %v", err)
+	}
+	if _, err := takeJobToken(path); err == nil || !strings.Contains(err.Error(), "without a job token") {
+		t.Fatalf("a missing token file gave %v", err)
+	}
+}
+
+func TestNewDockerRuntimeRefusesNetworksSharedWithTheHostOrAnotherContainer(t *testing.T) {
+	for _, network := range []string{"host", "container:gateway"} {
+		if _, err := NewDockerRuntime("gw", network, "", ResourceLimits{}, false); err == nil || !strings.Contains(err.Error(), "cannot be") {
+			t.Errorf("network %q: got %v", network, err)
+		}
+	}
+	runtime, err := NewDockerRuntime("gw", "", "", ResourceLimits{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.Network != DefaultRunNetwork || !runtime.ownsNetwork {
+		t.Fatalf("with no network named, runs join %q (owned: %v)", runtime.Network, runtime.ownsNetwork)
+	}
+}
+
+// lo stands in for the runs' bridge: it is the one interface every test host has.
+const loopbackBridgeNetwork = `{"Id":"0123456789abcdef","Driver":"bridge","EnableIPv6":false,"Options":{"com.docker.network.bridge.name":"lo"}}`
+
+func TestDockerRuntimeBlocksTheMetadataAddressForItsRunsOnce(t *testing.T) {
+	docker, _ := fakeDocker(t, loopbackBridgeNetwork)
+	calls := fakeFirewall(t, "")
+	runtime := &DockerRuntime{GatewayName: "gw", Network: "runs", BinaryPath: "/bin/true", command: docker}
+
+	for range 2 {
+		if _, err := runtime.Start(context.Background(), RunSpec{JobID: jid("a"), Image: "alpine", Token: "t"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var inserted []string
+	for _, call := range readLines(t, calls) {
+		if strings.Contains(call, " -I ") {
+			inserted = append(inserted, call)
+		}
+	}
+	want := []string{
+		"iptables -w 5 -I DOCKER-USER 1 -i lo -m conntrack --ctorigdst 169.254.0.0/16 -m comment --comment " + firewallComment + " -j DROP",
+		"iptables -w 5 -I INPUT 1 -i lo -m conntrack --ctorigdst 169.254.0.0/16 -m comment --comment " + firewallComment + " -j DROP",
+	}
+	// The second run finds the rules in place; IPv6 rules are skipped on a network without IPv6.
+	if strings.Join(inserted, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("inserted:\n%s", strings.Join(inserted, "\n"))
+	}
+}
+
+func TestDockerRuntimeAlsoBlocksTheIPv6MetadataAddressOnAnIPv6Network(t *testing.T) {
+	docker, _ := fakeDocker(t, strings.Replace(loopbackBridgeNetwork, `"EnableIPv6":false`, `"EnableIPv6":true`, 1))
+	calls := fakeFirewall(t, "")
+	runtime := &DockerRuntime{Network: "runs", command: docker}
+
+	if err := runtime.prepareNetwork(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	log := strings.Join(readLines(t, calls), "\n")
+	for _, chain := range metadataChains {
+		if !strings.Contains(log, "ip6tables -w 5 -I "+chain+" 1 -i lo -m conntrack --ctorigdst fd00:ec2::254/128") {
+			t.Fatalf("no IPv6 rule in %s:\n%s", chain, log)
+		}
+	}
+}
+
+func TestDockerRuntimeTakesNoRunsWhenItCannotBlockTheMetadataAddress(t *testing.T) {
+	for name, setup := range map[string]struct {
+		network  string
+		failWith string
+	}{
+		"no firewall access": {network: loopbackBridgeNetwork, failWith: "Permission denied (you must be root)"},
+		"not a bridge":       {network: `{"Id":"0123456789abcdef","Driver":"macvlan","Options":{}}`},
+		"bridge not visible": {network: `{"Id":"0123456789abcdef","Driver":"bridge","Options":{"com.docker.network.bridge.name":"not-on-this-host"}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			docker, dir := fakeDocker(t, setup.network)
+			fakeFirewall(t, setup.failWith)
+			runtime := &DockerRuntime{GatewayName: "gw", Network: "runs", BinaryPath: "/bin/true", command: docker}
+
+			_, err := runtime.Start(context.Background(), RunSpec{JobID: jid("a"), Image: "alpine", Token: "t"})
+
+			if err == nil || !strings.Contains(err.Error(), "--iac-allow-metadata-access") {
+				t.Fatalf("got %v", err)
+			}
+			if strings.Contains(strings.Join(readLines(t, filepath.Join(dir, "calls")), "\n"), "create ") {
+				t.Fatal("a run was created anyway")
+			}
+		})
+	}
+}
+
+func TestDockerRuntimeRemovesItsRulesWhenMetadataAccessIsAllowed(t *testing.T) {
+	docker, _ := fakeDocker(t, loopbackBridgeNetwork)
+	calls := fakeFirewall(t, "")
+	blocked := &DockerRuntime{Network: "runs", command: docker}
+	if err := blocked.prepareNetwork(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	allowed := &DockerRuntime{Network: "runs", AllowMetadataAccess: true, command: docker}
+
+	if err := allowed.prepareNetwork(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	var removed int
+	for _, call := range readLines(t, calls) {
+		if strings.Contains(call, " -I ") && !strings.HasPrefix(call, "iptables ") {
+			t.Fatalf("unexpected rule: %s", call)
+		}
+		if strings.Contains(call, " -D ") {
+			removed++
+		}
+	}
+	if removed != 2 {
+		t.Fatalf("removed %d rules:\n%s", removed, strings.Join(readLines(t, calls), "\n"))
+	}
+}
+
+func TestWorkerWaitsBetweenClaimsThatComeBackEmptyEarly(t *testing.T) {
+	minEmptyClaimInterval = 200 * time.Millisecond
+	t.Cleanup(func() { minEmptyClaimInterval = 5 * time.Second })
+	// Answers every claim with no job after 20ms instead of holding it open.
+	platform := newFakePlatform(t)
+	startWorker(t, platform, newFakeRuntime(), WorkerConfig{})
+
+	time.Sleep(time.Second)
+	platform.mu.Lock()
+	claims := len(platform.claimAuth)
+	platform.mu.Unlock()
+
+	if claims > 7 {
+		t.Fatalf("the worker asked for a job %d times in one second", claims)
+	}
+}

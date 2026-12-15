@@ -771,7 +771,8 @@ func init() {
 	gatewayStartCmd.Flags().Int("iac-concurrency", 1, "how many infrastructure runs this gateway executes at once")
 	gatewayStartCmd.Flags().String("iac-memory", "", "memory each infrastructure run may use, such as 4g or 2048m (default "+iac.DefaultMemory+")")
 	gatewayStartCmd.Flags().String("iac-cpus", "", "CPUs each infrastructure run may use, such as 2 or 1.5 (default "+iac.DefaultCPUs+")")
-	gatewayStartCmd.Flags().String("iac-docker-network", "", "Docker network infrastructure runs are attached to (defaults to Docker's default bridge)")
+	gatewayStartCmd.Flags().String("iac-docker-network", "", "Docker bridge network infrastructure runs are attached to (defaults to one the gateway creates, named "+iac.DefaultRunNetwork+")")
+	gatewayStartCmd.Flags().Bool("iac-allow-metadata-access", false, "let infrastructure runs reach the cloud metadata address (169.254.169.254) and with it this host's cloud credentials. Without it the gateway blocks that address with firewall rules, and takes no runs when it cannot add them")
 	gatewayStartCmd.Flags().String("iac-cli-binary", "", "path to a Linux build of the Infisical CLI to copy into infrastructure runs. Required when the gateway runs on macOS or Windows, where its own binary cannot run in a Linux container")
 	gatewayStartCmd.Flags().String("iac-api-url", "", "address infrastructure runs use to reach the Infisical API, when it differs from the gateway's (e.g. https://infisical.internal/api)")
 	gatewayStartCmd.Flags().String("listen-address", "", "stable host:port advertised for direct gateway connections")
@@ -819,7 +820,17 @@ func iacWorkerConfigFromFlags(cmd *cobra.Command, gatewayName string) (*gatewayv
 	if err != nil {
 		return nil, err
 	}
-	runtime, err := iac.NewDockerRuntime(gatewayName, network, cliBinary, limits)
+	allowMetadataAccess, _ := cmd.Flags().GetBool("iac-allow-metadata-access")
+	if !cmd.Flags().Changed("iac-allow-metadata-access") {
+		if value := os.Getenv(iac.AllowMetadataEnvName); value != "" {
+			parsed, parseErr := strconv.ParseBool(value)
+			if parseErr != nil {
+				return nil, fmt.Errorf("%s must be true or false", iac.AllowMetadataEnvName)
+			}
+			allowMetadataAccess = parsed
+		}
+	}
+	runtime, err := iac.NewDockerRuntime(gatewayName, network, cliBinary, limits, allowMetadataAccess)
 	if err != nil {
 		return nil, err
 	}
