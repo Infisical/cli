@@ -3,6 +3,7 @@ package iac
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"strconv"
@@ -142,6 +143,31 @@ func (b *logBacklog) sent(size int) time.Time {
 		b.dropping = false
 	}
 	return resumeAfter
+}
+
+// scanForCheckpoint finds the first complete line stamped at in a run's output, counted in the records Logs gives.
+func scanForCheckpoint(r io.Reader, at time.Time) (index int64, found bool, err error) {
+	messages := newLogMessageReader(r)
+	var lastAt time.Time
+	for {
+		msg, readErr := messages.next()
+		if msg.at.IsZero() {
+			msg.at = lastAt
+		}
+		lastAt = msg.at
+		if len(msg.text) > 0 {
+			if msg.complete && msg.at.Equal(at) {
+				return index, true, nil
+			}
+			index++
+		}
+		if errors.Is(readErr, io.EOF) {
+			return 0, false, nil
+		}
+		if readErr != nil {
+			return 0, false, readErr
+		}
+	}
 }
 
 // logPosition is where a run's output resumes. With known unset the uploaded part is not known, and only output

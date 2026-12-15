@@ -131,7 +131,7 @@ func (p *fakePlatform) waitForResult(t *testing.T) (token string, result map[str
 type fakeRun struct {
 	spec    RunSpec
 	output  *dockerLogWriter
-	reader  *io.PipeReader
+	log     *fakeLog
 	exit    chan int
 	stopped bool
 	removed bool
@@ -148,14 +148,86 @@ type fakeRuntime struct {
 	envErr   error
 	// Makes Start wait until it is abandoned, as a stalled image pull does.
 	stallStart bool
-	notReady   atomic.Bool
+	// Drops this much of the oldest output once it was scanned, as Docker rotating its log right then would.
+	rotateAfterScan int
+	notReady        atomic.Bool
+}
+
+// fakeLog keeps a run's output as Docker does: written without waiting for a reader, and read from the start any
+// number of times, following it until the run ends.
+type fakeLog struct {
+	mu     sync.Mutex
+	more   *sync.Cond
+	data   []byte
+	closed bool
+}
+
+func newFakeLog() *fakeLog {
+	l := &fakeLog{}
+	l.more = sync.NewCond(&l.mu)
+	return l
+}
+
+func (l *fakeLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.data = append(l.data, p...)
+	l.more.Broadcast()
+	return len(p), nil
+}
+
+func (l *fakeLog) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
+	l.more.Broadcast()
+	return nil
+}
+
+func (l *fakeLog) snapshot() []byte {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]byte(nil), l.data...)
+}
+
+func (l *fakeLog) follow() io.ReadCloser {
+	return &fakeLogReader{log: l}
+}
+
+type fakeLogReader struct {
+	log    *fakeLog
+	offset int
+	closed bool
+}
+
+func (r *fakeLogReader) Read(p []byte) (int, error) {
+	l := r.log
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for r.offset >= len(l.data) && !l.closed && !r.closed {
+		l.more.Wait()
+	}
+	if r.offset >= len(l.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, l.data[r.offset:])
+	r.offset += n
+	return n, nil
+}
+
+func (r *fakeLogReader) Close() error {
+	r.log.mu.Lock()
+	defer r.log.mu.Unlock()
+	r.closed = true
+	r.log.more.Broadcast()
+	return nil
 }
 
 // dockerLogWriter writes a run's output the way docker logs --timestamps shows it: each line stamped with when it was
 // written, and a line longer than Docker's message size split into messages that carry the line's stamp.
 type dockerLogWriter struct {
 	mu     sync.Mutex
-	pipe   *io.PipeWriter
+	out    io.WriteCloser
 	line   []byte
 	lineAt time.Time
 	last   time.Time
@@ -190,7 +262,7 @@ func (d *dockerLogWriter) emit(text []byte, complete bool) error {
 	if complete {
 		d.lineAt = time.Time{}
 	}
-	_, err := d.pipe.Write(message)
+	_, err := d.out.Write(message)
 	return err
 }
 
@@ -224,7 +296,7 @@ func (d *dockerLogWriter) Close() error {
 		_ = d.emit(d.line, false)
 		d.line = nil
 	}
-	return d.pipe.Close()
+	return d.out.Close()
 }
 
 // lastStamp is the stamp of the last line written.
@@ -239,8 +311,8 @@ func newFakeRuntime() *fakeRuntime {
 }
 
 func (f *fakeRuntime) add(spec RunSpec) *fakeRun {
-	reader, writer := io.Pipe()
-	run := &fakeRun{spec: spec, output: &dockerLogWriter{pipe: writer}, reader: reader, exit: make(chan int, 1)}
+	output := newFakeLog()
+	run := &fakeRun{spec: spec, output: &dockerLogWriter{out: output}, log: output, exit: make(chan int, 1)}
 	f.mu.Lock()
 	f.runs[spec.JobID] = run
 	f.mu.Unlock()
@@ -273,8 +345,21 @@ func (f *fakeRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, error
 	return RunHandle{ID: "container-" + spec.JobID, JobID: spec.JobID}, nil
 }
 
+// Logs always starts at the beginning: unlike Docker's, the fake's output can be written before a stream is opened.
 func (f *fakeRuntime) Logs(_ context.Context, handle RunHandle, _ bool) (io.ReadCloser, error) {
-	return f.get(handle).reader, nil
+	return f.get(handle).log.follow(), nil
+}
+
+func (f *fakeRuntime) RetainedLogs(_ context.Context, handle RunHandle) (io.ReadCloser, error) {
+	output := f.get(handle).log
+	kept := output.snapshot()
+	if f.rotateAfterScan > 0 {
+		output.mu.Lock()
+		output.data = output.data[f.rotateAfterScan:]
+		output.mu.Unlock()
+		f.rotateAfterScan = 0
+	}
+	return io.NopCloser(bytes.NewReader(kept)), nil
 }
 
 func (f *fakeRuntime) Wait(ctx context.Context, handle RunHandle) (int, error) {
@@ -740,9 +825,8 @@ func TestWorkerResumesAfterTheLastLineAPreviousStartUploaded(t *testing.T) {
 	left.output.next = base
 	stateDir := t.TempDir()
 	writePosition(t, stateDir, jid("old"), "@"+base.Add(time.Second).Format(time.RFC3339Nano))
-	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
-
 	_, _ = left.output.Write([]byte("Initializing...\nApplying...\nError: written while the gateway was down\n"))
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
 	left.finish(1)
 	_, _, logs := platform.waitForResult(t)
 
@@ -759,14 +843,52 @@ func TestWorkerResumesAfterTheSavedLineWhenTheClockWentBack(t *testing.T) {
 	left.output.stamps = []time.Time{base, base.Add(10 * time.Second), base.Add(2 * time.Second), base.Add(3 * time.Second)}
 	stateDir := t.TempDir()
 	writePosition(t, stateDir, jid("old"), "@"+base.Add(10*time.Second).Format(time.RFC3339Nano))
-	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
-
 	_, _ = left.output.Write([]byte("Initializing...\nApplying...\nwritten after the clock went back\nApply complete!\n"))
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
 	left.finish(0)
 	_, _, logs := platform.waitForResult(t)
 
 	if logs != "written after the clock went back\nApply complete!\n" {
 		t.Fatalf("logs=%q", logs)
+	}
+}
+
+func TestWorkerResumesAfterTheSavedLineWhenTheClockWentBackBeforeIt(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	left := runtime.add(RunSpec{JobID: jid("old"), Token: "iacjob.old.secret"})
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	left.output.stamps = []time.Time{base.Add(10 * time.Second), base.Add(2 * time.Second), base.Add(3 * time.Second)}
+	stateDir := t.TempDir()
+	writePosition(t, stateDir, jid("old"), "@"+base.Add(2*time.Second).Format(time.RFC3339Nano))
+
+	_, _ = left.output.Write([]byte("Initializing...\nApplying...\nApply complete!\n"))
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
+	left.finish(0)
+	_, _, logs := platform.waitForResult(t)
+
+	if logs != "Apply complete!\n" {
+		t.Fatalf("logs=%q", logs)
+	}
+}
+
+func TestWorkerResumesAfterASavedLineDockerSplit(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	left := runtime.add(RunSpec{JobID: jid("old"), Token: "iacjob.old.secret"})
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	// The clock went back before the long line was written, so its parts are stamped earlier than the line before.
+	left.output.stamps = []time.Time{base.Add(10 * time.Second), base.Add(2 * time.Second), base.Add(3 * time.Second)}
+	stateDir := t.TempDir()
+	writePosition(t, stateDir, jid("old"), "@"+base.Add(2*time.Second).Format(time.RFC3339Nano))
+
+	_, _ = left.output.Write([]byte("Initializing...\n" + strings.Repeat("y", 2*partialLogMessageBytes+10) + "\nApply complete!\n"))
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
+	left.finish(0)
+	_, _, logs := platform.waitForResult(t)
+
+	if logs != "Apply complete!\n" {
+		t.Fatalf("got %d bytes of logs: %.40q", len(logs), logs)
 	}
 }
 
@@ -779,13 +901,51 @@ func TestWorkerSaysWhenOutputWasRotatedAwayWhileItWasDown(t *testing.T) {
 	stateDir := t.TempDir()
 	// The last line uploaded was written before the oldest line Docker still keeps.
 	writePosition(t, stateDir, jid("old"), "@"+base.Add(-time.Minute).Format(time.RFC3339Nano))
-	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
-
 	_, _ = left.output.Write([]byte("still applying\nApply complete!\n"))
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
 	left.finish(0)
 	_, _, logs := platform.waitForResult(t)
 
 	if logs != logsLostNotice+"still applying\nApply complete!\n" {
+		t.Fatalf("logs=%q", logs)
+	}
+}
+
+func TestWorkerRelaysEverythingKeptWhenTheSavedLineWasRotatedAwayAndTheClockWentBack(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	left := runtime.add(RunSpec{JobID: jid("old"), Token: "iacjob.old.secret"})
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	left.output.stamps = []time.Time{base.Add(2 * time.Second), base.Add(3 * time.Second)}
+	stateDir := t.TempDir()
+	writePosition(t, stateDir, jid("old"), "@"+base.Add(10*time.Second).Format(time.RFC3339Nano))
+
+	_, _ = left.output.Write([]byte("still applying\nApply complete!\n"))
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
+	left.finish(0)
+	_, _, logs := platform.waitForResult(t)
+
+	if logs != logsLostNotice+"still applying\nApply complete!\n" {
+		t.Fatalf("logs=%q", logs)
+	}
+}
+
+func TestWorkerFindsTheSavedLineWhenDockerRotatesBetweenTheScanAndTheFollow(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	left := runtime.add(RunSpec{JobID: jid("old"), Token: "iacjob.old.secret"})
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	left.output.next = base
+	stateDir := t.TempDir()
+	writePosition(t, stateDir, jid("old"), "@"+base.Add(time.Second).Format(time.RFC3339Nano))
+
+	_, _ = left.output.Write([]byte("one\ntwo\nthree\nfour\n"))
+	runtime.rotateAfterScan = logTimestampBytes + 1 + len("one\n")
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
+	left.finish(0)
+	_, _, logs := platform.waitForResult(t)
+
+	if logs != "three\nfour\n" {
 		t.Fatalf("logs=%q", logs)
 	}
 }
@@ -798,10 +958,9 @@ func TestWorkerResendsALongLineItUploadedOnlyInPart(t *testing.T) {
 	left.output.next = base
 	stateDir := t.TempDir()
 	writePosition(t, stateDir, jid("old"), "@"+base.Format(time.RFC3339Nano))
-	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
-
 	long := strings.Repeat("y", 2*partialLogMessageBytes+10) + "\n"
 	_, _ = left.output.Write([]byte("uploaded\n" + long + "done\n"))
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
 	left.finish(0)
 	_, _, logs := platform.waitForResult(t)
 
@@ -834,8 +993,13 @@ func TestWorkerSavesNoPositionPartwayThroughALongLine(t *testing.T) {
 	}
 
 	// A restart resumes after "first", so the long line is sent again whole rather than from its middle.
-	if position := (&Worker{config: WorkerConfig{StateDir: stateDir}}).resumePosition(jid("a")); !position.after.Equal(base) {
-		t.Fatalf("saved %s, want the stamp of the last complete line", position.after.Format(time.RFC3339Nano))
+	var saved time.Time
+	for deadline := time.Now().Add(5 * time.Second); saved.IsZero() && time.Now().Before(deadline); {
+		saved = (&Worker{config: WorkerConfig{StateDir: stateDir}}).resumePosition(jid("a")).after
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !saved.Equal(base) {
+		t.Fatalf("saved %s, want the stamp of the last complete line", saved.Format(time.RFC3339Nano))
 	}
 	_, _ = run.output.Write([]byte("\n"))
 	run.finish(0)

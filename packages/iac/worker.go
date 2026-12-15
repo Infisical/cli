@@ -466,9 +466,12 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 		defer func() { reader.Close() }()
 		// Docker drops its oldest log file as a run writes more, so the offset of what was uploaded stops matching
 		// the stream a restarted gateway reads. It resumes after the line stamped with the saved time instead, found
-		// in stream order: a clock set back after that line stamps later lines earlier, and they still follow it.
+		// first in what Docker kept: a clock set back stamps lines out of order, so no stamp alone says whether a
+		// line came before or after the saved one.
 		after, legacySkip := from.after, from.legacyBytes
 		seeking := !after.IsZero()
+		checkpoint, found, scanned := w.findCheckpoint(ctx, handle, after, seeking)
+		var index int64
 		var lastAt, relayedAt time.Time
 		failures := 0
 		messages := newLogMessageReader(reader)
@@ -480,19 +483,32 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 			}
 			lastAt = msg.at
 			text := msg.text
-			if seeking {
+			if seeking && len(text) > 0 {
 				switch {
+				case scanned && found:
+					text = nil
+					// Docker rotating its log since the scan moves the saved line earlier, never later. Reaching
+					// where it was without passing it means rotation took it, and the output after it, away.
+					if msg.complete && msg.at.Equal(after) {
+						seeking = false
+					} else if index == checkpoint {
+						seeking = false
+						chunk.data = append(chunk.data, logsLostNotice...)
+					}
+				case scanned:
+					// Rotation drops the oldest output first, so everything kept was written after the saved line.
+					seeking = false
+					chunk.data = append(chunk.data, logsLostNotice...)
 				case msg.at.Equal(after):
 					text = nil
 					seeking = !msg.complete
 				case msg.at.After(after):
-					// A line written after the saved one comes first, so the saved one was rotated away with
-					// output that was never uploaded.
 					seeking = false
 					chunk.data = append(chunk.data, logsLostNotice...)
 				default:
 					text = nil
 				}
+				index++
 			}
 			if legacySkip > 0 {
 				skipped := min(int64(len(text)), legacySkip)
@@ -538,6 +554,8 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 			} else {
 				after, legacySkip, seeking = from.after, from.legacyBytes, !from.after.IsZero()
 			}
+			checkpoint, found, scanned = w.findCheckpoint(ctx, handle, after, seeking)
+			index = 0
 			lastAt = time.Time{}
 		}
 	}()
@@ -613,6 +631,33 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 			}
 		case <-ticker.C:
 			flush(context.WithoutCancel(ctx))
+		}
+	}
+}
+
+// findCheckpoint looks for the saved line in the output the runtime keeps. scanned is false when that could not be
+// read, and the stream is then searched by stamp alone.
+func (w *Worker) findCheckpoint(ctx context.Context, handle RunHandle, after time.Time, seeking bool) (index int64, found, scanned bool) {
+	if !seeking {
+		return 0, false, false
+	}
+	for attempt := 1; ; attempt++ {
+		reader, err := w.runtime.RetainedLogs(ctx, handle)
+		if err == nil {
+			index, found, err = scanForCheckpoint(reader, after)
+			reader.Close()
+			if err == nil {
+				return index, found, true
+			}
+		}
+		log.Warn().Err(err).Str("jobId", handle.JobID).Msg("IaC: could not read the run's kept output")
+		if attempt == logReopenAttempts {
+			return 0, false, false
+		}
+		select {
+		case <-time.After(readyRetryDelay):
+		case <-ctx.Done():
+			return 0, false, false
 		}
 	}
 }

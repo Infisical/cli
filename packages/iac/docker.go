@@ -325,6 +325,14 @@ func (d *DockerRuntime) Logs(ctx context.Context, handle RunHandle, fromStart bo
 	if !fromStart {
 		args = append(args, "--tail", "0")
 	}
+	return d.streamLogs(ctx, handle, args)
+}
+
+func (d *DockerRuntime) RetainedLogs(ctx context.Context, handle RunHandle) (io.ReadCloser, error) {
+	return d.streamLogs(ctx, handle, []string{"logs", "--timestamps"})
+}
+
+func (d *DockerRuntime) streamLogs(ctx context.Context, handle RunHandle, args []string) (io.ReadCloser, error) {
 	cmd := exec.CommandContext(ctx, d.command, append(args, handle.ID)...)
 	reader, writer := io.Pipe()
 	cmd.Stdout = writer

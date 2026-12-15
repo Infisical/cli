@@ -78,6 +78,9 @@ type Runtime interface {
 	// message starts with the time it was written and a space, as docker logs --timestamps writes it, which is where
 	// a restarted gateway resumes; output without one is relayed but cannot be resumed from.
 	Logs(ctx context.Context, handle RunHandle, fromStart bool) (io.ReadCloser, error)
+	// RetainedLogs is the output the runtime still keeps, in the form Logs gives it, ending there instead of
+	// following the run.
+	RetainedLogs(ctx context.Context, handle RunHandle) (io.ReadCloser, error)
 	Wait(ctx context.Context, handle RunHandle) (exitCode int, err error)
 	Stop(ctx context.Context, handle RunHandle, grace time.Duration) error
 	// List returns this gateway's runs that are still present, for recovery after a restart.
