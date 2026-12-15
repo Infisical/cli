@@ -1,4 +1,4 @@
-package broker
+package airlock
 
 import (
 	"bytes"
@@ -13,17 +13,17 @@ import (
 	"time"
 )
 
-// The integration test runs the real `infisical broker start` on its real ports, trusts its CA and points
+// The integration test runs the real `infisical airlock start` on its real ports, trusts its CA and points
 // this machine's resolver at it. So it only runs when asked, as root, in a container that is thrown away.
-// .github/scripts/broker-test.sh runs it that way, with curl as the workload: the unit tests can't show what
-// a system resolver does with the broker's answers.
+// .github/scripts/airlock-test.sh runs it that way, with curl as the workload: the unit tests can't show what
+// a system resolver does with Airlock's answers.
 //
 // Nothing here talks to a real Infisical: the Infisical API is a server in this test. The test does need the
 // internet, for the hosts that the workload reaches.
 //
-// BROKER_TEST_ALLOWLIST_ONLY=1 runs a config with no secrets block. BROKER_TEST_DOCKER=1 is for a machine
-// with a Docker daemon: the broker then listens on the bridge address, which containers can reach.
-// BROKER_TEST_DOCKER_AUTH=1 adds a Docker Hub mapping with a wrong password, to prove that the header reaches
+// AIRLOCK_TEST_ALLOWLIST_ONLY=1 runs a config with no secrets block. AIRLOCK_TEST_DOCKER=1 is for a machine
+// with a Docker daemon: Airlock then listens on the bridge address, which containers can reach.
+// AIRLOCK_TEST_DOCKER_AUTH=1 adds a Docker Hub mapping with a wrong password, to prove that the header reaches
 // the token endpoint.
 func integrationConfig(proxyIP, infisicalURL string, files TLS) string {
 	config := fmt.Sprintf(`
@@ -61,13 +61,13 @@ allowedHosts:
     - source:
         key: /ci/KEY
       replace:
-        headers: [X-Broker-Test, X-Broker-Second]
+        headers: [X-Airlock-Test, X-Airlock-Second]
       rules:
         - domain: postman-echo.com
           methods: [GET]
           paths: [/headers]
 `, infisicalURL, startJWTVariable)
-	if os.Getenv("BROKER_TEST_DOCKER_AUTH") == "1" {
+	if os.Getenv("AIRLOCK_TEST_DOCKER_AUTH") == "1" {
 		config += `    - source:
         username: /ci/DOCKER_USER
         password: /ci/DOCKER_PASSWORD
@@ -83,7 +83,7 @@ allowedHosts:
 	return config
 }
 
-func allowlistOnly() bool { return os.Getenv("BROKER_TEST_ALLOWLIST_ONLY") == "1" }
+func allowlistOnly() bool { return os.Getenv("AIRLOCK_TEST_ALLOWLIST_ONLY") == "1" }
 
 func sh(t *testing.T, script string) string {
 	t.Helper()
@@ -94,20 +94,20 @@ func sh(t *testing.T, script string) string {
 	return strings.TrimSpace(string(out))
 }
 
-type brokerProcess struct {
+type airlockProcess struct {
 	cmd            *exec.Cmd
 	stdout, stderr bytes.Buffer
 	exited         chan error
 }
 
-func startBrokerProcess(t *testing.T, config string) *brokerProcess {
+func startAirlockProcess(t *testing.T, config string) *airlockProcess {
 	t.Helper()
-	configFile := filepath.Join(t.TempDir(), "broker.yaml")
+	configFile := filepath.Join(t.TempDir(), "airlock.yaml")
 	if err := os.WriteFile(configFile, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p := &brokerProcess{exited: make(chan error, 1)}
-	p.cmd = exec.Command("infisical", "broker", "start", "--config", configFile, "--telemetry=false")
+	p := &airlockProcess{exited: make(chan error, 1)}
+	p.cmd = exec.Command("infisical", "airlock", "start", "--config", configFile, "--telemetry=false")
 	p.cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), startJWTVariable + "=start-jwt"}
 	p.cmd.Stdout, p.cmd.Stderr = &p.stdout, &p.stderr
 	if err := p.cmd.Start(); err != nil {
@@ -118,15 +118,15 @@ func startBrokerProcess(t *testing.T, config string) *brokerProcess {
 	return p
 }
 
-func TestBrokerIntegration(t *testing.T) {
-	if os.Getenv("INFISICAL_BROKER_INTEGRATION") != "1" {
-		t.Skip("set INFISICAL_BROKER_INTEGRATION=1 and run as root in a throwaway container")
+func TestAirlockIntegration(t *testing.T) {
+	if os.Getenv("INFISICAL_AIRLOCK_INTEGRATION") != "1" {
+		t.Skip("set INFISICAL_AIRLOCK_INTEGRATION=1 and run as root in a throwaway container")
 	}
 	// A skip here would let a CI job that asked for this test pass without it.
 	if os.Geteuid() != 0 {
 		t.Fatal("the integration test needs root")
 	}
-	docker, secrets := os.Getenv("BROKER_TEST_DOCKER") == "1", !allowlistOnly()
+	docker, secrets := os.Getenv("AIRLOCK_TEST_DOCKER") == "1", !allowlistOnly()
 	proxyIP := "127.0.0.1"
 	if docker {
 		// A container can't reach the machine's loopback address. It can reach the address of the bridge.
@@ -134,46 +134,46 @@ func TestBrokerIntegration(t *testing.T) {
 	}
 	m := startInfisicalMock(t)
 	files := caFiles(t.TempDir())
-	// This machine uses the broker as its resolver, so the broker needs dns.upstream: with the system
-	// resolver it would ask itself. The resolver points at the broker before the broker starts.
+	// This machine uses Airlock as its resolver, so Airlock needs dns.upstream: with the system
+	// resolver it would ask itself. The resolver points at Airlock before Airlock starts.
 	upstream := net.JoinHostPort(sh(t, `awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf`), "53")
 	config := strings.Replace(integrationConfig(proxyIP, m.url, files), "dns:\n", "dns:\n  upstream: "+upstream+"\n", 1)
 	if err := os.WriteFile("/etc/resolv.conf", []byte("nameserver "+proxyIP+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	broker := startBrokerProcess(t, config)
+	airlock := startAirlockProcess(t, config)
 
-	// An open port means that the broker is ready.
+	// An open port means that Airlock is ready.
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
 		if conn, err := net.DialTimeout("tcp", net.JoinHostPort(proxyIP, "443"), time.Second); err == nil {
 			conn.Close()
 			break
 		}
 		select {
-		case err := <-broker.exited:
-			t.Fatalf("the broker stopped before it was ready: %v\n%s", err, broker.stderr.String())
+		case err := <-airlock.exited:
+			t.Fatalf("Airlock stopped before it was ready: %v\n%s", err, airlock.stderr.String())
 		default:
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the broker was not ready after a minute\n%s", broker.stderr.String())
+			t.Fatalf("Airlock was not ready after a minute\n%s", airlock.stderr.String())
 		}
 	}
 	wantLogins := int32(1)
 	if !secrets {
 		wantLogins = 0
 	}
-	if !strings.Contains(broker.stderr.String(), "The broker is ready") || m.logins.Load() != wantLogins {
-		t.Errorf("start output %q, logins %d, want %d", broker.stderr.String(), m.logins.Load(), wantLogins)
+	if !strings.Contains(airlock.stderr.String(), "Airlock is ready") || m.logins.Load() != wantLogins {
+		t.Errorf("start output %q, logins %d, want %d", airlock.stderr.String(), m.logins.Load(), wantLogins)
 	}
 
-	// The CA is the other thing that the broker leaves to its operator.
+	// The CA is the other thing that Airlock leaves to its operator.
 	if secrets {
-		sh(t, "cp "+files.CACert+" /usr/local/share/ca-certificates/infisical-broker.crt && update-ca-certificates")
+		sh(t, "cp "+files.CACert+" /usr/local/share/ca-certificates/infisical-airlock.crt && update-ca-certificates")
 	} else if _, err := os.Stat(files.CACert); err == nil {
-		t.Error("the broker made a CA for a config that decrypts no host")
+		t.Error("Airlock made a CA for a config that decrypts no host")
 	}
-	if docker && os.Getenv("BROKER_TEST_DOCKER_AUTH") == "1" {
-		// The Docker daemon reads the system CAs once, so it needs a restart to trust the broker's.
+	if docker && os.Getenv("AIRLOCK_TEST_DOCKER_AUTH") == "1" {
+		// The Docker daemon reads the system CAs once, so it needs a restart to trust Airlock's.
 		sh(t, `kill "$(cat /var/run/docker.pid)"; while [ -e /var/run/docker.pid ]; do sleep 0.2; done
 			(dockerd >/var/log/dockerd.log 2>&1 &); for i in $(seq 1 60); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1`)
 	}
@@ -187,9 +187,9 @@ func TestBrokerIntegration(t *testing.T) {
 		return out
 	}
 
-	// The system resolver sends every name to the broker, and the broker reaches the real host by name.
+	// The system resolver sends every name to Airlock, and Airlock reaches the real host by name.
 	if out, err := curl("-o", "/dev/null", "-w", "%{remote_ip}", "https://example.com/"); err != nil || out != proxyIP {
-		t.Errorf("curl connected to %q for an open host, want the broker at %s: %v", out, proxyIP, err)
+		t.Errorf("curl connected to %q for an open host, want Airlock at %s: %v", out, proxyIP, err)
 	}
 	if out, err := curl("https://example.com/"); err != nil || !strings.Contains(out, "Example Domain") {
 		t.Errorf("an open host failed: %v: %s", err, out)
@@ -203,11 +203,11 @@ func TestBrokerIntegration(t *testing.T) {
 	if got := status("http://www.wikipedia.org/"); got != "403" {
 		t.Errorf("plain HTTP to a closed host returned %q, want 403", got)
 	}
-	// A false server name sent straight to the broker's address reaches the real host of that name.
+	// A false server name sent straight to Airlock's address reaches the real host of that name.
 	if out, err := curl("--resolve", "example.com:443:"+proxyIP, "https://example.com/"); err != nil || !strings.Contains(out, "Example Domain") {
-		t.Errorf("the broker did not connect by name: %v: %s", err, out)
+		t.Errorf("Airlock did not connect by name: %v: %s", err, out)
 	}
-	// The broker has two ports. Every name is at the broker, so a name on another port fails at once.
+	// Airlock has two ports. Every name is at Airlock, so a name on another port fails at once.
 	started := time.Now()
 	if out, err := curl("https://example.com:8443/"); err == nil || time.Since(started) > 5*time.Second {
 		t.Errorf("another port: err %v after %s, want a fast refusal: %.80s", err, time.Since(started), out)
@@ -234,21 +234,21 @@ func TestBrokerIntegration(t *testing.T) {
 	}
 
 	if docker {
-		if os.Getenv("BROKER_TEST_DOCKER_AUTH") == "1" {
-			// No docker login ran. Docker Hub can only refuse the credentials if the broker set them on the
-			// daemon's anonymous token request, and the daemon trusts the broker's CA.
+		if os.Getenv("AIRLOCK_TEST_DOCKER_AUTH") == "1" {
+			// No docker login ran. Docker Hub can only refuse the credentials if Airlock set them on the
+			// daemon's anonymous token request, and the daemon trusts Airlock's CA.
 			out, err := exec.Command("docker", "pull", "-q", "busybox:1.36").CombinedOutput()
 			if err == nil || !strings.Contains(string(out), "unauthorized") {
 				t.Errorf("Docker Hub did not refuse the wrong credentials: %v: %s", err, out)
 			}
 		} else {
 			if out, err := exec.Command("docker", "pull", "-q", "busybox:1.36").CombinedOutput(); err != nil {
-				t.Errorf("the Docker daemon could not pull through the broker: %v: %s", err, out)
+				t.Errorf("the Docker daemon could not pull through Airlock: %v: %s", err, out)
 			}
-			sh(t, "docker network create broker-test >/dev/null")
+			sh(t, "docker network create airlock-test >/dev/null")
 			// The default bridge gets the machine's resolver file. A user network has Docker's own DNS
 			// server, which asks the machine's resolver.
-			for _, network := range []string{"bridge", "broker-test"} {
+			for _, network := range []string{"bridge", "airlock-test"} {
 				inContainer := func(url string) ([]byte, error) {
 					return exec.Command("docker", "run", "--rm", "--network", network, "busybox:1.36", "wget", "-q", "-T", "15", "-O", "-", url).CombinedOutput()
 				}
@@ -263,31 +263,31 @@ func TestBrokerIntegration(t *testing.T) {
 	}
 
 	// The log has one line for each decision and never a secret value.
-	if log := broker.stdout.String(); strings.Contains(log, "start-secret") || !strings.Contains(log, `"action":"allow"`) || !strings.Contains(log, `"action":"deny"`) || strings.Contains(log, `"action":"replace"`) != secrets {
+	if log := airlock.stdout.String(); strings.Contains(log, "start-secret") || !strings.Contains(log, `"action":"allow"`) || !strings.Contains(log, `"action":"deny"`) || strings.Contains(log, `"action":"replace"`) != secrets {
 		t.Errorf("the decision log: %.2000s", log)
 	}
 
-	if err := broker.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := airlock.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case err := <-broker.exited:
+	case err := <-airlock.exited:
 		if err != nil {
-			t.Errorf("the broker did not stop cleanly: %v\n%s", err, broker.stderr.String())
+			t.Errorf("Airlock did not stop cleanly: %v\n%s", err, airlock.stderr.String())
 		}
 	case <-time.After(15 * time.Second):
-		t.Fatal("the broker did not stop on SIGTERM")
+		t.Fatal("Airlock did not stop on SIGTERM")
 	}
 
-	// A restart while the machine's resolver points at the broker, with the same CA.
-	restarted := startBrokerProcess(t, config)
+	// A restart while the machine's resolver points at Airlock, with the same CA.
+	restarted := startAirlockProcess(t, config)
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
 		if conn, err := net.DialTimeout("tcp", net.JoinHostPort(proxyIP, "443"), time.Second); err == nil {
 			conn.Close()
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("the broker did not start again\n%s", restarted.stderr.String())
+			t.Fatalf("Airlock did not start again\n%s", restarted.stderr.String())
 		}
 	}
 	if out, err := curl("https://example.com/"); err != nil || !strings.Contains(out, "Example Domain") {
@@ -295,7 +295,7 @@ func TestBrokerIntegration(t *testing.T) {
 	}
 	if secrets {
 		if out, err := curl("https://postman-echo.com/headers"); err != nil || strings.Count(out, "start-secret") != 2 {
-			t.Errorf("after the restart, the client refused the broker's certificate or got no secret: %v: %s", err, out)
+			t.Errorf("after the restart, the client refused Airlock's certificate or got no secret: %v: %s", err, out)
 		}
 	}
 }

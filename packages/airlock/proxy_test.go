@@ -1,4 +1,4 @@
-package broker
+package airlock
 
 import (
 	"bufio"
@@ -91,11 +91,11 @@ func newHarness(t *testing.T, cfg *Config, secrets map[string]string) *harness {
 	return h
 }
 
-// client sends every connection to the broker, as a client does after the broker's DNS answer. brokerCA selects which CA the
-// client trusts: the broker's (an intercepted host) or the upstream's own (a host the broker only copies).
-func (h *harness) client(brokerCA bool) *http.Client {
+// client sends every connection to Airlock, as a client does after Airlock's DNS answer. airlockCA selects which CA the
+// client trusts: Airlock's (an intercepted host) or the upstream's own (a host Airlock only copies).
+func (h *harness) client(airlockCA bool) *http.Client {
 	roots := x509.NewCertPool()
-	if brokerCA {
+	if airlockCA {
 		roots.AddCert(h.ca.cert)
 	} else {
 		roots.AddCert(h.upstream.Certificate())
@@ -178,7 +178,7 @@ func (h *harness) noDial(what string) {
 	h.t.Helper()
 	select {
 	case address := <-h.dialed:
-		h.t.Errorf("%s: the broker dialed %s", what, address)
+		h.t.Errorf("%s: Airlock dialed %s", what, address)
 	default:
 	}
 }
@@ -206,13 +206,13 @@ func TestOpenHostIsCopiedNotIntercepted(t *testing.T) {
 	cfg.AllowedHosts.Domains = []string{testHost}
 	h := newHarness(t, cfg, nil)
 
-	// The client trusts only the upstream's certificate, so success proves the broker did not terminate TLS.
+	// The client trusts only the upstream's certificate, so success proves Airlock did not terminate TLS.
 	status, body, err := h.get(h.client(false), "https://"+testHost+"/a")
 	if err != nil || status != 200 || !strings.Contains(body, "path=/a") {
 		t.Fatalf("status %d, body %q, err %v", status, body, err)
 	}
 	if dialed := <-h.dialed; dialed != testHost+":443" {
-		t.Errorf("the broker dialed %q, want the host by name", dialed)
+		t.Errorf("Airlock dialed %q, want the host by name", dialed)
 	}
 	if !strings.Contains(h.log.String(), `"action":"allow"`) {
 		t.Errorf("no allow line in the log: %s", h.log.String())
@@ -229,7 +229,7 @@ func TestClosedHostIsRefused(t *testing.T) {
 	}
 	select {
 	case address := <-h.dialed:
-		t.Errorf("the broker dialed %s for a closed host", address)
+		t.Errorf("Airlock dialed %s for a closed host", address)
 	default:
 	}
 }
@@ -247,7 +247,7 @@ func TestWarnLetsAClosedHostThrough(t *testing.T) {
 	}
 }
 
-// Brokering with no allowlist: warn mode lets every host through, and a mapping still sets its secret,
+// Secrets with no allowlist: warn mode lets every host through, and a mapping still sets its secret,
 // because a mapping opens its own requests.
 func TestWarnModeStillSetsSecrets(t *testing.T) {
 	cfg, secrets := secretConfig()
@@ -372,7 +372,7 @@ func TestInterceptedRequestIsChecked(t *testing.T) {
 		t.Errorf("a Host that differs from the server name returned %d, want 421", status)
 	}
 	// The upstream in this test echoes the Authorization header, as a server does for TRACE. Some servers
-	// match the method without case, so every spelling must stop at the broker.
+	// match the method without case, so every spelling must stop at Airlock.
 	for _, method := range []string{"TRACE", "trace", "Trace", "tRaCe", "TRACK", "track"} {
 		status, body := h.rawBody(method + " /token HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n")
 		if status != 400 || strings.Contains(body, "s3cret") {
@@ -638,7 +638,7 @@ func (l *flakyListener) Accept() (net.Conn, error) {
 	return l.Listener.Accept()
 }
 
-// A workload can make accept fail with "too many open files". If the loop returned, the broker would stop.
+// A workload can make accept fail with "too many open files". If the loop returned, Airlock would stop.
 func TestAcceptLoopSurvivesErrors(t *testing.T) {
 	inner, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -700,7 +700,7 @@ func TestNoServerNameIsRefused(t *testing.T) {
 	}
 }
 
-// Without a CA the broker would fail at the first handshake of a host it must decrypt, not at start.
+// Without a CA Airlock would fail at the first handshake of a host it must decrypt, not at start.
 func TestAConfigThatDecryptsNeedsACA(t *testing.T) {
 	cfg, secrets := secretConfig()
 	if _, err := NewServer(cfg, secrets, nil, nil, nil, io.Discard); err == nil {
@@ -732,8 +732,8 @@ func TestFormat(t *testing.T) {
 	}
 }
 
-// The workload chooses the host name, so the broker must not become a route to internal addresses. This
-// tests the dialer that the broker really uses, with a listener that would answer: with a plain dialer in
+// The workload chooses the host name, so Airlock must not become a route to internal addresses. This
+// tests the dialer that Airlock really uses, with a listener that would answer: with a plain dialer in
 // its place, the first case connects.
 func TestUpstreamDialRefusesInternalAddresses(t *testing.T) {
 	local, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -751,7 +751,7 @@ func TestUpstreamDialRefusesInternalAddresses(t *testing.T) {
 		cancel()
 		if err == nil {
 			conn.Close()
-			t.Errorf("the broker's dialer connected to %s", address)
+			t.Errorf("Airlock's dialer connected to %s", address)
 		}
 	}
 }

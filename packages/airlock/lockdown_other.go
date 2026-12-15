@@ -1,5 +1,5 @@
 //go:build !linux
 
-package broker
+package airlock
 
 func lockDown() {}

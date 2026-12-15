@@ -1,4 +1,4 @@
-package broker
+package airlock
 
 import (
 	"fmt"
@@ -17,8 +17,8 @@ version: 1
 dns:
   proxyIp: 127.0.0.1
 tls:
-  caCert: /etc/broker/ca.crt
-  caKey: /etc/broker/ca.key
+  caCert: /etc/airlock/ca.crt
+  caKey: /etc/airlock/ca.key
 allowedHosts:
   domains:
     - "*.actions.githubusercontent.com"
@@ -124,7 +124,7 @@ func TestParseConfigWithoutSecrets(t *testing.T) {
 	if _, err := ParseConfig([]byte(head + rule)); err == nil || !strings.Contains(err.Error(), "tls.caCert and tls.caKey are required") {
 		t.Errorf("a rule with no CA: error = %v", err)
 	}
-	// With no auth block, the broker takes an access token from INFISICAL_TOKEN.
+	// With no auth block, Airlock takes an access token from INFISICAL_TOKEN.
 	auth := validConfig[strings.Index(validConfig, "    auth:\n"):strings.Index(validConfig, "  mappings:\n")]
 	if cfg, err := ParseConfig([]byte(strings.Replace(validConfig, auth, "", 1))); err != nil || cfg.Secrets.Infisical.Auth.OIDC != nil {
 		t.Errorf("a secrets block with no auth block: %v", err)
@@ -157,7 +157,7 @@ func TestParseConfigRejects(t *testing.T) {
 		"mapping host dot":     {"domain: auth.docker.io", "domain: auth.docker.io.", "secrets.mappings[0].rules[0].domain ends with a dot"},
 
 		"no proxy address":        {"  proxyIp: 127.0.0.1\n", "  listen: \":53\"\n", "dns.proxyIp must be"},
-		"a name as proxy address": {"proxyIp: 127.0.0.1", "proxyIp: broker.internal", "dns.proxyIp must be"},
+		"a name as proxy address": {"proxyIp: 127.0.0.1", "proxyIp: airlock.internal", "dns.proxyIp must be"},
 		"an IPv6 proxy address":   {"proxyIp: 127.0.0.1", `proxyIp: "::1"`, "dns.proxyIp must be"},
 		"an IPv4 address in IPv6": {"proxyIp: 127.0.0.1", `proxyIp: "::ffff:127.0.0.1"`, "dns.proxyIp must be"},
 		"every address as answer": {"proxyIp: 127.0.0.1", "proxyIp: 0.0.0.0", "dns.proxyIp must be"},
@@ -169,9 +169,9 @@ func TestParseConfigRejects(t *testing.T) {
 		"a DNS server by name":    {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  upstream: dns.example.com:53\n", "dns.upstream must be"},
 		"a DNS server, no port":   {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  upstream: 10.0.0.2\n", "dns.upstream must be"},
 		"a DNS server, port zero": {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  upstream: 10.0.0.2:0\n", "dns.upstream must be"},
-		"a CA with no key":        {"  caKey: /etc/broker/ca.key\n", "", "tls.caCert and tls.caKey must be set together"},
-		"a CA key with no CA":     {"  caCert: /etc/broker/ca.crt\n", "", "tls.caCert and tls.caKey must be set together"},
-		"a mapping and no CA":     {"tls:\n  caCert: /etc/broker/ca.crt\n  caKey: /etc/broker/ca.key\n", "", "tls.caCert and tls.caKey are required"},
+		"a CA with no key":        {"  caKey: /etc/airlock/ca.key\n", "", "tls.caCert and tls.caKey must be set together"},
+		"a CA key with no CA":     {"  caCert: /etc/airlock/ca.crt\n", "", "tls.caCert and tls.caKey must be set together"},
+		"a mapping and no CA":     {"tls:\n  caCert: /etc/airlock/ca.crt\n  caKey: /etc/airlock/ca.key\n", "", "tls.caCert and tls.caKey are required"},
 		"a token as its variable": {"env: INFISICAL_JWT", "env: eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl", "secrets.infisical.auth.oidc.jwt.env must be"},
 
 		"a rule with no limit":        {"      paths: [\"/Infisical/*\"]\n", "", "allowedHosts.rules[0] needs methods or paths"},
@@ -180,11 +180,11 @@ func TestParseConfigRejects(t *testing.T) {
 		"an empty method list":        {"      paths: [\"/Infisical/*\"]\n", "      methods: []\n", "allowedHosts.rules[0].methods is empty"},
 		"an empty path list":          {`paths: ["/Infisical/*"]`, "paths: []", "allowedHosts.rules[0].paths is empty"},
 		"a method that is no token":   {`paths: ["/Infisical/*"]`, `methods: ["GE T"]`, "allowedHosts.rules[0].methods[0] is not an HTTP method"},
-		"a method never forwarded":    {`paths: ["/Infisical/*"]`, "methods: [GET, trace]", "allowedHosts.rules[0].methods[1] is a method the broker never forwards"},
+		"a method never forwarded":    {`paths: ["/Infisical/*"]`, "methods: [GET, trace]", "allowedHosts.rules[0].methods[1] is a method Airlock never forwards"},
 		"methods as one string":       {`paths: ["/Infisical/*"]`, "methods: POST", "line 13: a key or a value is not valid here"},
 		"a path with no first slash":  {`paths: ["/Infisical/*"]`, "paths: [Infisical]", "allowedHosts.rules[0].paths[0] must start with /"},
 		"a path with a dot segment":   {"paths: [/token]", "paths: [/a/../token]", "secrets.mappings[0].rules[0].paths[0] is not in the plain form"},
-		"a method on a mapping rule":  {"paths: [/token]", "methods: [TRACK]", "secrets.mappings[0].rules[0].methods[0] is a method the broker never forwards"},
+		"a method on a mapping rule":  {"paths: [/token]", "methods: [TRACK]", "secrets.mappings[0].rules[0].methods[0] is a method Airlock never forwards"},
 		"no source":                   {validSource, "    - source:\n", "secrets.mappings[0].source is required"},
 		"a source list":               {validSource, "    - source: [/services/ci/A]\n", "line 25: a key or a value is not valid here"},
 		"bad secret reference":        {"/services/ci/DOCKER_USERNAME", "DOCKER_USERNAME", "secrets.mappings[0].source (line 26) must be a reference"},
@@ -288,8 +288,8 @@ func TestConfigErrorsNeverRepeatContent(t *testing.T) {
 	}
 }
 
-// A secret that starts with a slash passes as a reference, so the broker asks Infisical for it. Neither the
-// broker's message nor the API error, which holds the request URL, may bring it into the log.
+// A secret that starts with a slash passes as a reference, so Airlock asks Infisical for it. Neither the
+// Airlock's message nor the API error, which holds the request URL, may bring it into the log.
 func TestUnreadableSecretIsNamedByItsField(t *testing.T) {
 	const literal = "/x8Abc123def"
 	infisical := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

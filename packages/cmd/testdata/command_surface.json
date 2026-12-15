@@ -108,6 +108,10 @@
     "client-secret": "|string|",
     "project-id": "|string|"
   },
+  "infisical airlock": {},
+  "infisical airlock start": {
+    "config": "|string|"
+  },
   "infisical av": {},
   "infisical av connect": {
     "all": "|bool|false",
@@ -205,10 +209,6 @@
     "output": "|string|",
     "password": "|string|",
     "setup-token": "|string|"
-  },
-  "infisical broker": {},
-  "infisical broker start": {
-    "config": "|string|"
   },
   "infisical cert-manager": {},
   "infisical cert-manager agent": {

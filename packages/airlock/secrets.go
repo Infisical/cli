@@ -1,4 +1,4 @@
-package broker
+package airlock
 
 import (
 	"errors"
@@ -9,7 +9,7 @@ import (
 )
 
 // shortcut: secrets are read one time at start, so a rotation is not seen until a restart; re-read on a
-// timer when a broker runs long enough for that to matter.
+// timer when Airlock runs long enough for that to matter.
 func fetchSecrets(token string, cfg *Config) (map[string]string, error) {
 	values := map[string]string{}
 	for _, named := range cfg.secretRefs() {

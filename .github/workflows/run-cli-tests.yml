@@ -51,8 +51,8 @@ jobs:
           go test -race -count=1 -run 'TestLoginRenewalArgs' ./packages/util/
       - name: Unit test the command and util packages
         run: go test -count=1 ./packages/cmd/ ./packages/util/
-      - name: Race-check the broker
-        run: go test -race -count=1 ./packages/broker/
+      - name: Race-check Airlock
+        run: go test -race -count=1 ./packages/airlock/
       - name: Test with the Go CLI
         env:
           CLI_TESTS_UA_CLIENT_ID: ${{ secrets.CLI_TESTS_UA_CLIENT_ID }}
@@ -66,12 +66,12 @@ jobs:
 
         run: go test -v -count=1 ./test
 
-  # The real `infisical broker start` listens on ports 53, 80 and 443, and its test points the machine's
+  # The real `infisical airlock start` listens on ports 53, 80 and 443, and its test points the machine's
   # resolver at it. So the test runs inside containers that are thrown away afterwards, with curl as the
   # workload. It needs no Infisical instance.
-  broker-integration-test:
+  airlock-integration-test:
     runs-on: ubuntu-latest
-    name: Broker Integration Test
+    name: Airlock Integration Test
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -81,24 +81,24 @@ jobs:
           go-version: "1.26.11"
       - name: Build the CLI and the test binary
         run: |
-          mkdir -p "$RUNNER_TEMP/broker"
-          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/broker/infisical" .
-          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/broker/broker.test" ./packages/broker
+          mkdir -p "$RUNNER_TEMP/airlock"
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/airlock/infisical" .
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/airlock/airlock.test" ./packages/airlock
       # The two system resolvers that differ most: musl and glibc.
       - name: DNS, allowlist and secrets, on Alpine
-        run: .github/scripts/broker-test.sh "$RUNNER_TEMP/broker" alpine
+        run: .github/scripts/airlock-test.sh "$RUNNER_TEMP/airlock" alpine
       - name: DNS, allowlist and secrets, on Debian
-        run: .github/scripts/broker-test.sh "$RUNNER_TEMP/broker" debian
+        run: .github/scripts/airlock-test.sh "$RUNNER_TEMP/airlock" debian
       # A config with no secrets block: no token, no login and no CA.
       - name: Allowlist only, with no login to Infisical
-        run: .github/scripts/broker-test.sh "$RUNNER_TEMP/broker" alpine
+        run: .github/scripts/airlock-test.sh "$RUNNER_TEMP/airlock" alpine
         env:
-          BROKER_TEST_ALLOWLIST_ONLY: "1"
+          AIRLOCK_TEST_ALLOWLIST_ONLY: "1"
       - name: Docker daemon and containers
-        run: .github/scripts/broker-test.sh "$RUNNER_TEMP/broker" docker
-      # No docker login runs. Docker Hub can only refuse the wrong credentials if the broker set them on the
+        run: .github/scripts/airlock-test.sh "$RUNNER_TEMP/airlock" docker
+      # No docker login runs. Docker Hub can only refuse the wrong credentials if Airlock set them on the
       # daemon's token request.
       - name: Credentials on the Docker Hub token request
-        run: .github/scripts/broker-test.sh "$RUNNER_TEMP/broker" docker
+        run: .github/scripts/airlock-test.sh "$RUNNER_TEMP/airlock" docker
         env:
-          BROKER_TEST_DOCKER_AUTH: "1"
+          AIRLOCK_TEST_DOCKER_AUTH: "1"

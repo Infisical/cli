@@ -1,4 +1,4 @@
-package broker
+package airlock
 
 import (
 	"encoding/binary"
@@ -17,8 +17,8 @@ const (
 	dnsTTL = 60
 )
 
-// dnsServer answers every name with the broker's own address, so a client that uses it as its resolver
-// connects to the broker for every host. It never asks another server, so a name can't carry data out.
+// dnsServer answers every name with Airlock's own address, so a client that uses it as its resolver
+// connects to Airlock for every host. It never asks another server, so a name can't carry data out.
 type dnsServer struct{ address [4]byte }
 
 func (d *dnsServer) serveUDP(pc net.PacketConn) error {
@@ -91,7 +91,7 @@ func (d *dnsServer) answer(query []byte) []byte {
 	if builder.StartQuestions() != nil || builder.Question(question) != nil {
 		return nil
 	}
-	// Only A has an answer. An AAAA answer would be an address the broker does not listen on, and an HTTPS
+	// Only A has an answer. An AAAA answer would be an address Airlock does not listen on, and an HTTPS
 	// record could turn on Encrypted Client Hello, which hides the server name. Every other type gets an
 	// empty answer with no error: a refusal makes some resolvers fail the lookup of the A record too.
 	if code == dnsmessage.RCodeSuccess && question.Type == dnsmessage.TypeA && question.Class == dnsmessage.ClassINET {

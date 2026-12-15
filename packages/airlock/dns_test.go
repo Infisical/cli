@@ -1,4 +1,4 @@
-package broker
+package airlock
 
 import (
 	"context"
@@ -46,7 +46,7 @@ func parseAnswer(t *testing.T, response []byte) (dnsmessage.Header, []dnsmessage
 	return header, answers
 }
 
-func TestDNSAnswersEveryNameWithTheBroker(t *testing.T) {
+func TestDNSAnswersEveryNameWithAirlock(t *testing.T) {
 	server := &dnsServer{address: testAnswer}
 	// A host on the allowlist and one that is not get the same answer: the proxy decides, not the DNS server.
 	for _, name := range []string{"example.com.", "closed.example.org.", "_dmarc.example.com.", "a.very.deep.name.example.net."} {
@@ -101,7 +101,7 @@ func TestDNSRefusesWhatIsNotOneQuestion(t *testing.T) {
 	}
 }
 
-// serveDNS starts the server on real sockets, with UDP and TCP on the same port, as the broker does. It
+// serveDNS starts the server on real sockets, with UDP and TCP on the same port, as Airlock does. It
 // returns the port.
 func serveDNS(t *testing.T, address string) string {
 	t.Helper()

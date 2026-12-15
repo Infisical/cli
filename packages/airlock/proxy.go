@@ -1,4 +1,4 @@
-package broker
+package airlock
 
 import (
 	"bytes"
@@ -126,7 +126,7 @@ type decisionKey struct{}
 
 type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
-// Server is the data plane. Every client connects to the broker's own address, so it decides from the TLS
+// Server is the data plane. Every client connects to Airlock's own address, so it decides from the TLS
 // server name or the Host header only.
 type Server struct {
 	rules []rule
@@ -220,7 +220,7 @@ func NewServer(cfg *Config, secrets map[string]string, ca *certAuthority, dial D
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			s.log.write(event{Action: actionError, Host: hostOnly(r.Host), Method: r.Method, Path: r.URL.Path, Reason: err.Error()})
-			http.Error(w, "The Infisical broker can't reach this host.", http.StatusBadGateway)
+			http.Error(w, "Infisical Airlock can't reach this host.", http.StatusBadGateway)
 		},
 	}
 	s.https = &http.Server{Handler: s.handler(true), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
@@ -233,7 +233,7 @@ func NewServer(cfg *Config, secrets map[string]string, ca *certAuthority, dial D
 func (s *Server) ServeTLS(l net.Listener) error { return acceptLoop(l, s.handleTLS) }
 
 // acceptLoop keeps accepting through errors such as "too many open files", which a workload can cause with
-// many idle connections. If it returned, the broker would stop and leave its ports to any other process.
+// many idle connections. If it returned, Airlock would stop and leave its ports to any other process.
 func acceptLoop(l net.Listener, handle func(net.Conn)) error {
 	var delay time.Duration
 	for {
@@ -342,7 +342,7 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 		host, port, scheme := hostOnly(r.Host), "80", "http"
 		refuse := func(status int, reason string) {
 			s.log.write(event{Action: actionDeny, Host: host, Port: port, Method: r.Method, Path: r.URL.Path, Reason: reason})
-			http.Error(w, "Blocked by the Infisical broker: "+reason+".", status)
+			http.Error(w, "Blocked by Infisical Airlock: "+reason+".", status)
 		}
 		if secure {
 			port, scheme = "443", "https"
@@ -358,7 +358,7 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 		// "trace" would walk past an exact comparison.
 		method := strings.ToUpper(r.Method)
 		if !validHostName(host) || method == http.MethodTrace || method == "TRACK" || !strings.HasPrefix(r.RequestURI, "/") {
-			refuse(http.StatusBadRequest, "the request is not one the broker forwards")
+			refuse(http.StatusBadRequest, "the request is not one Airlock forwards")
 			return
 		}
 		// The path is judged in the escaped form that goes upstream, not as the workload wrote it: Go escapes
@@ -427,7 +427,7 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 		}
 		s.log.write(event{Action: d.action, Host: host, Port: port, Method: r.Method, Path: r.URL.Path, Rule: strings.Join(matched, ","), Header: strings.Join(names, ",")})
 		if d.action == actionDeny {
-			http.Error(w, "Blocked by the Infisical broker: "+host+r.URL.Path+" is not open.", http.StatusForbidden)
+			http.Error(w, "Blocked by Infisical Airlock: "+host+r.URL.Path+" is not open.", http.StatusForbidden)
 			return
 		}
 		s.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), decisionKey{}, d)))

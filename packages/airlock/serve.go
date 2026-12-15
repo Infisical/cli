@@ -1,4 +1,4 @@
-package broker
+package airlock
 
 import (
 	"context"
@@ -16,13 +16,13 @@ import (
 	"golang.org/x/net/netutil"
 )
 
-// Start opens the broker's ports and returns when it serves. The ports open only after the login and the
-// secret fetch pass, so an open port means the broker is ready. The returned function waits until ctx ends
+// Start opens Airlock's ports and returns when it serves. The ports open only after the login and the
+// secret fetch pass, so an open port means Airlock is ready. The returned function waits until ctx ends
 // or a listener fails.
 func Start(ctx context.Context, cfg *Config, addrs Addresses, logWriter io.Writer) (wait func() error, err error) {
 	lockDown()
-	// The system resolver, unless dns.upstream names a server. On a machine that uses the broker as its
-	// resolver, the system resolver would send the broker's own lookups back to the broker.
+	// The system resolver, unless dns.upstream names a server. On a machine that uses Airlock as its
+	// resolver, the system resolver would send Airlock's own lookups back to Airlock.
 	resolver := net.DefaultResolver
 	if upstream := cfg.DNS.Upstream; upstream != "" {
 		resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -39,7 +39,7 @@ func Start(ctx context.Context, cfg *Config, addrs Addresses, logWriter io.Write
 }
 
 // upstreamDialer is the only way out for a request. The workload chooses the host name, so this dialer is
-// what keeps the broker from becoming a route to its own machine, to a private network or to a cloud
+// what keeps Airlock from becoming a route to its own machine, to a private network or to a cloud
 // metadata address.
 func upstreamDialer(resolver *net.Resolver) (DialFunc, error) {
 	dialer, err := agentvault.GuardedDialer()
@@ -53,7 +53,7 @@ func upstreamDialer(resolver *net.Resolver) (DialFunc, error) {
 	}, nil
 }
 
-// A workload can open connections and leave them idle. The limit keeps the broker inside its descriptor and
+// A workload can open connections and leave them idle. The limit keeps Airlock inside its descriptor and
 // memory budget; past it, new connections wait, which only slows the workload that caused it.
 const maxConnections = 2048
 
@@ -65,13 +65,13 @@ func start(ctx context.Context, cfg *Config, addrs Addresses, dial DialFunc, ups
 			return nil, err
 		}
 	}
-	// Without a secrets block the broker never logs in and holds no secret.
+	// Without a secrets block Airlock never logs in and holds no secret.
 	var secrets map[string]string
 	if cfg.Secrets != nil {
-		// The domain comes only from the broker config: a .infisical.yaml in the working directory must not
+		// The domain comes only from Airlock config: a .infisical.yaml in the working directory must not
 		// be able to send the login to another server.
 		config.INFISICAL_URL = util.AppendAPIEndpoint(cfg.Secrets.Infisical.Domain)
-		// An access token in INFISICAL_TOKEN is used as it is, and the broker does not log in.
+		// An access token in INFISICAL_TOKEN is used as it is, and Airlock does not log in.
 		token, err := os.Getenv(util.INFISICAL_TOKEN_NAME), error(nil)
 		if token == "" {
 			oidc := cfg.Secrets.Infisical.Auth.OIDC

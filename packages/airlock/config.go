@@ -1,8 +1,8 @@
-// Package broker is the egress broker: a DNS server that answers every name with the broker's address, and a
+// Package airlock is Airlock: a DNS server that answers every name with Airlock's own address, and a
 // proxy that checks each request against an allowlist and sets secrets from Infisical on it, so the workload
 // never holds them. It changes nothing on the machine. What makes a workload use it, and what stops traffic
 // that goes around it, is set up outside this package.
-package broker
+package airlock
 
 import (
 	"bytes"
@@ -36,28 +36,28 @@ type Config struct {
 	DNS          DNS          `yaml:"dns"`
 	TLS          TLS          `yaml:"tls"`
 	AllowedHosts AllowedHosts `yaml:"allowedHosts"`
-	// Without this block the broker only applies the allowlist: no login, no secret.
+	// Without this block Airlock only applies the allowlist: no login, no secret.
 	Secrets *Secrets `yaml:"secrets"`
 }
 
 type DNS struct {
 	// Listen is the address and port of the DNS server. The default is port 53 on ProxyIP.
 	Listen string `yaml:"listen"`
-	// ProxyIP is the answer to every lookup: the address that clients reach the broker on. The proxy
+	// ProxyIP is the answer to every lookup: the address that clients reach Airlock on. The proxy
 	// listens on ports 80 and 443 of this address.
 	ProxyIP string `yaml:"proxyIp"`
-	// Upstream is the DNS server for the broker's own lookups. Without it the broker uses the resolver of
-	// its machine, so a machine that uses the broker as its resolver needs this key.
+	// Upstream is the DNS server for Airlock's own lookups. Without it Airlock uses the resolver of
+	// its machine, so a machine that uses Airlock as its resolver needs this key.
 	Upstream string `yaml:"upstream"`
 }
 
-// TLS names the CA that signs the certificates of the hosts the broker decrypts. Clients must trust it.
+// TLS names the CA that signs the certificates of the hosts Airlock decrypts. Clients must trust it.
 type TLS struct {
 	CACert string `yaml:"caCert"`
 	CAKey  string `yaml:"caKey"`
 }
 
-// Addresses are where the broker listens.
+// Addresses are where Airlock listens.
 type Addresses struct{ DNS, HTTP, HTTPS string }
 
 func (c *Config) Addresses() Addresses {
@@ -105,13 +105,13 @@ type OIDCAuth struct {
 	JWT        *JWTSource `yaml:"jwt"`
 }
 
-// JWTSource says where the broker reads the OIDC token. Each source is a key of its own, so a new source
+// JWTSource says where Airlock reads the OIDC token. Each source is a key of its own, so a new source
 // adds a key and changes nothing here.
 type JWTSource struct {
 	Env string `yaml:"env"`
 }
 
-// Mapping has one block per question: which secrets (source), what the broker does with them (replace),
+// Mapping has one block per question: which secrets (source), what Airlock does with them (replace),
 // and on which requests (rules). A new action is a new block beside replace.
 type Mapping struct {
 	Source  Sources       `yaml:"source"`
@@ -199,7 +199,7 @@ func safeYAMLError(err error) error {
 	return errors.New(strings.Join(problems, "; "))
 }
 
-// ParseConfig rejects unknown keys: a misspelled key must stop the broker, not change what it enforces.
+// ParseConfig rejects unknown keys: a misspelled key must stop Airlock, not change what it enforces.
 func ParseConfig(data []byte) (*Config, error) {
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
@@ -228,7 +228,7 @@ func (c *Config) validate() error {
 	}
 	// Not an IPv4-mapped IPv6 address: the DNS answer is an A record.
 	if ip, err := netip.ParseAddr(c.DNS.ProxyIP); err != nil || !ip.Is4() || ip.IsUnspecified() {
-		return errors.New("dns.proxyIp must be the IPv4 address that clients reach the broker on")
+		return errors.New("dns.proxyIp must be the IPv4 address that clients reach Airlock on")
 	}
 	if listen := c.DNS.Listen; listen != "" {
 		host, port, err := net.SplitHostPort(listen)
@@ -246,7 +246,7 @@ func (c *Config) validate() error {
 		return errors.New("tls.caCert and tls.caKey must be set together")
 	}
 	if c.intercepts() && c.TLS.CACert == "" {
-		return errors.New("tls.caCert and tls.caKey are required: the broker decrypts the hosts that a mapping or an allowedHosts rule names")
+		return errors.New("tls.caCert and tls.caKey are required: Airlock decrypts the hosts that a mapping or an allowedHosts rule names")
 	}
 	plain := map[string]bool{}
 	for i, domain := range c.AllowedHosts.Domains {
@@ -279,7 +279,7 @@ func (c *Config) validateSecrets() error {
 	infisical := c.Secrets.Infisical
 	switch infisical.Auth.Method {
 	case "":
-		// With no auth block, the broker needs an access token in INFISICAL_TOKEN.
+		// With no auth block, Airlock needs an access token in INFISICAL_TOKEN.
 		if infisical.Auth.OIDC != nil {
 			return fmt.Errorf("secrets.infisical.auth.method is required (supported: %s)", AuthMethodOIDC)
 		}
@@ -306,7 +306,7 @@ func (c *Config) validateSecrets() error {
 		}
 	}
 	// A workload that can get an OIDC token of its own can log in with it. That token is only worth
-	// something at Infisical, so the broker never sends a request of the workload there.
+	// something at Infisical, so Airlock never sends a request of the workload there.
 	infisicalHost, err := c.infisicalHost()
 	if err != nil {
 		return err
@@ -315,7 +315,7 @@ func (c *Config) validateSecrets() error {
 		pattern, ok := agentproxy.ParseHostPattern(domain)
 		return ok && pattern.MatchHost(infisicalHost, "")
 	}
-	const reachesItself = "opens the Infisical host; remove it, the broker reaches Infisical itself"
+	const reachesItself = "opens the Infisical host; remove it, Airlock reaches Infisical itself"
 	for i, domain := range c.AllowedHosts.Domains {
 		if opensInfisical(domain) {
 			return fmt.Errorf("allowedHosts.domains[%d] %s", i, reachesItself)
@@ -327,7 +327,7 @@ func (c *Config) validateSecrets() error {
 		}
 	}
 	if len(c.Secrets.Mappings) == 0 {
-		return errors.New("secrets.mappings is required; remove the secrets block to use the broker with the allowlist only")
+		return errors.New("secrets.mappings is required; remove the secrets block to use Airlock with the allowlist only")
 	}
 	sameHeader := map[string]int{}
 	for i, mapping := range c.Secrets.Mappings {
@@ -371,7 +371,7 @@ func (c *Config) infisicalHost() (string, error) {
 	return host, nil
 }
 
-// intercepts reports whether the broker decrypts any connection, which makes clients need its CA.
+// intercepts reports whether Airlock decrypts any connection, which makes clients need its CA.
 func (c *Config) intercepts() bool {
 	return c.Secrets != nil || len(c.AllowedHosts.Rules) > 0
 }
@@ -464,7 +464,7 @@ func (r RequestRule) validate() error {
 			return fmt.Errorf("methods[%d] is not an HTTP method", i)
 		}
 		if upper := strings.ToUpper(method); upper == http.MethodTrace || upper == "TRACK" {
-			return fmt.Errorf("methods[%d] is a method the broker never forwards", i)
+			return fmt.Errorf("methods[%d] is a method Airlock never forwards", i)
 		}
 	}
 	for i, raw := range r.Paths {
@@ -556,11 +556,11 @@ func (m Mapping) render(values map[string]string) (string, error) {
 	if m.Replace.Format == "" {
 		return values[m.Source[0].Name], nil
 	}
-	// missingkey=error: a name that is not a source must stop the broker. The default would send the
+	// missingkey=error: a name that is not a source must stop Airlock. The default would send the
 	// text "<no value>" as the credential.
 	format, err := template.New("").Funcs(formatFuncs).Option("missingkey=error").Parse(m.Replace.Format)
 	if err != nil {
-		return "", errors.New("is not a template the broker can read; a source is {{ .name }}, and the only function is base64")
+		return "", errors.New("is not a template Airlock can read; a source is {{ .name }}, and the only function is base64")
 	}
 	var out strings.Builder
 	if err := format.Execute(&out, values); err != nil {

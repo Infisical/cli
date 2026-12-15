@@ -1,4 +1,4 @@
-package broker
+package airlock
 
 import (
 	"crypto"
@@ -25,7 +25,7 @@ const (
 	maxLeaves = 4096
 )
 
-// certAuthority signs one certificate for each host the broker decrypts.
+// certAuthority signs one certificate for each host Airlock decrypts.
 type certAuthority struct {
 	cert *x509.Certificate
 	key  crypto.Signer
@@ -81,7 +81,7 @@ func createCA(files TLS) (certPEM, keyPEM []byte, err error) {
 	}
 	template := &x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: "Infisical Broker CA"},
+		Subject:               pkix.Name{CommonName: "Infisical Airlock CA"},
 		NotBefore:             time.Now().Add(-time.Minute),
 		NotAfter:              time.Now().Add(caLifetime),
 		KeyUsage:              x509.KeyUsageCertSign,
@@ -100,7 +100,7 @@ func createCA(files TLS) (certPEM, keyPEM []byte, err error) {
 	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
 	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
 
-	// Never over a file that is there: two brokers that start together must not replace each other's CA.
+	// Never over a file that is there: two Airlock processes that start together must not replace each other's CA.
 	if err := writeNew(files.CAKey, keyPEM, 0o600); err != nil {
 		return nil, nil, fileError("tls.caKey can't be created", err)
 	}

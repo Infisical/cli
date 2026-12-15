@@ -1,4 +1,4 @@
-package broker_test
+package airlock_test
 
 import (
 	"bytes"
@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Infisical/infisical-merge/packages/broker"
+	"github.com/Infisical/infisical-merge/packages/airlock"
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/infisical/cli/e2e-tests/packages/client"
 	helpers "github.com/infisical/cli/e2e-tests/util"
@@ -29,13 +29,13 @@ import (
 )
 
 const (
-	// A public site that returns the request's headers. The broker refuses loopback and private upstream
+	// A public site that returns the request's headers. Airlock refuses loopback and private upstream
 	// addresses by design, so the echo can't be a local server.
 	echoHost = "postman-echo.com"
 
 	oidcSubject = "repo:Infisical/cli:ref:refs/heads/main"
-	secretName  = "BROKER_E2E_TOKEN"
-	secretValue = "broker-e2e-secret-value"
+	secretName  = "AIRLOCK_E2E_TOKEN"
+	secretValue = "airlock-e2e-secret-value"
 )
 
 // oidcIssuer stands in for an OIDC provider, such as the one of a CI system. The Infisical backend runs in a
@@ -83,16 +83,16 @@ func (i *oidcIssuer) token(t *testing.T, subject string) string {
 	return signed + "." + b64(signature)
 }
 
-type brokerSetup struct {
+type airlockSetup struct {
 	apiURL     string
 	identityID string
 	projectID  string
 	issuer     *oidcIssuer
 }
 
-// setupBroker starts Infisical and makes a machine identity that logs in with the mock issuer's tokens, in a
+// setupAirlock starts Infisical and makes a machine identity that logs in with the mock issuer's tokens, in a
 // project that holds one secret.
-func setupBroker(t *testing.T, ctx context.Context) brokerSetup {
+func setupAirlock(t *testing.T, ctx context.Context) airlockSetup {
 	issuer := startOIDCIssuer(t)
 	// The backend refuses an OIDC provider on a private address unless this is set.
 	infisical := helpers.NewInfisicalService().
@@ -110,7 +110,7 @@ func setupBroker(t *testing.T, ctx context.Context) brokerSetup {
 	// The identity creates the project, which gives it access to the project's secrets.
 	projectType := client.SecretManager
 	project, err := identityClient.CreateProjectWithResponse(ctx, client.CreateProjectJSONRequestBody{
-		ProjectName: "broker-test-" + helpers.RandomSlug(2),
+		ProjectName: "airlock-test-" + helpers.RandomSlug(2),
 		Type:        &projectType,
 	})
 	require.NoError(t, err)
@@ -138,12 +138,12 @@ func setupBroker(t *testing.T, ctx context.Context) brokerSetup {
 	respBody, _ := io.ReadAll(resp.Body)
 	require.Equal(t, http.StatusOK, resp.StatusCode, "Failed to attach OIDC auth: %s", string(respBody))
 
-	return brokerSetup{apiURL: apiURL, identityID: identity.Id, projectID: projectID, issuer: issuer}
+	return airlockSetup{apiURL: apiURL, identityID: identity.Id, projectID: projectID, issuer: issuer}
 }
 
-const jwtVariable = "BROKER_E2E_JWT"
+const jwtVariable = "AIRLOCK_E2E_JWT"
 
-func (s brokerSetup) config(caDir, secretRef string) string {
+func (s airlockSetup) config(caDir, secretRef string) string {
 	return fmt.Sprintf(`
 version: 1
 dns:
@@ -166,7 +166,7 @@ secrets:
     - source:
         token: %s
       replace:
-        headers: [X-Broker-E2E, X-Broker-E2E-Second]
+        headers: [X-Airlock-E2E, X-Airlock-E2E-Second]
         format: "Bearer {{ .token }}"
       rules:
         - domain: %s
@@ -175,17 +175,17 @@ secrets:
 `, caDir, caDir, s.apiURL, s.projectID, s.identityID, jwtVariable, secretRef, echoHost)
 }
 
-type runningBroker struct{ addrs broker.Addresses }
+type runningAirlock struct{ addrs airlock.Addresses }
 
-// startBroker runs the broker's own start: the config from YAML, the token from the environment, the login
+// startAirlock runs Airlock's own start: the config from YAML, the token from the environment, the login
 // and the secret fetch against Infisical, the CA files and the listeners. Only the ports are the test's own:
-// `infisical broker start` listens on 53, 80 and 443, which need root. The integration test of
-// packages/broker runs that command on those ports.
-func startBroker(t *testing.T, ctx context.Context, config, jwt string) (runningBroker, error) {
+// `infisical airlock start` listens on 53, 80 and 443, which need root. The integration test of
+// packages/airlock runs that command on those ports.
+func startAirlock(t *testing.T, ctx context.Context, config, jwt string) (runningAirlock, error) {
 	t.Setenv(jwtVariable, jwt)
 	// An access token here would take the place of the login.
 	t.Setenv("INFISICAL_TOKEN", "")
-	cfg, err := broker.ParseConfig([]byte(config))
+	cfg, err := airlock.ParseConfig([]byte(config))
 	require.NoError(t, err)
 	free := func() string {
 		listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -193,15 +193,15 @@ func startBroker(t *testing.T, ctx context.Context, config, jwt string) (running
 		defer listener.Close()
 		return listener.Addr().String()
 	}
-	running := runningBroker{addrs: broker.Addresses{DNS: free(), HTTP: free(), HTTPS: free()}}
-	_, err = broker.Start(ctx, cfg, running.addrs, io.Discard)
+	running := runningAirlock{addrs: airlock.Addresses{DNS: free(), HTTP: free(), HTTPS: free()}}
+	_, err = airlock.Start(ctx, cfg, running.addrs, io.Discard)
 	return running, err
 }
 
-// through does what a workload does: it asks the broker's DNS server where the host is, and connects to that
+// through does what a workload does: it asks Airlock's DNS server where the host is, and connects to that
 // address. The test's port stands in for 443. With no CA file, the client trusts only the public CAs, so it
 // only accepts the certificate of the real host.
-func (b runningBroker) through(t *testing.T, caFile string) *http.Client {
+func (b runningAirlock) through(t *testing.T, caFile string) *http.Client {
 	var roots *x509.CertPool
 	if caFile != "" {
 		certPEM, err := os.ReadFile(caFile)
@@ -226,18 +226,18 @@ func (b runningBroker) through(t *testing.T, caFile string) *http.Client {
 	}}
 }
 
-func TestBroker_SetsSecretFromInfisical(t *testing.T) {
+func TestAirlock_SetsSecretFromInfisical(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	setup := setupBroker(t, ctx)
+	setup := setupAirlock(t, ctx)
 	caDir := t.TempDir()
 
-	running, err := startBroker(t, ctx, setup.config(caDir, "/"+secretName), setup.issuer.token(t, oidcSubject))
-	require.NoError(t, err, "the broker did not start")
-	// The broker made the CA that the workload trusts.
+	running, err := startAirlock(t, ctx, setup.config(caDir, "/"+secretName), setup.issuer.token(t, oidcSubject))
+	require.NoError(t, err, "Airlock did not start")
+	// Airlock made the CA that the workload trusts.
 	client := running.through(t, caDir+"/ca.crt")
 
-	// The workload sends no credential. The broker sets the one it read from Infisical.
+	// The workload sends no credential. Airlock sets the one it read from Infisical.
 	resp, err := client.Get("https://" + echoHost + "/headers")
 	require.NoError(t, err)
 	defer resp.Body.Close()
@@ -247,8 +247,8 @@ func TestBroker_SetsSecretFromInfisical(t *testing.T) {
 	}
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&echoed))
 	// One mapping names two headers, and its format builds the value.
-	require.Equal(t, "Bearer "+secretValue, echoed.Headers["x-broker-e2e"])
-	require.Equal(t, "Bearer "+secretValue, echoed.Headers["x-broker-e2e-second"])
+	require.Equal(t, "Bearer "+secretValue, echoed.Headers["x-airlock-e2e"])
+	require.Equal(t, "Bearer "+secretValue, echoed.Headers["x-airlock-e2e-second"])
 
 	// The rule names a path and a method, so another path or method on the same host is closed.
 	other, err := client.Get("https://" + echoHost + "/get")
@@ -265,12 +265,12 @@ func TestBroker_SetsSecretFromInfisical(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestBroker_StopsWhenASecretIsMissing(t *testing.T) {
+func TestAirlock_StopsWhenASecretIsMissing(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	setup := setupBroker(t, ctx)
+	setup := setupAirlock(t, ctx)
 
-	_, err := startBroker(t, ctx, setup.config(t.TempDir(), "/NO_SUCH_SECRET"), setup.issuer.token(t, oidcSubject))
+	_, err := startAirlock(t, ctx, setup.config(t.TempDir(), "/NO_SUCH_SECRET"), setup.issuer.token(t, oidcSubject))
 	// The error names the config field, never the reference: a secret can be put there by mistake.
 	require.ErrorContains(t, err, "secrets.mappings[0].source (line 21)")
 	require.NotContains(t, err.Error(), "NO_SUCH_SECRET")
@@ -278,14 +278,14 @@ func TestBroker_StopsWhenASecretIsMissing(t *testing.T) {
 
 // A config with no secrets block only applies the allowlist. It gets no token and no Infisical is set up for
 // this test, so a login attempt would fail the start.
-func TestBroker_AllowlistOnlyNeedsNoLogin(t *testing.T) {
+func TestAirlock_AllowlistOnlyNeedsNoLogin(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	running, err := startBroker(t, ctx, "version: 1\ndns:\n  proxyIp: 127.0.0.1\nallowedHosts:\n  domains: ["+echoHost+"]\n", "")
-	require.NoError(t, err, "the broker did not start")
+	running, err := startAirlock(t, ctx, "version: 1\ndns:\n  proxyIp: 127.0.0.1\nallowedHosts:\n  domains: ["+echoHost+"]\n", "")
+	require.NoError(t, err, "Airlock did not start")
 
-	// The client trusts only the public CAs, so success proves the broker did not decrypt the connection.
+	// The client trusts only the public CAs, so success proves Airlock did not decrypt the connection.
 	resp, err := running.through(t, "").Get("https://" + echoHost + "/headers")
 	require.NoError(t, err)
 	resp.Body.Close()
@@ -295,12 +295,12 @@ func TestBroker_AllowlistOnlyNeedsNoLogin(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestBroker_StopsWhenTheTokenIsNotBound(t *testing.T) {
+func TestAirlock_StopsWhenTheTokenIsNotBound(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	setup := setupBroker(t, ctx)
+	setup := setupAirlock(t, ctx)
 
 	// A token from the right issuer for another subject, such as a fork of the repository.
-	_, err := startBroker(t, ctx, setup.config(t.TempDir(), "/"+secretName), setup.issuer.token(t, "repo:attacker/cli:ref:refs/heads/main"))
+	_, err := startAirlock(t, ctx, setup.config(t.TempDir(), "/"+secretName), setup.issuer.token(t, "repo:attacker/cli:ref:refs/heads/main"))
 	require.ErrorContains(t, err, "OIDC login")
 }

@@ -1,4 +1,4 @@
-package broker
+package airlock
 
 import (
 	"context"
@@ -21,7 +21,7 @@ import (
 	"github.com/Infisical/infisical-merge/packages/config"
 )
 
-// With dns.upstream, every lookup that the broker makes itself goes to that server, also the ones of the login
+// With dns.upstream, every lookup that Airlock makes itself goes to that server, also the ones of the login
 // and the secret fetch, which use the default resolver. The server here answers every name with one address.
 func TestStartUsesTheUpstreamDNSServer(t *testing.T) {
 	previous := net.DefaultResolver
@@ -38,18 +38,18 @@ func TestStartUsesTheUpstreamDNSServer(t *testing.T) {
 	}
 	found, err := net.DefaultResolver.LookupHost(ctx, "app.infisical.example")
 	if err != nil || len(found) != 1 || found[0] != "10.9.8.7" {
-		t.Errorf("a lookup of the broker went to %v, %v, want the answer of dns.upstream", found, err)
+		t.Errorf("a lookup of Airlock went to %v, %v, want the answer of dns.upstream", found, err)
 	}
 }
 
 // infisicalMock stands in for the Infisical API. It refuses what the real one would refuse, so a pass shows
-// that the broker sent the right token, project and environment.
+// that Airlock sent the right token, project and environment.
 type infisicalMock struct {
 	url    string
 	logins atomic.Int32
 }
 
-var mockSecrets = map[string]string{"KEY": "start-secret", "DOCKER_USER": "infisical-broker-test", "DOCKER_PASSWORD": "wrong-password"}
+var mockSecrets = map[string]string{"KEY": "start-secret", "DOCKER_USER": "infisical-airlock-test", "DOCKER_PASSWORD": "wrong-password"}
 
 func startInfisicalMock(t *testing.T) *infisicalMock {
 	m := &infisicalMock{}
@@ -95,15 +95,15 @@ type started struct {
 	err      error
 }
 
-const startJWTVariable = "BROKER_START_TEST_JWT"
+const startJWTVariable = "AIRLOCK_START_TEST_JWT"
 
 // A token in the developer's environment would take the place of the login in these tests.
 func init() { os.Unsetenv("INFISICAL_TOKEN") }
 
-// startBroker runs the broker's own start flow: the config from YAML, the CA from files, the token from the
+// startAirlock runs Airlock's own start flow: the config from YAML, the CA from files, the token from the
 // environment, a login and a secret fetch against the mock, and listeners on real sockets. Only the ports and
 // the upstream host are the test's own.
-func startBroker(t *testing.T, edit func(yaml string) string) *started {
+func startAirlock(t *testing.T, edit func(yaml string) string) *started {
 	t.Helper()
 	s := &started{mock: startInfisicalMock(t), files: caFiles(t.TempDir()), log: &syncBuffer{}}
 	s.upstream = httptest.NewTLSServer(http.HandlerFunc(echo))
@@ -167,7 +167,7 @@ secrets:
 	return s
 }
 
-// client does what a workload does: it asks the broker's DNS server where the host is, and connects to that
+// client does what a workload does: it asks Airlock's DNS server where the host is, and connects to that
 // address. The test's port stands in for 443.
 func (s *started) client(t *testing.T, roots *x509.CertPool) *http.Client {
 	return &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{
@@ -194,7 +194,7 @@ func (s *started) listens() bool {
 }
 
 // wantSecret sends a request as a workload that trusts the certificate file, as the config says, and checks
-// that the broker set the secret on it.
+// that Airlock set the secret on it.
 func (s *started) wantSecret(t *testing.T) {
 	t.Helper()
 	certPEM, err := os.ReadFile(s.files.CACert)
@@ -216,19 +216,19 @@ func (s *started) wantSecret(t *testing.T) {
 	}
 }
 
-// With an access token in INFISICAL_TOKEN the broker does not log in, and the config needs no auth block.
+// With an access token in INFISICAL_TOKEN Airlock does not log in, and the config needs no auth block.
 func TestStartWithAnAccessToken(t *testing.T) {
 	withoutAuth := func(yaml string) string {
 		return yaml[:strings.Index(yaml, "    auth:\n")] + yaml[strings.Index(yaml, "  mappings:\n"):]
 	}
-	if s := startBroker(t, withoutAuth); s.err == nil || !strings.Contains(s.err.Error(), "INFISICAL_TOKEN is not set") || s.listens() {
+	if s := startAirlock(t, withoutAuth); s.err == nil || !strings.Contains(s.err.Error(), "INFISICAL_TOKEN is not set") || s.listens() {
 		t.Fatalf("with no token and no auth block: error = %v", s.err)
 	}
 	t.Setenv("INFISICAL_TOKEN", "start-access-token")
 	// The token also wins over a login that the config and the environment have all the parts for.
 	t.Setenv(startJWTVariable, "start-jwt")
 	for name, edit := range map[string]func(string) string{"no auth block": withoutAuth, "an auth block too": nil} {
-		s := startBroker(t, edit)
+		s := startAirlock(t, edit)
 		if s.err != nil {
 			t.Fatalf("%s: %v", name, s.err)
 		}
@@ -241,7 +241,7 @@ func TestStartWithAnAccessToken(t *testing.T) {
 
 func TestStartSetsTheSecret(t *testing.T) {
 	t.Setenv(startJWTVariable, "start-jwt")
-	s := startBroker(t, nil)
+	s := startAirlock(t, nil)
 	if s.err != nil {
 		t.Fatal(s.err)
 	}
@@ -266,7 +266,7 @@ func TestStartSetsTheSecret(t *testing.T) {
 			t.Errorf("a stop that was asked for returned %v", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("the broker did not stop")
+		t.Fatal("Airlock did not stop")
 	}
 	if s.listens() {
 		t.Error("the port is still open after the stop")
@@ -275,19 +275,19 @@ func TestStartSetsTheSecret(t *testing.T) {
 
 // With no secrets block there is no login, and with no rule there is nothing to decrypt and no CA.
 func TestStartWithTheAllowlistOnly(t *testing.T) {
-	s := startBroker(t, func(yaml string) string {
+	s := startAirlock(t, func(yaml string) string {
 		return strings.SplitAfter(yaml, "proxyIp: 127.0.0.1\n")[0] + "allowedHosts:\n  domains: [" + testHost + "]\n"
 	})
 	if s.err != nil {
 		t.Fatal(s.err)
 	}
 	if s.mock.logins.Load() != 0 {
-		t.Error("the broker logged in with no secrets block")
+		t.Error("Airlock logged in with no secrets block")
 	}
 	if _, err := os.Stat(s.files.CAKey); err == nil {
-		t.Error("the broker made a CA that it does not use")
+		t.Error("Airlock made a CA that it does not use")
 	}
-	// The broker only copies bytes for this host, so the client sees the host's own certificate.
+	// Airlock only copies bytes for this host, so the client sees the host's own certificate.
 	roots := x509.NewCertPool()
 	roots.AddCert(s.upstream.Certificate())
 	resp, err := s.client(t, roots).Get("https://" + testHost + "/")
@@ -300,7 +300,7 @@ func TestStartWithTheAllowlistOnly(t *testing.T) {
 	}
 }
 
-// A start that fails must leave no open port: an open port tells a caller that the broker is ready.
+// A start that fails must leave no open port: an open port tells a caller that Airlock is ready.
 func TestStartStopsOnAnError(t *testing.T) {
 	cases := map[string]struct {
 		jwt     string
@@ -313,13 +313,13 @@ func TestStartStopsOnAnError(t *testing.T) {
 		"Infisical refuses the token":   {"another-jwt", nil, nil, "the OIDC login to Infisical failed", 0},
 		"a secret does not exist": {"start-jwt", func(yaml string) string { return strings.Replace(yaml, "/ci/KEY", "/ci/NONE", 1) }, nil,
 			"can't read the secret that secrets.mappings[0].source (line 21) names: Infisical answered with status 404", 1},
-		// Before the login: a broker that can't decrypt must not log in first.
+		// Before the login: an Airlock that can't decrypt must not log in first.
 		"the CA can't be used": {"start-jwt", func(yaml string) string { return strings.Replace(yaml, "ca.key", "none/ca.key", 1) }, nil, "tls.caKey can't be created", 0},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(startJWTVariable, tc.jwt)
-			s := startBroker(t, tc.edit)
+			s := startAirlock(t, tc.edit)
 			if s.err == nil || !strings.Contains(s.err.Error(), tc.want) {
 				t.Fatalf("error = %v, want it to mention %q", s.err, tc.want)
 			}
@@ -357,7 +357,7 @@ func TestStartClosesItsPortsWhenOneIsTaken(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := start(context.Background(), cfg, Addresses{DNS: "127.0.0.1:0", HTTP: taken.Addr().String(), HTTPS: https}, nil, nil, io.Discard); err == nil {
-		t.Fatal("the broker started on a port that another program holds")
+		t.Fatal("Airlock started on a port that another program holds")
 	}
 	if conn, err := net.DialTimeout("tcp", https, time.Second); err == nil {
 		conn.Close()
