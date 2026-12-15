@@ -1182,3 +1182,18 @@ func TestFilterHidesValuesInTheErrorOfAnExplainedQuery(t *testing.T) {
 		str(out, "executionStats", "errorMessage"))
 	require.Equal(t, "crm.customers", str(out, "queryPlanner", "namespace"))
 }
+
+func TestFilterRefusesTheServerLogOnlyWithColumnRules(t *testing.T) {
+	getLog := func(which any) bson.Raw {
+		return marshal(t, bson.D{{Key: "getLog", Value: which}, {Key: "$db", Value: "admin"}})
+	}
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeMaskListed, "crm.customers.ssn")})
+	require.True(t, f.readsServerLog(getLog("global")))
+	require.True(t, f.readsServerLog(getLog(int32(1))), "the server refuses anything but a log's name anyway")
+	require.False(t, f.readsServerLog(getLog("startupWarnings")), "mongosh reads these when it connects")
+	require.False(t, f.readsServerLog(getLog("*")))
+	require.False(t, f.readsServerLog(marshal(t, bson.D{{Key: "find", Value: "getLog"}})))
+
+	patterns := testFilter(MongoDBProxyConfig{OutputMasker: masking.NewMatcherMasker([]masking.Matcher{masking.CardNumbers()})})
+	require.False(t, patterns.readsServerLog(getLog("global")), "patterns mask the log's lines like any other text")
+}

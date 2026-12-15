@@ -143,6 +143,11 @@ func (b *bridge) handleOpMsg(ctx context.Context, hdr *wireHeader, raw []byte) e
 			"mapReduce isn't available on accounts with output masking or a row limit. Use aggregate instead")
 	}
 
+	if b.filter != nil && b.filter.readsServerLog(msg.Body) {
+		return replyError(b.clientConn, msg.Header.RequestID,
+			"getLog isn't available on accounts that mask fields, since the server log can show masked values")
+	}
+
 	// Strip fields from hello requests that are incompatible with proxied
 	// (reused) connections — see stripHelloFields for the full list.
 	if isHelloCommand(cmdName) {

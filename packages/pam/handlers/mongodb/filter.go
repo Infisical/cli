@@ -584,6 +584,18 @@ func (f *responseFilter) readDocuments(doc bson.D) bool {
 	return false
 }
 
+// readsServerLog reports whether a command reads the server log, which keeps the errors the server records with the
+// values they quote, such as a failed query's, where column rules can't find them. Patterns mask the log's lines like
+// any other text. The startup warnings, which mongosh reads when it connects, and the list of logs quote no values.
+func (f *responseFilter) readsServerLog(command bson.Raw) bool {
+	name := getCommandName(command)
+	if f.rules == nil || !strings.EqualFold(name, "getLog") {
+		return false
+	}
+	which := getStringField(command, name)
+	return which != "startupWarnings" && which != "*"
+}
+
 // errorWords returns the names an error states outside its message, which the message repeats: its code name and the
 // fields of a colliding key, but not the key's values.
 func errorWords(doc bson.D) masking.KnownWords {
