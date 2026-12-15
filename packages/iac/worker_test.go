@@ -40,8 +40,10 @@ type fakePlatform struct {
 	logRetryAfter   string
 	logRequests     int
 	refuseToken     string
-	resultArrived   chan string
-	server          *httptest.Server
+	// Heartbeats wait until it is closed.
+	holdHeartbeats chan struct{}
+	resultArrived  chan string
+	server         *httptest.Server
 }
 
 func newFakePlatform(t *testing.T, jobs ...ClaimedJob) *fakePlatform {
@@ -96,7 +98,12 @@ func newFakePlatform(t *testing.T, jobs ...ClaimedJob) *fakePlatform {
 		p.logs[token] += string(body)
 		return cancelState(token)
 	})
-	jobRoute("/heartbeat", func(token string, _ []byte) any { return cancelState(token) })
+	jobRoute("/heartbeat", func(token string, _ []byte) any {
+		if p.holdHeartbeats != nil {
+			<-p.holdHeartbeats
+		}
+		return cancelState(token)
+	})
 	jobRoute("/result", func(token string, body []byte) any {
 		var result map[string]any
 		_ = json.Unmarshal(body, &result)
@@ -490,6 +497,30 @@ func TestWorkerStopsAResumedRunAtTheTimeLimitItWasStartedWith(t *testing.T) {
 	}
 	if result["exitCode"] != float64(143) {
 		t.Fatalf("result = %v", result)
+	}
+}
+
+func TestWorkerStopsAnOverdueResumedRunWithoutWaitingForTheFirstHeartbeat(t *testing.T) {
+	platform := newFakePlatform(t)
+	platform.holdHeartbeats = make(chan struct{})
+	t.Cleanup(func() { close(platform.holdHeartbeats) })
+	runtime := newFakeRuntime()
+	runtime.add(RunSpec{
+		JobID: jid("old"),
+		Token: "iacjob.old.secret",
+		Env:   map[string]string{DeadlineEnvName: strconv.FormatInt(time.Now().Add(-time.Minute).Unix(), 10)},
+	})
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if stopped, _ := runtime.state(jid("old")); stopped {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the overdue run was not stopped while the first heartbeat was still waiting")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

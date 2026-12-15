@@ -697,8 +697,10 @@ func (w *Worker) recover(ctx context.Context, pool *slotPool, running *sync.Wait
 		go func() {
 			defer running.Done()
 			defer pool.release()
-			// The lease went unrenewed while the gateway was down, so it is renewed before the first tick.
-			stopNow := stopRequested(heartbeat(ctx, client, every))
+			// The lease went unrenewed while the gateway was down, so it is renewed before the first tick. A run already
+			// past its limit is stopped without waiting on that request, which can take as long as Infisical does.
+			overdue := !deadline.IsZero() && !time.Now().Before(deadline)
+			stopNow := overdue || stopRequested(heartbeat(ctx, client, every))
 			w.follow(ctx, handle, client, w.uploadedBytes(handle.JobID), every, stopNow, deadline)
 		}()
 	}
