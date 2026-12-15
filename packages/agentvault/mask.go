@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/rs/zerolog/log"
@@ -27,9 +26,9 @@ import (
 // What masking promises: values as an API normally sends them in a text response are hidden, whether in raw text or
 // in JSON values after decoding, and a text response the proxy can't read (too large, compressed in a way Go doesn't
 // decode, JSON too deep, or a JSON key rule it can't apply) is refused rather than passed on. It doesn't mask a
-// response labelled as another type whose bytes aren't text, decode other encodings (HTML entities, URL encoding,
-// base64, UTF-16), join a value split across fields or lines, touch what an MCP client sends back or checks (see
-// mcpBodyShape), or stop an upstream or an agent working to get around it, such as by asking the API for another
+// response labelled as a type that isn't text (even when its bytes are), decode other encodings (HTML entities, URL
+// encoding, base64, UTF-16), join a value split across fields or lines, touch what an MCP client sends back or checks
+// (see mcpBodyShape), or stop an upstream or an agent working to get around it, such as by asking the API for another
 // format. It is a guardrail, not a security boundary.
 
 // Sent in resolve's capabilities. Infisical refuses a masked service to a proxy that doesn't send it, so a proxy
@@ -52,8 +51,6 @@ const (
 	maskBodyBudgetWait  = 10 * time.Second
 	// A body without a Content-Length takes the budget in steps as it is read, and gives back what it didn't use.
 	maskBodyBudgetStep = 256 << 10
-	// How much of a body labelled with a type that may or may not be text is read to tell which it is.
-	maskSniffLen = 512
 )
 
 var maskBodyBudget = semaphore.NewWeighted(maskBodyBudgetBytes)
@@ -189,34 +186,24 @@ func (m *responseMasker) mask(resp *http.Response, requests []jsonrpcMessage) (a
 	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
 		return false, fmt.Errorf("the response is compressed in a format the proxy can't decode, %w", errResponseUnmaskable)
 	}
-	// A Content-Type that doesn't parse is masked like one that's missing.
+	// Only text types are masked, and the label decides: anything else, such as a spreadsheet or S3's
+	// binary/octet-stream, passes through, since running a file's bytes through the patterns corrupts it. A
+	// Content-Type that doesn't parse is masked like one that's missing.
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	var src io.Reader = resp.Body
+	if !strings.Contains(mediaType, "/") {
+		mediaType = ""
+	}
 	switch {
 	case mediaType == "text/event-stream":
 		resp.Body = &sseMasker{upstream: resp.Body, src: bufio.NewReader(resp.Body), masker: m, pending: requests}
 		resp.Header.Del("Content-Length")
 		resp.ContentLength = -1
 		return true, nil
-	case mediaType == "" || isTextMediaType(mediaType):
-	case isBinaryMediaType(mediaType):
+	case mediaType != "" && !isTextMediaType(mediaType):
 		return false, nil
-	default:
-		// Another type may be text all the same, such as JSON sent as application/octet-stream, so its first bytes
-		// decide. A file format nearly always has a NUL or a byte that isn't UTF-8 there.
-		sniffed := bufio.NewReaderSize(resp.Body, maskSniffLen)
-		head, err := sniffed.Peek(maskSniffLen)
-		if err != nil && err != io.EOF {
-			return false, err
-		}
-		if !looksLikeText(head, err == io.EOF) {
-			resp.Body = rechainedBody{Reader: sniffed, Closer: resp.Body}
-			return false, nil
-		}
-		src = sniffed
 	}
 
-	body, held, err := readMaskedBody(resp.Request, src, resp.ContentLength)
+	body, held, err := readMaskedBody(resp.Request, resp.Body, resp.ContentLength)
 	if err != nil {
 		return false, err
 	}
@@ -321,21 +308,6 @@ func (b *budgetedBody) Close() error {
 	return nil
 }
 
-// No NUL and valid UTF-8, allowing a character cut off at the end of what was read when there is more to come.
-func looksLikeText(head []byte, complete bool) bool {
-	if bytes.IndexByte(head, 0) >= 0 {
-		return false
-	}
-	for len(head) > 0 {
-		r, size := utf8.DecodeRune(head)
-		if r == utf8.RuneError && size <= 1 {
-			return !complete && !utf8.FullRune(head)
-		}
-		head = head[size:]
-	}
-	return true
-}
-
 // Types that are text, and so are masked.
 func isTextMediaType(mediaType string) bool {
 	if strings.HasPrefix(mediaType, "text/") {
@@ -351,23 +323,6 @@ func isTextMediaType(mediaType string) bool {
 		"application/x-jsonlines", "application/json-seq", "application/yaml", "application/x-yaml",
 		"application/javascript", "application/x-javascript", "application/ecmascript",
 		"application/x-www-form-urlencoded", "application/graphql", "application/sql", "application/toml":
-		return true
-	}
-	return false
-}
-
-// Types whose bytes are never text, which pass through without being read first, so a stream of them keeps
-// streaming.
-func isBinaryMediaType(mediaType string) bool {
-	for _, prefix := range []string{"image/", "audio/", "video/", "font/", "application/grpc"} {
-		if strings.HasPrefix(mediaType, prefix) {
-			return true
-		}
-	}
-	switch mediaType {
-	case "application/pdf", "application/zip", "application/gzip", "application/x-gzip",
-		"application/x-tar", "application/x-bzip2", "application/x-7z-compressed", "application/wasm",
-		"application/protobuf", "application/x-protobuf":
 		return true
 	}
 	return false

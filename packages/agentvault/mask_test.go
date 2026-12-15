@@ -165,26 +165,17 @@ func TestMaskingRefusesTextWithAnObjectAfterARuledKey(t *testing.T) {
 
 func TestMaskingPassesBinaryThrough(t *testing.T) {
 	m := testMasker(t, []string{`\d+`}, nil)
-	for _, contentType := range []string{"image/png", "application/pdf"} {
-		got, err := maskedBody(t, m, contentType, "123")
-		if err != nil || got != "123" {
-			t.Fatalf("%s: got %q, %v, want it unchanged", contentType, got, err)
-		}
-	}
-	// Labelled as a type that may or may not be text, so the bytes decide.
-	xlsx := "PK\x03\x04\x14\x00\x06\x00\x08\x00\x00\x00!\x00 123 [Content_Types].xml"
-	sqlite := "SQLite format 3\x00\x10\x00\x01\x01 123"
-	for contentType, body := range map[string]string{
-		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": xlsx,
-		"application/octet-stream": sqlite,
-		"binary/octet-stream":      "\xd0\xcf\x11\xe0 123",
+	// The label decides, even when the bytes are text.
+	for _, contentType := range []string{
+		"image/png", "application/pdf", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+		"application/octet-stream", "binary/octet-stream", "application/vnd.custom",
 	} {
-		got, err := maskedBody(t, m, contentType, body)
-		if err != nil || got != body {
+		got, err := maskedBody(t, m, contentType, `{"n":123}`)
+		if err != nil || got != `{"n":123}` {
 			t.Fatalf("%s: got %q, %v, want it unchanged", contentType, got, err)
 		}
 	}
-	for _, contentType := range []string{"application/octet-stream", "application/vnd.custom", "", "nonsense"} {
+	for _, contentType := range []string{"", "nonsense", "application/json", "text/csv", "application/vnd.api+json"} {
 		got, err := maskedBody(t, m, contentType, `{"n":123}`)
 		if err != nil || got != `{"n":"[MASKED]"}` {
 			t.Fatalf("%q holding JSON: got %q, %v, want it masked", contentType, got, err)
