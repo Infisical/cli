@@ -623,9 +623,11 @@ func init() {
 	}
 	content.items = content
 	result := &jsonShape{
-		// The initialize result's protocolVersion, capabilities and serverInfo, and the paging and state fields a
-		// client sends back.
-		kept: keepFields("protocolVersion", "capabilities", "serverInfo", "nextCursor", "requestState", "isError", "_meta"),
+		// The initialize result, and the paging and state fields a client sends back. The result's instructions are
+		// written by the server's author, the same for every user, so a broad pattern would only garble guidance the
+		// model relies on.
+		kept: keepFields("protocolVersion", "capabilities", "serverInfo", "instructions", "nextCursor", "requestState",
+			"isError", "_meta"),
 		fields: map[string]*jsonShape{
 			"tools": {items: &jsonShape{kept: keepFields("name", "inputSchema", "outputSchema", "_meta")}},
 			"prompts": {items: &jsonShape{
