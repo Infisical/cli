@@ -43,6 +43,10 @@ const (
 	// with a request for every piece of output the run prints.
 	logRetryInitialDelay = time.Second
 	logRetryMaxDelay     = 30 * time.Second
+	// The longest Retry-After honoured, so a misbehaving proxy cannot park a run's output for good.
+	maxLogRetryAfter = 2 * time.Minute
+	// How long a finished run's remaining output keeps being retried before the run is reported and removed.
+	finalLogBudget = 3 * time.Minute
 )
 
 // Job ids become file names and container labels, so only the form Infisical issues is accepted.
@@ -268,6 +272,11 @@ func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 	// Starting can mean pulling an image, which may take longer than the lease.
 	startCtx, abandonStart := context.WithCancel(ctx)
 	defer abandonStart()
+	if !deadline.IsZero() {
+		var expire context.CancelFunc
+		startCtx, expire = context.WithDeadline(startCtx, deadline)
+		defer expire()
+	}
 	started := make(chan struct{})
 	var canceled atomic.Bool
 	go func() {
@@ -309,6 +318,12 @@ func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 		}
 		_ = os.Remove(w.positionFile(job.Spec.JobID))
 		w.report(client, -1, "The run was canceled before it started.")
+		return
+	}
+	if err != nil && !deadline.IsZero() && !time.Now().Before(deadline) {
+		logger.Warn().Msg("IaC: the run reached its time limit before it started")
+		_ = os.Remove(w.positionFile(job.Spec.JobID))
+		w.report(client, -1, "The run reached its time limit before it started.")
 		return
 	}
 	if err != nil {
@@ -516,11 +531,12 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 	dropping := false
 	var retryAt time.Time
 	var retryDelay time.Duration
-	flush := func() {
+	flush := func() (attempted bool) {
 		if time.Now().Before(retryAt) {
-			return
+			return false
 		}
 		for len(pending) > 0 {
+			attempted = true
 			size := min(len(pending), logChunkBytes)
 			cancelRequested, sendErr := client.AppendLogs(context.WithoutCancel(ctx), pending[:size])
 			if sendErr != nil {
@@ -534,10 +550,10 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 				wait := retryDelay/2 + rand.N(retryDelay/2+1)
 				var refused *statusError
 				if errors.As(sendErr, &refused) && refused.RetryAfter > 0 {
-					wait = min(refused.RetryAfter, logRetryMaxDelay)
+					wait = min(refused.RetryAfter, maxLogRetryAfter)
 				}
 				retryAt = time.Now().Add(wait)
-				return
+				return true
 			}
 			retryDelay, retryAt = 0, time.Time{}
 			pending = pending[size:]
@@ -554,6 +570,7 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 			}
 		}
 		dropping = false
+		return attempted
 	}
 	hold := func(chunk []byte) {
 		if dropping {
@@ -575,11 +592,23 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 		select {
 		case chunk, ok := <-chunks:
 			if !ok {
-				flush()
-				// Nothing reads the output again once the run is removed, so the last of it is retried.
-				for attempt := 1; len(pending) > 0 && attempt < finalLogAttempts; attempt++ {
-					time.Sleep(max(finalLogRetryDelay, time.Until(retryAt)))
-					flush()
+				// Nothing reads the output again once the run is removed, so the last of it is retried, each attempt
+				// waiting out the server's back-off so none is spent on a request it would refuse.
+				giveUpAt := time.Now().Add(finalLogBudget)
+				for attempts := 0; len(pending) > 0 && attempts < finalLogAttempts; {
+					wait := time.Until(retryAt)
+					if attempts > 0 {
+						wait = max(wait, finalLogRetryDelay)
+					}
+					if wait > 0 {
+						if time.Now().Add(wait).After(giveUpAt) {
+							break
+						}
+						time.Sleep(wait)
+					}
+					if flush() {
+						attempts++
+					}
 				}
 				return
 			}

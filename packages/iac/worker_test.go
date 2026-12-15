@@ -35,10 +35,13 @@ type fakePlatform struct {
 	cancelAfter       string
 	cancelAll         bool
 	failLogs          bool
-	logRequests       int
-	refuseToken       string
-	resultArrived     chan string
-	server            *httptest.Server
+	// Refuses this many log uploads, each with Retry-After when logRetryAfter is set, then accepts them.
+	failLogRequests int
+	logRetryAfter   string
+	logRequests     int
+	refuseToken     string
+	resultArrived   chan string
+	server          *httptest.Server
 }
 
 func newFakePlatform(t *testing.T, jobs ...ClaimedJob) *fakePlatform {
@@ -73,7 +76,10 @@ func newFakePlatform(t *testing.T, jobs ...ClaimedJob) *fakePlatform {
 			if path == "/logs" {
 				p.logRequests++
 			}
-			if path == "/logs" && p.failLogs {
+			if path == "/logs" && (p.failLogs || p.logRequests <= p.failLogRequests) {
+				if p.logRetryAfter != "" {
+					w.Header().Set("Retry-After", p.logRetryAfter)
+				}
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
@@ -599,6 +605,56 @@ func TestWorkerAbandonsAStalledStartWhenTheRunIsCanceled(t *testing.T) {
 
 	if result["exitCode"] != float64(-1) || result["errorMessage"] != "The run was canceled before it started." {
 		t.Fatalf("result=%v", result)
+	}
+}
+
+func TestWorkerReportsATimeLimitReachedBeforeTheRunStarted(t *testing.T) {
+	limited := job("a")
+	limited.Spec.MaxDurationSeconds = 1
+	platform := newFakePlatform(t, limited)
+	runtime := newFakeRuntime()
+	runtime.stallStart = true
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	_, result, _ := platform.waitForResult(t)
+
+	if result["exitCode"] != float64(-1) || result["errorMessage"] != "The run reached its time limit before it started." {
+		t.Fatalf("result=%v", result)
+	}
+}
+
+func TestWorkerSpendsNoFinalLogAttemptWhileTheServerAsksItToWait(t *testing.T) {
+	previous := finalLogRetryDelay
+	finalLogRetryDelay = 10 * time.Millisecond
+	t.Cleanup(func() { finalLogRetryDelay = previous })
+	platform := newFakePlatform(t, job("a"))
+	// One refusal while the run is live, then as many as there are final attempts less one.
+	platform.failLogRequests = finalLogAttempts
+	platform.logRetryAfter = "1"
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	run := waitStarted(t, runtime)
+	if _, err := run.output.Write(bytes.Repeat([]byte("x"), logChunkBytes)); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		platform.mu.Lock()
+		requests := platform.logRequests
+		platform.mu.Unlock()
+		if requests > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the output was never uploaded")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	run.finish(0)
+	_, _, logs := platform.waitForResult(t)
+
+	if len(logs) != logChunkBytes {
+		t.Fatalf("uploaded %d of %d bytes", len(logs), logChunkBytes)
 	}
 }
 

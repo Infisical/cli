@@ -32,10 +32,18 @@ func TestParseResourceLimitsAcceptsDockerSizesAndCPUCounts(t *testing.T) {
 func TestParseResourceLimitsRefusesValuesDockerWouldMisreadOrThatCannotRunAPlan(t *testing.T) {
 	for _, input := range [][2]string{
 		{"", "2"}, {"4gb", "2"}, {"-1g", "2"}, {"--privileged", "2"}, {"100m", "2"}, {"99999999999999999999g", "2"},
-		{"4g", ""}, {"4g", "0"}, {"4g", "0.05"}, {"4g", "-1"}, {"4g", "1e3"}, {"4g", "two"},
+		{"4g", ""}, {"4g", "0"}, {"4g", "0.05"}, {"4g", "-1"}, {"4g", "1e3"}, {"4g", "two"}, {"4g", "99999999"},
 	} {
-		if _, err := ParseResourceLimits(input[0], input[1]); err == nil {
+		_, err := ParseResourceLimits(input[0], input[1])
+		if err == nil {
 			t.Errorf("%v: expected a refusal", input)
+			continue
+		}
+		// A credential pasted into the wrong flag must not reach the gateway's logs.
+		for _, value := range input {
+			if len(value) > 1 && strings.Contains(err.Error(), value) {
+				t.Errorf("%v: the refusal echoes the value: %v", input, err)
+			}
 		}
 	}
 }
@@ -72,7 +80,8 @@ func TestDockerRuntimeStartsRunsWithTheirResourceLimits(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		"--memory 3g", "--memory-swap 3g", "--cpus 1.5", "--pids-limit 4096", "--ulimit nofile=8192:8192",
+		"--memory 3g", "--memory-swap 3g", "--cpu-period 100000 --cpu-quota 150000", "--pids-limit 4096",
+		"--ulimit nofile=8192:8192", "--init=false", "--no-healthcheck",
 		"--oom-score-adj 1000", "--log-driver json-file", "--log-opt max-size=32m", "--log-opt max-file=3",
 	} {
 		if !strings.Contains(create, want) {

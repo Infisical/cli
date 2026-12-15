@@ -2,6 +2,7 @@ package iac
 
 import (
 	"archive/tar"
+	"runtime"
 
 	"context"
 	"errors"
@@ -30,6 +31,7 @@ esac
 if [ "$1" = create ]; then
   while [ $# -gt 0 ]; do
     if [ "$1" = --env-file ]; then cp "$2" "` + dir + `/env"; fi
+    if [ "$1" = --label-file ]; then cp "$2" "` + dir + `/labels"; fi
     shift
   done
   echo container-id
@@ -96,8 +98,12 @@ func TestDockerRuntimeHandsTheJobTokenOverAsAFileNotAnEnvironmentVariable(t *tes
 		t.Fatalf("the token was passed in the run's environment: %s", env)
 	}
 	calls := strings.Join(readLines(t, filepath.Join(dir, "calls")), "\n")
-	if !strings.Contains(calls, "--label "+jobTokenLabel+"=iacjob.a.secret") {
-		t.Fatalf("the token is not kept where the gateway can read it back after a restart:\n%s", calls)
+	if strings.Contains(calls, "iacjob.a.secret") {
+		t.Fatalf("the token was passed on the command line:\n%s", calls)
+	}
+	labels, err := os.ReadFile(filepath.Join(dir, "labels"))
+	if err != nil || string(labels) != jobTokenLabel+"=iacjob.a.secret\n" {
+		t.Fatalf("the token is not kept where the gateway can read it back after a restart: %q (%v)", labels, err)
 	}
 	if !strings.Contains(calls, "cp - container-id:/") {
 		t.Fatalf("the token file was not copied in:\n%s", calls)
@@ -180,16 +186,19 @@ func TestTakeJobTokenDeletesTheFileBeforeAnythingElseCanReadIt(t *testing.T) {
 
 func TestNewDockerRuntimeRefusesNetworksSharedWithTheHostOrAnotherContainer(t *testing.T) {
 	for _, network := range []string{"host", "container:gateway"} {
-		if _, err := NewDockerRuntime("gw", network, "", ResourceLimits{}, false); err == nil || !strings.Contains(err.Error(), "cannot be") {
+		if _, err := NewDockerRuntime("gw", network, "", ResourceLimits{}, false); err == nil || !strings.Contains(err.Error(), "cannot be") || strings.Contains(err.Error(), "gateway\"") {
 			t.Errorf("network %q: got %v", network, err)
 		}
 	}
-	runtime, err := NewDockerRuntime("gw", "", "", ResourceLimits{}, false)
+	if runtime.GOOS != "linux" {
+		t.Skip("with no --iac-cli-binary the runtime copies the running binary, which is only possible on Linux")
+	}
+	dockerRuntime, err := NewDockerRuntime("gw", "", "", ResourceLimits{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if runtime.Network != DefaultRunNetwork || !runtime.ownsNetwork {
-		t.Fatalf("with no network named, runs join %q (owned: %v)", runtime.Network, runtime.ownsNetwork)
+	if dockerRuntime.Network != DefaultRunNetwork || !dockerRuntime.ownsNetwork {
+		t.Fatalf("with no network named, runs join %q (owned: %v)", dockerRuntime.Network, dockerRuntime.ownsNetwork)
 	}
 }
 
@@ -307,5 +316,20 @@ func TestWorkerWaitsBetweenClaimsThatComeBackEmptyEarly(t *testing.T) {
 
 	if claims > 7 {
 		t.Fatalf("the worker asked for a job %d times in one second", claims)
+	}
+}
+
+func TestDockerRuntimeStopsWaitingForTheNetworkWhenItsCallerGivesUp(t *testing.T) {
+	runtime := &DockerRuntime{Network: "runs", AllowMetadataAccess: true, command: "/bin/false"}
+	runtime.networkOnce.Do(func() { runtime.networkLock = make(chan struct{}, 1) })
+	runtime.networkLock <- struct{}{}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	started := time.Now()
+	err := runtime.prepareNetwork(ctx)
+
+	if err == nil || time.Since(started) > 5*time.Second {
+		t.Fatalf("waited %v for a held network lock, err=%v", time.Since(started), err)
 	}
 }

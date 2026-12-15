@@ -8,6 +8,7 @@ import (
 	"net"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/rs/zerolog/log"
 )
@@ -28,13 +29,24 @@ var metadataDestinations = []struct {
 // host does (GKE redirects 169.254.169.254 to one). Matching the destination before any redirect covers both.
 var metadataChains = []string{"DOCKER-USER", "INPUT"}
 
+const networkSetupTimeout = time.Minute
+
 const firewallComment = "infisical-iac: runs may not reach the cloud metadata address"
 
 // prepareNetwork makes sure the runs' network exists and, unless the operator allowed it, that runs on it cannot reach
 // the cloud metadata address.
 func (d *DockerRuntime) prepareNetwork(ctx context.Context) error {
-	d.networkMu.Lock()
-	defer d.networkMu.Unlock()
+	// Bounded, and the wait for the lock gives up with the caller, so a stalled Docker or firewall call cannot hold up
+	// the readiness check the gateway's heartbeat waits on.
+	ctx, cancel := context.WithTimeout(ctx, networkSetupTimeout)
+	defer cancel()
+	d.networkOnce.Do(func() { d.networkLock = make(chan struct{}, 1) })
+	select {
+	case d.networkLock <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("the runs' network is still being set up by an earlier call: %w", ctx.Err())
+	}
+	defer func() { <-d.networkLock }()
 	if d.ownsNetwork {
 		if err := d.ensureNetwork(ctx); err != nil {
 			return err

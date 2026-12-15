@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,7 +54,8 @@ type DockerRuntime struct {
 	// sets --iac-allow-metadata-access, for runs meant to use the host's role.
 	AllowMetadataAccess bool
 	ownsNetwork         bool
-	networkMu           sync.Mutex
+	networkOnce         sync.Once
+	networkLock         chan struct{}
 	command             string
 }
 
@@ -66,24 +68,36 @@ type ResourceLimits struct {
 	CPUs string
 }
 
+// Docker's CFS period. A quota rather than --cpus, because --cpus is refused above the daemon's CPU count, which
+// would fail every run of a default gateway on a one-CPU host, and for values it cannot express in whole nanocpus.
+const cpuPeriodMicros = 100000
+
+func cpuQuota(cpus string) (int64, error) {
+	parsed, err := strconv.ParseFloat(cpus, 64)
+	if !cpusPattern.MatchString(cpus) || err != nil || parsed < 0.1 || parsed > 4096 {
+		return 0, errors.New("--iac-cpus must be a number of CPUs from 0.1 to 4096, such as 2 or 1.5")
+	}
+	return int64(math.Round(parsed * cpuPeriodMicros)), nil
+}
+
 // ParseResourceLimits checks the values of --iac-memory and --iac-cpus before any run starts, so a typo fails the
 // gateway's start instead of every run.
 func ParseResourceLimits(memory, cpus string) (ResourceLimits, error) {
+	// The rejected value is never echoed: a credential pasted into the wrong flag would end up in the gateway's logs.
 	match := memoryPattern.FindStringSubmatch(memory)
 	if match == nil {
-		return ResourceLimits{}, fmt.Errorf("--iac-memory must be a size such as 4g or 2048m (got %q)", memory)
+		return ResourceLimits{}, errors.New("--iac-memory must be a size such as 4g or 2048m")
 	}
 	amount, err := strconv.ParseInt(match[1], 10, 64)
 	if err != nil {
-		return ResourceLimits{}, fmt.Errorf("--iac-memory must be a size such as 4g or 2048m (got %q)", memory)
+		return ResourceLimits{}, errors.New("--iac-memory must be a size such as 4g or 2048m")
 	}
 	multiplier := map[string]int64{"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[strings.ToLower(match[2])]
 	if amount > (1<<62)/multiplier || amount*multiplier < minRunMemoryBytes {
-		return ResourceLimits{}, fmt.Errorf("--iac-memory must be at least 512m (got %q)", memory)
+		return ResourceLimits{}, errors.New("--iac-memory must be at least 512m")
 	}
-	parsedCPUs, err := strconv.ParseFloat(cpus, 64)
-	if !cpusPattern.MatchString(cpus) || err != nil || parsedCPUs < 0.1 {
-		return ResourceLimits{}, fmt.Errorf("--iac-cpus must be a number of CPUs of at least 0.1, such as 2 or 1.5 (got %q)", cpus)
+	if _, err := cpuQuota(cpus); err != nil {
+		return ResourceLimits{}, err
 	}
 	return ResourceLimits{Memory: strings.ToLower(memory), CPUs: cpus}, nil
 }
@@ -95,7 +109,7 @@ func NewDockerRuntime(gatewayName, network, binaryPath string, limits ResourceLi
 	// Either would put repository code in a network namespace no rule of the gateway's can separate from the host's
 	// cloud credentials and local services.
 	if network == "host" || strings.HasPrefix(network, "container:") {
-		return nil, fmt.Errorf("--iac-docker-network cannot be %q: runs would share the network of the host or of another container. Name a bridge network, or leave it unset for the gateway to create one", network)
+		return nil, errors.New("--iac-docker-network cannot be host or container:<name>: runs would share the network of the host or of another container. Name a bridge network, or leave it unset for the gateway to create one")
 	}
 	ownsNetwork := network == ""
 	if ownsNetwork {
@@ -192,6 +206,17 @@ func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, err
 	if spec.Token == "" {
 		return RunHandle{}, errors.New("the run has no job token")
 	}
+	if strings.ContainsAny(spec.Token, "\n\r") {
+		return RunHandle{}, errors.New("the job token contains a line break")
+	}
+	cpus := d.Limits.CPUs
+	if cpus == "" {
+		cpus = DefaultCPUs
+	}
+	quota, err := cpuQuota(cpus)
+	if err != nil {
+		return RunHandle{}, err
+	}
 	// Checked before every run, not only at start: a reboot or a firewall reload drops the rules.
 	if err := d.prepareNetwork(ctx); err != nil {
 		return RunHandle{}, err
@@ -218,13 +243,26 @@ func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, err
 	if err := envFile.Close(); err != nil {
 		return RunHandle{}, err
 	}
+	// Where the gateway reads the token back after a restart. Labels are not visible from inside the container, and a
+	// file keeps the token off the command line.
+	labelFile, err := os.CreateTemp("", "infisical-iac-labels-*")
+	if err != nil {
+		return RunHandle{}, err
+	}
+	defer os.Remove(labelFile.Name())
+	if err := labelFile.Chmod(0o600); err != nil {
+		return RunHandle{}, err
+	}
+	fmt.Fprintf(labelFile, "%s=%s\n", jobTokenLabel, spec.Token)
+	if err := labelFile.Close(); err != nil {
+		return RunHandle{}, err
+	}
 
 	args := []string{
 		"create",
 		"--label", jobLabel + "=" + spec.JobID,
 		"--label", gatewayLabel + "=" + d.GatewayName,
-		// Where the gateway reads the token back after a restart. Labels are not visible from inside the container.
-		"--label", jobTokenLabel + "=" + spec.Token,
+		"--label-file", labelFile.Name(),
 		"--env-file", envFile.Name(),
 		// The run gets nothing from the host: no Docker socket, no host paths.
 		"--cap-drop", "ALL",
@@ -233,7 +271,8 @@ func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, err
 		// What the run may take from the host: memory with no swap on top, CPU and open files.
 		"--memory", d.Limits.Memory,
 		"--memory-swap", d.Limits.Memory,
-		"--cpus", d.Limits.CPUs,
+		"--cpu-period", strconv.Itoa(cpuPeriodMicros),
+		"--cpu-quota", strconv.FormatInt(quota, 10),
 		"--ulimit", "nofile=8192:8192",
 		// If the host runs out of memory anyway, the kernel ends a run before the gateway or the daemon.
 		"--oom-score-adj", "1000",
@@ -243,6 +282,10 @@ func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, err
 		"--log-opt", "max-size=32m",
 		"--log-opt", "max-file=3",
 		"--workdir", "/workspace",
+		// iac exec must be the container's first process, and an image's health check would run beside it while the
+		// job token is still on disk.
+		"--init=false",
+		"--no-healthcheck",
 		"--entrypoint", containerBinaryPath,
 		"--network", d.Network,
 	}
