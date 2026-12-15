@@ -55,7 +55,7 @@ var errorCodes = append([]string{
 	errCodeAccountNotFound, errCodeApprovalPending, errCodeApprovalRequired, errCodeApprovalNotConfigured, errCodeAccessApproved,
 	errCodeReasonRequired, errCodeMFARequired, errCodeSessionExpired, errCodeCommandNotSupported,
 	errCodeCommandRemoved, errCodeDevicePostureFailed, errCodeDeviceInfoUnavailable, errCodeVerificationCode,
-}, certManagerErrorCodes...)
+}, append(certManagerErrorCodes, kubernetesErrorCodes...)...)
 
 const secretsManagerPrefix = "infisical " + secretsManagerCommandName
 
