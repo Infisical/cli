@@ -31,10 +31,8 @@ jobs:
       #
       # DEP_ALLOWLIST holds dependency advisories we knowingly accept: each must
       # have no fixed version available AND not be present in our build graph
-      # (unreachable). Everything else still fails.
-      #   - GO-2026-5932: golang.org/x/crypto/openpgp is unmaintained (Fixed in: N/A).
-      #     We do not import openpgp anywhere; verify with:
-      #       go list -deps ./... | grep openpgp   # (expect no output)
+      # (unreachable). Everything else still fails. It is empty while no
+      # advisory qualifies.
       #
       # No stdlib allowlist: the pinned toolchain covers them. Raise the pin rather
       # than adding an exception.
@@ -42,7 +40,7 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
-          DEP_ALLOWLIST="GO-2026-5932"
+          DEP_ALLOWLIST=""
 
           ALLOWLIST="$DEP_ALLOWLIST"
 
@@ -53,7 +51,8 @@ jobs:
           # Machine-readable gate: fail only on advisories not in the allowlist.
           govulncheck -scan module -format json > govulncheck.json || true
           findings="$(jq -r 'select(.finding != null) | .finding.osv' govulncheck.json | sort -u)"
-          allowed="$(tr ' ' '\n' <<< "$ALLOWLIST" | grep -v '^$' | sort -u)"
+          # grep exits 1 when the allowlist is empty, which would end the step under pipefail.
+          allowed="$(tr ' ' '\n' <<< "$ALLOWLIST" | { grep -v '^$' || true; } | sort -u)"
 
           unexpected=""
           for id in $findings; do
@@ -64,7 +63,7 @@ jobs:
 
           echo "=== Allowlisted: $(tr '\n' ' ' <<< "$allowed")==="
 
-          stale="$(comm -23 <(echo "$allowed") <(echo "$findings"))"
+          stale="$(comm -23 <(echo "$allowed") <(echo "$findings") | grep -v '^$' || true)"
           if [ -n "$stale" ]; then
             echo "::warning::Allowlist entries no longer reported, drop them: $(tr '\n' ' ' <<< "$stale")"
           fi
