@@ -161,9 +161,16 @@ type dockerLogWriter struct {
 	last   time.Time
 	// When set, stamps start here and step by a second instead of following the clock.
 	next time.Time
+	// Used first, in order, as a clock that can go back would stamp lines.
+	stamps []time.Time
 }
 
 func (d *dockerLogWriter) stamp() time.Time {
+	if len(d.stamps) > 0 {
+		at := d.stamps[0]
+		d.stamps, d.last = d.stamps[1:], at
+		return at
+	}
 	at := time.Now().UTC()
 	if !d.next.IsZero() {
 		at, d.next = d.next, d.next.Add(time.Second)
@@ -744,6 +751,25 @@ func TestWorkerResumesAfterTheLastLineAPreviousStartUploaded(t *testing.T) {
 	}
 }
 
+func TestWorkerResumesAfterTheSavedLineWhenTheClockWentBack(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	left := runtime.add(RunSpec{JobID: jid("old"), Token: "iacjob.old.secret"})
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	left.output.stamps = []time.Time{base, base.Add(10 * time.Second), base.Add(2 * time.Second), base.Add(3 * time.Second)}
+	stateDir := t.TempDir()
+	writePosition(t, stateDir, jid("old"), "@"+base.Add(10*time.Second).Format(time.RFC3339Nano))
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
+
+	_, _ = left.output.Write([]byte("Initializing...\nApplying...\nwritten after the clock went back\nApply complete!\n"))
+	left.finish(0)
+	_, _, logs := platform.waitForResult(t)
+
+	if logs != "written after the clock went back\nApply complete!\n" {
+		t.Fatalf("logs=%q", logs)
+	}
+}
+
 func TestWorkerSaysWhenOutputWasRotatedAwayWhileItWasDown(t *testing.T) {
 	platform := newFakePlatform(t)
 	runtime := newFakeRuntime()
@@ -814,6 +840,35 @@ func TestWorkerSavesNoPositionPartwayThroughALongLine(t *testing.T) {
 	_, _ = run.output.Write([]byte("\n"))
 	run.finish(0)
 	platform.waitForResult(t)
+}
+
+func TestLogBacklogKeepsCheckpointsBoundedForShortLines(t *testing.T) {
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	var backlog logBacklog
+	var last time.Time
+	line := 0
+	for !backlog.dropping {
+		chunk := logChunk{data: bytes.Repeat([]byte("\n"), 32*1024)}
+		for end := 1; end <= len(chunk.data); end++ {
+			last = base.Add(time.Duration(line))
+			chunk.marks = append(chunk.marks, logMark{end: int64(end), at: last})
+			line++
+		}
+		backlog.hold(chunk)
+	}
+
+	if limit := maxPendingLogBytes/logMarkSpacing + 2; len(backlog.marks) > limit {
+		t.Fatalf("%d checkpoints held for %d bytes of output, want at most %d", len(backlog.marks), backlog.held, limit)
+	}
+	var resumeAfter time.Time
+	for len(backlog.pending) > 0 {
+		if at := backlog.sent(min(len(backlog.pending), logChunkBytes)); !at.IsZero() {
+			resumeAfter = at
+		}
+	}
+	if !resumeAfter.Equal(last) {
+		t.Fatalf("resumes after %s, want the last line dropped", resumeAfter)
+	}
 }
 
 func TestWorkerCountsARecoveredRunAgainstItsConcurrency(t *testing.T) {

@@ -18,7 +18,11 @@ const (
 	// follow this many bytes of a line instead of a line break.
 	partialLogMessageBytes = 16 * 1024
 	logsLostNotice         = "[Infisical: some output was lost while the gateway was not running]\n"
-	positionTimePrefix     = "@"
+	// Only the last complete line at or before what was uploaded is ever needed, so lines closer together than this
+	// share one checkpoint. A restart may send up to this much again, but a backlog of short lines cannot hold a
+	// checkpoint per line outside the backlog's own limit.
+	logMarkSpacing     = 16 * 1024
+	positionTimePrefix = "@"
 )
 
 type logMessage struct {
@@ -76,6 +80,68 @@ type logMark struct {
 type logChunk struct {
 	data  []byte
 	marks []logMark
+}
+
+func appendMark(marks []logMark, mark logMark) []logMark {
+	if n := len(marks); n > 0 && marks[n-1].end/logMarkSpacing == mark.end/logMarkSpacing {
+		marks[n-1] = mark
+		return marks
+	}
+	return append(marks, mark)
+}
+
+// logBacklog is output waiting to be uploaded. held is how much output pending has ahead of any notice. marks are the
+// complete lines in it, counted from queued, and droppedAt is the last complete line discarded after the notice: once
+// everything before it is uploaded or given up on, a restarted gateway resumes after it.
+type logBacklog struct {
+	pending          []byte
+	held             int
+	queued, uploaded int64
+	marks            []logMark
+	droppedAt        time.Time
+	dropping         bool
+}
+
+func (b *logBacklog) hold(chunk logChunk) {
+	if !b.dropping && len(b.pending)+len(chunk.data) > maxPendingLogBytes {
+		b.dropping = true
+		b.pending = append(b.pending, logsDroppedNotice...)
+	}
+	if b.dropping {
+		if len(chunk.marks) > 0 {
+			b.droppedAt = chunk.marks[len(chunk.marks)-1].at
+		}
+		return
+	}
+	for _, mark := range chunk.marks {
+		b.marks = appendMark(b.marks, logMark{end: b.queued + mark.end, at: mark.at})
+	}
+	b.pending = append(b.pending, chunk.data...)
+	b.held += len(chunk.data)
+	b.queued += int64(len(chunk.data))
+}
+
+// sent takes size uploaded bytes off the front of pending and returns where a restart resumes now, or the zero time
+// when that did not move.
+func (b *logBacklog) sent(size int) time.Time {
+	b.pending = b.pending[size:]
+	output := min(size, b.held)
+	b.held -= output
+	b.uploaded += int64(output)
+	var resumeAfter time.Time
+	done := 0
+	for done < len(b.marks) && b.marks[done].end <= b.uploaded {
+		resumeAfter = b.marks[done].at
+		done++
+	}
+	b.marks = b.marks[done:]
+	if b.held == 0 && !b.droppedAt.IsZero() {
+		resumeAfter, b.droppedAt = b.droppedAt, time.Time{}
+	}
+	if len(b.pending) == 0 {
+		b.dropping = false
+	}
+	return resumeAfter
 }
 
 // logPosition is where a run's output resumes. With known unset the uploaded part is not known, and only output

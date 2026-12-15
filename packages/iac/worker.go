@@ -464,10 +464,11 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 	go func() {
 		defer close(chunks)
 		defer func() { reader.Close() }()
-		// Resuming by time rather than by offset: Docker drops its oldest log file as a run writes more, so the
-		// offset of what was uploaded stops matching the stream a restarted gateway reads.
+		// Docker drops its oldest log file as a run writes more, so the offset of what was uploaded stops matching
+		// the stream a restarted gateway reads. It resumes after the line stamped with the saved time instead, found
+		// in stream order: a clock set back after that line stamps later lines earlier, and they still follow it.
 		after, legacySkip := from.after, from.legacyBytes
-		checkGap := !after.IsZero()
+		seeking := !after.IsZero()
 		var lastAt, relayedAt time.Time
 		failures := 0
 		messages := newLogMessageReader(reader)
@@ -478,15 +479,20 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 				msg.at = lastAt
 			}
 			lastAt = msg.at
-			if checkGap && !msg.at.IsZero() {
-				checkGap = false
-				if msg.at.After(after) {
-					chunk.data = append(chunk.data, logsLostNotice...)
-				}
-			}
 			text := msg.text
-			if !after.IsZero() && !msg.at.After(after) {
-				text = nil
+			if seeking {
+				switch {
+				case msg.at.Equal(after):
+					text = nil
+					seeking = !msg.complete
+				case msg.at.After(after):
+					// A line written after the saved one comes first, so the saved one was rotated away with
+					// output that was never uploaded.
+					seeking = false
+					chunk.data = append(chunk.data, logsLostNotice...)
+				default:
+					text = nil
+				}
 			}
 			if legacySkip > 0 {
 				skipped := min(int64(len(text)), legacySkip)
@@ -498,7 +504,7 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 				failures = 0
 			}
 			if len(text) > 0 && msg.complete && !msg.at.IsZero() {
-				chunk.marks = append(chunk.marks, logMark{end: int64(len(chunk.data)), at: msg.at})
+				chunk.marks = appendMark(chunk.marks, logMark{end: int64(len(chunk.data)), at: msg.at})
 				relayedAt = msg.at
 			}
 			if len(chunk.data) > 0 && (readErr != nil || messages.buffered() == 0 || len(chunk.data) >= 32*1024) {
@@ -528,37 +534,30 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 			reader, messages = reopened, newLogMessageReader(reopened)
 			// A line passed on only in part is passed on again whole, rather than risk losing the rest of it.
 			if !relayedAt.IsZero() {
-				after, legacySkip, checkGap = relayedAt, 0, true
+				after, legacySkip, seeking = relayedAt, 0, true
 			} else {
-				after, legacySkip, checkGap = from.after, from.legacyBytes, !from.after.IsZero()
+				after, legacySkip, seeking = from.after, from.legacyBytes, !from.after.IsZero()
 			}
 			lastAt = time.Time{}
 		}
 	}()
 
-	var pending []byte
-	// held is how much output pending still has, ahead of any notice. marks are the complete lines in it, counted
-	// from queued, and droppedAt is the last complete line discarded after the notice: once everything before it is
-	// uploaded or given up on, a restarted gateway resumes after it.
-	held, queued, uploaded := 0, int64(0), int64(0)
-	var marks []logMark
-	var droppedAt time.Time
-	dropping := false
+	var backlog logBacklog
 	var retryAt time.Time
 	var retryDelay time.Duration
 	flush := func(sendCtx context.Context) (attempted bool) {
 		if time.Now().Before(retryAt) {
 			return false
 		}
-		for len(pending) > 0 {
+		for len(backlog.pending) > 0 {
 			attempted = true
-			size := min(len(pending), logChunkBytes)
-			cancelRequested, sendErr := client.AppendLogs(sendCtx, pending[:size])
+			size := min(len(backlog.pending), logChunkBytes)
+			cancelRequested, sendErr := client.AppendLogs(sendCtx, backlog.pending[:size])
 			if sendErr != nil {
 				log.Warn().Err(sendErr).Str("jobId", handle.JobID).Msg("IaC: could not upload run output")
 				if stopRequested(false, sendErr) {
 					stop()
-					pending = nil
+					backlog = logBacklog{}
 				}
 				retryDelay = min(max(retryDelay*2, logRetryInitialDelay), logRetryMaxDelay)
 				// Spread over the second half of the delay, so gateways that failed together do not retry together.
@@ -571,47 +570,14 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 				return true
 			}
 			retryDelay, retryAt = 0, time.Time{}
-			pending = pending[size:]
-			output := min(size, held)
-			held -= output
-			uploaded += int64(output)
-			var resumeAfter time.Time
-			done := 0
-			for done < len(marks) && marks[done].end <= uploaded {
-				resumeAfter = marks[done].at
-				done++
-			}
-			marks = marks[done:]
-			if held == 0 && !droppedAt.IsZero() {
-				resumeAfter, droppedAt = droppedAt, time.Time{}
-			}
-			if !resumeAfter.IsZero() {
+			if resumeAfter := backlog.sent(size); !resumeAfter.IsZero() {
 				w.savePosition(handle.JobID, resumeAfter)
 			}
 			if cancelRequested {
 				stop()
 			}
 		}
-		dropping = false
 		return attempted
-	}
-	hold := func(chunk logChunk) {
-		if !dropping && len(pending)+len(chunk.data) > maxPendingLogBytes {
-			dropping = true
-			pending = append(pending, logsDroppedNotice...)
-		}
-		if dropping {
-			if len(chunk.marks) > 0 {
-				droppedAt = chunk.marks[len(chunk.marks)-1].at
-			}
-			return
-		}
-		for _, mark := range chunk.marks {
-			marks = append(marks, logMark{end: queued + mark.end, at: mark.at})
-		}
-		pending = append(pending, chunk.data...)
-		held += len(chunk.data)
-		queued += int64(len(chunk.data))
 	}
 	ticker := time.NewTicker(logFlushInterval)
 	defer ticker.Stop()
@@ -624,7 +590,7 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 				giveUpAt := time.Now().Add(finalLogBudget)
 				finalCtx, cancelFinal := context.WithDeadline(context.WithoutCancel(ctx), giveUpAt)
 				defer cancelFinal()
-				for attempts := 0; len(pending) > 0 && attempts < finalLogAttempts; {
+				for attempts := 0; len(backlog.pending) > 0 && attempts < finalLogAttempts; {
 					wait := time.Until(retryAt)
 					if attempts > 0 {
 						wait = max(wait, finalLogRetryDelay)
@@ -641,8 +607,8 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 				}
 				return
 			}
-			hold(chunk)
-			if len(pending) >= logChunkBytes {
+			backlog.hold(chunk)
+			if len(backlog.pending) >= logChunkBytes {
 				flush(context.WithoutCancel(ctx))
 			}
 		case <-ticker.C:
