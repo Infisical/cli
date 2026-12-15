@@ -76,6 +76,11 @@ func TestParseConfig(t *testing.T) {
 	if got, want := cfg.Addresses(), (Addresses{DNS: "127.0.0.1:53", HTTP: "127.0.0.1:80", HTTPS: "127.0.0.1:443"}); got != want {
 		t.Errorf("addresses = %+v, want %+v", got, want)
 	}
+	for _, upstream := range []string{"10.0.0.2:53", "127.0.0.53:5353", `"[fd00::2]:53"`} {
+		if _, err := ParseConfig([]byte(change(t, "  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  upstream: "+upstream+"\n"))); err != nil {
+			t.Errorf("dns.upstream %s: %v", upstream, err)
+		}
+	}
 	for _, listen := range []string{`":53"`, "0.0.0.0:5353", "10.0.0.5:53"} {
 		cfg, err := ParseConfig([]byte(change(t, "  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  listen: "+listen+"\n")))
 		if err != nil || cfg.Addresses().DNS != strings.Trim(listen, `"`) || cfg.Addresses().HTTPS != "127.0.0.1:443" {
@@ -156,6 +161,9 @@ func TestParseConfigRejects(t *testing.T) {
 		"a DNS port out of range": {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  listen: \":70000\"\n", "dns.listen must be"},
 		"a DNS port of zero":      {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  listen: \":0\"\n", "dns.listen must be"},
 		"an IPv6 DNS address":     {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  listen: \"[::1]:53\"\n", "dns.listen must be"},
+		"a DNS server by name":    {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  upstream: dns.example.com:53\n", "dns.upstream must be"},
+		"a DNS server, no port":   {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  upstream: 10.0.0.2\n", "dns.upstream must be"},
+		"a DNS server, port zero": {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  upstream: 10.0.0.2:0\n", "dns.upstream must be"},
 		"a CA with no key":        {"  caKey: /etc/broker/ca.key\n", "", "tls.caCert and tls.caKey must be set together"},
 		"a CA key with no CA":     {"  caCert: /etc/broker/ca.crt\n", "", "tls.caCert and tls.caKey must be set together"},
 		"a mapping and no CA":     {"tls:\n  caCert: /etc/broker/ca.crt\n  caKey: /etc/broker/ca.key\n", "", "tls.caCert and tls.caKey are required"},
@@ -252,6 +260,7 @@ func TestConfigErrorsNeverRepeatContent(t *testing.T) {
 		"a literal as an open host":      {`"*.actions.githubusercontent.com"`, func(p string) string { return `"user:` + p + `@github.com"` }, "allowedHosts.domains[0]"},
 		"a literal as the proxy address": {"proxyIp: 127.0.0.1", func(p string) string { return `proxyIp: "` + p + `"` }, "dns.proxyIp"},
 		"a literal as the DNS address":   {"  proxyIp: 127.0.0.1\n", func(p string) string { return "  proxyIp: 127.0.0.1\n  listen: \"" + p + "\"\n" }, "dns.listen"},
+		"a literal as the DNS server":    {"  proxyIp: 127.0.0.1\n", func(p string) string { return "  proxyIp: 127.0.0.1\n  upstream: \"" + p + "\"\n" }, "dns.upstream"},
 		"a literal after the token name": {"env: INFISICAL_JWT", func(p string) string { return `env: "INFISICAL_JWT ` + p + `"` }, "secrets.infisical.auth.oidc.jwt.env"},
 		"a literal as a key":             {"allowedHosts:", func(p string) string { return `"` + p + `":` }, "line 8: unknown key"},
 		"broken YAML":                    {"version: 1", func(p string) string { return "version: [" + p }, "not valid YAML"},

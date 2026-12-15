@@ -57,7 +57,8 @@ secrets.infisical.auth.oidc.jwt.env names, and reads the mapped secrets. Its por
 port means the broker is ready. It writes one JSON line for each decision to stdout.
 
 The broker changes nothing on the machine. For a workload to use it:
-  - Start the broker, then point the workload's DNS resolver at it.
+  - Point the workload's DNS resolver at the broker. When the workload is on the broker's own machine, do
+    that after the start, or set dns.upstream.
   - Make the workload trust the certificate in tls.caCert. The broker decrypts the hosts that a mapping or
     an allowedHosts rule names, and it creates the two tls files when neither exists.
 
@@ -73,8 +74,9 @@ Limits:
     IPs.
   - Every name gets the broker's address, so a workload that uses the broker as its resolver only reaches
     hosts on ports 80 and 443.
-  - For its own lookups the broker reads this machine's DNS servers one time, at start. It does not start
-    when the machine's resolver already points at the broker.
+  - For its own lookups the broker uses the DNS server in dns.upstream. Without that key it reads this
+    machine's DNS servers one time, at start, and it does not start when the machine's resolver already
+    points at the broker.
   - The broker does not connect to private, loopback or cloud metadata addresses.
   - Secrets are read one time. Restart the broker to read them again.
   - A path in a rule is matched as whole segments: /v1/users covers /v1/users and /v1/users/7, and not

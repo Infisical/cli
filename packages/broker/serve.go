@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/agentvault"
@@ -27,7 +28,7 @@ var resolverFiles = []string{"/run/systemd/resolve/resolv.conf", "/etc/resolv.co
 func Start(ctx context.Context, cfg *Config, addrs Addresses, logWriter io.Writer) (wait func() error, err error) {
 	lockDown()
 	resolver := net.DefaultResolver
-	server, err := ownResolver(resolverFiles, brokerListensOn(addrs.DNS))
+	server, err := lookupServer(cfg, addrs, resolverFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -45,13 +46,29 @@ func Start(ctx context.Context, cfg *Config, addrs Addresses, logWriter io.Write
 	return start(ctx, cfg, addrs, dial, nil, logWriter)
 }
 
-// ownResolver returns the DNS server for the broker's own lookups: the first server of this machine that is
-// not the broker. The broker reads it one time and keeps it, because the machine's resolver is pointed at
-// the broker after the start, and the broker must never ask itself. It returns "" when the files name no
-// server; then the system resolver is used as it is.
-// shortcut: one server and no reload, so a machine whose DNS server changes needs a broker restart; add a
-// config key for the server when a deployment needs that.
-func ownResolver(files []string, isBroker func(netip.Addr) bool) (string, error) {
+// lookupServer returns the DNS server for the broker's own lookups: dns.upstream, or else a server of this
+// machine. The broker must never ask itself: every lookup it makes would come back with its own address.
+func lookupServer(cfg *Config, addrs Addresses, files []string) (string, error) {
+	isBroker := brokerListensOn(addrs.DNS)
+	if cfg.DNS.Upstream == "" {
+		return ownResolver(files, isBroker)
+	}
+	server, err := netip.ParseAddrPort(cfg.DNS.Upstream)
+	if err != nil {
+		return "", errors.New(upstreamFormat)
+	}
+	if isBroker(server) {
+		return "", errors.New("dns.upstream is the broker's own DNS server, so the broker would ask itself")
+	}
+	return cfg.DNS.Upstream, nil
+}
+
+// ownResolver returns the first DNS server of this machine that is not the broker. The broker reads it one
+// time and keeps it, because the machine's resolver is pointed at the broker after the start. It returns ""
+// when the files name no server; then the system resolver is used as it is.
+// shortcut: one server and no reload, so a machine whose DNS server changes needs a broker restart; read
+// the files again on a timer when a deployment needs that.
+func ownResolver(files []string, isBroker func(netip.AddrPort) bool) (string, error) {
 	pointsAtBroker := false
 	for _, file := range files {
 		data, err := os.ReadFile(file)
@@ -67,7 +84,8 @@ func ownResolver(files []string, isBroker func(netip.Addr) bool) (string, error)
 			if err != nil {
 				continue
 			}
-			if isBroker(server) {
+			// A resolver file can only name port 53.
+			if isBroker(netip.AddrPortFrom(server, 53)) {
 				pointsAtBroker = true
 				continue
 			}
@@ -75,13 +93,13 @@ func ownResolver(files []string, isBroker func(netip.Addr) bool) (string, error)
 		}
 	}
 	if pointsAtBroker {
-		return "", errors.New("this machine's resolver already points at the broker, so the broker has no DNS server for its own lookups; point the resolver at its usual server, start the broker, then point the resolver at the broker again")
+		return "", errors.New("this machine's resolver already points at the broker, so the broker has no DNS server for its own lookups; set dns.upstream, or point the resolver at its usual server, start the broker, then point the resolver at the broker again")
 	}
 	return "", nil
 }
 
-// brokerListensOn reports whether a DNS server of this machine's resolver is the broker's own DNS server.
-func brokerListensOn(dnsAddress string) func(netip.Addr) bool {
+// brokerListensOn reports whether the address of a DNS server is the broker's own DNS server.
+func brokerListensOn(dnsAddress string) func(netip.AddrPort) bool {
 	host, port, _ := net.SplitHostPort(dnsAddress)
 	listen, _ := netip.ParseAddr(host)
 	local := map[netip.Addr]bool{}
@@ -94,15 +112,16 @@ func brokerListensOn(dnsAddress string) func(netip.Addr) bool {
 			}
 		}
 	}
-	return func(server netip.Addr) bool {
+	return func(server netip.AddrPort) bool {
+		ip := server.Addr().Unmap()
 		switch {
-		// A resolver file can only name port 53, and the broker's DNS server has no IPv6 socket.
-		case port != "53" || !server.Is4():
+		// The broker's DNS server has no IPv6 socket.
+		case strconv.Itoa(int(server.Port())) != port || !ip.Is4():
 			return false
 		case listen.IsValid() && !listen.IsUnspecified():
-			return server == listen
+			return ip == listen
 		default:
-			return server.IsLoopback() || local[server]
+			return ip.IsLoopback() || local[ip]
 		}
 	}
 }

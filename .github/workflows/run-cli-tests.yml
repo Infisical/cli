@@ -94,6 +94,11 @@ jobs:
         run: .github/scripts/broker-test.sh "$RUNNER_TEMP/broker" alpine
         env:
           BROKER_TEST_ALLOWLIST_ONLY: "1"
+      # The other steps start the broker first. With dns.upstream the order is free.
+      - name: The resolver set before the start, with dns.upstream
+        run: .github/scripts/broker-test.sh "$RUNNER_TEMP/broker" debian
+        env:
+          BROKER_TEST_UPSTREAM: "1"
       - name: Docker daemon and containers
         run: .github/scripts/broker-test.sh "$RUNNER_TEMP/broker" docker
       # No docker login runs. Docker Hub can only refuse the wrong credentials if the broker set them on the

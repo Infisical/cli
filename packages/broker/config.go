@@ -46,7 +46,12 @@ type DNS struct {
 	// ProxyIP is the answer to every lookup: the address that clients reach the broker on. The proxy
 	// listens on ports 80 and 443 of this address.
 	ProxyIP string `yaml:"proxyIp"`
+	// Upstream is the DNS server for the broker's own lookups. Without it, the broker takes the server of
+	// its machine, which it must read before that machine's resolver points at the broker.
+	Upstream string `yaml:"upstream"`
 }
+
+const upstreamFormat = "dns.upstream must be the IP address and the port of a DNS server, such as 10.0.0.2:53"
 
 // TLS names the CA that signs the certificates of the hosts the broker decrypts. Clients must trust it.
 type TLS struct {
@@ -232,6 +237,11 @@ func (c *Config) validate() error {
 		ip, ipErr := netip.ParseAddr(host)
 		if n, portErr := strconv.Atoi(port); err != nil || portErr != nil || n < 1 || n > 65535 || (host != "" && (ipErr != nil || !ip.Is4())) {
 			return errors.New("dns.listen must be an IPv4 address and a port, such as 127.0.0.1:53, or a port on every address, such as :53")
+		}
+	}
+	if upstream := c.DNS.Upstream; upstream != "" {
+		if server, err := netip.ParseAddrPort(upstream); err != nil || server.Port() == 0 {
+			return errors.New(upstreamFormat)
 		}
 	}
 	if (c.TLS.CACert == "") != (c.TLS.CAKey == "") {

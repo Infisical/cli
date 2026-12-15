@@ -24,7 +24,8 @@ import (
 // BROKER_TEST_ALLOWLIST_ONLY=1 runs a config with no secrets block. BROKER_TEST_DOCKER=1 is for a machine
 // with a Docker daemon: the broker then listens on the bridge address, which containers can reach.
 // BROKER_TEST_DOCKER_AUTH=1 adds a Docker Hub mapping with a wrong password, to prove that the header reaches
-// the token endpoint.
+// the token endpoint. BROKER_TEST_UPSTREAM=1 sets dns.upstream, and points the machine's resolver at the
+// broker before the broker starts.
 func integrationConfig(proxyIP, infisicalURL string, files TLS) string {
 	config := fmt.Sprintf(`
 version: 1
@@ -126,7 +127,7 @@ func TestBrokerIntegration(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Fatal("the integration test needs root")
 	}
-	docker, secrets := os.Getenv("BROKER_TEST_DOCKER") == "1", !allowlistOnly()
+	docker, secrets, upstream := os.Getenv("BROKER_TEST_DOCKER") == "1", !allowlistOnly(), os.Getenv("BROKER_TEST_UPSTREAM") == "1"
 	proxyIP := "127.0.0.1"
 	if docker {
 		// A container can't reach the machine's loopback address. It can reach the address of the bridge.
@@ -135,6 +136,18 @@ func TestBrokerIntegration(t *testing.T) {
 	m := startInfisicalMock(t)
 	files := caFiles(t.TempDir())
 	config := integrationConfig(proxyIP, m.url, files)
+	machineResolver, _ := os.ReadFile("/etc/resolv.conf")
+	pointResolverAtBroker := func() {
+		if err := os.WriteFile("/etc/resolv.conf", []byte("nameserver "+proxyIP+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if upstream {
+		// With the key, the broker does not need this machine's resolver, so the order is free.
+		server := net.JoinHostPort(sh(t, `awk '/^nameserver/ {print $2; exit}' /etc/resolv.conf`), "53")
+		config = strings.Replace(config, "dns:\n", "dns:\n  upstream: "+server+"\n", 1)
+		pointResolverAtBroker()
+	}
 	broker := startBrokerProcess(t, config)
 
 	// An open port means that the broker is ready.
@@ -160,8 +173,9 @@ func TestBrokerIntegration(t *testing.T) {
 		t.Errorf("start output %q, logins %d, want %d", broker.stderr.String(), m.logins.Load(), wantLogins)
 	}
 
-	// From here, what the broker leaves to its operator. First the CA, then the resolver: the broker started
-	// before the resolver points at it, so it kept the machine's real DNS server for its own lookups.
+	// From here, what the broker leaves to its operator. First the CA, then the resolver. With no
+	// dns.upstream, the broker must start before the resolver points at it: it keeps the machine's real
+	// DNS server for its own lookups.
 	if secrets {
 		sh(t, "cp "+files.CACert+" /usr/local/share/ca-certificates/infisical-broker.crt && update-ca-certificates")
 	} else if _, err := os.Stat(files.CACert); err == nil {
@@ -172,9 +186,8 @@ func TestBrokerIntegration(t *testing.T) {
 		sh(t, `kill "$(cat /var/run/docker.pid)"; while [ -e /var/run/docker.pid ]; do sleep 0.2; done
 			(dockerd >/var/log/dockerd.log 2>&1 &); for i in $(seq 1 60); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1`)
 	}
-	machineResolver, _ := os.ReadFile("/etc/resolv.conf")
-	if err := os.WriteFile("/etc/resolv.conf", []byte("nameserver "+proxyIP+"\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if !upstream {
+		pointResolverAtBroker()
 	}
 
 	curl := func(args ...string) (string, error) {
@@ -266,18 +279,21 @@ func TestBrokerIntegration(t *testing.T) {
 		t.Errorf("the decision log: %.2000s", log)
 	}
 
-	// A second broker has no real DNS server to keep: the machine's resolver names only the first one.
-	second := startBrokerProcess(t, config)
-	select {
-	case <-second.exited:
-		if !strings.Contains(second.stderr.String(), "already points at the broker") {
-			t.Errorf("the second start failed with %q, want it to name the resolver", second.stderr.String())
+	// With no dns.upstream, a second broker has no real DNS server to keep: the machine's resolver names
+	// only the first one.
+	if !upstream {
+		second := startBrokerProcess(t, config)
+		select {
+		case <-second.exited:
+			if !strings.Contains(second.stderr.String(), "already points at the broker") {
+				t.Errorf("the second start failed with %q, want it to name the resolver", second.stderr.String())
+			}
+		case <-time.After(30 * time.Second):
+			t.Error("a broker started while the machine's resolver points at the broker")
 		}
-	case <-time.After(30 * time.Second):
-		t.Error("a broker started while the machine's resolver points at the broker")
-	}
-	if m.logins.Load() != wantLogins {
-		t.Errorf("the second start logged in: %d logins", m.logins.Load())
+		if m.logins.Load() != wantLogins {
+			t.Errorf("the second start logged in: %d logins", m.logins.Load())
+		}
 	}
 
 	if err := broker.cmd.Process.Signal(syscall.SIGTERM); err != nil {
@@ -292,11 +308,13 @@ func TestBrokerIntegration(t *testing.T) {
 		t.Fatal("the broker did not stop on SIGTERM")
 	}
 
-	// On a machine with systemd-resolved, another file still holds the real DNS servers. There a restart
-	// works while the machine's resolver points at the broker, and the same CA is in use.
-	sh(t, "mkdir -p /run/systemd/resolve")
-	if err := os.WriteFile("/run/systemd/resolve/resolv.conf", machineResolver, 0o644); err != nil {
-		t.Fatal(err)
+	// A restart while the machine's resolver points at the broker, with the same CA. It works with
+	// dns.upstream, and on a machine with systemd-resolved, where another file holds the real DNS servers.
+	if !upstream {
+		sh(t, "mkdir -p /run/systemd/resolve")
+		if err := os.WriteFile("/run/systemd/resolve/resolv.conf", machineResolver, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	restarted := startBrokerProcess(t, config)
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
