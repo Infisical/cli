@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
@@ -136,7 +137,7 @@ func NewDockerRuntime(gatewayName, network, binaryPath string, limits ResourceLi
 		// docker cp copies a symlink as a link, which would dangle inside the container.
 		resolved, err := filepath.EvalSymlinks(binaryPath)
 		if err != nil {
-			return nil, fmt.Errorf("could not read the --iac-cli-binary file: %w", err)
+			return nil, binaryFileError(err)
 		}
 		if err := requireLinuxBinary(resolved); err != nil {
 			return nil, err
@@ -155,23 +156,33 @@ func NewDockerRuntime(gatewayName, network, binaryPath string, limits ResourceLi
 	}, nil
 }
 
+// The flag's value is never repeated in these errors: it is unvalidated input, and the operator knows which file
+// they named.
+func binaryFileError(err error) error {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) {
+		err = pathErr.Err
+	}
+	return fmt.Errorf("could not read the --iac-cli-binary file: %w", err)
+}
+
 func requireLinuxBinary(path string) error {
 	file, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("could not read the --iac-cli-binary file: %w", err)
+		return binaryFileError(err)
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
-		return fmt.Errorf("could not read the --iac-cli-binary file: %w", err)
+		return binaryFileError(err)
 	}
 	// Windows reports no execute bits, and docker cp from it marks the file executable.
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
-		return fmt.Errorf("the --iac-cli-binary file %s is not executable. Run chmod +x on it", path)
+		return errors.New("the --iac-cli-binary file is not executable. Run chmod +x on it")
 	}
 	magic := make([]byte, 4)
 	if _, err := io.ReadFull(file, magic); err != nil || !bytes.Equal(magic, []byte("\x7fELF")) {
-		return fmt.Errorf("the --iac-cli-binary file %s is not a Linux executable. Build one with GOOS=linux, or download a Linux release of the Infisical CLI", path)
+		return errors.New("the --iac-cli-binary file is not a Linux executable. Build one with GOOS=linux, or download a Linux release of the Infisical CLI")
 	}
 	return nil
 }

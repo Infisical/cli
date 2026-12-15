@@ -445,3 +445,29 @@ func TestDockerRuntimeStopsWaitingForTheNetworkWhenItsCallerGivesUp(t *testing.T
 		t.Fatalf("waited %v for a held network lock, err=%v", time.Since(started), err)
 	}
 }
+
+func TestNewDockerRuntimeNeverRepeatsTheBinaryPathItWasGiven(t *testing.T) {
+	dir := t.TempDir()
+	secret := "sk_live_pasted_by_mistake"
+	notExecutable := filepath.Join(dir, secret+"-plain")
+	notElf := filepath.Join(dir, secret+"-script")
+	if err := os.WriteFile(notExecutable, []byte("\x7fELF"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(notElf, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{filepath.Join(dir, secret), notElf}
+	if runtime.GOOS != "windows" {
+		paths = append(paths, notExecutable)
+	}
+	for _, path := range paths {
+		_, err := NewDockerRuntime("gw", "", path, ResourceLimits{}, false)
+		if err == nil {
+			t.Fatalf("%s: expected an error", path)
+		}
+		if strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "--iac-cli-binary") {
+			t.Fatalf("the error should name the flag but not its value: %v", err)
+		}
+	}
+}
