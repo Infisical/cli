@@ -30,8 +30,10 @@ const (
 	JobTokenDir  = "/infisical-iac-job"
 	JobTokenPath = JobTokenDir + "/token"
 
-	// Needs a C library the CLI binary can run on, CA certificates and git (for modules).
-	DefaultImage = "buildpack-deps:bookworm-scm"
+	// Needs a C library the CLI binary can run on, CA certificates and git (for modules). Pinned by digest because the
+	// run receives the job token and the project's variables, so a changed upstream tag must not change what runs. To
+	// update it, take the image index digest of the tag (docker buildx imagetools inspect buildpack-deps:bookworm-scm).
+	DefaultImage = "buildpack-deps:bookworm-scm@sha256:c1074fbc2283024832adb97a9dab3f7717bbbb49e606cd00ccbfcdcb4ca92c8d"
 
 	// What one run may use of the host unless the gateway sets otherwise.
 	DefaultMemory = "4g"
