@@ -46,6 +46,10 @@ var (
 	redStyle   = color.New(color.FgRed, color.Bold)
 )
 
+// loadLoggedInUserDetails is a variable so tests can drive runLoginStatus
+// without a config file or a system keyring.
+var loadLoggedInUserDetails = util.GetCurrentLoggedInUserDetails
+
 var loginStatusCmd = &cobra.Command{
 	Use:                   "status",
 	Short:                 "View the current authentication status",
@@ -80,7 +84,7 @@ func runLoginStatus(cmd *cobra.Command, args []string) {
 			util.PrintErrorMessageAndExit(err.Error())
 		}
 		ctx.verification = verifySession(ctx)
-		emitLoginStatus([]loginStatusContext{ctx}, jsonOutput)
+		emitLoginStatus([]loginStatusContext{ctx}, nil, jsonOutput)
 		if shouldExitWithError(ctx) {
 			os.Exit(1)
 		}
@@ -97,13 +101,13 @@ func runLoginStatus(cmd *cobra.Command, args []string) {
 		sessions = append(sessions, ctx)
 	}
 
-	loggedInUserDetails, err := util.GetCurrentLoggedInUserDetails(true)
-	if err != nil && !errors.Is(err, util.ErrUserNotLoggedIn) {
+	loggedInUserDetails, err := loadLoggedInUserDetails(true)
+	sessions, warnings, err := appendUserSession(sessions, loggedInUserDetails, err, strings.TrimSuffix(config.INFISICAL_URL, "/api"))
+	if err != nil {
 		util.HandleError(err, "Unable to read logged-in user details")
 	}
-	if loggedInUserDetails.IsUserLoggedIn {
-		userDomain := strings.TrimSuffix(config.INFISICAL_URL, "/api")
-		sessions = append(sessions, buildUserContext(loggedInUserDetails, userDomain))
+	for _, warning := range warnings {
+		util.PrintWarning(warning)
 	}
 
 	if len(sessions) == 0 {
@@ -115,13 +119,31 @@ func runLoginStatus(cmd *cobra.Command, args []string) {
 		sessions[i].verification = verifySession(sessions[i])
 	}
 
-	emitLoginStatus(sessions, jsonOutput)
+	emitLoginStatus(sessions, warnings, jsonOutput)
 
 	for _, s := range sessions {
 		if shouldExitWithError(s) {
 			os.Exit(1)
 		}
 	}
+}
+
+// appendUserSession adds the saved user session, if there is one, to the
+// sessions already found. A keyring that cannot be read becomes a warning when
+// another session was found, so that session is still reported. Every other
+// error (a missing profile, a domain mismatch, a failed --org switch) and a
+// keyring failure with nothing else to report stay fatal.
+func appendUserSession(sessions []loginStatusContext, details util.LoggedInUserDetails, readErr error, userDomain string) ([]loginStatusContext, []string, error) {
+	if readErr != nil && !errors.Is(readErr, util.ErrUserNotLoggedIn) {
+		if len(sessions) == 0 || !errors.Is(readErr, util.ErrKeyringUnavailable) {
+			return sessions, nil, readErr
+		}
+		return sessions, []string{fmt.Sprintf("Unable to read logged-in user details: %v", readErr)}, nil
+	}
+	if details.IsUserLoggedIn {
+		sessions = append(sessions, buildUserContext(details, userDomain))
+	}
+	return sessions, nil, nil
 }
 
 func buildUserContext(details util.LoggedInUserDetails, domain string) loginStatusContext {
@@ -218,9 +240,9 @@ func shouldExitWithError(ctx loginStatusContext) bool {
 	return s == statusExpired || s == statusRejected
 }
 
-func emitLoginStatus(sessions []loginStatusContext, jsonOutput bool) {
+func emitLoginStatus(sessions []loginStatusContext, warnings []string, jsonOutput bool) {
 	if jsonOutput {
-		if err := writeLoginStatusJSON(buildJSONOutput(sessions)); err != nil {
+		if err := writeLoginStatusJSON(buildJSONOutput(sessions, warnings)); err != nil {
 			util.HandleError(err, "Unable to encode JSON output")
 		}
 		return
@@ -258,6 +280,9 @@ type verificationResult struct {
 
 type loginStatusJSONOutput struct {
 	Sessions []loginStatusSessionJSON `json:"sessions"`
+	// Warnings repeats what went to stderr, such as a saved user session that
+	// could not be read, so scripts that only parse stdout can see it.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 type loginStatusSessionJSON struct {
@@ -294,8 +319,8 @@ type loginStatusVerificationJSON struct {
 	Reason string `json:"reason,omitempty"`
 }
 
-func buildJSONOutput(sessions []loginStatusContext) loginStatusJSONOutput {
-	out := loginStatusJSONOutput{Sessions: make([]loginStatusSessionJSON, 0, len(sessions))}
+func buildJSONOutput(sessions []loginStatusContext, warnings []string) loginStatusJSONOutput {
+	out := loginStatusJSONOutput{Sessions: make([]loginStatusSessionJSON, 0, len(sessions)), Warnings: warnings}
 	for _, ctx := range sessions {
 		out.Sessions = append(out.Sessions, buildSessionJSON(ctx))
 	}
