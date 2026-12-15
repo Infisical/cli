@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -774,7 +775,8 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 	default:
 		status = resp.StatusCode
 	}
-	if decision == decisionBrokered {
+	// A withheld response was still brokered: the upstream ran the request with the service's credential.
+	if decision == decisionBrokered || (outcome.withheld && outcome.brokered) {
 		ps.usage.add(1)
 	}
 
@@ -821,14 +823,23 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 	if outcome.masked {
 		event = event.Bool("masked", true)
 	}
+	if outcome.withheld {
+		event = event.Bool("withheld", true)
+	}
 	if err != nil {
 		event = event.Err(err)
 	}
 	event.Msg("agent-vault: request")
 
 	var meter *llmMeter
-	if err == nil && outcome.llm != llmEndpointNone && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		meter = newLLMMeter(outcome.llm, resp.Header)
+	if err == nil {
+		meter = outcome.meter
+	}
+	// The reply to an MCP POST arrives on its stream, so whether it was withheld is known only once the stream ends.
+	// Other streams, which can stay open for hours, are recorded at once.
+	stream := outcome.maskedStream
+	if stream != nil && len(stream.pending) == 0 {
+		stream = nil
 	}
 
 	// reqPath was taken before forward, so a credential substituted into the path never reaches the record.
@@ -851,12 +862,17 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 			ServiceType:  serviceType,
 			MCP:          outcome.mcp,
 			Hook:         outcome.hook.sessionLogHook(),
+			Withheld:     outcome.withheld,
 		}
-		if meter != nil {
+		if meter != nil || stream != nil {
 			// The usage arrives at the end of the body, so this row is written once the body is through, dated
 			// when the request started like a database or SSH row.
 			rec.at = startedAt
-			held = ps.sessionLogs.holdForBody(outcome.sessionLog, rec, meter.cutShort())
+			var ifCut *llmDetail
+			if meter != nil {
+				ifCut = meter.cutShort()
+			}
+			held = ps.sessionLogs.holdForBody(outcome.sessionLog, rec, ifCut)
 		} else {
 			ps.sessionLogs.record(outcome.sessionLog, rec)
 		}
@@ -898,20 +914,20 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 	// httputil.ReverseProxy does the same for the same reason.
 	w.WriteHeader(resp.StatusCode)
 	fw := &flushingWriter{ResponseWriter: w, rc: http.NewResponseController(w)}
-	var upstreamBody io.Reader = resp.Body
-	if meter != nil {
-		upstreamBody = meter.tee(resp.Body)
-	}
-	_, copyErr := io.Copy(fw, upstreamBody)
+	_, copyErr := io.Copy(fw, resp.Body)
 	if held != nil {
-		ps.sessionLogs.releaseHeld(held, meter.finish(copyErr == nil))
+		var llm *llmDetail
+		if meter != nil {
+			llm = meter.finish(copyErr == nil)
+		}
+		ps.sessionLogs.releaseHeldWithheld(held, llm, stream != nil && stream.withheld)
 	}
 	if copyErr != nil {
 		// Only the upstream's failure is ours to report. A write error is the agent having stopped
 		// reading, which is its own business and what the standard library also stays quiet about. So is
 		// a cancelled context: the server cancels it when the agent hangs up, and that can reach the
-		// upstream read before the next write to the agent fails.
-		if fw.writeErr == nil && !errors.Is(copyErr, context.Canceled) {
+		// upstream read before the next write to the agent fails. A masked stream logs its own withheld event.
+		if fw.writeErr == nil && !errors.Is(copyErr, context.Canceled) && !errors.Is(copyErr, errResponseUnmaskable) {
 			log.Warn().Err(copyErr).Str("host", hostname).Msg("agent-vault: upstream stream failed part way")
 		}
 		// The request line above already logged the upstream's status, which the agent never got.
@@ -939,8 +955,15 @@ type forwardOutcome struct {
 	hook        *hookOutcome
 	// Set only while the session records logs, the one place the usage is reported.
 	llm llmEndpoint
-	// The response went through the service's masking.
+	// The response went through the service's masking, rather than passing through as a file that isn't text.
 	masked bool
+	// The upstream answered, but the proxy couldn't mask the answer, so the agent got a refusal instead.
+	withheld bool
+	// A masked event stream, which can still withhold an event once the response is under way.
+	maskedStream *sseMasker
+	// Reads the model and token counts from the upstream's body, before masking. Set only for a 2xx from an LLM
+	// endpoint while the session records logs.
+	meter *llmMeter
 }
 
 func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *resolvedService, forwardOutcome, error) {
@@ -985,6 +1008,8 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 	// Decided from the agent's own Accept, before a custom header or the credential can replace it, so it agrees
 	// with how a hook refusal is delivered.
 	watchHookStream := false
+	// Read from the agent's own body, before anything is substituted into it.
+	var maskedRequests []jsonrpcMessage
 
 	if cfg.blocksOffBundle(matched, hostname, port) {
 		return nil, nil, outcome, fmt.Errorf("no service covers host %q: %w", hostname, errHostBlocked)
@@ -1043,6 +1068,9 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 			}
 		} else if matched.credential.refreshable {
 			bufferRequestBody(req, maxMCPInspectBody)
+		}
+		if matched.kind == serviceKindMCP && matched.masking != nil {
+			maskedRequests = mcpRequestsAwaitingReply(req)
 		}
 
 		if matched.hook != nil {
@@ -1145,15 +1173,36 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 			ps.sseStreams.watch(stream, sessionToken, matched.id, *req.URL)
 		}
 	}
+	// Before masking, which may hide the model or the token counts the meter reads. It keeps nothing else.
+	if outcome.llm != llmEndpointNone && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		outcome.meter = newLLMMeter(outcome.llm, resp.Header)
+		resp.Body = rechainedBody{Reader: outcome.meter.tee(resp.Body), Closer: resp.Body}
+	}
 	// Last, so what the agent gets is masked whichever of the steps above rewrote or replaced the response.
 	if matched != nil && matched.masking != nil {
-		outcome.masked = true
-		if err := matched.masking.mask(resp); err != nil {
+		applied, err := matched.masking.mask(resp, maskedRequests)
+		if err != nil {
 			_ = resp.Body.Close()
+			outcome.withheld = true
 			return nil, matched, outcome, fmt.Errorf("service %q masks its responses: %w", matched.name, err)
 		}
+		outcome.masked = applied
+		outcome.maskedStream, _ = resp.Body.(*sseMasker)
 	}
 	return resp, matched, outcome, nil
+}
+
+// The calls of a POST to a masked MCP service that expect a reply, read from the agent's body as sent.
+func mcpRequestsAwaitingReply(req *http.Request) []jsonrpcMessage {
+	body, applicable, whole := bufferMCPRequest(req, maxMCPInspectBody)
+	if !applicable || !whole {
+		return nil
+	}
+	messages, ok := parseJSONRPCMessages(body)
+	if !ok {
+		return nil
+	}
+	return slices.DeleteFunc(messages, func(message jsonrpcMessage) bool { return message.id == nil })
 }
 
 // upstreamFor picks the transport a request leaves through. A SOCKS5 port is meant to face the internet, so a

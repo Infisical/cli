@@ -139,10 +139,12 @@ type AgentVaultService struct {
 	ResponseMaskingUnavailable bool `json:"responseMaskingUnavailable"`
 }
 
-// Presets arrive expanded into patterns, so a proxy that masks at all masks every preset the server knows.
+// Presets arrive expanded into patterns, so a proxy that masks at all masks every preset the server knows, except card
+// numbers, which need a checksum no pattern can express.
 type AgentVaultResponseMasking struct {
-	Patterns []string `json:"patterns"`
-	JSONKeys []string `json:"jsonKeys"`
+	Patterns    []string `json:"patterns"`
+	JSONKeys    []string `json:"jsonKeys"`
+	CardNumbers bool     `json:"cardNumbers"`
 }
 
 // Older servers send only the URL and secret, which asks the hook about every request of the service.

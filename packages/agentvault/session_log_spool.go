@@ -39,6 +39,9 @@ type sessionLogRecord struct {
 	// Set when the service's hook refused the request or failed to answer. Never the payload sent to it.
 	Hook *hookOutcome `json:"hook,omitempty"`
 	LLM  *llmDetail   `json:"llm,omitempty"`
+	// The upstream answered, but the service masks its responses and the proxy couldn't mask this one, so the agent
+	// got an error instead of the answer. The request still reached the upstream, which may have acted on it.
+	Withheld bool `json:"withheld,omitempty"`
 
 	at time.Time
 	// An estimate of the record's size, so the spool can budget memory as well as rows.

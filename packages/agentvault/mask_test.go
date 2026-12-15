@@ -2,14 +2,19 @@ package agentvault
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Infisical/infisical-merge/packages/api"
 )
@@ -31,9 +36,10 @@ func maskedBody(t *testing.T, m *responseMasker, contentType, body string) (stri
 		Header: http.Header{"Content-Type": {contentType}},
 		Body:   io.NopCloser(strings.NewReader(body)),
 	}
-	if err := m.mask(resp); err != nil {
+	if _, err := m.mask(resp, nil); err != nil {
 		return "", err
 	}
+	defer resp.Body.Close()
 	out, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", err
@@ -120,18 +126,25 @@ func TestMaskingJSONThatDoesNotParseAsText(t *testing.T) {
 	}
 }
 
-// Key rules don't apply to text, so text holding a ruled key is refused, such as JSON with NaN, which Python writes
-// and reads but Go refuses.
-func TestMaskingRefusesTextHoldingARuledKey(t *testing.T) {
+// Text holding a ruled key written as a JSON key has the value after it masked, such as JSON with NaN, which Python
+// writes and reads but Go refuses, or an issue body quoting a config.
+func TestMaskingTheValueAfterARuledKeyInText(t *testing.T) {
 	m := testMasker(t, nil, []string{"serial"})
-	for _, body := range []string{
-		`{"ip": "10.0.0.1", "Serial" : "C02X",`,
-		`{"serial":"C02X","score":NaN}`,
-		"{\"serial\":\"C02X\",}",
-		`{"text":"{\"serial\":\"C02X\",\"score\":NaN}"}`,
-	} {
-		if _, err := maskedBody(t, m, "application/json", body); !errors.Is(err, errResponseUnmaskable) {
-			t.Fatalf("%q: got %v, want errResponseUnmaskable", body, err)
+	cases := map[string]string{
+		`{"ip": "10.0.0.1", "Serial" : "C02X",`:              `{"ip": "10.0.0.1", "Serial" : "[MASKED]",`,
+		`{"serial":"C02X","score":NaN}`:                      `{"serial":"[MASKED]","score":NaN}`,
+		`{"serial":NaN,"score":1}`:                           `{"serial":"[MASKED]","score":1}`,
+		"{\"serial\":\"C02X\",}":                             "{\"serial\":\"[MASKED]\",}",
+		`{"serial":"C0\"2X","n":NaN}`:                        `{"serial":"[MASKED]","n":NaN}`,
+		`{"text":"{\"serial\":\"C02X\",\"score\":NaN}"}`:     `{"text":"{\"serial\":\"[MASKED]\",\"score\":NaN}"}`,
+		`{"text":"I set \"serial\": \"C02X\" in my config"}`: `{"text":"I set \"serial\": \"[MASKED]\" in my config"}`,
+		// Cut off before its closing quote, so everything after the key is hidden.
+		`{"serial":"C02X, and more`: `{"serial":"[MASKED]"`,
+	}
+	for body, want := range cases {
+		got, err := maskedBody(t, m, "application/json", body)
+		if err != nil || got != want {
+			t.Fatalf("%q: got %q, %v, want %q", body, got, err, want)
 		}
 	}
 	got, err := maskedBody(t, m, "text/plain", "the serial is on the box")
@@ -140,12 +153,41 @@ func TestMaskingRefusesTextHoldingARuledKey(t *testing.T) {
 	}
 }
 
+// Text gives no safe way to find where an object or an array ends.
+func TestMaskingRefusesTextWithAnObjectAfterARuledKey(t *testing.T) {
+	m := testMasker(t, nil, []string{"serial"})
+	for _, body := range []string{`{"serial":{"vendor":"x"},"n":NaN}`, `{"serial": ["C02X"],"n":NaN}`} {
+		if _, err := maskedBody(t, m, "application/json", body); !errors.Is(err, errResponseUnmaskable) {
+			t.Fatalf("%q: got %v, want errResponseUnmaskable", body, err)
+		}
+	}
+}
+
 func TestMaskingPassesBinaryThrough(t *testing.T) {
 	m := testMasker(t, []string{`\d+`}, nil)
-	for _, contentType := range []string{"image/png", "application/octet-stream", "application/pdf"} {
+	for _, contentType := range []string{"image/png", "application/pdf"} {
 		got, err := maskedBody(t, m, contentType, "123")
 		if err != nil || got != "123" {
 			t.Fatalf("%s: got %q, %v, want it unchanged", contentType, got, err)
+		}
+	}
+	// Labelled as a type that may or may not be text, so the bytes decide.
+	xlsx := "PK\x03\x04\x14\x00\x06\x00\x08\x00\x00\x00!\x00 123 [Content_Types].xml"
+	sqlite := "SQLite format 3\x00\x10\x00\x01\x01 123"
+	for contentType, body := range map[string]string{
+		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": xlsx,
+		"application/octet-stream": sqlite,
+		"binary/octet-stream":      "\xd0\xcf\x11\xe0 123",
+	} {
+		got, err := maskedBody(t, m, contentType, body)
+		if err != nil || got != body {
+			t.Fatalf("%s: got %q, %v, want it unchanged", contentType, got, err)
+		}
+	}
+	for _, contentType := range []string{"application/octet-stream", "application/vnd.custom", "", "nonsense"} {
+		got, err := maskedBody(t, m, contentType, `{"n":123}`)
+		if err != nil || got != `{"n":"[MASKED]"}` {
+			t.Fatalf("%q holding JSON: got %q, %v, want it masked", contentType, got, err)
 		}
 	}
 	got, _ := maskedBody(t, m, "image/svg+xml", "<svg>123</svg>")
@@ -176,7 +218,7 @@ func TestMaskingRefusesAPartialResponse(t *testing.T) {
 		Header:     http.Header{"Content-Type": {"text/plain"}},
 		Body:       io.NopCloser(strings.NewReader("SN-4")),
 	}
-	if err := m.mask(resp); !errors.Is(err, errResponseUnmaskable) {
+	if _, err := m.mask(resp, nil); !errors.Is(err, errResponseUnmaskable) {
 		t.Fatalf("got %v, want errResponseUnmaskable", err)
 	}
 }
@@ -187,7 +229,7 @@ func TestMaskingRefusesWhatItCannotMask(t *testing.T) {
 		Header: http.Header{"Content-Type": {"text/plain"}, "Content-Encoding": {"br"}},
 		Body:   io.NopCloser(strings.NewReader("x")),
 	}
-	if err := m.mask(encoded); !errors.Is(err, errResponseUnmaskable) {
+	if _, err := m.mask(encoded, nil); !errors.Is(err, errResponseUnmaskable) {
 		t.Fatalf("an encoded body: got %v, want errResponseUnmaskable", err)
 	}
 	if _, err := maskedBody(t, m, "text/plain", strings.Repeat("a", maxMaskedBody+1)); !errors.Is(err, errResponseUnmaskable) {
@@ -201,7 +243,7 @@ func TestMaskingLeavesTheUpstreamEncodingOutOfTheError(t *testing.T) {
 		Header: http.Header{"Content-Type": {"text/plain"}, "Content-Encoding": {"injected-text"}},
 		Body:   io.NopCloser(strings.NewReader("x")),
 	}
-	if err := m.mask(resp); err == nil || strings.Contains(err.Error(), "injected-text") {
+	if _, err := m.mask(resp, nil); err == nil || strings.Contains(err.Error(), "injected-text") {
 		t.Fatalf("got %v, want an error without the encoding", err)
 	}
 }
@@ -344,9 +386,10 @@ func TestMaskingTextOfNumbersAsText(t *testing.T) {
 			t.Fatalf("%q: got %q, want %q", body, got, want)
 		}
 	}
-	// Text, but with a ruled key the text masking would skip.
-	if _, err := maskedBody(t, m, "text/plain", "202 555 0123 {\"serial\":\"C02X\"}"); !errors.Is(err, errResponseUnmaskable) {
-		t.Fatalf("got %v, want errResponseUnmaskable", err)
+	// Text, with a ruled key whose value is masked as text.
+	got, err := maskedBody(t, m, "text/plain", "202 555 0123 {\"serial\":\"C02X\"}")
+	if want := "[MASKED] {\"serial\":\"[MASKED]\"}"; err != nil || got != want {
+		t.Fatalf("got %q, %v, want %q", got, err, want)
 	}
 }
 
@@ -360,9 +403,10 @@ func TestMaskingPrettyPrintedJSON(t *testing.T) {
 	if want := `{"userId":1042,"profile":{"email":"[MASKED]","ip":"[MASKED]"},"lastLogin":null}` + "\n"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
-	// Several pretty-printed values aren't one to a line, so they are text, and the ruled key refuses them.
-	if _, err := maskedBody(t, m, "application/json", body+body); !errors.Is(err, errResponseUnmaskable) {
-		t.Fatalf("got %v, want errResponseUnmaskable", err)
+	// Several pretty-printed values aren't one to a line, so they are text, and the ruled key's value is masked as text.
+	got, err = maskedBody(t, m, "application/json", body+body)
+	if err != nil || strings.Contains(got, "alex@example.com") || strings.Contains(got, "10.0.0.1") {
+		t.Fatalf("got %q, %v, want every email and address masked", got, err)
 	}
 }
 
@@ -445,7 +489,7 @@ func TestMaskingHandsOnEachEventBeforeTheStreamEnds(t *testing.T) {
 	m := testMasker(t, []string{testIPv4Pattern}, nil)
 	pr, pw := io.Pipe()
 	resp := &http.Response{Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: pr}
-	if err := m.mask(resp); err != nil {
+	if _, err := m.mask(resp, nil); err != nil {
 		t.Fatal(err)
 	}
 	go func() { _, _ = pw.Write([]byte("data: 10.0.0.1\n\n")) }()
@@ -545,5 +589,269 @@ func TestAnUnmaskableResponseNeverReachesTheAgent(t *testing.T) {
 	}
 	if got := decodeProxyError(t, body); got.Error != errorCodeResponseUnmaskable {
 		t.Fatalf("got code %q, want %q", got.Error, errorCodeResponseUnmaskable)
+	}
+}
+
+const testEmailPattern = `[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`
+
+func TestMaskingCardNumbersNeedAValidChecksum(t *testing.T) {
+	m, err := newResponseMasker(&api.AgentVaultResponseMasking{CardNumbers: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]string{
+		"card 4111 1111 1111 1111 ok":          "card [MASKED] ok",
+		"amex 3782 822463 10005":               "amex [MASKED]",
+		"visa 4222222222222":                   "visa [MASKED]",
+		`{"user_id":"4111111111111112"}`:       `{"user_id":"4111111111111112"}`,
+		`{"snowflake":"452378920031027210"}`:   `{"snowflake":"452378920031027210"}`,
+		`{"card":"5555-5555-5555-4444","n":1}`: `{"card":"[MASKED]","n":1}`,
+	}
+	for body, want := range cases {
+		got, err := maskedBody(t, m, "application/json", body)
+		if err != nil || got != want {
+			t.Fatalf("%q: got %q, %v, want %q", body, got, err, want)
+		}
+	}
+}
+
+func TestMaskingLeavesWhatAnMCPClientSendsBackAsSent(t *testing.T) {
+	m := testMasker(t, []string{testIPv4Pattern, `\d{6}`}, []string{"email", "name"})
+	m.jsonRPC = true
+	cases := map[string]string{
+		// A tool's name and schema are what the client calls and validates against; its description is masked.
+		`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"find_user","description":"Looks up 10.0.0.1","inputSchema":{"type":"object","properties":{"email":{"type":"string"}}}}],"nextCursor":"c-123456"}}`: `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"find_user","description":"Looks up [MASKED]","inputSchema":{"type":"object","properties":{"email":{"type":"string"}}}}],"nextCursor":"c-123456"}}`,
+		`{"jsonrpc":"2.0","id":2,"result":{"resources":[{"uri":"postgres://10.0.0.1/db","name":"db on 10.0.0.1"}]}}`:                                                                                            `{"jsonrpc":"2.0","id":2,"result":{"resources":[{"uri":"postgres://10.0.0.1/db","name":"[MASKED]"}]}}`,
+		`{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"email\":\"a@b.co\",\"ip\":\"10.0.0.1\"}"}],"isError":false}}`:                                                                   `{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"email\":\"[MASKED]\",\"ip\":\"[MASKED]\"}"}],"isError":false}}`,
+		`{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"t-123456","progress":123456,"message":"at 10.0.0.1"}}`:                                                                   `{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"t-123456","progress":123456,"message":"at [MASKED]"}}`,
+		`{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"srv","version":"1.123456"}}}`:                                                       `{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"srv","version":"1.123456"}}}`,
+		`[{"jsonrpc":"2.0","id":4,"result":{"prompts":[{"name":"greet","arguments":[{"name":"email","description":"for 10.0.0.1"}]}]}}]`:                                                                        `[{"jsonrpc":"2.0","id":4,"result":{"prompts":[{"name":"greet","arguments":[{"name":"email","description":"for [MASKED]"}]}]}}]`,
+		`{"jsonrpc":"2.0","id":5,"error":{"code":-123456,"message":"no route to 10.0.0.1"}}`:                                                                                                                    `{"jsonrpc":"2.0","id":5,"error":{"code":-123456,"message":"no route to [MASKED]"}}`,
+	}
+	for body, want := range cases {
+		got, err := maskedBody(t, m, "application/json", body)
+		if err != nil || got != want {
+			t.Fatalf("%s:\ngot  %s, %v\nwant %s", body, got, err, want)
+		}
+	}
+	// An HTTP service's JSON has no protocol fields.
+	m.jsonRPC = false
+	got, _ := maskedBody(t, m, "application/json", `{"tools":[{"name":"find_user"}]}`)
+	if want := `{"tools":[{"name":"[MASKED]"}]}`; got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+}
+
+func TestMaskingLeavesAnMCPStreamsResumeFieldsAsSent(t *testing.T) {
+	m := testMasker(t, []string{testIPv4Pattern, `\d{6}`}, nil)
+	m.jsonRPC = true
+	endpoint := "event: endpoint\ndata: http://10.0.0.1:8080/messages?session=123456\n\n"
+	stream := endpoint + "id: 1765432100000_10.0.0.1\nevent: message\nretry: 300000\n" +
+		`data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"10.0.0.2"}]}}` + "\n\n"
+	want := endpoint + "id: 1765432100000_10.0.0.1\nevent: message\nretry: 300000\n" +
+		`data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[MASKED]"}]}}` + "\n\n"
+	got, err := maskedBody(t, m, "text/event-stream", stream)
+	if err != nil || got != want {
+		t.Fatalf("got  %q, %v\nwant %q", got, err, want)
+	}
+}
+
+func TestMaskingAnswersAnMCPRequestWhoseStreamedReplyCannotBeMasked(t *testing.T) {
+	m := testMasker(t, nil, []string{"password"})
+	m.jsonRPC = true
+	deep := strings.Repeat("[", maxMaskedJSONDepth+1) + `{"password":"hunter2"}` + strings.Repeat("]", maxMaskedJSONDepth+1)
+	requests := []jsonrpcMessage{
+		{mcpCall: mcpCall{Method: "tools/call", Tool: "fetch"}, id: json.RawMessage(`7`)},
+		{mcpCall: mcpCall{Method: "resources/read"}, id: json.RawMessage(`"r"`)},
+		{mcpCall: mcpCall{Method: "tools/call", Tool: "ping"}, id: json.RawMessage(`8`)},
+	}
+	stream := `data: {"jsonrpc":"2.0","id":8,"result":{}}` + "\n\n" + "data: " + deep + "\n\n" + "data: never\n\n"
+	resp := &http.Response{Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(stream))}
+	if _, err := m.mask(resp, requests); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("the stream should end cleanly once the requests are answered, got %v", err)
+	}
+	got := string(payload)
+	for _, want := range []string{`"id":7,"result":{"isError":true`, `"id":"r","error":{"code":-31001`, "may have acted on it"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("got %q, want it to hold %q", got, want)
+		}
+	}
+	if strings.Contains(got, "hunter2") || strings.Contains(got, "never") || strings.Count(got, `"id":8`) != 1 {
+		t.Fatalf("got %q", got)
+	}
+	if !resp.Body.(*sseMasker).withheld {
+		t.Fatal("the stream wasn't marked withheld")
+	}
+}
+
+func TestMaskingDoesNotHoldAStreamThatOpensWithAShortKeepalive(t *testing.T) {
+	m := testMasker(t, []string{testIPv4Pattern}, nil)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	resp := &http.Response{Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: pr}
+	if _, err := m.mask(resp, nil); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = pw.Write([]byte(":\n")) }()
+	lines := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(resp.Body).ReadString('\n')
+		lines <- line
+	}()
+	select {
+	case line := <-lines:
+		if line != ":\n" {
+			t.Fatalf("got %q", line)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the keepalive was held back waiting for a third byte")
+	}
+}
+
+func TestMaskingTheLastEventOfAStreamWithoutABlankLine(t *testing.T) {
+	m := testMasker(t, []string{testIPv4Pattern}, nil)
+	got, err := maskedBody(t, m, "text/event-stream", "data: ok\n\ndata: 10.0.0.1")
+	if want := "data: ok\n\ndata: [MASKED]\n"; err != nil || got != want {
+		t.Fatalf("got %q, %v, want %q", got, err, want)
+	}
+}
+
+func TestMaskingSetsTheContentLengthOfWhatItRewrote(t *testing.T) {
+	m := testMasker(t, []string{testIPv4Pattern}, nil)
+	body := `{"ip":"10.0.0.1","n":1}`
+	resp := &http.Response{
+		Header:        http.Header{"Content-Type": {"application/json"}, "Content-Length": {strconv.Itoa(len(body))}},
+		ContentLength: int64(len(body)),
+		Body:          io.NopCloser(strings.NewReader(body)),
+	}
+	if _, err := m.mask(resp, nil); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(out) != `{"ip":"[MASKED]","n":1}` || resp.ContentLength != int64(len(out)) || resp.Header.Get("Content-Length") != strconv.Itoa(len(out)) {
+		t.Fatalf("got %q, length %d, header %q", out, resp.ContentLength, resp.Header.Get("Content-Length"))
+	}
+}
+
+// A pattern, unlike a key rule, can't be applied to JSON text still escaped inside a string, so the depth refusal is
+// what keeps it from passing.
+func TestMaskingRefusesAnEmailInJSONNestedInTooManyStrings(t *testing.T) {
+	m := testMasker(t, []string{testEmailPattern}, nil)
+	doc := `{"email":"bob@acme.com"}`
+	for range maxNestedJSONStrings + 1 {
+		encoded, _ := encodeJSON(doc)
+		doc = `{"text":` + string(encoded) + `}`
+	}
+	if _, err := maskedBody(t, m, "application/json", doc); !errors.Is(err, errResponseUnmaskable) {
+		t.Fatalf("got %v, want errResponseUnmaskable", err)
+	}
+}
+
+func TestMaskingSaysWhetherItRan(t *testing.T) {
+	m := testMasker(t, []string{`\d+`}, nil)
+	for contentType, want := range map[string]bool{"image/png": false, "text/plain": true, "text/event-stream": true} {
+		resp := &http.Response{Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(strings.NewReader("123"))}
+		applied, err := m.mask(resp, nil)
+		_ = resp.Body.Close()
+		if err != nil || applied != want {
+			t.Fatalf("%s: got %v, %v, want %v", contentType, applied, err, want)
+		}
+	}
+}
+
+func TestMaskingWaitsForMemoryAndGivesItBack(t *testing.T) {
+	m := testMasker(t, []string{testIPv4Pattern}, nil)
+	if !maskBodyBudget.TryAcquire(maskBodyBudgetBytes) {
+		t.Fatal("the masking budget isn't free at the start")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	busy := &http.Response{
+		Request:       httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx),
+		Header:        http.Header{"Content-Type": {"text/plain"}},
+		ContentLength: -1,
+		Body:          io.NopCloser(strings.NewReader("10.0.0.1")),
+	}
+	_, err := m.mask(busy, nil)
+	maskBodyBudget.Release(maskBodyBudgetBytes)
+	if !errors.Is(err, errResponseUnmaskable) || !strings.Contains(err.Error(), "busy") {
+		t.Fatalf("got %v, want a busy refusal", err)
+	}
+
+	for _, length := range []int64{-1, 1 << 20} {
+		resp := &http.Response{
+			Header:        http.Header{"Content-Type": {"text/plain"}},
+			ContentLength: length,
+			Body:          io.NopCloser(strings.NewReader(strings.Repeat("a", 1<<20))),
+		}
+		if _, err := m.mask(resp, nil); err != nil {
+			t.Fatal(err)
+		}
+		if maskBodyBudget.TryAcquire(maskBodyBudgetBytes) {
+			t.Fatalf("length %d: a masked body gave its budget back before it was closed", length)
+		}
+		_ = resp.Body.Close()
+		if !maskBodyBudget.TryAcquire(maskBodyBudgetBytes) {
+			t.Fatalf("length %d: closing a masked body didn't give its budget back", length)
+		}
+		maskBodyBudget.Release(maskBodyBudgetBytes)
+	}
+}
+
+// The upstream ran the request, so a withheld answer is counted, and its session log record says it was withheld
+// rather than never sent.
+func TestAWithheldResponseIsCountedAndRecorded(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Encoding", "br")
+		_, _ = w.Write([]byte("10.0.0.1"))
+	}))
+	t.Cleanup(upstream.Close)
+	upstreamURL, _ := url.Parse(upstream.URL)
+	host := "127.0.0.1:" + upstreamURL.Port()
+
+	svc := policyService(host, nil, nil, nil, nil)
+	svc.credential = credential{kind: credentialBearer, headerPrefix: "Bearer", value: []byte("real-token")}
+	svc.masking = testMasker(t, []string{testIPv4Pattern}, nil)
+	ps, client := newTLSProxy(t, upstream, grantingResolver{services: []*resolvedService{svc}})
+	ps.sessionLogs = newSessionLogRecorder("proxy-1", &fakeShipper{})
+	ps.usage = newUsageReporter((&recordingSender{}).send, (&recordingSender{}).send)
+
+	status, body := do(t, client, http.MethodPost, "https://"+host+"/issues", "{}")
+	if status != http.StatusBadGateway || !strings.Contains(decodeProxyError(t, body).Hint, "may have acted on it") {
+		t.Fatalf("got %d %s", status, body)
+	}
+	if rec := drainOneRecord(t, ps.sessionLogs); !rec.Withheld || rec.Decision != decisionBlocked {
+		t.Fatalf("record = %s", recordJSON(t, rec))
+	}
+	if got := ps.usage.brokered.Load(); got != 1 {
+		t.Fatalf("a withheld response counted %d times, want 1", got)
+	}
+}
+
+// The meter reads the upstream's body before masking, so a rule that hides the model or a token count doesn't stop
+// the session log recording the call.
+func TestAnLLMCallIsMeteredBeforeItIsMasked(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, anthropicStream)
+	}))
+	defer upstream.Close()
+	svc := policyService("api.anthropic.com", nil, nil, nil, nil)
+	svc.masking = testMasker(t, []string{`\b\d{3,4}\b`}, []string{"model"})
+	p := newLLMProxy(t, upstream, grantingResolver{services: []*resolvedService{svc}})
+
+	resp, payload := p.connectPost(t, "api.anthropic.com", "/v1/messages", `{"stream":true}`)
+	if resp.StatusCode != http.StatusOK || bytes.Contains(payload, []byte("claude-opus-5-5")) {
+		t.Fatalf("status %d: %s", resp.StatusCode, payload)
+	}
+	rec := waitForRecords(t, p.log, 1)[0]
+	if rec.LLM == nil || len(rec.LLM.Calls) != 1 || rec.LLM.Calls[0].Model != "claude-opus-5-5" || rec.LLM.Calls[0].InputTokens != 2000 {
+		t.Fatalf("record llm %+v", rec.LLM)
 	}
 }

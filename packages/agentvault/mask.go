@@ -3,6 +3,7 @@ package agentvault
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,19 +11,26 @@ import (
 	"mime"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/rs/zerolog/log"
+	"golang.org/x/sync/semaphore"
 )
 
-// What masking promises: values as an API normally sends them are hidden, whether in raw text or in JSON values after
-// decoding, and a response the proxy can't read (too large, compressed in a way Go doesn't decode, JSON too deep, or
-// a JSON key rule it can't apply) is refused rather than passed on. It doesn't decode other encodings (HTML entities,
-// URL encoding, base64), join a value split across fields or lines, or stop an upstream or an agent working to get
-// around it, such as by asking the API for another format. It is a guardrail, not a security boundary.
+// What masking promises: values as an API normally sends them in a text response are hidden, whether in raw text or
+// in JSON values after decoding, and a text response the proxy can't read (too large, compressed in a way Go doesn't
+// decode, JSON too deep, or a JSON key rule it can't apply) is refused rather than passed on. It doesn't mask a
+// response labelled as another type whose bytes aren't text, decode other encodings (HTML entities, URL encoding,
+// base64, UTF-16), join a value split across fields or lines, touch what an MCP client sends back or checks (see
+// mcpBodyShape), or stop an upstream or an agent working to get around it, such as by asking the API for another
+// format. It is a guardrail, not a security boundary.
 
 // Sent in resolve's capabilities. Infisical refuses a masked service to a proxy that doesn't send it, so a proxy
 // that can't mask never forwards a masked service's responses.
@@ -37,17 +45,33 @@ const (
 	maxMaskedJSONDepth = 512
 	// How deep JSON held in a string value is opened, as an MCP tool result holds its output.
 	maxNestedJSONStrings = 4
+
+	// What every masked response held at once may add up to, so parallel large responses wait their turn rather than
+	// run the proxy out of memory: masking a body takes several times its size.
+	maskBodyBudgetBytes = 64 << 20
+	maskBodyBudgetWait  = 10 * time.Second
+	// A body without a Content-Length takes the budget in steps as it is read, and gives back what it didn't use.
+	maskBodyBudgetStep = 256 << 10
+	// How much of a body labelled with a type that may or may not be text is read to tell which it is.
+	maskSniffLen = 512
 )
+
+var maskBodyBudget = semaphore.NewWeighted(maskBodyBudgetBytes)
 
 var errResponseUnmaskable = errors.New("so the proxy can't mask it")
 
+// Finds the spans to replace. *regexp.Regexp is one.
+type maskMatcher interface {
+	FindAllIndex(b []byte, n int) [][]int
+}
+
 type responseMasker struct {
-	patterns []*regexp.Regexp
+	matchers []maskMatcher
 	// Lowercased, since keys are matched without case.
 	jsonKeys map[string]bool
-	// Any of jsonKeys written as a JSON key, in any case. Nil without key rules.
+	// Any of jsonKeys written as a JSON key, with the space after its colon, in any case. Nil without key rules.
 	ruledKey *regexp.Regexp
-	// The service is an MCP server, so its JSON is JSON-RPC, whose envelope is left as sent.
+	// The service is an MCP server, so its JSON is JSON-RPC, and what a client sends back or checks is left as sent.
 	jsonRPC bool
 }
 
@@ -58,12 +82,16 @@ func newResponseMasker(wire *api.AgentVaultResponseMasking) (*responseMasker, er
 		return nil, nil
 	}
 	m := &responseMasker{jsonKeys: make(map[string]bool, len(wire.JSONKeys))}
-	for i, pattern := range wire.Patterns {
+	for _, pattern := range wire.Patterns {
 		re, err := regexp.Compile(pattern)
 		if err != nil {
-			return nil, fmt.Errorf("masking pattern %d doesn't compile: %w", i+1, err)
+			// The pattern rather than its position, since presets arrive expanded ahead of the admin's own patterns.
+			return nil, fmt.Errorf("masking pattern %q doesn't compile: %w", pattern, err)
 		}
-		m.patterns = append(m.patterns, re)
+		m.matchers = append(m.matchers, re)
+	}
+	if wire.CardNumbers {
+		m.matchers = append(m.matchers, cardNumbers{})
 	}
 	quoted := make([]string, 0, len(wire.JSONKeys))
 	for _, key := range wire.JSONKeys {
@@ -71,15 +99,56 @@ func newResponseMasker(wire *api.AgentVaultResponseMasking) (*responseMasker, er
 		quoted = append(quoted, regexp.QuoteMeta(key))
 	}
 	if len(quoted) > 0 {
-		m.ruledKey = regexp.MustCompile(`(?i)"(?:` + strings.Join(quoted, "|") + `)"\s*:`)
+		m.ruledKey = regexp.MustCompile(`(?i)"(?:` + strings.Join(quoted, "|") + `)"\s*:\s*`)
 	}
 	return m, nil
 }
 
+// Card brands' prefixes, 13 to 19 digits in groups of four, and American Express's 4-6-5. Only a number that passes
+// the Luhn checksum is masked, so most other long digit runs, such as Discord or Twitter ids, stay visible.
+var cardNumberPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`\b(?:4\d{3}|5[1-5]\d{2}|2[2-7]\d{2}|3(?:0[0-5]\d|[4-9]\d{2})|6(?:011|2\d{2}|4[4-9]\d|5\d{2}))(?:[ -]?\d{4}){2}[ -]?\d{1,4}(?:[ -]?\d{1,3})?\b`),
+	regexp.MustCompile(`\b3[47]\d{2}[ -]?\d{6}[ -]?\d{5}\b`),
+}
+
+type cardNumbers struct{}
+
+func (cardNumbers) FindAllIndex(b []byte, n int) [][]int {
+	var valid [][]int
+	for _, re := range cardNumberPatterns {
+		for _, loc := range re.FindAllIndex(b, n) {
+			if luhnValid(b[loc[0]:loc[1]]) {
+				valid = append(valid, loc)
+			}
+		}
+	}
+	return valid
+}
+
+func luhnValid(number []byte) bool {
+	sum, digits := 0, 0
+	for _, c := range slices.Backward(number) {
+		if c < '0' || c > '9' {
+			continue
+		}
+		digit := int(c - '0')
+		if digits%2 == 1 {
+			if digit *= 2; digit > 9 {
+				digit -= 9
+			}
+		}
+		sum += digit
+		digits++
+	}
+	return sum%10 == 0
+}
+
 // The service's masker, or that it must be refused: rules the server couldn't read, patterns that don't compile here,
-// or rules on a database or SSH service, whose traffic this proxy doesn't mask.
+// or rules on a database or SSH service, whose traffic this proxy doesn't mask. The reason goes to the log, since the
+// agent can't act on it.
 func toResponseMasker(wire api.AgentVaultService, kind string) (*responseMasker, bool) {
 	if wire.ResponseMaskingUnavailable {
+		log.Warn().Str("service", wire.Name).Msg("agent-vault: Infisical couldn't read the service's response masking rules, refusing it")
 		return nil, true
 	}
 	if wire.ResponseMasking != nil && isNativeKind(kind) {
@@ -97,73 +166,206 @@ func toResponseMasker(wire api.AgentVaultService, kind string) (*responseMasker,
 	return masker, false
 }
 
+// The agent can't fix the rules, so it is only told to involve an admin. toResponseMasker logs why.
 func errResponseMaskingUnavailable(svc *resolvedService) error {
-	return fmt.Errorf("service %q: %w. Its response masking rules can't be applied, so its requests are refused until an admin saves them again in Infisical Agent Vault.", svc.name, errPolicyBlocked)
+	return fmt.Errorf("service %q can't be used right now: %w. Ask your user to have an admin check this service in Infisical Agent Vault.", svc.name, errPolicyBlocked)
 }
 
 // Rewrites the response so its body reaches the agent masked, or returns an error wrapping errResponseUnmaskable when
-// it can't. Declared binary content passes through. The caller closes the body on an error.
-func (m *responseMasker) mask(resp *http.Response) error {
+// it can't. applied is false when the body passed through untouched because it isn't text. requests are the calls of
+// the POST this answers that carry an id, so an event stream whose reply can't be masked can answer them with an error
+// instead. The caller closes the body on an error.
+func (m *responseMasker) mask(resp *http.Response, requests []jsonrpcMessage) (applied bool, err error) {
 	if resp.Body == nil || resp.Body == http.NoBody {
-		return nil
+		return false, nil
 	}
 	// The proxy drops the agent's Range, so a partial response is one the server sent unasked, and part of a value
 	// matches no rule.
 	if resp.StatusCode == http.StatusPartialContent {
-		return fmt.Errorf("the response holds only part of the content, %w", errResponseUnmaskable)
+		return false, fmt.Errorf("the response holds only part of the content, %w", errResponseUnmaskable)
 	}
 	// The proxy drops the agent's Accept-Encoding for a masked service, so Go asks for gzip and decodes it. Anything
 	// still encoded is one the server sent unasked. The encoding is left out of the message, since the upstream wrote it.
 	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
-		return fmt.Errorf("the response is compressed in a format the proxy can't decode, %w", errResponseUnmaskable)
+		return false, fmt.Errorf("the response is compressed in a format the proxy can't decode, %w", errResponseUnmaskable)
 	}
 	// A Content-Type that doesn't parse is masked like one that's missing.
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if mediaType == "text/event-stream" {
-		resp.Body = &sseMasker{upstream: resp.Body, src: bufio.NewReader(resp.Body), masker: m}
+	var src io.Reader = resp.Body
+	switch {
+	case mediaType == "text/event-stream":
+		resp.Body = &sseMasker{upstream: resp.Body, src: bufio.NewReader(resp.Body), masker: m, pending: requests}
 		resp.Header.Del("Content-Length")
 		resp.ContentLength = -1
-		return nil
-	}
-	if isBinaryMediaType(mediaType) {
-		return nil
+		return true, nil
+	case mediaType == "" || isTextMediaType(mediaType):
+	case isBinaryMediaType(mediaType):
+		return false, nil
+	default:
+		// Another type may be text all the same, such as JSON sent as application/octet-stream, so its first bytes
+		// decide. A file format nearly always has a NUL or a byte that isn't UTF-8 there.
+		sniffed := bufio.NewReaderSize(resp.Body, maskSniffLen)
+		head, err := sniffed.Peek(maskSniffLen)
+		if err != nil && err != io.EOF {
+			return false, err
+		}
+		if !looksLikeText(head, err == io.EOF) {
+			resp.Body = rechainedBody{Reader: sniffed, Closer: resp.Body}
+			return false, nil
+		}
+		src = sniffed
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMaskedBody+1))
+	body, held, err := readMaskedBody(resp.Request, src, resp.ContentLength)
 	if err != nil {
-		return err
-	}
-	if len(body) > maxMaskedBody {
-		return fmt.Errorf("the response is larger than %d MiB, %w", maxMaskedBody>>20, errResponseUnmaskable)
+		return false, err
 	}
 	_ = resp.Body.Close()
 	// A body that isn't valid UTF-8 is masked too: one stray byte can sit in a listing of ASCII values the rules hide,
 	// and Go reads an invalid sequence as U+FFFD, so the rules still find the text around it.
 	masked, changed, err := m.maskDocument(body, 0)
 	if err != nil {
-		return err
+		maskBodyBudget.Release(held)
+		return false, err
 	}
 	if changed {
 		body = masked
 	}
-	resp.Body = io.NopCloser(bytes.NewReader(body))
+	resp.Body = &budgetedBody{Reader: bytes.NewReader(body), held: held}
 	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 	resp.ContentLength = int64(len(body))
+	return true, nil
+}
+
+// Reads a body to mask, taking its size from maskBodyBudget first, and returns how much it holds of it. The budget is
+// given back on an error, and otherwise when the body handed on is closed.
+func readMaskedBody(req *http.Request, body io.Reader, contentLength int64) ([]byte, int64, error) {
+	ctx := context.Background()
+	if req != nil {
+		ctx = req.Context()
+	}
+	var held int64
+	take := func(n int64) error {
+		wait, cancel := context.WithTimeout(ctx, maskBodyBudgetWait)
+		defer cancel()
+		if err := maskBodyBudget.Acquire(wait, n); err != nil {
+			maskBodyBudget.Release(held)
+			return fmt.Errorf("the proxy is busy masking other responses, %w", errResponseUnmaskable)
+		}
+		held += n
+		return nil
+	}
+	tooLarge := func() error {
+		maskBodyBudget.Release(held)
+		return fmt.Errorf("the response is larger than %d MiB, %w", maxMaskedBody>>20, errResponseUnmaskable)
+	}
+	if contentLength > maxMaskedBody {
+		return nil, 0, tooLarge()
+	}
+	// A Content-Length is taken whole up front, so two large bodies can't each hold half the budget waiting for the
+	// rest. It is only a reservation: the body is read to its end whatever it says, since a step before masking may
+	// have replaced the body.
+	if contentLength > 0 {
+		if err := take(contentLength); err != nil {
+			return nil, 0, err
+		}
+	}
+	var buf bytes.Buffer
+	for {
+		if room := held - int64(buf.Len()); room > 0 {
+			_, err := io.CopyN(&buf, body, room)
+			if buf.Len() > maxMaskedBody {
+				return nil, 0, tooLarge()
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				maskBodyBudget.Release(held)
+				return nil, 0, err
+			}
+			continue
+		}
+		// The budget taken so far is used up. More is taken only if there is more to read, so a body that filled its
+		// Content-Length exactly never waits on the budget again.
+		var next [1]byte
+		if n, err := io.ReadFull(body, next[:]); n == 0 {
+			if err == io.EOF {
+				break
+			}
+			maskBodyBudget.Release(held)
+			return nil, 0, err
+		}
+		if buf.Len() >= maxMaskedBody {
+			return nil, 0, tooLarge()
+		}
+		if err := take(maskBodyBudgetStep); err != nil {
+			return nil, 0, err
+		}
+		buf.WriteByte(next[0])
+	}
+	unused := held - int64(buf.Len())
+	maskBodyBudget.Release(unused)
+	return buf.Bytes(), held - unused, nil
+}
+
+// A masked body, which gives its share of maskBodyBudget back once the agent has it.
+type budgetedBody struct {
+	*bytes.Reader
+	held int64
+	once sync.Once
+}
+
+func (b *budgetedBody) Close() error {
+	b.once.Do(func() { maskBodyBudget.Release(b.held) })
 	return nil
 }
 
-// Types whose bytes are not text. A +json or +xml suffix is text whatever comes before it, such as image/svg+xml.
-func isBinaryMediaType(mediaType string) bool {
-	if strings.HasSuffix(mediaType, "+json") || strings.HasSuffix(mediaType, "+xml") {
+// No NUL and valid UTF-8, allowing a character cut off at the end of what was read when there is more to come.
+func looksLikeText(head []byte, complete bool) bool {
+	if bytes.IndexByte(head, 0) >= 0 {
 		return false
 	}
+	for len(head) > 0 {
+		r, size := utf8.DecodeRune(head)
+		if r == utf8.RuneError && size <= 1 {
+			return !complete && !utf8.FullRune(head)
+		}
+		head = head[size:]
+	}
+	return true
+}
+
+// Types that are text, and so are masked.
+func isTextMediaType(mediaType string) bool {
+	if strings.HasPrefix(mediaType, "text/") {
+		return true
+	}
+	for _, suffix := range []string{"+json", "+xml", "+yaml"} {
+		if strings.HasSuffix(mediaType, suffix) {
+			return true
+		}
+	}
+	switch mediaType {
+	case "application/json", "application/xml", "application/x-ndjson", "application/ndjson", "application/jsonl",
+		"application/x-jsonlines", "application/json-seq", "application/yaml", "application/x-yaml",
+		"application/javascript", "application/x-javascript", "application/ecmascript",
+		"application/x-www-form-urlencoded", "application/graphql", "application/sql", "application/toml":
+		return true
+	}
+	return false
+}
+
+// Types whose bytes are never text, which pass through without being read first, so a stream of them keeps
+// streaming.
+func isBinaryMediaType(mediaType string) bool {
 	for _, prefix := range []string{"image/", "audio/", "video/", "font/", "application/grpc"} {
 		if strings.HasPrefix(mediaType, prefix) {
 			return true
 		}
 	}
 	switch mediaType {
-	case "application/octet-stream", "application/pdf", "application/zip", "application/gzip", "application/x-gzip",
+	case "application/pdf", "application/zip", "application/gzip", "application/x-gzip",
 		"application/x-tar", "application/x-bzip2", "application/x-7z-compressed", "application/wasm",
 		"application/protobuf", "application/x-protobuf":
 		return true
@@ -186,14 +388,71 @@ func (m *responseMasker) maskDocument(text []byte, nesting int) ([]byte, bool, e
 	return m.maskAsText(text)
 }
 
-// Key rules don't apply to text, so text holding a ruled key written as a JSON key is refused: it is most likely JSON
-// that wasn't taken as JSON, such as JSON with NaN, which Go refuses and Python writes and reads.
 func (m *responseMasker) maskAsText(text []byte) ([]byte, bool, error) {
-	if m.ruledKey != nil && m.ruledKey.Match(text) {
-		return nil, false, fmt.Errorf("it holds a masked JSON key but isn't JSON the proxy can read, %w", errResponseUnmaskable)
+	keyed, keyChanged, err := m.maskRuledKeyValues(text)
+	if err != nil {
+		return nil, false, err
 	}
-	masked, changed := m.maskText(text)
-	return masked, changed, nil
+	masked, changed := m.maskText(keyed)
+	return masked, keyChanged || changed, nil
+}
+
+// A ruled key written as a JSON key in text, as in JSON the proxy couldn't read (such as JSON with NaN, which Go
+// refuses and Python writes and reads) or a message quoting a config, has the value after it masked: a string, or a
+// single token such as a number or NaN. An object or an array refuses the text, since text gives no safe way to find
+// where it ends. A string cut off before its closing quote is masked to the end of the text.
+func (m *responseMasker) maskRuledKeyValues(text []byte) ([]byte, bool, error) {
+	if m.ruledKey == nil {
+		return text, false, nil
+	}
+	var out []byte
+	last := 0
+	for _, loc := range m.ruledKey.FindAllIndex(text, -1) {
+		// A key inside a value already masked.
+		if loc[0] < last {
+			continue
+		}
+		start := loc[1]
+		end, err := ruledValueEnd(text, start)
+		if err != nil {
+			return nil, false, err
+		}
+		if end == start {
+			continue
+		}
+		out = append(out, text[last:start]...)
+		out = append(out, `"`+maskedValue+`"`...)
+		last = end
+	}
+	if out == nil {
+		return text, false, nil
+	}
+	return append(out, text[last:]...), true, nil
+}
+
+func ruledValueEnd(text []byte, start int) (int, error) {
+	if start >= len(text) {
+		return start, nil
+	}
+	switch text[start] {
+	case '{', '[':
+		return 0, fmt.Errorf("it holds a masked JSON key whose value is an object or an array in text that isn't JSON the proxy can read, %w", errResponseUnmaskable)
+	case '"':
+		for i := start + 1; i < len(text); i++ {
+			switch text[i] {
+			case '\\':
+				i++
+			case '"':
+				return i + 1, nil
+			}
+		}
+		return len(text), nil
+	}
+	end := start
+	for end < len(text) && !bytes.ContainsRune([]byte(",}] \t\r\n"), rune(text[end])) {
+		end++
+	}
+	return end, nil
 }
 
 // Every pattern is matched against the original text and overlapping matches are replaced as one, so an earlier
@@ -201,8 +460,8 @@ func (m *responseMasker) maskAsText(text []byte) ([]byte, bool, error) {
 // replacing one would insert the marker rather than hide anything.
 func (m *responseMasker) maskText(text []byte) ([]byte, bool) {
 	var matches [][]int
-	for _, re := range m.patterns {
-		for _, loc := range re.FindAllIndex(text, -1) {
+	for _, matcher := range m.matchers {
+		for _, loc := range matcher.FindAllIndex(text, -1) {
 			if loc[0] != loc[1] {
 				matches = append(matches, loc)
 			}
@@ -227,8 +486,8 @@ func (m *responseMasker) maskText(text []byte) ([]byte, bool) {
 }
 
 func (m *responseMasker) matchesAny(text string) bool {
-	for _, re := range m.patterns {
-		for _, loc := range re.FindAllStringIndex(text, -1) {
+	for _, matcher := range m.matchers {
+		for _, loc := range matcher.FindAllIndex([]byte(text), -1) {
 			if loc[0] != loc[1] {
 				return true
 			}
@@ -263,9 +522,13 @@ func (m *responseMasker) maskJSON(data []byte, nesting int) ([]byte, bool, error
 	out.Write(data[:len(data)-len(body)])
 	values, firstIsString := 0, false
 	changed, hasContainer, spansLines, prevEnd := false, false, false, 0
+	var shape *jsonShape
+	if m.jsonRPC && nesting == 0 {
+		shape = mcpBodyShape
+	}
 	for values == 0 || dec.More() {
 		value.Reset()
-		valueChanged, err := m.copyJSONValue(dec, &value, nesting, 0, m.jsonRPC && nesting == 0)
+		valueChanged, err := m.copyJSONValue(dec, &value, nesting, 0, shape)
 		if err != nil {
 			return nil, false, err
 		}
@@ -307,9 +570,91 @@ func (m *responseMasker) maskJSON(data []byte, nesting int) ([]byte, bool, error
 	return out.Bytes(), true, nil
 }
 
-// envelope means an object here is a JSON-RPC message: the top-level value of an MCP service's response, or an entry
-// of a batch.
-func (m *responseMasker) copyJSONValue(dec *json.Decoder, out *bytes.Buffer, nesting, depth int, envelope bool) (bool, error) {
+// What an MCP client sends back or checks, which masking leaves as sent: a masked tool name, schema, URI, cursor or
+// progress token makes the client reject a whole list or ask for something that doesn't exist. Matched on the
+// message's shape, as filterToolsListMessage is, since a reply doesn't say which method it answers. Tool results,
+// resource contents and other messages are masked as usual, and a field left as sent keeps a JSON key rule's value too.
+type jsonShape struct {
+	// Fields written as sent.
+	kept map[string]bool
+	// Fields whose value has a shape of its own.
+	fields map[string]*jsonShape
+	// The shape of each entry, when the value is an array.
+	items *jsonShape
+	// A JSON-RPC message, whose jsonrpc, id and method are written as sent when they hold what JSON-RPC allows there.
+	envelope bool
+}
+
+func (s *jsonShape) field(key string) *jsonShape {
+	if s == nil {
+		return nil
+	}
+	return s.fields[key]
+}
+
+func (s *jsonShape) keeps(key string) bool {
+	return s != nil && s.kept[key]
+}
+
+func (s *jsonShape) item() *jsonShape {
+	if s == nil {
+		return nil
+	}
+	return s.items
+}
+
+func keepFields(names ...string) map[string]bool {
+	kept := make(map[string]bool, len(names))
+	for _, name := range names {
+		kept[name] = true
+	}
+	return kept
+}
+
+// The top-level value of an MCP service's response: one message, or a batch of them.
+var mcpBodyShape *jsonShape
+
+func init() {
+	// A content block, alone as in a prompt's message or in a list as in a tool result. A resource link's URI is one
+	// the client may read next.
+	content := &jsonShape{
+		kept:   keepFields("type", "uri", "mimeType", "_meta"),
+		fields: map[string]*jsonShape{"resource": {kept: keepFields("uri", "mimeType", "_meta")}},
+	}
+	content.items = content
+	result := &jsonShape{
+		// The initialize result's protocolVersion, capabilities and serverInfo, and the paging and state fields a
+		// client sends back.
+		kept: keepFields("protocolVersion", "capabilities", "serverInfo", "nextCursor", "requestState", "isError", "_meta"),
+		fields: map[string]*jsonShape{
+			"tools": {items: &jsonShape{kept: keepFields("name", "inputSchema", "outputSchema", "_meta")}},
+			"prompts": {items: &jsonShape{
+				kept:   keepFields("name", "_meta"),
+				fields: map[string]*jsonShape{"arguments": {items: &jsonShape{kept: keepFields("name", "required")}}},
+			}},
+			"resources":         {items: &jsonShape{kept: keepFields("uri", "mimeType", "_meta")}},
+			"resourceTemplates": {items: &jsonShape{kept: keepFields("uriTemplate", "mimeType", "_meta")}},
+			"contents":          {items: &jsonShape{kept: keepFields("uri", "mimeType", "_meta")}},
+			"content":           content,
+			"messages":          {items: &jsonShape{kept: keepFields("role"), fields: map[string]*jsonShape{"content": content}}},
+			"completion":        {kept: keepFields("total", "hasMore")},
+		},
+	}
+	// A request or notification from the server, such as progress, a cancellation, or an elicitation's schema.
+	params := &jsonShape{
+		kept: keepFields("progressToken", "progress", "total", "requestId", "requestedSchema", "cursor", "requestState",
+			"uri", "level", "_meta"),
+	}
+	fields := map[string]*jsonShape{
+		"result": result,
+		"params": params,
+		"error":  {kept: keepFields("code")},
+	}
+	message := &jsonShape{envelope: true, fields: fields}
+	mcpBodyShape = &jsonShape{envelope: true, fields: fields, items: message}
+}
+
+func (m *responseMasker) copyJSONValue(dec *json.Decoder, out *bytes.Buffer, nesting, depth int, shape *jsonShape) (bool, error) {
 	if depth > maxMaskedJSONDepth {
 		return false, fmt.Errorf("the JSON is nested more than %d levels deep, %w", maxMaskedJSONDepth, errResponseUnmaskable)
 	}
@@ -321,9 +666,9 @@ func (m *responseMasker) copyJSONValue(dec *json.Decoder, out *bytes.Buffer, nes
 	case json.Delim:
 		switch v {
 		case '{':
-			return m.copyJSONObject(dec, out, nesting, depth, envelope)
+			return m.copyJSONObject(dec, out, nesting, depth, shape)
 		case '[':
-			return m.copyJSONArray(dec, out, nesting, depth, envelope && depth == 0)
+			return m.copyJSONArray(dec, out, nesting, depth, shape.item())
 		}
 		return false, errors.New("unexpected JSON delimiter")
 	case string:
@@ -343,7 +688,7 @@ func (m *responseMasker) copyJSONValue(dec *json.Decoder, out *bytes.Buffer, nes
 	return false, errors.New("unexpected JSON token")
 }
 
-func (m *responseMasker) copyJSONObject(dec *json.Decoder, out *bytes.Buffer, nesting, depth int, envelope bool) (bool, error) {
+func (m *responseMasker) copyJSONObject(dec *json.Decoder, out *bytes.Buffer, nesting, depth int, shape *jsonShape) (bool, error) {
 	changed := false
 	out.WriteByte('{')
 	for first := true; dec.More(); first = false {
@@ -358,12 +703,22 @@ func (m *responseMasker) copyJSONObject(dec *json.Decoder, out *bytes.Buffer, ne
 		if !first {
 			out.WriteByte(',')
 		}
-		if envelope && jsonRPCEnvelopeKeys[key] {
+		if shape != nil && shape.envelope && jsonRPCEnvelopeKeys[key] {
 			envelopeChanged, err := m.copyJSONRPCEnvelopeValue(dec, out, key, nesting, depth)
 			if err != nil {
 				return false, err
 			}
 			changed = changed || envelopeChanged
+			continue
+		}
+		if shape.keeps(key) {
+			var raw json.RawMessage
+			if err := dec.Decode(&raw); err != nil {
+				return false, err
+			}
+			writeJSONString(out, key)
+			out.WriteByte(':')
+			out.Write(raw)
 			continue
 		}
 		// A key can itself be the value to hide, as in an object keyed by email address.
@@ -380,7 +735,7 @@ func (m *responseMasker) copyJSONObject(dec *json.Decoder, out *bytes.Buffer, ne
 			changed = true
 			continue
 		}
-		valueChanged, err := m.copyJSONValue(dec, out, nesting, depth+1, false)
+		valueChanged, err := m.copyJSONValue(dec, out, nesting, depth+1, shape.field(key))
 		if err != nil {
 			return false, err
 		}
@@ -416,17 +771,17 @@ func (m *responseMasker) copyJSONRPCEnvelopeValue(dec *json.Decoder, out *bytes.
 	}
 	sub := json.NewDecoder(bytes.NewReader(raw))
 	sub.UseNumber()
-	return m.copyJSONValue(sub, out, nesting, depth+1, false)
+	return m.copyJSONValue(sub, out, nesting, depth+1, nil)
 }
 
-func (m *responseMasker) copyJSONArray(dec *json.Decoder, out *bytes.Buffer, nesting, depth int, batch bool) (bool, error) {
+func (m *responseMasker) copyJSONArray(dec *json.Decoder, out *bytes.Buffer, nesting, depth int, item *jsonShape) (bool, error) {
 	changed := false
 	out.WriteByte('[')
 	for first := true; dec.More(); first = false {
 		if !first {
 			out.WriteByte(',')
 		}
-		valueChanged, err := m.copyJSONValue(dec, out, nesting, depth+1, batch)
+		valueChanged, err := m.copyJSONValue(dec, out, nesting, depth+1, item)
 		if err != nil {
 			return false, err
 		}
@@ -509,6 +864,81 @@ type sseMasker struct {
 	// A stream may open with a byte order mark, which clients skip, so it would hide the first field's name.
 	skippedBOM bool
 	err        error
+
+	// The calls of the MCP POST this stream answers that no event has answered yet. An event that can't be masked is
+	// replaced by an error answering each of them, and the stream then ends cleanly, so the client isn't left waiting.
+	pending []jsonrpcMessage
+	// An event couldn't be masked, so the rest of the stream was withheld. Read once the body is through.
+	withheld bool
+}
+
+var mcpSSEKeptFields = map[string]bool{"id": true, "event": true, "retry": true}
+
+// A JSON-RPC error code outside the ranges JSON-RPC and MCP reserve.
+const jsonrpcResponseWithheld = -31001
+
+func (s *sseMasker) withhold(err error) {
+	s.withheld = true
+	s.event = nil
+	if len(s.pending) == 0 {
+		log.Warn().Err(err).Msg("agent-vault: withheld the rest of a masked event stream, since an event couldn't be masked")
+		s.err = err
+		return
+	}
+	log.Warn().Err(err).Msg("agent-vault: withheld an event of a masked event stream that couldn't be masked, and answered its MCP request with an error")
+	text := fmt.Sprintf("Agent Vault withheld the response to this request: %s. The server received the request and may have acted on it, so check before repeating a write.", err)
+	for _, request := range s.pending {
+		var reply any = newJSONRPCError(request.id, jsonrpcResponseWithheld, text)
+		if request.Method == mcpMethodToolsCall {
+			reply = jsonrpcToolErrorResponse{
+				JSONRPC: "2.0",
+				ID:      request.id,
+				Result:  mcpToolResult{IsError: true, Content: []mcpTextContent{{Type: "text", Text: text}}},
+			}
+		}
+		s.out = append(s.out, sseMessageEvent(marshalJSONRPC(reply))...)
+	}
+	s.pending = nil
+	s.err = io.EOF
+}
+
+// Drops from pending the calls an event's data answers, so a later refusal doesn't answer them twice.
+func (s *sseMasker) noteAnswered(event []byte) {
+	if len(s.pending) == 0 {
+		return
+	}
+	var data [][]byte
+	for _, line := range splitSSELines(event) {
+		if value, ok := sseDataValue(line); ok {
+			data = append(data, value)
+		}
+	}
+	type reply struct {
+		ID     json.RawMessage `json:"id"`
+		Result json.RawMessage `json:"result"`
+		Error  json.RawMessage `json:"error"`
+	}
+	joined := bytes.TrimSpace(bytes.Join(data, []byte("\n")))
+	var replies []reply
+	if bytes.HasPrefix(joined, []byte("[")) {
+		if json.Unmarshal(joined, &replies) != nil {
+			return
+		}
+	} else {
+		var one reply
+		if json.Unmarshal(joined, &one) != nil {
+			return
+		}
+		replies = []reply{one}
+	}
+	for _, r := range replies {
+		if r.ID == nil || (r.Result == nil && r.Error == nil) {
+			continue
+		}
+		s.pending = slices.DeleteFunc(s.pending, func(request jsonrpcMessage) bool {
+			return bytes.Equal(bytes.TrimSpace(request.id), bytes.TrimSpace(r.ID))
+		})
+	}
 }
 
 func (s *sseMasker) Read(p []byte) (int, error) {
@@ -530,8 +960,11 @@ func (s *sseMasker) Close() error {
 func (s *sseMasker) fill() {
 	if !s.skippedBOM {
 		s.skippedBOM = true
-		if bom, _ := s.src.Peek(3); bytes.Equal(bom, []byte("\xef\xbb\xbf")) {
-			_, _ = s.src.Discard(3)
+		// One byte first, so a stream that opens with a two-byte keepalive isn't held until a third byte arrives.
+		if first, _ := s.src.Peek(1); len(first) == 1 && first[0] == 0xef {
+			if bom, _ := s.src.Peek(3); bytes.Equal(bom, []byte("\xef\xbb\xbf")) {
+				_, _ = s.src.Discard(3)
+			}
 		}
 	}
 	read, err := readSSELine(s.src)
@@ -549,11 +982,12 @@ func (s *sseMasker) fill() {
 		s.event = append(s.event, line...)
 	case endsEvent:
 		masked, maskErr := s.masker.maskSSEEvent(s.event)
-		s.event = nil
 		if maskErr != nil {
-			s.err = maskErr
+			s.withhold(maskErr)
 			return
 		}
+		s.noteAnswered(s.event)
+		s.event = nil
 		s.out = append(masked, line...)
 	// A comment between events, usually a keepalive, is handed on at once, so an idle stream doesn't look dead.
 	case len(s.event) == 0 && startsLine && err == nil && bytes.HasPrefix(line, []byte(":")):
@@ -561,8 +995,7 @@ func (s *sseMasker) fill() {
 	default:
 		s.event = append(s.event, line...)
 		if len(s.event) > maxMaskedSSEEvent {
-			s.event = nil
-			s.err = fmt.Errorf("an event in the stream is larger than %d MiB, %w", maxMaskedSSEEvent>>20, errResponseUnmaskable)
+			s.withhold(fmt.Errorf("an event in the stream is larger than %d MiB, %w", maxMaskedSSEEvent>>20, errResponseUnmaskable))
 			return
 		}
 	}
@@ -570,11 +1003,11 @@ func (s *sseMasker) fill() {
 	if err != nil && err != bufio.ErrBufferFull {
 		if len(s.event) > 0 {
 			masked, maskErr := s.masker.maskSSEEvent(s.event)
-			s.event = nil
 			if maskErr != nil {
-				s.err = maskErr
+				s.withhold(maskErr)
 				return
 			}
+			s.event = nil
 			s.out = append(s.out, masked...)
 		}
 		s.err = err
@@ -583,8 +1016,12 @@ func (s *sseMasker) fill() {
 
 // The event's data is masked as one document, as a client joins it, and written back where its first data line was,
 // one data line per line of the result. Comments are masked as text, and every other field's value too, keeping its
-// field name, since an id or event name can hold a value the rules hide.
+// field name, since an id or event name can hold a value the rules hide. On an MCP service the client sends an event's
+// id back to resume, and posts to the URL a legacy endpoint event names, so those fields and that event are left as sent.
 func (m *responseMasker) maskSSEEvent(event []byte) ([]byte, error) {
+	if _, isEndpoint := sseEndpointData(event); m.jsonRPC && isEndpoint {
+		return event, nil
+	}
 	lines := splitSSELines(event)
 	var data [][]byte
 	for _, line := range lines {
@@ -628,7 +1065,7 @@ func (m *responseMasker) maskSSEEvent(event []byte) ([]byte, error) {
 			wroteData = true
 		default:
 			colon := bytes.IndexByte(content, ':')
-			if colon < 0 {
+			if colon < 0 || (m.jsonRPC && mcpSSEKeptFields[string(content[:colon])]) {
 				out = append(out, line...)
 				continue
 			}

@@ -314,6 +314,8 @@ var proxyErrorHints = map[string]string{
 	errorCodeHookFailed: "This is the Agent Vault proxy, not the API. Try again in a moment; if it keeps failing, an admin has to " +
 		"check the hook server.",
 	errorCodeResponseUnmaskable: "This is the Agent Vault proxy, not the API: the service masks its responses, and the proxy couldn't " +
-		"mask this one, so it was withheld. The message says why. If the response was too large, ask for less at once, such as a " +
-		"smaller page of results. If it was encoded in a way the proxy can't read, retrying won't help: pass the message on to the user.",
+		"mask this one, so it was withheld. The API received the request and may have acted on it, so check before repeating a " +
+		"write. The message says why. If the response was too large, ask for less at once, such as a smaller page of results. If " +
+		"the proxy was busy, try again in a moment. If it was encoded in a way the proxy can't read, retrying won't help: pass the " +
+		"message on to the user.",
 }
