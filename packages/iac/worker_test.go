@@ -35,6 +35,7 @@ type fakePlatform struct {
 	cancelAfter       string
 	cancelAll         bool
 	failLogs          bool
+	logRequests       int
 	refuseToken       string
 	resultArrived     chan string
 	server            *httptest.Server
@@ -68,6 +69,9 @@ func newFakePlatform(t *testing.T, jobs ...ClaimedJob) *fakePlatform {
 				w.WriteHeader(http.StatusUnauthorized)
 				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Invalid job token"})
 				return
+			}
+			if path == "/logs" {
+				p.logRequests++
 			}
 			if path == "/logs" && p.failLogs {
 				w.WriteHeader(http.StatusInternalServerError)
@@ -709,4 +713,45 @@ func TestWorkerLeavesARunWithoutATimeLimitRunning(t *testing.T) {
 	}
 	run.finish(0)
 	platform.waitForResult(t)
+}
+
+func TestWorkerBacksOffWhileLogUploadsFail(t *testing.T) {
+	platform := newFakePlatform(t, job("a"))
+	platform.failLogs = true
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	run := waitStarted(t, runtime)
+	chunk := bytes.Repeat([]byte("x"), 32*1024)
+	for stopAt := time.Now().Add(2500 * time.Millisecond); time.Now().Before(stopAt); {
+		if _, err := run.output.Write(chunk); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	platform.mu.Lock()
+	requests := platform.logRequests
+	platform.failLogs = false
+	platform.mu.Unlock()
+	run.finish(0)
+	platform.waitForResult(t)
+
+	// 1s, then 2s: at most three attempts fit in 2.5 seconds, where each 32 KiB of output used to bring another.
+	if requests > 3 {
+		t.Fatalf("the worker tried %d uploads in 2.5 seconds while they failed", requests)
+	}
+}
+
+func TestRetryAfterReadsSecondsAndDates(t *testing.T) {
+	if got := retryAfter("7"); got != 7*time.Second {
+		t.Errorf("seconds: %v", got)
+	}
+	if got := retryAfter(time.Now().Add(10 * time.Second).UTC().Format(http.TimeFormat)); got < 8*time.Second || got > 10*time.Second {
+		t.Errorf("date: %v", got)
+	}
+	for _, value := range []string{"", "soon", "-3"} {
+		if got := retryAfter(value); got != 0 {
+			t.Errorf("%q: %v", value, got)
+		}
+	}
 }

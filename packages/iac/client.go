@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -81,6 +82,8 @@ func NewJobClient(apiURL, token string) *JobClient {
 type statusError struct {
 	Status  int
 	Message string
+	// What Infisical asked for in Retry-After, or zero.
+	RetryAfter time.Duration
 }
 
 func (e *statusError) Error() string {
@@ -122,9 +125,20 @@ func (c *JobClient) doWithLimit(ctx context.Context, method, path, contentType s
 			Message string `json:"message"`
 		}
 		_ = json.Unmarshal(data, &parsed)
-		return nil, &statusError{Status: res.StatusCode, Message: parsed.Message}
+		return nil, &statusError{Status: res.StatusCode, Message: parsed.Message, RetryAfter: retryAfter(res.Header.Get("Retry-After"))}
 	}
 	return data, nil
+}
+
+// retryAfter reads either form the header takes: a number of seconds or a date.
+func retryAfter(value string) time.Duration {
+	if seconds, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if at, err := http.ParseTime(value); err == nil {
+		return max(time.Until(at), 0)
+	}
+	return 0
 }
 
 func (c *JobClient) postJSON(ctx context.Context, method, path string, payload, out any) error {

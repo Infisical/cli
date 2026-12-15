@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -37,6 +38,11 @@ const (
 	finalLogAttempts  = 5
 	logReopenAttempts = 5
 	waitAttempts      = 10
+
+	// After a failed upload the next waits this long, doubling to the maximum, so a rate limit or an outage is not met
+	// with a request for every piece of output the run prints.
+	logRetryInitialDelay = time.Second
+	logRetryMaxDelay     = 30 * time.Second
 )
 
 // Job ids become file names and container labels, so only the form Infisical issues is accepted.
@@ -508,7 +514,12 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 	// how much output pending still has, ahead of any notice, and dropped how much was discarded after it.
 	sent, held, dropped := max(skip, 0), 0, int64(0)
 	dropping := false
+	var retryAt time.Time
+	var retryDelay time.Duration
 	flush := func() {
+		if time.Now().Before(retryAt) {
+			return
+		}
 		for len(pending) > 0 {
 			size := min(len(pending), logChunkBytes)
 			cancelRequested, sendErr := client.AppendLogs(context.WithoutCancel(ctx), pending[:size])
@@ -518,8 +529,17 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 					stop()
 					pending = nil
 				}
+				retryDelay = min(max(retryDelay*2, logRetryInitialDelay), logRetryMaxDelay)
+				// Spread over the second half of the delay, so gateways that failed together do not retry together.
+				wait := retryDelay/2 + rand.N(retryDelay/2+1)
+				var refused *statusError
+				if errors.As(sendErr, &refused) && refused.RetryAfter > 0 {
+					wait = min(refused.RetryAfter, logRetryMaxDelay)
+				}
+				retryAt = time.Now().Add(wait)
 				return
 			}
+			retryDelay, retryAt = 0, time.Time{}
 			pending = pending[size:]
 			output := min(size, held)
 			held -= output
@@ -558,7 +578,7 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 				flush()
 				// Nothing reads the output again once the run is removed, so the last of it is retried.
 				for attempt := 1; len(pending) > 0 && attempt < finalLogAttempts; attempt++ {
-					time.Sleep(finalLogRetryDelay)
+					time.Sleep(max(finalLogRetryDelay, time.Until(retryAt)))
 					flush()
 				}
 				return
