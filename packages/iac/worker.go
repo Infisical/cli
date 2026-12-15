@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -296,7 +295,7 @@ func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 		}
 	}()
 	// Without a saved position a restart cannot tell that none of the run's output was uploaded.
-	w.saveUploadedBytes(job.Spec.JobID, 0)
+	w.writePosition(job.Spec.JobID, "0")
 	env := map[string]string{
 		JobSpecEnvName: string(specJSON),
 		APIURLEnvName:  w.config.RunAPIURL,
@@ -336,7 +335,7 @@ func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 		w.report(client, -1, "The executor could not start the run: "+err.Error())
 		return
 	}
-	w.follow(ctx, handle, client, 0, every, false, deadline)
+	w.follow(ctx, handle, client, logPosition{known: true}, every, false, deadline)
 }
 
 // stopRequested reads a heartbeat or upload answer: the user canceled, or the platform no longer recognises the job
@@ -350,35 +349,8 @@ func (w *Worker) positionFile(jobID string) string {
 	return filepath.Join(w.config.StateDir, jobID+".uploaded")
 }
 
-// uploadedBytes is how much of a run's output a previous gateway process uploaded, or -1 when that is not known.
-func (w *Worker) uploadedBytes(jobID string) int64 {
-	if w.config.StateDir == "" {
-		return -1
-	}
-	data, err := os.ReadFile(w.positionFile(jobID))
-	if err != nil {
-		return -1
-	}
-	uploaded, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
-	if err != nil || uploaded < 0 {
-		return -1
-	}
-	return uploaded
-}
-
-func (w *Worker) saveUploadedBytes(jobID string, uploaded int64) {
-	if w.config.StateDir == "" {
-		return
-	}
-	if err := os.MkdirAll(w.config.StateDir, 0o700); err != nil {
-		return
-	}
-	_ = os.WriteFile(w.positionFile(jobID), []byte(strconv.FormatInt(uploaded, 10)), 0o600)
-}
-
-// follow relays a run's output, stops it on request, and reports how it ended. skip is how much of the output is
-// already uploaded, or -1 to relay only what is written from now on.
-func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient, skip int64, every time.Duration, stopNow bool, deadline time.Time) {
+// follow relays a run's output from where from says it was uploaded to, stops it on request, and reports how it ended.
+func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient, from logPosition, every time.Duration, stopNow bool, deadline time.Time) {
 	logger := log.With().Str("jobId", handle.JobID).Logger()
 	// A gateway shutdown must not kill the run mid-apply: the container keeps going and the next start recovers it.
 	runCtx := context.WithoutCancel(ctx)
@@ -424,7 +396,7 @@ func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient
 	logsDone := make(chan struct{})
 	go func() {
 		defer close(logsDone)
-		w.relayLogs(ctx, handle, client, skip, stop)
+		w.relayLogs(ctx, handle, client, from, stop)
 	}()
 
 	// The lease is renewed until the result is delivered, not only until the container exits.
@@ -481,35 +453,64 @@ func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient
 	w.report(client, exitCode, message)
 }
 
-func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobClient, skip int64, stop func()) {
-	reader, err := w.runtime.Logs(ctx, handle, skip >= 0)
+func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobClient, from logPosition, stop func()) {
+	reader, err := w.runtime.Logs(ctx, handle, from.known)
 	if err != nil {
 		log.Warn().Err(err).Str("jobId", handle.JobID).Msg("IaC: could not read the run's output")
 		return
 	}
 
-	chunks := make(chan []byte)
+	chunks := make(chan logChunk)
 	go func() {
 		defer close(chunks)
 		defer func() { reader.Close() }()
-		buffer := make([]byte, 32*1024)
-		// relayed is how much of the run's output has been passed on, which is where a reopened stream resumes.
-		remaining, relayed, failures := max(skip, 0), max(skip, 0), 0
+		// Resuming by time rather than by offset: Docker drops its oldest log file as a run writes more, so the
+		// offset of what was uploaded stops matching the stream a restarted gateway reads.
+		after, legacySkip := from.after, from.legacyBytes
+		checkGap := !after.IsZero()
+		var lastAt, relayedAt time.Time
+		failures := 0
+		messages := newLogMessageReader(reader)
+		var chunk logChunk
 		for {
-			n, readErr := reader.Read(buffer)
-			skipped := int(min(int64(n), remaining))
-			remaining -= int64(skipped)
-			if n > skipped {
-				chunks <- append([]byte(nil), buffer[skipped:n]...)
-				relayed += int64(n - skipped)
+			msg, readErr := messages.next()
+			if msg.at.IsZero() {
+				msg.at = lastAt
+			}
+			lastAt = msg.at
+			if checkGap && !msg.at.IsZero() {
+				checkGap = false
+				if msg.at.After(after) {
+					chunk.data = append(chunk.data, logsLostNotice...)
+				}
+			}
+			text := msg.text
+			if !after.IsZero() && !msg.at.After(after) {
+				text = nil
+			}
+			if legacySkip > 0 {
+				skipped := min(int64(len(text)), legacySkip)
+				legacySkip -= skipped
+				text = text[skipped:]
+			}
+			if len(text) > 0 {
+				chunk.data = append(chunk.data, text...)
 				failures = 0
+			}
+			if len(text) > 0 && msg.complete && !msg.at.IsZero() {
+				chunk.marks = append(chunk.marks, logMark{end: int64(len(chunk.data)), at: msg.at})
+				relayedAt = msg.at
+			}
+			if len(chunk.data) > 0 && (readErr != nil || messages.buffered() == 0 || len(chunk.data) >= 32*1024) {
+				chunks <- chunk
+				chunk = logChunk{}
 			}
 			if readErr == nil {
 				continue
 			}
 			// The stream ending in an error is the runtime's connection failing, not the run finishing. A stream
 			// that started partway through cannot be lined up with a new one, so it is not reopened.
-			if errors.Is(readErr, io.EOF) || skip < 0 || ctx.Err() != nil || failures >= logReopenAttempts {
+			if errors.Is(readErr, io.EOF) || !from.known || ctx.Err() != nil || failures >= logReopenAttempts {
 				return
 			}
 			failures++
@@ -524,14 +525,24 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 				return
 			}
 			reader.Close()
-			reader, remaining = reopened, relayed
+			reader, messages = reopened, newLogMessageReader(reopened)
+			// A line passed on only in part is passed on again whole, rather than risk losing the rest of it.
+			if !relayedAt.IsZero() {
+				after, legacySkip, checkGap = relayedAt, 0, true
+			} else {
+				after, legacySkip, checkGap = from.after, from.legacyBytes, !from.after.IsZero()
+			}
+			lastAt = time.Time{}
 		}
 	}()
 
 	var pending []byte
-	// sent is where a restarted gateway resumes: the run's output up to there is uploaded or given up on. held is
-	// how much output pending still has, ahead of any notice, and dropped how much was discarded after it.
-	sent, held, dropped := max(skip, 0), 0, int64(0)
+	// held is how much output pending still has, ahead of any notice. marks are the complete lines in it, counted
+	// from queued, and droppedAt is the last complete line discarded after the notice: once everything before it is
+	// uploaded or given up on, a restarted gateway resumes after it.
+	held, queued, uploaded := 0, int64(0), int64(0)
+	var marks []logMark
+	var droppedAt time.Time
 	dropping := false
 	var retryAt time.Time
 	var retryDelay time.Duration
@@ -563,12 +574,20 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 			pending = pending[size:]
 			output := min(size, held)
 			held -= output
-			sent += int64(output)
-			if held == 0 {
-				sent += dropped
-				dropped = 0
+			uploaded += int64(output)
+			var resumeAfter time.Time
+			done := 0
+			for done < len(marks) && marks[done].end <= uploaded {
+				resumeAfter = marks[done].at
+				done++
 			}
-			w.saveUploadedBytes(handle.JobID, sent)
+			marks = marks[done:]
+			if held == 0 && !droppedAt.IsZero() {
+				resumeAfter, droppedAt = droppedAt, time.Time{}
+			}
+			if !resumeAfter.IsZero() {
+				w.savePosition(handle.JobID, resumeAfter)
+			}
 			if cancelRequested {
 				stop()
 			}
@@ -576,19 +595,23 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 		dropping = false
 		return attempted
 	}
-	hold := func(chunk []byte) {
-		if dropping {
-			dropped += int64(len(chunk))
-			return
-		}
-		if len(pending)+len(chunk) > maxPendingLogBytes {
+	hold := func(chunk logChunk) {
+		if !dropping && len(pending)+len(chunk.data) > maxPendingLogBytes {
 			dropping = true
-			dropped += int64(len(chunk))
 			pending = append(pending, logsDroppedNotice...)
+		}
+		if dropping {
+			if len(chunk.marks) > 0 {
+				droppedAt = chunk.marks[len(chunk.marks)-1].at
+			}
 			return
 		}
-		pending = append(pending, chunk...)
-		held += len(chunk)
+		for _, mark := range chunk.marks {
+			marks = append(marks, logMark{end: queued + mark.end, at: mark.at})
+		}
+		pending = append(pending, chunk.data...)
+		held += len(chunk.data)
+		queued += int64(len(chunk.data))
 	}
 	ticker := time.NewTicker(logFlushInterval)
 	defer ticker.Stop()
@@ -701,7 +724,7 @@ func (w *Worker) recover(ctx context.Context, pool *slotPool, running *sync.Wait
 			// past its limit is stopped without waiting on that request, which can take as long as Infisical does.
 			overdue := !deadline.IsZero() && !time.Now().Before(deadline)
 			stopNow := overdue || stopRequested(heartbeat(ctx, client, every))
-			w.follow(ctx, handle, client, w.uploadedBytes(handle.JobID), every, stopNow, deadline)
+			w.follow(ctx, handle, client, w.resumePosition(handle.JobID), every, stopNow, deadline)
 		}()
 	}
 }

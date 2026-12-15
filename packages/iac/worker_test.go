@@ -130,7 +130,7 @@ func (p *fakePlatform) waitForResult(t *testing.T) (token string, result map[str
 
 type fakeRun struct {
 	spec    RunSpec
-	output  *io.PipeWriter
+	output  *dockerLogWriter
 	reader  *io.PipeReader
 	exit    chan int
 	stopped bool
@@ -151,13 +151,89 @@ type fakeRuntime struct {
 	notReady   atomic.Bool
 }
 
+// dockerLogWriter writes a run's output the way docker logs --timestamps shows it: each line stamped with when it was
+// written, and a line longer than Docker's message size split into messages that carry the line's stamp.
+type dockerLogWriter struct {
+	mu     sync.Mutex
+	pipe   *io.PipeWriter
+	line   []byte
+	lineAt time.Time
+	last   time.Time
+	// When set, stamps start here and step by a second instead of following the clock.
+	next time.Time
+}
+
+func (d *dockerLogWriter) stamp() time.Time {
+	at := time.Now().UTC()
+	if !d.next.IsZero() {
+		at, d.next = d.next, d.next.Add(time.Second)
+	}
+	if !at.After(d.last) {
+		at = d.last.Add(time.Nanosecond)
+	}
+	d.last = at
+	return at
+}
+
+func (d *dockerLogWriter) emit(text []byte, complete bool) error {
+	if d.lineAt.IsZero() {
+		d.lineAt = d.stamp()
+	}
+	message := append([]byte(d.lineAt.Format(logTimestampLayout)+" "), text...)
+	if complete {
+		d.lineAt = time.Time{}
+	}
+	_, err := d.pipe.Write(message)
+	return err
+}
+
+func (d *dockerLogWriter) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.line = append(d.line, p...)
+	for {
+		if i := bytes.IndexByte(d.line, '\n'); i >= 0 && i < partialLogMessageBytes {
+			if err := d.emit(d.line[:i+1], true); err != nil {
+				return 0, err
+			}
+			d.line = d.line[i+1:]
+			continue
+		}
+		if len(d.line) >= partialLogMessageBytes {
+			if err := d.emit(d.line[:partialLogMessageBytes], false); err != nil {
+				return 0, err
+			}
+			d.line = d.line[partialLogMessageBytes:]
+			continue
+		}
+		return len(p), nil
+	}
+}
+
+func (d *dockerLogWriter) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.line) > 0 {
+		_ = d.emit(d.line, false)
+		d.line = nil
+	}
+	return d.pipe.Close()
+}
+
+// lastStamp is the stamp of the last line written.
+func (d *dockerLogWriter) lastStamp() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.last
+}
+
 func newFakeRuntime() *fakeRuntime {
 	return &fakeRuntime{runs: map[string]*fakeRun{}, started: make(chan *fakeRun, 8)}
 }
 
 func (f *fakeRuntime) add(spec RunSpec) *fakeRun {
 	reader, writer := io.Pipe()
-	run := &fakeRun{spec: spec, output: writer, reader: reader, exit: make(chan int, 1)}
+	run := &fakeRun{spec: spec, output: &dockerLogWriter{pipe: writer}, reader: reader, exit: make(chan int, 1)}
 	f.mu.Lock()
 	f.runs[spec.JobID] = run
 	f.mu.Unlock()
@@ -642,6 +718,104 @@ func TestWorkerUploadsOnlyTheOutputAPreviousStartDidNotUpload(t *testing.T) {
 	}
 }
 
+func writePosition(t *testing.T, stateDir, jobID, position string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(stateDir, jobID+".uploaded"), []byte(position), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkerResumesAfterTheLastLineAPreviousStartUploaded(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	left := runtime.add(RunSpec{JobID: jid("old"), Token: "iacjob.old.secret"})
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	left.output.next = base
+	stateDir := t.TempDir()
+	writePosition(t, stateDir, jid("old"), "@"+base.Add(time.Second).Format(time.RFC3339Nano))
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
+
+	_, _ = left.output.Write([]byte("Initializing...\nApplying...\nError: written while the gateway was down\n"))
+	left.finish(1)
+	_, _, logs := platform.waitForResult(t)
+
+	if logs != "Error: written while the gateway was down\n" {
+		t.Fatalf("logs=%q", logs)
+	}
+}
+
+func TestWorkerSaysWhenOutputWasRotatedAwayWhileItWasDown(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	left := runtime.add(RunSpec{JobID: jid("old"), Token: "iacjob.old.secret"})
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	left.output.next = base
+	stateDir := t.TempDir()
+	// The last line uploaded was written before the oldest line Docker still keeps.
+	writePosition(t, stateDir, jid("old"), "@"+base.Add(-time.Minute).Format(time.RFC3339Nano))
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
+
+	_, _ = left.output.Write([]byte("still applying\nApply complete!\n"))
+	left.finish(0)
+	_, _, logs := platform.waitForResult(t)
+
+	if logs != logsLostNotice+"still applying\nApply complete!\n" {
+		t.Fatalf("logs=%q", logs)
+	}
+}
+
+func TestWorkerResendsALongLineItUploadedOnlyInPart(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	left := runtime.add(RunSpec{JobID: jid("old"), Token: "iacjob.old.secret"})
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	left.output.next = base
+	stateDir := t.TempDir()
+	writePosition(t, stateDir, jid("old"), "@"+base.Format(time.RFC3339Nano))
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
+
+	long := strings.Repeat("y", 2*partialLogMessageBytes+10) + "\n"
+	_, _ = left.output.Write([]byte("uploaded\n" + long + "done\n"))
+	left.finish(0)
+	_, _, logs := platform.waitForResult(t)
+
+	if logs != long+"done\n" {
+		t.Fatalf("got %d bytes of logs, want the long line whole and the next one", len(logs))
+	}
+}
+
+func TestWorkerSavesNoPositionPartwayThroughALongLine(t *testing.T) {
+	platform := newFakePlatform(t, job("a"))
+	runtime := newFakeRuntime()
+	stateDir := t.TempDir()
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
+
+	run := waitStarted(t, runtime)
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	run.output.next = base
+	_, _ = run.output.Write([]byte("first\n" + strings.Repeat("y", partialLogMessageBytes+100)))
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		platform.mu.Lock()
+		uploaded := len(platform.logs[job("a").Token])
+		platform.mu.Unlock()
+		if uploaded >= len("first\n")+partialLogMessageBytes {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the first part of the long line was never uploaded")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// A restart resumes after "first", so the long line is sent again whole rather than from its middle.
+	if position := (&Worker{config: WorkerConfig{StateDir: stateDir}}).resumePosition(jid("a")); !position.after.Equal(base) {
+		t.Fatalf("saved %s, want the stamp of the last complete line", position.after.Format(time.RFC3339Nano))
+	}
+	_, _ = run.output.Write([]byte("\n"))
+	run.finish(0)
+	platform.waitForResult(t)
+}
+
 func TestWorkerCountsARecoveredRunAgainstItsConcurrency(t *testing.T) {
 	platform := newFakePlatform(t, job("new"))
 	runtime := newFakeRuntime()
@@ -760,13 +934,13 @@ func TestWorkerResumesAfterOutputItHadToDrop(t *testing.T) {
 	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
 
 	run := waitStarted(t, runtime)
-	chunk := bytes.Repeat([]byte("x"), 1024*1024)
-	total := 0
-	for ; total < 2*maxPendingLogBytes; total += len(chunk) {
+	chunk := bytes.Repeat([]byte(strings.Repeat("x", 1023)+"\n"), 1024)
+	for total := 0; total < 2*maxPendingLogBytes; total += len(chunk) {
 		if _, err := run.output.Write(chunk); err != nil {
 			t.Fatal(err)
 		}
 	}
+	last := run.output.lastStamp()
 	platform.mu.Lock()
 	platform.failLogs = false
 	platform.mu.Unlock()
@@ -774,12 +948,12 @@ func TestWorkerResumesAfterOutputItHadToDrop(t *testing.T) {
 	// The worker removes the position once the run is reported, so it is read while the run is still going.
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		saved, err := os.ReadFile(filepath.Join(stateDir, jid("a")+".uploaded"))
-		if err == nil && string(saved) == strconv.Itoa(total) {
+		if position := (&Worker{config: WorkerConfig{StateDir: stateDir}}).resumePosition(jid("a")); position.after.Equal(last) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("saved %q (%v), the run wrote %d bytes", saved, err, total)
+			saved, err := os.ReadFile(filepath.Join(stateDir, jid("a")+".uploaded"))
+			t.Fatalf("saved %q (%v), the last line was written at %s", saved, err, last.Format(time.RFC3339Nano))
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

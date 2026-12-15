@@ -321,7 +321,7 @@ func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, err
 }
 
 func (d *DockerRuntime) Logs(ctx context.Context, handle RunHandle, fromStart bool) (io.ReadCloser, error) {
-	args := []string{"logs", "--follow"}
+	args := []string{"logs", "--follow", "--timestamps"}
 	if !fromStart {
 		args = append(args, "--tail", "0")
 	}

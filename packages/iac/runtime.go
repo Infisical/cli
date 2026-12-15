@@ -74,7 +74,9 @@ type Runtime interface {
 	// Ready reports why the runtime cannot take jobs, or nil.
 	Ready(ctx context.Context) error
 	Start(ctx context.Context, spec RunSpec) (RunHandle, error)
-	// Logs follows the run's output until it exits. With fromStart false it skips what was already written.
+	// Logs follows the run's output until it exits. With fromStart false it skips what was already written. Each
+	// message starts with the time it was written and a space, as docker logs --timestamps writes it, which is where
+	// a restarted gateway resumes; output without one is relayed but cannot be resumed from.
 	Logs(ctx context.Context, handle RunHandle, fromStart bool) (io.ReadCloser, error)
 	Wait(ctx context.Context, handle RunHandle) (exitCode int, err error)
 	Stop(ctx context.Context, handle RunHandle, grace time.Duration) error
