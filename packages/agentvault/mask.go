@@ -897,7 +897,7 @@ func (s *sseMasker) withhold(err error) {
 		return
 	}
 	log.Warn().Err(err).Msg("agent-vault: withheld an event of a masked event stream that couldn't be masked, and answered its MCP request with an error")
-	text := fmt.Sprintf("Agent Vault withheld the response to this request: %s. The server received the request and may have acted on it, so check before repeating a write.", err)
+	text := withheldReplyText(err.Error())
 	for _, request := range s.pending {
 		var reply any = newJSONRPCError(request.id, jsonrpcResponseWithheld, text)
 		if request.Method == mcpMethodToolsCall {
@@ -911,6 +911,10 @@ func (s *sseMasker) withhold(err error) {
 	}
 	s.pending = nil
 	s.err = io.EOF
+}
+
+func withheldReplyText(reason string) string {
+	return fmt.Sprintf("Agent Vault withheld the response to this request: %s. The server received the request and may have acted on it, so check before repeating a write.", reason)
 }
 
 // Drops from pending the calls an event's data answers, so a later refusal doesn't answer them twice.

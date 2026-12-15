@@ -516,6 +516,7 @@ func (g *Gateway) registerHeartBeat(ctx context.Context, errCh chan error) {
 		if g.pkcs11Module != nil {
 			capabilities[CapabilityPkcs11] = true
 			capabilities[CapabilityPkcs11MlDsa] = g.pkcs11Module.SupportsMlDsa()
+			capabilities[CapabilityPkcs11MlDsaContext] = g.pkcs11Module.SupportsMlDsa()
 		}
 		capabilities[CapabilitySupportedAccountTypes] = pam.GetSupportedResourceTypes()
 		capabilities[CapabilityClickhouseNativeProtocol] = true
@@ -524,6 +525,8 @@ func (g *Gateway) registerHeartBeat(ctx context.Context, errCh chan error) {
 		capabilities[CapabilityCertificateScan] = true
 		capabilities[CapabilityWindowsCertificateScan] = true
 		capabilities[CapabilityAdcsKerberos] = true
+		// Says this version serves the RPC, not that the gateway runs in a cluster.
+		capabilities[CapabilityKubernetesCertificateScan] = true
 		req := api.GatewayHeartbeatRequest{Capabilities: capabilities}
 		if err := api.CallGatewayHeartBeatV2(g.httpClient, req); err != nil {
 			log.Warn().Msgf("Heartbeat failed: %v", err)

@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -46,13 +45,13 @@ const (
 )
 
 func serveConnectionTestOverTLS(ctx context.Context, conn *tls.Conn, reader *bufio.Reader, forwardConfig *ForwardConfig) error {
-	return serveRPCOverTLS(ctx, conn, reader, forwardConfig, connectionTestMux(), connectionTestReqDeadline, "connection-test")
+	return serveRPCOverTLS(ctx, conn, reader, forwardConfig, connectionTestRoutes(), connectionTestReqDeadline, "connection-test")
 }
 
-var connectionTestMux = sync.OnceValue(func() *http.ServeMux {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/test-connection", handleTestConnection)
-	return mux
+var connectionTestRoutes = sync.OnceValue(func() *rpcRoutes {
+	routes := newRPCRoutes()
+	routes.handle("/v1/test-connection", maxTestConnRequestBytes, handleTestConnection)
+	return routes
 })
 
 const (
@@ -536,24 +535,15 @@ func doKubernetesConnectionTest(ctx context.Context, host string, port int, para
 // pod) authenticates with its own pod service-account token and impersonates the target SA against its in-cluster
 // API server — the account URL/host is not involved.
 func doKubernetesGatewayAuthTest(ctx context.Context, namespace, serviceAccountName string) error {
-	apiHost := os.Getenv("KUBERNETES_SERVICE_HOST")
-	apiPort := os.Getenv("KUBERNETES_SERVICE_PORT_HTTPS")
-	if apiHost == "" || apiPort == "" {
-		return connectFailure(fmt.Errorf("gateway is not running inside a Kubernetes pod (KUBERNETES_SERVICE_HOST unset)"))
-	}
-	token, err := os.ReadFile(KUBERNETES_SERVICE_ACCOUNT_TOKEN_PATH)
+	config, err := loadKubernetesInClusterConfig()
 	if err != nil {
-		return connectFailure(fmt.Errorf("gateway not running in a Kubernetes pod, unable to read pod service account token: %w", err))
-	}
-	caPEM, err := os.ReadFile(KUBERNETES_SERVICE_ACCOUNT_CA_CERT_PATH)
-	if err != nil {
-		return connectFailure(fmt.Errorf("unable to read pod CA certificate: %w", err))
+		return connectFailure(err)
 	}
 	return kubernetesImpersonationProbe(
 		ctx,
-		net.JoinHostPort(apiHost, apiPort),
-		strings.TrimSpace(string(token)),
-		caPEM,
+		net.JoinHostPort(config.host, config.port),
+		config.token,
+		[]byte(config.caCertificate),
 		namespace,
 		serviceAccountName,
 	)

@@ -2,9 +2,11 @@ package gatewayv2
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -45,14 +47,30 @@ func (t rpcTarget) allows(port int) bool {
 
 type rpcTargetContextKey struct{}
 
-// serveRPCOverTLS reads one HTTP request off the relay connection, dispatches it to mux with the cert-bound
+// rpcRoutes are the routes of one RPC server. Each is registered with the largest body it reads, so none can be
+// added without one.
+type rpcRoutes struct {
+	mux          *http.ServeMux
+	maxBodyBytes map[string]int64
+}
+
+func newRPCRoutes() *rpcRoutes {
+	return &rpcRoutes{mux: http.NewServeMux(), maxBodyBytes: map[string]int64{}}
+}
+
+func (r *rpcRoutes) handle(path string, maxBodyBytes int64, handler http.HandlerFunc) {
+	r.mux.HandleFunc(path, handler)
+	r.maxBodyBytes[path] = maxBodyBytes
+}
+
+// serveRPCOverTLS reads one HTTP request off the relay connection, dispatches it to routes with the cert-bound
 // target in context, and writes the response back. The target host/port come from the signed gateway certificate.
 func serveRPCOverTLS(
 	ctx context.Context,
 	conn *tls.Conn,
 	reader *bufio.Reader,
 	forwardConfig *ForwardConfig,
-	mux *http.ServeMux,
+	routes *rpcRoutes,
 	requestDeadline time.Duration,
 	logLabel string,
 ) error {
@@ -76,15 +94,27 @@ func serveRPCOverTLS(
 	case req = <-reqCh:
 	}
 
+	// Read here, within a time limit, because cancelling the request's context can't interrupt a read on the
+	// connection. Handlers then read the body from memory with their own, smaller, size limits. A path with no
+	// route reads none.
+	body, err := readBodyWithin(req.Body, routes.maxBodyBytes[req.URL.Path], conn.Close, rpcRequestReadTimeout)
+	if err != nil {
+		return fmt.Errorf("failed to read HTTP request body: %w", err)
+	}
+	req.Body = io.NopCloser(bytes.NewReader(body))
+
 	opCtx, cancel := context.WithTimeout(ctx, requestDeadline)
 	defer cancel()
 	opCtx = context.WithValue(opCtx, rpcTargetContextKey{},
 		rpcTarget{forwardConfig.TargetHost, forwardConfig.TargetPort, forwardConfig.TargetPorts})
+	after := &afterResponse{}
+	defer after.run()
+	opCtx = context.WithValue(opCtx, afterResponseContextKey{}, after)
 	req = req.WithContext(opCtx)
 
 	rw := newBufferedResponseWriter()
-	dispatchRPC(mux, rw, req, logLabel)
-	if err := rw.writeTo(conn); err != nil {
+	dispatchRPC(routes.mux, rw, req, logLabel)
+	if err := writeResponseWithin(conn, rw, rpcResponseWriteTimeout); err != nil {
 		return fmt.Errorf("failed to write response: %w", err)
 	}
 	log.Debug().Str("path", req.URL.Path).Int("status", rw.status).Msg(logLabel + ": response written")
@@ -103,16 +133,84 @@ func dispatchRPC(handler http.Handler, rw *bufferedResponseWriter, req *http.Req
 	handler.ServeHTTP(rw, req)
 }
 
-func serveDiscoveryOverTLS(ctx context.Context, conn *tls.Conn, reader *bufio.Reader, forwardConfig *ForwardConfig) error {
-	return serveRPCOverTLS(ctx, conn, reader, forwardConfig, discoveryMux(), discoveryRequestDeadline, "discovery")
+const (
+	// Generous for the largest response over a slow relay, but a caller that stops reading can't hold the response,
+	// or what is released after it, forever.
+	rpcResponseWriteTimeout = 2 * time.Minute
+	rpcRequestReadTimeout   = 2 * time.Minute
+)
+
+func readBodyWithin(body io.Reader, limit int64, abort func() error, timeout time.Duration) ([]byte, error) {
+	var read []byte
+	err := runWithin(func() error {
+		var err error
+		read, err = io.ReadAll(io.LimitReader(body, limit))
+		return err
+	}, abort, timeout)
+	if err != nil && !errors.Is(err, errRPCTimedOut) {
+		// A read error can quote the request's bytes, such as a malformed chunked trailer, and the body can hold
+		// credentials.
+		return nil, errors.New("the request body could not be read")
+	}
+	return read, err
 }
 
-var discoveryMux = sync.OnceValue(func() *http.ServeMux {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/exec", handleDiscoveryExec)
-	mux.HandleFunc("/v1/sweep", handleDiscoverySweep)
-	mux.HandleFunc("/v1/scan-certificates", handleDiscoveryScanCertificates)
-	return mux
+func writeResponseWithin(conn *tls.Conn, rw *bufferedResponseWriter, timeout time.Duration) error {
+	return runWithin(func() error { return rw.writeTo(conn) }, conn.Close, timeout)
+}
+
+var errRPCTimedOut = errors.New("timed out")
+
+// runWithin runs work and, if it is still running after timeout, calls abort and waits for work to return.
+// Closing the connection is the abort that unblocks a read or write on any transport, relay included.
+func runWithin(work func() error, abort func() error, timeout time.Duration) error {
+	done := make(chan error, 1)
+	go func() { done <- work() }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		_ = abort()
+		<-done
+		return errRPCTimedOut
+	}
+}
+
+type afterResponseContextKey struct{}
+
+// afterResponse holds what a handler releases only once its response is written, such as a scan slot, so the
+// response still counts against the limit while it waits in memory.
+type afterResponse struct{ releases []func() }
+
+func (a *afterResponse) run() {
+	for _, release := range a.releases {
+		release()
+	}
+}
+
+// releaseAfterResponse returns what a handler defers: nothing when serveRPCOverTLS runs release after writing the
+// response, and release itself when the handler was called some other way.
+func releaseAfterResponse(ctx context.Context, release func()) func() {
+	if after, ok := ctx.Value(afterResponseContextKey{}).(*afterResponse); ok {
+		after.releases = append(after.releases, release)
+		return func() {}
+	}
+	return release
+}
+
+func serveDiscoveryOverTLS(ctx context.Context, conn *tls.Conn, reader *bufio.Reader, forwardConfig *ForwardConfig) error {
+	return serveRPCOverTLS(ctx, conn, reader, forwardConfig, discoveryRoutes(), discoveryRequestDeadline, "discovery")
+}
+
+var discoveryRoutes = sync.OnceValue(func() *rpcRoutes {
+	routes := newRPCRoutes()
+	routes.handle("/v1/exec", maxSshExecRequestBytes, handleDiscoveryExec)
+	routes.handle("/v1/sweep", maxSweepRequestBytes, handleDiscoverySweep)
+	routes.handle("/v1/scan-certificates", maxCertScanRequestBytes, handleDiscoveryScanCertificates)
+	routes.handle("/v1/scan-kubernetes-certificates", maxKubernetesCertScanRequestBytes, handleDiscoveryScanKubernetesCertificates)
+	return routes
 })
 
 func handleDiscoveryExec(w http.ResponseWriter, r *http.Request) {

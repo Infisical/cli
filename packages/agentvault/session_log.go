@@ -94,9 +94,11 @@ const (
 // (putObject). When Infisical refuses a chunk, handleCreateFailure classifies the refusal and handles it.
 type sessionLogRecorder struct {
 	proxyID string
-	shipper sessionLogShipper
-	now     func() time.Time
-	wake    chan struct{}
+	// What logs call this process: "proxy", or "MCP gateway" when serveMCPGateway runs it.
+	runningAs string
+	shipper   sessionLogShipper
+	now       func() time.Time
+	wake      chan struct{}
 
 	// flushMu makes flush passes take turns, so close() and the run loop never ship one chunk twice.
 	flushMu sync.Mutex
@@ -124,12 +126,13 @@ type sessionLogRecorder struct {
 
 func newSessionLogRecorder(proxyID string, shipper sessionLogShipper) *sessionLogRecorder {
 	return &sessionLogRecorder{
-		proxyID: proxyID,
-		shipper: shipper,
-		now:     time.Now,
-		spools:  make(map[string]*sessionLogSpool),
-		held:    make(map[*heldSessionLogRecord]struct{}),
-		wake:    make(chan struct{}, 1),
+		proxyID:   proxyID,
+		runningAs: runningAs(false),
+		shipper:   shipper,
+		now:       time.Now,
+		spools:    make(map[string]*sessionLogSpool),
+		held:      make(map[*heldSessionLogRecord]struct{}),
+		wake:      make(chan struct{}, 1),
 	}
 }
 
@@ -686,7 +689,7 @@ func (r *sessionLogRecorder) applyShipments(ctx context.Context, results []shipm
 func (r *sessionLogRecorder) handleCreateFailure(spool *sessionLogSpool, chunk *sealedChunk, err error, grantsIssuedAtSend uint64) {
 	switch classifyChunkError(err) {
 	case chunkTokenRejected:
-		log.Warn().Err(err).Msg("agent-vault: Infisical rejected this proxy's token, holding session logs")
+		log.Warn().Err(err).Msg("agent-vault: Infisical rejected this " + r.runningAs + "'s token, holding session logs")
 
 	case chunkSessionGone:
 		r.mu.Lock()

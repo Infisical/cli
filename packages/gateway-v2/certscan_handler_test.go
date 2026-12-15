@@ -49,7 +49,7 @@ func TestCertificateScanHandlerLogsRecoveredPanic(t *testing.T) {
 	req = req.WithContext(context.WithValue(req.Context(), rpcTargetContextKey{}, rpcTarget{host: host, port: port}))
 	rw := newBufferedResponseWriter()
 
-	dispatchRPC(discoveryMux(), rw, req, "discovery")
+	dispatchRPC(discoveryRoutes().mux, rw, req, "discovery")
 
 	if rw.status != http.StatusInternalServerError {
 		t.Fatalf("expected 500, got %d: %s", rw.status, rw.body.String())

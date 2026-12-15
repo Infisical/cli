@@ -139,3 +139,24 @@ func bestMatch(services []*resolvedService, host, port string) *resolvedService 
 	}
 	return best
 }
+
+func (svc *resolvedService) matchesHost(host, port string) (bool, matchDetail) {
+	if svc.native != nil || isNativeKind(svc.kind) {
+		return false, matchDetail{}
+	}
+	for _, pat := range svc.hostPatterns {
+		if matched, detail := pat.match(host, port); matched {
+			return true, detail
+		}
+	}
+	return false, matchDetail{}
+}
+
+func pinnedService(services []*resolvedService, id string) *resolvedService {
+	for _, svc := range services {
+		if svc.id == id {
+			return svc
+		}
+	}
+	return nil
+}

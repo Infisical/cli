@@ -42,10 +42,21 @@ type sessionLogRecord struct {
 	// The upstream answered, but the service masks its responses and the proxy couldn't mask this one, so the agent
 	// got an error instead of the answer. The request still reached the upstream, which may have acted on it.
 	Withheld bool `json:"withheld,omitempty"`
+	// How the request reached the proxy, when not through the forward proxy: "mcp-gateway".
+	Via string `json:"via,omitempty"`
+	// The app the session signed in from. Never the client's self-reported clientInfo.
+	Client *sessionLogClient `json:"client,omitempty"`
 
 	at time.Time
 	// An estimate of the record's size, so the spool can budget memory as well as rows.
 	size int
+}
+
+type sessionLogClient struct {
+	ID   string  `json:"id"`
+	Name string  `json:"name"`
+	Host *string `json:"host"`
+	Key  *string `json:"key"`
 }
 
 // Close enough to the JSON size to budget memory by, without encoding under the recorder's lock.
@@ -68,6 +79,16 @@ func (rec *sessionLogRecord) estimateSize() int {
 		size += 64 + len(h.Decision) + len(h.Reason) + len(h.Cause) + len(h.DeliveryID)
 	}
 	size += rec.LLM.estimateSize()
+	size += len(rec.Via)
+	if c := rec.Client; c != nil {
+		size += 64 + len(c.ID) + len(c.Name)
+		if c.Host != nil {
+			size += len(*c.Host)
+		}
+		if c.Key != nil {
+			size += len(*c.Key)
+		}
+	}
 	return size
 }
 
