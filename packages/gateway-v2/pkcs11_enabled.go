@@ -280,7 +280,7 @@ func generateKeyPairTemplates(keyLabel string, keyID []byte, keyAlgorithm string
 		pubTpl := append(commonPub, pkcs11.NewAttribute(ckaParameterSet, params.parameterSet))
 		return []*pkcs11.Mechanism{pkcs11.NewMechanism(ckmMlDsaKeyPairGen, nil)}, pubTpl, commonPriv, nil
 	default:
-		return nil, nil, nil, &Pkcs11Error{Code: Pkcs11ErrMechanismInvalid, Message: fmt.Sprintf("Unsupported keyAlgorithm %q", keyAlgorithm)}
+		return nil, nil, nil, &Pkcs11Error{Code: Pkcs11ErrMechanismInvalid, Message: fmt.Sprintf("Unsupported keyAlgorithm %.64q", keyAlgorithm)}
 	}
 }
 
@@ -510,14 +510,15 @@ func findObject(ctx *pkcs11.Ctx, session pkcs11.SessionHandle, key KeyRef, class
 	return objs[0], true, nil
 }
 
-func (m *pkcs11ModuleImpl) Sign(slotLabel string, pin []byte, key KeyRef, mechanism string, data []byte, isDigest bool, expectedPublicKey crypto.PublicKey) (SignResult, error) {
+func (m *pkcs11ModuleImpl) Sign(slotLabel string, pin []byte, key KeyRef, mechanism string, data []byte, context []byte, isDigest bool, expectedPublicKey crypto.PublicKey) (SignResult, error) {
 	log.Debug().Str("keyLabel", key.Label).Str("mech", mechanism).Int("dataLen", len(data)).Msg("pkcs11.Sign: enter")
 	var result SignResult
-	err := m.withSession(slotLabel, pin, func(_ uint, session pkcs11.SessionHandle) error {
-		mechCode, params, err := resolveMechanism(mechanism, isDigest)
-		if err != nil {
-			return err
-		}
+	mechCode, params, freeParams, err := resolveMechanism(mechanism, isDigest, context)
+	if err != nil {
+		return result, err
+	}
+	defer freeParams()
+	err = m.withSession(slotLabel, pin, func(_ uint, session pkcs11.SessionHandle) error {
 		if mechanism == "CKM_RSA_PKCS" {
 			if err := validateRsaPkcs1DigestInfo(data); err != nil {
 				return err
@@ -686,38 +687,53 @@ func validateRsaPkcs1DigestInfo(data []byte) error {
 	return &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "CKM_RSA_PKCS input must be a SHA-256, SHA-384, or SHA-512 DigestInfo"}
 }
 
-func resolveMechanism(name string, isDigest bool) (uint, []byte, error) {
+func resolveMechanism(name string, isDigest bool, context []byte) (uint, []byte, func(), error) {
+	code, err := mechanismCode(name, isDigest)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if len(context) == 0 {
+		return code, nil, func() {}, nil
+	}
+	if name != mechanismMlDsa {
+		return 0, nil, nil, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "context is only supported with CKM_ML_DSA"}
+	}
+	contextParams, freeContext := mlDsaContextParams(context)
+	return code, contextParams, freeContext, nil
+}
+
+func mechanismCode(name string, isDigest bool) (uint, error) {
 	switch name {
 	case "CKM_RSA_PKCS":
 		if !isDigest {
-			return 0, nil, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "CKM_RSA_PKCS requires a pre-hashed DigestInfo input (isDigest=true)"}
+			return 0, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "CKM_RSA_PKCS requires a pre-hashed DigestInfo input (isDigest=true)"}
 		}
-		return pkcs11.CKM_RSA_PKCS, nil, nil
+		return pkcs11.CKM_RSA_PKCS, nil
 	case "CKM_SHA256_RSA_PKCS":
-		return pkcs11.CKM_SHA256_RSA_PKCS, nil, nil
+		return pkcs11.CKM_SHA256_RSA_PKCS, nil
 	case "CKM_SHA384_RSA_PKCS":
-		return pkcs11.CKM_SHA384_RSA_PKCS, nil, nil
+		return pkcs11.CKM_SHA384_RSA_PKCS, nil
 	case "CKM_SHA512_RSA_PKCS":
-		return pkcs11.CKM_SHA512_RSA_PKCS, nil, nil
+		return pkcs11.CKM_SHA512_RSA_PKCS, nil
 	case "CKM_ECDSA_SHA256":
 		if isDigest {
-			return pkcs11.CKM_ECDSA, nil, nil
+			return pkcs11.CKM_ECDSA, nil
 		}
-		return pkcs11.CKM_ECDSA_SHA256, nil, nil
+		return pkcs11.CKM_ECDSA_SHA256, nil
 	case "CKM_ECDSA_SHA384":
 		if isDigest {
-			return pkcs11.CKM_ECDSA, nil, nil
+			return pkcs11.CKM_ECDSA, nil
 		}
-		return pkcs11.CKM_ECDSA_SHA384, nil, nil
+		return pkcs11.CKM_ECDSA_SHA384, nil
 	case "CKM_ECDSA":
-		return pkcs11.CKM_ECDSA, nil, nil
+		return pkcs11.CKM_ECDSA, nil
 	case mechanismMlDsa:
 		if isDigest {
-			return 0, nil, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "CKM_ML_DSA signs the full message, so it requires isDigest=false"}
+			return 0, &Pkcs11Error{Code: Pkcs11ErrBadRequest, Message: "CKM_ML_DSA signs the full message, so it requires isDigest=false"}
 		}
-		return ckmMlDsa, nil, nil
+		return ckmMlDsa, nil
 	}
-	return 0, nil, &Pkcs11Error{Code: Pkcs11ErrMechanismInvalid, Message: fmt.Sprintf("Unsupported mechanism %q", name)}
+	return 0, &Pkcs11Error{Code: Pkcs11ErrMechanismInvalid, Message: fmt.Sprintf("Unsupported mechanism %.64q", name)}
 }
 
 func mapPkcs11GenerateError(err error, keyAlgorithm string) error {
@@ -744,6 +760,8 @@ func mapPkcs11SignError(err error) error {
 			return &Pkcs11Error{Code: Pkcs11ErrKeyNotFound, Message: "The HSM rejected the key handle"}
 		case pkcs11.CKR_MECHANISM_INVALID, pkcs11.CKR_KEY_TYPE_INCONSISTENT:
 			return &Pkcs11Error{Code: Pkcs11ErrMechanismInvalid, Message: "The HSM does not support the requested signing algorithm"}
+		case pkcs11.CKR_MECHANISM_PARAM_INVALID:
+			return &Pkcs11Error{Code: Pkcs11ErrMechanismInvalid, Message: "The HSM does not support the requested signing parameters, such as an ML-DSA signing context"}
 		}
 		if isDeviceUnavailable(e) {
 			return &Pkcs11Error{Code: Pkcs11ErrDriverUnavailable, Message: "Driver unavailable"}

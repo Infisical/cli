@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -41,18 +42,25 @@ func TestParseKeyRef(t *testing.T) {
 	}
 }
 
-type noopPkcs11Module struct{ signCalled *bool }
+type noopPkcs11Module struct {
+	signCalled  *bool
+	signContext *[]byte
+	signErr     error
+}
 
 func (noopPkcs11Module) Test(string, []byte) (SlotInfo, error) { return SlotInfo{}, nil }
 func (noopPkcs11Module) GenerateKeyPair(string, []byte, string, string) (GeneratedKey, error) {
 	return GeneratedKey{}, nil
 }
 func (noopPkcs11Module) GetPublicKey(string, []byte, KeyRef) ([]byte, error) { return nil, nil }
-func (m noopPkcs11Module) Sign(string, []byte, KeyRef, string, []byte, bool, crypto.PublicKey) (SignResult, error) {
+func (m noopPkcs11Module) Sign(_ string, _ []byte, _ KeyRef, _ string, _ []byte, context []byte, _ bool, _ crypto.PublicKey) (SignResult, error) {
 	if m.signCalled != nil {
 		*m.signCalled = true
 	}
-	return SignResult{}, nil
+	if m.signContext != nil {
+		*m.signContext = context
+	}
+	return SignResult{}, m.signErr
 }
 func (noopPkcs11Module) FindPrivateKeys(string, []byte, string) ([]KeyInfo, error) { return nil, nil }
 func (noopPkcs11Module) SupportsMlDsa() bool                                       { return false }
@@ -89,6 +97,58 @@ func TestSignRejectsMalformedPublicKeyBeforeSigning(t *testing.T) {
 	}
 	if rec.Code != http.StatusBadRequest || resp.Error.Code != Pkcs11ErrBadRequest {
 		t.Fatalf("unexpected response %d %+v", rec.Code, resp.Error)
+	}
+}
+
+func serveSign(t *testing.T, module Pkcs11Module, params string) (int, pkcs11ErrorResponse) {
+	t.Helper()
+	body := strings.NewReader(`{"slotLabel":"slot","pin":"1234","params":` + params + `}`)
+	rec := httptest.NewRecorder()
+	servePkcs11Mux(module, newPkcs11BodyBudget()).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/sign", body))
+	var resp pkcs11ErrorResponse
+	if rec.Code != http.StatusOK {
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+	}
+	return rec.Code, resp
+}
+
+func TestSignPassesTheContextToTheModule(t *testing.T) {
+	var context []byte
+	code, _ := serveSign(t, noopPkcs11Module{signContext: &context}, `{"keyLabel":"ca-key","mechanism":"CKM_ML_DSA","data":"ZGF0YQ==","context":"Q09NUFNJRw=="}`)
+	if code != http.StatusOK || string(context) != "COMPSIG" {
+		t.Fatalf("expected the decoded context to reach the module, got %d %q", code, context)
+	}
+}
+
+func TestSignWithoutContextPassesNone(t *testing.T) {
+	context := []byte("unset")
+	code, _ := serveSign(t, noopPkcs11Module{signContext: &context}, `{"keyLabel":"ca-key","mechanism":"CKM_ML_DSA","data":"ZGF0YQ=="}`)
+	if code != http.StatusOK || len(context) != 0 {
+		t.Fatalf("an absent context must reach the module empty, got %d %q", code, context)
+	}
+}
+
+func TestSignRejectsInvalidContext(t *testing.T) {
+	for _, tc := range []struct{ name, params, message string }{
+		{"bad base64", `{"keyLabel":"ca-key","mechanism":"CKM_ML_DSA","data":"ZGF0YQ==","context":"not base64!"}`, "context is not valid base64"},
+		{"too long", `{"keyLabel":"ca-key","mechanism":"CKM_ML_DSA","data":"ZGF0YQ==","context":"` + base64.StdEncoding.EncodeToString(make([]byte, maxContextBytes+1)) + `"}`, "context is longer than 255 bytes"},
+	} {
+		signCalled := false
+		code, resp := serveSign(t, noopPkcs11Module{signCalled: &signCalled}, tc.params)
+		if signCalled || code != http.StatusBadRequest || resp.Error.Message != tc.message {
+			t.Fatalf("%s: unexpected response %d %+v (signed: %v)", tc.name, code, resp.Error, signCalled)
+		}
+	}
+}
+
+func TestSignKeepsTheMechanismInvalidMessage(t *testing.T) {
+	message := "The HSM does not support the requested signing parameters, such as an ML-DSA signing context"
+	module := noopPkcs11Module{signErr: &Pkcs11Error{Code: Pkcs11ErrMechanismInvalid, Message: message}}
+	code, resp := serveSign(t, module, `{"keyLabel":"ca-key","mechanism":"CKM_ML_DSA","data":"ZGF0YQ==","context":"Q09NUFNJRw=="}`)
+	if code != http.StatusBadRequest || resp.Error.Message != message {
+		t.Fatalf("expected the mechanism_invalid message to reach the caller, got %d %+v", code, resp.Error)
 	}
 }
 

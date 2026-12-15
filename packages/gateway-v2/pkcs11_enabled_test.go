@@ -4,6 +4,9 @@ package gatewayv2
 
 import (
 	"encoding/binary"
+	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/miekg/pkcs11"
@@ -46,11 +49,22 @@ func TestMlDsaKeyPairTemplatesSetParameterSet(t *testing.T) {
 }
 
 func TestResolveMechanismMlDsa(t *testing.T) {
-	code, params, err := resolveMechanism(mechanismMlDsa, false)
+	code, params, free, err := resolveMechanism(mechanismMlDsa, false, nil)
 	if err != nil || code != ckmMlDsa || params != nil {
 		t.Fatalf("CKM_ML_DSA must resolve to the pure mechanism with no parameters, got %x %v %v", code, params, err)
 	}
-	_, _, err = resolveMechanism(mechanismMlDsa, true)
+	free()
+	_, _, _, err = resolveMechanism(mechanismMlDsa, true, nil)
+	expectCode(t, err, Pkcs11ErrBadRequest)
+}
+
+func TestResolveMechanismContext(t *testing.T) {
+	code, params, free, err := resolveMechanism(mechanismMlDsa, false, []byte("COMPSIG"))
+	if err != nil || code != ckmMlDsa || len(params) == 0 {
+		t.Fatalf("CKM_ML_DSA with a context must resolve to the context parameters, got %x %v %v", code, params, err)
+	}
+	free()
+	_, _, _, err = resolveMechanism("CKM_ECDSA_SHA384", false, []byte("COMPSIG"))
 	expectCode(t, err, Pkcs11ErrBadRequest)
 }
 
@@ -88,5 +102,37 @@ func TestMlDsaAttributeReadErrorKeepsDeviceFailures(t *testing.T) {
 	}
 	if got := mlDsaAttributeReadError(pkcs11.Error(pkcs11.CKR_DEVICE_REMOVED), nil); got != nil {
 		t.Fatalf("non ML-DSA requests keep their existing behaviour, got %v", got)
+	}
+}
+
+func TestMlDsaContextParamsLayout(t *testing.T) {
+	if runtime.GOOS == "windows" || strconv.IntSize != 64 {
+		t.Skip("asserts the 64-bit Unix layout; Windows packs CK_ULONG as 4 bytes")
+	}
+	params, free := mlDsaContextParams([]byte("COMPSIG"))
+	defer free()
+	if len(params) != 24 {
+		t.Fatalf("CK_SIGN_ADDITIONAL_CONTEXT must be 24 bytes on 64-bit Unix, got %d", len(params))
+	}
+	if hedge := binary.LittleEndian.Uint64(params[0:8]); hedge != 0 {
+		t.Fatalf("hedgeVariant must be CKH_HEDGE_PREFERRED, got %d", hedge)
+	}
+	if binary.LittleEndian.Uint64(params[8:16]) == 0 {
+		t.Fatal("pContext must point at the context bytes")
+	}
+	if n := binary.LittleEndian.Uint64(params[16:24]); n != 7 {
+		t.Fatalf("ulContextLen must be 7, got %d", n)
+	}
+}
+
+func TestSignParamRejectionIsReportedAsUnsupported(t *testing.T) {
+	expectCode(t, mapPkcs11SignError(pkcs11.Error(pkcs11.CKR_MECHANISM_PARAM_INVALID)), Pkcs11ErrMechanismInvalid)
+}
+
+func TestUnsupportedMechanismMessageIsBounded(t *testing.T) {
+	_, err := mechanismCode(strings.Repeat("A", 4096), false)
+	expectCode(t, err, Pkcs11ErrMechanismInvalid)
+	if len(err.Error()) > 128 {
+		t.Fatalf("the message must not echo the whole mechanism name, got %d bytes", len(err.Error()))
 	}
 }
