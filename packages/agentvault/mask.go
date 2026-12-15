@@ -103,23 +103,77 @@ func newResponseMasker(wire *api.AgentVaultResponseMasking) (*responseMasker, er
 
 // Card brands' prefixes, 13 to 19 digits in groups of four, and American Express's 4-6-5. Only a number that passes
 // the Luhn checksum is masked, so most other long digit runs, such as Discord or Twitter ids, stay visible.
-var cardNumberPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`\b(?:4\d{3}|5[1-5]\d{2}|2[2-7]\d{2}|3(?:0[0-5]\d|[4-9]\d{2})|6(?:011|2\d{2}|4[4-9]\d|5\d{2}))(?:[ -]?\d{4}){2}[ -]?\d{1,4}(?:[ -]?\d{1,3})?\b`),
-	regexp.MustCompile(`\b3[47]\d{2}[ -]?\d{6}[ -]?\d{5}\b`),
+var cardNumberPatterns = []string{
+	`\b(?:4\d{3}|5[1-5]\d{2}|2[2-7]\d{2}|3(?:0[0-5]\d|[4-9]\d{2})|6(?:011|2\d{2}|4[4-9]\d|5\d{2}))(?:[ -]?\d{4}){2}[ -]?\d{1,4}(?:[ -]?\d{1,3})?\b`,
+	`\b3[47]\d{2}[ -]?\d{6}[ -]?\d{5}\b`,
 }
+
+var cardNumberMatchers = func() (matchers []struct{ find, whole *regexp.Regexp }) {
+	for _, pattern := range cardNumberPatterns {
+		matchers = append(matchers, struct{ find, whole *regexp.Regexp }{
+			find:  regexp.MustCompile(pattern),
+			whole: regexp.MustCompile(`^(?:` + pattern + `)$`),
+		})
+	}
+	return matchers
+}()
 
 type cardNumbers struct{}
 
 func (cardNumbers) FindAllIndex(b []byte, n int) [][]int {
 	var valid [][]int
-	for _, re := range cardNumberPatterns {
-		for _, loc := range re.FindAllIndex(b, n) {
-			if luhnValid(b[loc[0]:loc[1]]) {
-				valid = append(valid, loc)
+	for _, matcher := range cardNumberMatchers {
+		for pos := 0; pos < len(b) && (n < 0 || len(valid) < n); {
+			loc := matcher.find.FindIndex(b[pos:])
+			if loc == nil {
+				break
+			}
+			start, end := pos+loc[0], pos+loc[1]
+			if span := cardNumberIn(b, start, end, matcher.whole); span != nil {
+				valid = append(valid, span)
+				pos = span[1]
+				continue
+			}
+			// A group of digits before a card, as in "5555 4111 1111 1111 1111", makes the match stop short of the
+			// card's end, so the search starts again at the next group rather than after the match.
+			if next := bytes.IndexAny(b[start:end], " -"); next >= 0 {
+				pos = start + next + 1
+			} else {
+				pos = end
 			}
 		}
 	}
 	return valid
+}
+
+// The pattern is greedy, so a card followed or preceded by another group of digits, as in "4111 1111 1111 1111 123",
+// matches as one longer number that fails the checksum. The spans between separators inside it are tried too, longest
+// first, each of which must still look like a card on its own. A run of digits with no separator is never cut, so a
+// long id doesn't turn into a card by dropping digits until the checksum passes.
+func cardNumberIn(b []byte, start, end int, whole *regexp.Regexp) []int {
+	if luhnValid(b[start:end]) {
+		return []int{start, end}
+	}
+	starts, ends := []int{start}, []int{}
+	for i := start; i < end; i++ {
+		if b[i] == ' ' || b[i] == '-' {
+			ends = append(ends, i)
+			starts = append(starts, i+1)
+		}
+	}
+	ends = append(ends, end)
+	var best []int
+	for _, from := range starts {
+		for _, to := range ends {
+			if to <= from || (from == start && to == end) || (best != nil && to-from <= best[1]-best[0]) {
+				continue
+			}
+			if whole.Match(b[from:to]) && luhnValid(b[from:to]) {
+				best = []int{from, to}
+			}
+		}
+	}
+	return best
 }
 
 func luhnValid(number []byte) bool {
@@ -892,10 +946,18 @@ func (s *sseMasker) noteAnswered(event []byte) {
 		if r.ID == nil || (r.Result == nil && r.Error == nil) {
 			continue
 		}
-		s.pending = slices.DeleteFunc(s.pending, func(request jsonrpcMessage) bool {
-			return bytes.Equal(bytes.TrimSpace(request.id), bytes.TrimSpace(r.ID))
-		})
+		s.pending = slices.DeleteFunc(s.pending, func(request jsonrpcMessage) bool { return sameJSONRPCID(request.id, r.ID) })
 	}
+}
+
+// A server can escape a string id differently from the request, as "call\/1" for "call/1", so strings are compared
+// decoded. Numbers are compared as written.
+func sameJSONRPCID(a, b json.RawMessage) bool {
+	var as, bs string
+	if json.Unmarshal(a, &as) == nil && json.Unmarshal(b, &bs) == nil {
+		return as == bs
+	}
+	return bytes.Equal(bytes.TrimSpace(a), bytes.TrimSpace(b))
 }
 
 func (s *sseMasker) Read(p []byte) (int, error) {

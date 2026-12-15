@@ -597,6 +597,13 @@ func TestMaskingCardNumbersNeedAValidChecksum(t *testing.T) {
 		`{"user_id":"4111111111111112"}`:       `{"user_id":"4111111111111112"}`,
 		`{"snowflake":"452378920031027210"}`:   `{"snowflake":"452378920031027210"}`,
 		`{"card":"5555-5555-5555-4444","n":1}`: `{"card":"[MASKED]","n":1}`,
+		// A group of digits next to a card makes the pattern's match fail the checksum, but not hide the card.
+		"card 4111 1111 1111 1111 123 ok":  "card [MASKED] 123 ok",
+		"ref 4111-1111-1111-1111-99":       "ref [MASKED]-99",
+		"order 5555 4111 1111 1111 1111":   "order 5555 [MASKED]",
+		"ids 5555 5555 5555 4444 and 4111": "ids [MASKED] and 4111",
+		// Without separators, digits are never dropped to make a checksum pass.
+		"id 4111111111111111123": "id 4111111111111111123",
 	}
 	for body, want := range cases {
 		got, err := maskedBody(t, m, "application/json", body)
@@ -844,5 +851,21 @@ func TestAnLLMCallIsMeteredBeforeItIsMasked(t *testing.T) {
 	rec := waitForRecords(t, p.log, 1)[0]
 	if rec.LLM == nil || len(rec.LLM.Calls) != 1 || rec.LLM.Calls[0].Model != "claude-opus-5-5" || rec.LLM.Calls[0].InputTokens != 2000 {
 		t.Fatalf("record llm %+v", rec.LLM)
+	}
+}
+
+func TestAStreamedReplyAnswersItsRequestHoweverItsIDIsEscaped(t *testing.T) {
+	s := &sseMasker{pending: []jsonrpcMessage{{id: json.RawMessage(`"call/1"`)}, {id: json.RawMessage(`2`)}}}
+	s.noteAnswered([]byte("data: {\"jsonrpc\":\"2.0\",\"id\":\"call\\/1\",\"result\":{}}\n\n"))
+	if len(s.pending) != 1 || string(s.pending[0].id) != `2` {
+		t.Fatalf("pending after the reply: %v, want only id 2", s.pending)
+	}
+	for _, ids := range [][2]string{{`"a"`, `"a"`}, {`7`, ` 7 `}} {
+		if !sameJSONRPCID(json.RawMessage(ids[0]), json.RawMessage(ids[1])) {
+			t.Fatalf("%s and %s are the same id", ids[0], ids[1])
+		}
+	}
+	if sameJSONRPCID(json.RawMessage(`"1"`), json.RawMessage(`1`)) {
+		t.Fatal(`"1" and 1 are different ids`)
 	}
 }
