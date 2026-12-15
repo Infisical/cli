@@ -17,6 +17,8 @@ const (
 	ConcurrencyEnvName   = "INFISICAL_IAC_CONCURRENCY"
 	DockerNetworkEnvName = "INFISICAL_IAC_DOCKER_NETWORK"
 	CLIBinaryEnvName     = "INFISICAL_IAC_CLI_BINARY"
+	MemoryEnvName        = "INFISICAL_IAC_MEMORY"
+	CPUsEnvName          = "INFISICAL_IAC_CPUS"
 
 	// Read by `infisical iac exec` inside the run container. The job token is the only credential a run gets.
 	JobTokenEnvName = "INFISICAL_IAC_JOB_TOKEN"
@@ -25,6 +27,10 @@ const (
 
 	// Needs a C library the CLI binary can run on, CA certificates and git (for modules).
 	DefaultImage = "buildpack-deps:bookworm-scm"
+
+	// What one run may use of the host unless the gateway sets otherwise.
+	DefaultMemory = "4g"
+	DefaultCPUs   = "2"
 
 	CapabilityIacRuns = "iacRuns"
 

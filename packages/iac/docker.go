@@ -21,6 +21,14 @@ import (
 
 var imagePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._\-/:@]*$`)
 
+var (
+	memoryPattern = regexp.MustCompile(`^([0-9]+)([bkmgBKMG]?)$`)
+	cpusPattern   = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+)
+
+// Below this a plan of any size fails for lack of memory, which would look like a broken run rather than a setting.
+const minRunMemoryBytes = 512 * 1024 * 1024
+
 // At the root because docker cp needs the destination's directory to exist, and a custom image guarantees no other.
 const containerBinaryPath = "/infisical-iac"
 
@@ -31,12 +39,44 @@ type DockerRuntime struct {
 	GatewayName string
 	Network     string
 	BinaryPath  string
+	Limits      ResourceLimits
 	command     string
+}
+
+// ResourceLimits caps what one run can take from the host. A run executes code from a repository, so without them it
+// could exhaust the memory, CPU or disk the gateway, the daemon and every other run on the host depend on.
+type ResourceLimits struct {
+	// A Docker memory size, such as 4g. Swap is not added on top.
+	Memory string
+	// A number of CPUs, such as 2 or 1.5.
+	CPUs string
+}
+
+// ParseResourceLimits checks the values of --iac-memory and --iac-cpus before any run starts, so a typo fails the
+// gateway's start instead of every run.
+func ParseResourceLimits(memory, cpus string) (ResourceLimits, error) {
+	match := memoryPattern.FindStringSubmatch(memory)
+	if match == nil {
+		return ResourceLimits{}, fmt.Errorf("--iac-memory must be a size such as 4g or 2048m (got %q)", memory)
+	}
+	amount, err := strconv.ParseInt(match[1], 10, 64)
+	if err != nil {
+		return ResourceLimits{}, fmt.Errorf("--iac-memory must be a size such as 4g or 2048m (got %q)", memory)
+	}
+	multiplier := map[string]int64{"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[strings.ToLower(match[2])]
+	if amount > (1<<62)/multiplier || amount*multiplier < minRunMemoryBytes {
+		return ResourceLimits{}, fmt.Errorf("--iac-memory must be at least 512m (got %q)", memory)
+	}
+	parsedCPUs, err := strconv.ParseFloat(cpus, 64)
+	if !cpusPattern.MatchString(cpus) || err != nil || parsedCPUs < 0.1 {
+		return ResourceLimits{}, fmt.Errorf("--iac-cpus must be a number of CPUs of at least 0.1, such as 2 or 1.5 (got %q)", cpus)
+	}
+	return ResourceLimits{Memory: strings.ToLower(memory), CPUs: cpus}, nil
 }
 
 // NewDockerRuntime copies binaryPath into every run, or the running binary when it is empty. Runs are Linux
 // containers, so a gateway on another operating system has to be given a Linux build.
-func NewDockerRuntime(gatewayName, network, binaryPath string) (*DockerRuntime, error) {
+func NewDockerRuntime(gatewayName, network, binaryPath string, limits ResourceLimits) (*DockerRuntime, error) {
 	if binaryPath == "" {
 		if runtime.GOOS != "linux" {
 			return nil, fmt.Errorf("infrastructure runs execute in Linux containers, and this gateway runs on %s. Set --iac-cli-binary to a Linux build of the Infisical CLI that matches the Docker daemon's architecture", runtime.GOOS)
@@ -57,7 +97,7 @@ func NewDockerRuntime(gatewayName, network, binaryPath string) (*DockerRuntime, 
 		}
 		binaryPath = resolved
 	}
-	return &DockerRuntime{GatewayName: gatewayName, Network: network, BinaryPath: binaryPath, command: "docker"}, nil
+	return &DockerRuntime{GatewayName: gatewayName, Network: network, BinaryPath: binaryPath, Limits: limits, command: "docker"}, nil
 }
 
 func requireLinuxBinary(path string) error {
@@ -140,6 +180,18 @@ func (d *DockerRuntime) Start(ctx context.Context, spec RunSpec) (RunHandle, err
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
 		"--pids-limit", "4096",
+		// What the run may take from the host: memory with no swap on top, CPU and open files.
+		"--memory", d.Limits.Memory,
+		"--memory-swap", d.Limits.Memory,
+		"--cpus", d.Limits.CPUs,
+		"--ulimit", "nofile=8192:8192",
+		// If the host runs out of memory anyway, the kernel ends a run before the gateway or the daemon.
+		"--oom-score-adj", "1000",
+		// Docker otherwise keeps everything a run prints, on the host's disk, until the container is removed. Infisical
+		// keeps at most 64 MiB of a job's log, and this retains more than that, so an honest run loses nothing.
+		"--log-driver", "json-file",
+		"--log-opt", "max-size=32m",
+		"--log-opt", "max-file=3",
 		"--workdir", "/workspace",
 		"--entrypoint", containerBinaryPath,
 	}

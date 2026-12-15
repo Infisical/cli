@@ -17,7 +17,7 @@ This file provides guidance to coding agents working in this repository.
 - **`packages/visualize/`**: table output.
 - **`packages/models/`**: config file and CLI models.
 - Product packages: `agent`, `agentproxy`, `agentvault`, `gateway-v2`, `iac`, `relay`, `pam`, `kmip`, `sandbox`, `telemetry`.
-- **`packages/iac/`**: Infrastructure Management runs on a gateway started with `--iac-runtime`. `worker.go` claims jobs with the gateway's token and starts one container per job through the `Runtime` interface (`docker.go` is the only implementation; add an orchestrator by implementing it). `exec.go` is the hidden `infisical iac exec` that runs inside the container with only the job's token. The gateway's own credential, the Docker socket and host paths never enter a run.
+- **`packages/iac/`**: Infrastructure Management runs on a gateway started with `--iac-runtime`. `worker.go` claims jobs with the gateway's token and starts one container per job through the `Runtime` interface (`docker.go` is the only implementation; add an orchestrator by implementing it). `exec.go` is the hidden `infisical iac exec` that runs inside the container with only the job's token. The gateway's own credential, the Docker socket and host paths never enter a run. Every run starts with the gateway's `ResourceLimits` (`--iac-memory`, `--iac-cpus`) and a size-capped log, because a run executes repository code on a host other runs share; a new runtime must apply them too.
 
 ## Cross-cutting patterns
 

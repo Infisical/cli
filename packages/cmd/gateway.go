@@ -769,6 +769,8 @@ func init() {
 	gatewayStartCmd.Flags().String("iac-runtime", "", "run infrastructure-as-code jobs on this gateway using the given runtime (docker). Use a gateway dedicated to this: runs execute code from your repositories.")
 	gatewayStartCmd.Flags().String("iac-image", "", "container image infrastructure runs start from when the project sets none (default "+iac.DefaultImage+")")
 	gatewayStartCmd.Flags().Int("iac-concurrency", 1, "how many infrastructure runs this gateway executes at once")
+	gatewayStartCmd.Flags().String("iac-memory", "", "memory each infrastructure run may use, such as 4g or 2048m (default "+iac.DefaultMemory+")")
+	gatewayStartCmd.Flags().String("iac-cpus", "", "CPUs each infrastructure run may use, such as 2 or 1.5 (default "+iac.DefaultCPUs+")")
 	gatewayStartCmd.Flags().String("iac-docker-network", "", "Docker network infrastructure runs are attached to (defaults to Docker's default bridge)")
 	gatewayStartCmd.Flags().String("iac-cli-binary", "", "path to a Linux build of the Infisical CLI to copy into infrastructure runs. Required when the gateway runs on macOS or Windows, where its own binary cannot run in a Linux container")
 	gatewayStartCmd.Flags().String("iac-api-url", "", "address infrastructure runs use to reach the Infisical API, when it differs from the gateway's (e.g. https://infisical.internal/api)")
@@ -811,7 +813,13 @@ func iacWorkerConfigFromFlags(cmd *cobra.Command, gatewayName string) (*gatewayv
 	}
 	network, _ := util.GetCmdFlagOrEnv(cmd, "iac-docker-network", []string{iac.DockerNetworkEnvName})
 	cliBinary, _ := util.GetCmdFlagOrEnv(cmd, "iac-cli-binary", []string{iac.CLIBinaryEnvName})
-	runtime, err := iac.NewDockerRuntime(gatewayName, network, cliBinary)
+	memory, _ := util.GetCmdFlagOrEnvWithDefaultValue(cmd, "iac-memory", []string{iac.MemoryEnvName}, iac.DefaultMemory)
+	cpus, _ := util.GetCmdFlagOrEnvWithDefaultValue(cmd, "iac-cpus", []string{iac.CPUsEnvName}, iac.DefaultCPUs)
+	limits, err := iac.ParseResourceLimits(memory, cpus)
+	if err != nil {
+		return nil, err
+	}
+	runtime, err := iac.NewDockerRuntime(gatewayName, network, cliBinary, limits)
 	if err != nil {
 		return nil, err
 	}

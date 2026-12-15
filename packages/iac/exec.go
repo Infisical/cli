@@ -46,6 +46,8 @@ const (
 	// Largest file accepted out of a source archive or an engine download.
 	maxExtractedFileBytes = 512 * 1024 * 1024
 	maxSourceBytes        = 1024 * 1024 * 1024
+	// Every entry costs an inode on the host's Docker disk whatever its size, so empty files count too.
+	maxSourceEntries = 200_000
 	// Shorter values would mask ordinary words in the output.
 	minMaskedValueLength = 4
 
@@ -250,6 +252,7 @@ func extractTarGz(archive io.Reader, dest string) error {
 	defer gz.Close()
 	reader := tar.NewReader(gz)
 	var total int64
+	entries := 0
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
@@ -257,6 +260,10 @@ func extractTarGz(archive io.Reader, dest string) error {
 		}
 		if err != nil {
 			return err
+		}
+		entries++
+		if entries > maxSourceEntries {
+			return fmt.Errorf("the repository has more than %d files and directories", maxSourceEntries)
 		}
 		_, name, hasTop := strings.Cut(filepath.ToSlash(header.Name), "/")
 		if !hasTop || name == "" {
