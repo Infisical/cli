@@ -61,6 +61,17 @@ type orgSelectionError struct{ err error }
 func (e orgSelectionError) Error() string   { return e.err.Error() }
 func (e orgSelectionError) Unwrap() []error { return []error{ErrOrgSelection, e.err} }
 
+// ErrKeyringUnavailable marks a failure to read a profile's saved session from
+// the system keyring, such as a locked macOS Keychain over SSH, as opposed to a
+// problem with the profile or config file.
+var ErrKeyringUnavailable = errors.New("system keyring unavailable")
+
+// keyringUnavailableError keeps the underlying message while matching ErrKeyringUnavailable.
+type keyringUnavailableError struct{ err error }
+
+func (e keyringUnavailableError) Error() string   { return e.err.Error() }
+func (e keyringUnavailableError) Unwrap() []error { return []error{ErrKeyringUnavailable, e.err} }
+
 var domainMismatchNoticeOnce sync.Once
 
 // StoreUserCredsInKeyRing stores the session credentials under the given
@@ -193,7 +204,7 @@ func GetCurrentLoggedInUserDetails(setConfigVariables bool) (LoggedInUserDetails
 		if strings.Contains(err.Error(), "credentials not found in system keyring") {
 			return LoggedInUserDetails{}, ErrUserNotLoggedIn
 		} else {
-			return LoggedInUserDetails{}, fmt.Errorf("failed to fetch credentials from keyring because [err=%s]", err)
+			return LoggedInUserDetails{}, keyringUnavailableError{fmt.Errorf("failed to fetch credentials from keyring because [err=%s]", err)}
 		}
 	}
 
