@@ -1015,6 +1015,11 @@ func (ps *proxyServer) recordForward(t tunnel, matched *resolvedService, outcome
 	if t.via == viaMCPEndpoint && rec.MCP != nil && !rec.MCP.Parsed && t.mcpMethod != "" {
 		rec.MCP = &mcpDetail{Calls: []mcpCall{{Method: t.mcpMethod, Tool: t.mcpTool}}, Parsed: true}
 	}
+	// The model still ran, and masking read the body through the meter before refusing it. A body cut at the size
+	// limit is incomplete JSON, which the meter reports as such.
+	if outcome.withheld && outcome.meter != nil {
+		rec.LLM = outcome.meter.finish(true)
+	}
 	if meter != nil || stream != nil {
 		// The usage arrives at the end of the body, so this row is written once the body is through, dated
 		// when the request started like a database or SSH row.

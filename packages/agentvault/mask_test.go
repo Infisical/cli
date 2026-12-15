@@ -869,3 +869,43 @@ func TestAStreamedReplyAnswersItsRequestHoweverItsIDIsEscaped(t *testing.T) {
 		t.Fatal(`"1" and 1 are different ids`)
 	}
 }
+
+func TestMaskingRefusesATextWithTooManyMatches(t *testing.T) {
+	m := testMasker(t, []string{`[0-9]`}, nil)
+	if got, err := maskedBody(t, m, "text/plain", "1 2 3"); err != nil || got != "[MASKED] [MASKED] [MASKED]" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	if _, err := maskedBody(t, m, "text/plain", strings.Repeat("1 ", maxMatchesPerText+1)); !errors.Is(err, errResponseUnmaskable) {
+		t.Fatalf("a text with more matches than the cap: %v, want it withheld", err)
+	}
+	keyed := testMasker(t, nil, []string{"email"})
+	if _, err := maskedBody(t, keyed, "text/plain", strings.Repeat(`"email":1 `, maxMatchesPerText+1)); !errors.Is(err, errResponseUnmaskable) {
+		t.Fatalf("a text with more masked keys than the cap: %v, want it withheld", err)
+	}
+}
+
+// The model ran and was paid for, so a response withheld for its masking still records the call's usage.
+func TestAWithheldLLMResponseKeepsItsUsage(t *testing.T) {
+	nested := `{"a":"x"}`
+	for range maxNestedJSONStrings + 1 {
+		nested = `{"a":` + strconv.Quote(nested) + `}`
+	}
+	body := `{"model":"claude-opus-5-5","content":[{"type":"text","text":` + strconv.Quote(nested) + `}],"usage":{"input_tokens":2000,"output_tokens":5}}`
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	defer upstream.Close()
+	svc := policyService("api.anthropic.com", nil, nil, nil, nil)
+	svc.masking = testMasker(t, []string{`\d{3}-\d{4}`}, nil)
+	p := newLLMProxy(t, upstream, grantingResolver{services: []*resolvedService{svc}})
+
+	resp, payload := p.connectPost(t, "api.anthropic.com", "/v1/messages", `{}`)
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status %d: %s", resp.StatusCode, payload)
+	}
+	rec := waitForRecords(t, p.log, 1)[0]
+	if !rec.Withheld || rec.LLM == nil || len(rec.LLM.Calls) != 1 || rec.LLM.Calls[0].Model != "claude-opus-5-5" || rec.LLM.Calls[0].InputTokens != 2000 {
+		t.Fatalf("record = %s", recordJSON(t, rec))
+	}
+}

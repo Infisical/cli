@@ -44,6 +44,9 @@ const (
 	maxMaskedJSONDepth = 512
 	// How deep JSON held in a string value is opened, as an MCP tool result holds its output.
 	maxNestedJSONStrings = 4
+	// Every match in a text is held before any is replaced, at a few dozen bytes each, so a pattern such as [0-9]
+	// would otherwise hold over a gigabyte for one maximum-size body.
+	maxMatchesPerText = 1 << 18
 
 	// What every masked response held at once may add up to, so parallel large responses wait their turn rather than
 	// run the proxy out of memory: masking a body takes several times its size.
@@ -402,7 +405,10 @@ func (m *responseMasker) maskAsText(text []byte) ([]byte, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	masked, changed := m.maskText(keyed)
+	masked, changed, err := m.maskText(keyed)
+	if err != nil {
+		return nil, false, err
+	}
 	return masked, keyChanged || changed, nil
 }
 
@@ -416,7 +422,11 @@ func (m *responseMasker) maskRuledKeyValues(text []byte) ([]byte, bool, error) {
 	}
 	var out []byte
 	last := 0
-	for _, loc := range m.ruledKey.FindAllIndex(text, -1) {
+	keys := m.ruledKey.FindAllIndex(text, maxMatchesPerText+1)
+	if len(keys) > maxMatchesPerText {
+		return nil, false, errTooManyMatches
+	}
+	for _, loc := range keys {
 		// A key inside a value already masked.
 		if loc[0] < last {
 			continue
@@ -467,17 +477,23 @@ func ruledValueEnd(text []byte, start int) (int, error) {
 // Every pattern is matched against the original text and overlapping matches are replaced as one, so an earlier
 // replacement can't split a value a later pattern would have matched. Zero-length matches are skipped, since
 // replacing one would insert the marker rather than hide anything.
-func (m *responseMasker) maskText(text []byte) ([]byte, bool) {
+func (m *responseMasker) maskText(text []byte) ([]byte, bool, error) {
 	var matches [][]int
+	remaining := maxMatchesPerText
 	for _, matcher := range m.matchers {
-		for _, loc := range matcher.FindAllIndex(text, -1) {
+		found := matcher.FindAllIndex(text, remaining+1)
+		if len(found) > remaining {
+			return nil, false, errTooManyMatches
+		}
+		remaining -= len(found)
+		for _, loc := range found {
 			if loc[0] != loc[1] {
 				matches = append(matches, loc)
 			}
 		}
 	}
 	if len(matches) == 0 {
-		return text, false
+		return text, false, nil
 	}
 	sort.Slice(matches, func(i, j int) bool { return matches[i][0] < matches[j][0] })
 	out := make([]byte, 0, len(text))
@@ -491,8 +507,10 @@ func (m *responseMasker) maskText(text []byte) ([]byte, bool) {
 		out = append(out, maskedValue...)
 		last = end
 	}
-	return append(out, text[last:]...), true
+	return append(out, text[last:]...), true, nil
 }
+
+var errTooManyMatches = fmt.Errorf("it holds more than %d values to mask in one piece of text, %w", maxMatchesPerText, errResponseUnmaskable)
 
 func (m *responseMasker) matchesAny(text string) bool {
 	for _, matcher := range m.matchers {
@@ -733,7 +751,10 @@ func (m *responseMasker) copyJSONObject(dec *json.Decoder, out *bytes.Buffer, ne
 			continue
 		}
 		// A key can itself be the value to hide, as in an object keyed by email address.
-		maskedKey, keyChanged := m.maskText([]byte(key))
+		maskedKey, keyChanged, err := m.maskText([]byte(key))
+		if err != nil {
+			return false, err
+		}
 		writeJSONString(out, string(maskedKey))
 		out.WriteByte(':')
 		changed = changed || keyChanged
@@ -1070,7 +1091,10 @@ func (m *responseMasker) maskSSEEvent(event []byte) ([]byte, error) {
 		_, isData := sseDataValue(line)
 		switch {
 		case bytes.HasPrefix(content, []byte(":")):
-			masked, _ := m.maskText(content)
+			masked, _, err := m.maskText(content)
+			if err != nil {
+				return nil, err
+			}
 			out = append(append(out, masked...), ending...)
 		case isData:
 			if !dataChanged {
@@ -1092,7 +1116,10 @@ func (m *responseMasker) maskSSEEvent(event []byte) ([]byte, error) {
 				out = append(out, line...)
 				continue
 			}
-			masked, _ := m.maskText(content[colon+1:])
+			masked, _, err := m.maskText(content[colon+1:])
+			if err != nil {
+				return nil, err
+			}
 			out = append(out, content[:colon+1]...)
 			out = append(append(out, masked...), ending...)
 		}
