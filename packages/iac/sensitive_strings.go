@@ -2,15 +2,16 @@ package iac
 
 import (
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 )
 
 var (
-	hclQuotedPattern       = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
-	hclHeredocStartPattern = regexp.MustCompile(`<<(-?)([A-Za-z_][A-Za-z0-9_-]*)\r?\n`)
-	hclTemplateMarker      = regexp.MustCompile(`\$\$\{|%%\{`)
+	hclQuotedPattern     = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
+	hclHeredocIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
+	hclTemplateMarker    = regexp.MustCompile(`\$\$\{|%%\{`)
 )
 
 // sensitiveStringsOf returns every string worth masking for one sensitive variable: the value itself and, for an HCL
@@ -90,47 +91,67 @@ func decodeHclQuoted(inner string) (string, bool) {
 	return decoded.String(), true
 }
 
-// heredocsOf decodes every heredoc in an HCL value: from `<<ID` or `<<-ID` to the first line holding only ID.
+// heredocsOf decodes every heredoc in an HCL value: from a line ending in `<<ID` or `<<-ID` to the next line holding
+// only ID. Each closing line is found through an index of the lines, never by scanning ahead, so a value full of
+// heredocs that never close stays linear.
 func heredocsOf(value string) []string {
-	var found []string
-	for _, start := range hclHeredocStartPattern.FindAllStringSubmatchIndex(value, -1) {
-		indented := start[3] > start[2]
-		marker := value[start[4]:start[5]]
-		var lines []string
-		closed := false
-		for _, line := range strings.SplitAfter(value[start[1]:], "\n") {
-			trimmed := strings.TrimRight(line, "\r\n")
-			if strings.Trim(trimmed, " \t") == marker {
-				closed = true
-				break
-			}
-			lines = append(lines, trimmed)
+	lines := strings.Split(value, "\n")
+	linesByText := map[string][]int{}
+	for index, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		lines[index] = line
+		text := strings.Trim(line, " \t")
+		linesByText[text] = append(linesByText[text], index)
+	}
+	nextLineHolding := func(text string, after int) int {
+		indexes := linesByText[text]
+		at := sort.SearchInts(indexes, after+1)
+		if at == len(indexes) {
+			return -1
 		}
-		if !closed {
+		return indexes[at]
+	}
+
+	var found []string
+	for index := 0; index < len(lines); index++ {
+		line := lines[index]
+		opener := strings.LastIndex(line, "<<")
+		if opener == -1 {
 			continue
 		}
+		identifier := line[opener+2:]
+		indented := strings.HasPrefix(identifier, "-")
+		identifier = strings.TrimPrefix(identifier, "-")
+		if !hclHeredocIdentifier.MatchString(identifier) {
+			continue
+		}
+		closer := nextLineHolding(identifier, index)
+		if closer == -1 {
+			continue
+		}
+		body := append([]string{}, lines[index+1:closer]...)
 		if indented {
-			strip := 0
-			first := true
-			for _, line := range lines {
-				if strings.TrimSpace(line) == "" {
+			strip, first := 0, true
+			for _, bodyLine := range body {
+				if strings.Trim(bodyLine, " \t") == "" {
 					continue
 				}
-				if width := len(line) - len(strings.TrimLeft(line, " \t")); first || width < strip {
+				if width := len(bodyLine) - len(strings.TrimLeft(bodyLine, " \t")); first || width < strip {
 					strip, first = width, false
 				}
 			}
-			for index, line := range lines {
-				if len(line) >= strip {
-					lines[index] = line[strip:]
+			for at, bodyLine := range body {
+				if len(bodyLine) >= strip {
+					body[at] = bodyLine[strip:]
 				} else {
-					lines[index] = strings.TrimLeft(line, " \t")
+					body[at] = strings.TrimLeft(bodyLine, " \t")
 				}
 			}
 		}
 		// A heredoc's string ends in a newline, which the engine drops when it prints the value as a heredoc again.
-		content := unescapeTemplateMarkers(strings.Join(lines, "\n"))
+		content := unescapeTemplateMarkers(strings.Join(body, "\n"))
 		found = append(found, content+"\n", content)
+		index = closer
 	}
 	return found
 }

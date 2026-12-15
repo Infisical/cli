@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSensitiveStringsOf(t *testing.T) {
@@ -77,5 +78,20 @@ func TestMaskingWriterHidesTheValueOfASensitiveHeredoc(t *testing.T) {
 
 	if got := out.String(); strings.Contains(got, "MIIEsecretbody") {
 		t.Fatalf("the value of a sensitive heredoc was printed: %s", got)
+	}
+}
+
+func TestSensitiveStringsOfStaysLinearOnValuesBuiltToBacktrack(t *testing.T) {
+	size := 256 * 1024
+	for name, value := range map[string]string{
+		"heredocs that never close": strings.Repeat("<<E\n", size/4),
+		"a quote that never closes": strings.Repeat(`"\`, size/2),
+		"one long heredoc":          "<<-E\n" + strings.Repeat("  x\n", size/4) + "E\n",
+	} {
+		started := time.Now()
+		sensitiveStringsOf(value, true)
+		if elapsed := time.Since(started); elapsed > time.Second {
+			t.Errorf("%s took %s", name, elapsed)
+		}
 	}
 }
