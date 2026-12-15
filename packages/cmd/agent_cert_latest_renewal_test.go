@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/go-resty/resty/v2"
@@ -198,6 +199,21 @@ func TestValidateCertificateSourceConfig_StatusCheckIntervalAllowedWithCertifica
 
 	certs := []AgentCertificateConfig{cert}
 	require.NoError(t, validateCertificateSourceConfig(AgentConfigVersionV2, &certs))
+}
+
+func TestStatusCheckInterval_DefaultsToOneHourWithoutSlowingFailureRetries(t *testing.T) {
+	cert := AgentCertificateConfig{}
+
+	assert.Equal(t, time.Hour, statusCheckIntervalFor(&cert))
+	assert.Equal(t, 10*time.Second, failureRetryIntervalFor(&cert))
+}
+
+func TestFailureRetryInterval_FollowsConfiguredStatusCheckInterval(t *testing.T) {
+	cert := AgentCertificateConfig{}
+	cert.Lifecycle.StatusCheckInterval = "6h"
+
+	assert.Equal(t, 6*time.Hour, statusCheckIntervalFor(&cert))
+	assert.Equal(t, 6*time.Hour, failureRetryIntervalFor(&cert))
 }
 
 func TestResolveCertificateToFetch_KeepsCurrentWhenNoNewerCertificateIsNamed(t *testing.T) {
