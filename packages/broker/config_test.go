@@ -124,6 +124,11 @@ func TestParseConfigWithoutSecrets(t *testing.T) {
 	if _, err := ParseConfig([]byte(head + rule)); err == nil || !strings.Contains(err.Error(), "tls.caCert and tls.caKey are required") {
 		t.Errorf("a rule with no CA: error = %v", err)
 	}
+	// With no auth block, the broker takes an access token from INFISICAL_TOKEN.
+	auth := validConfig[strings.Index(validConfig, "    auth:\n"):strings.Index(validConfig, "  mappings:\n")]
+	if cfg, err := ParseConfig([]byte(strings.Replace(validConfig, auth, "", 1))); err != nil || cfg.Secrets.Infisical.Auth.OIDC != nil {
+		t.Errorf("a secrets block with no auth block: %v", err)
+	}
 	// The secrets block is all or nothing: a login with nothing to fetch is a mistake.
 	if _, err := ParseConfig([]byte(strings.SplitAfter(validConfig, "          env: INFISICAL_JWT\n")[0])); err == nil || !strings.Contains(err.Error(), "secrets.mappings is required") {
 		t.Errorf("a secrets block with no mapping: error = %v", err)

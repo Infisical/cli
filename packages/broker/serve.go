@@ -156,17 +156,24 @@ func start(ctx context.Context, cfg *Config, addrs Addresses, dial DialFunc, ups
 	// Without a secrets block the broker never logs in and holds no secret.
 	var secrets map[string]string
 	if cfg.Secrets != nil {
-		// Not the variable's name: it is config content.
-		jwt := os.Getenv(cfg.Secrets.Infisical.Auth.OIDC.JWT.Env)
-		if jwt == "" {
-			return nil, errors.New("the environment variable that secrets.infisical.auth.oidc.jwt.env names is empty or not set")
-		}
 		// The domain comes only from the broker config: a .infisical.yaml in the working directory must not
 		// be able to send the login to another server.
 		config.INFISICAL_URL = util.AppendAPIEndpoint(cfg.Secrets.Infisical.Domain)
-		token, err := login(ctx, cfg, jwt)
-		if err != nil {
-			return nil, err
+		// An access token in INFISICAL_TOKEN is used as it is, and the broker does not log in.
+		token, err := os.Getenv(util.INFISICAL_TOKEN_NAME), error(nil)
+		if token == "" {
+			oidc := cfg.Secrets.Infisical.Auth.OIDC
+			if oidc == nil {
+				return nil, errors.New("INFISICAL_TOKEN is not set, and the config has no secrets.infisical.auth block to log in with")
+			}
+			// Not the variable's name: it is config content.
+			jwt := os.Getenv(oidc.JWT.Env)
+			if jwt == "" {
+				return nil, errors.New("the environment variable that secrets.infisical.auth.oidc.jwt.env names is empty or not set")
+			}
+			if token, err = login(ctx, cfg, jwt); err != nil {
+				return nil, err
+			}
 		}
 		if secrets, err = fetchSecrets(token, cfg); err != nil {
 			return nil, err

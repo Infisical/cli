@@ -281,7 +281,10 @@ func (c *Config) validateSecrets() error {
 	infisical := c.Secrets.Infisical
 	switch infisical.Auth.Method {
 	case "":
-		return fmt.Errorf("secrets.infisical.auth.method is required (supported: %s)", AuthMethodOIDC)
+		// With no auth block, the broker needs an access token in INFISICAL_TOKEN.
+		if infisical.Auth.OIDC != nil {
+			return fmt.Errorf("secrets.infisical.auth.method is required (supported: %s)", AuthMethodOIDC)
+		}
 	case AuthMethodOIDC:
 		if infisical.Auth.OIDC == nil || infisical.Auth.OIDC.IdentityID == "" {
 			return errors.New("secrets.infisical.auth.oidc.identityId is required")

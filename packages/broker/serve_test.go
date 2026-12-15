@@ -185,6 +185,9 @@ type started struct {
 
 const startJWTVariable = "BROKER_START_TEST_JWT"
 
+// A token in the developer's environment would take the place of the login in these tests.
+func init() { os.Unsetenv("INFISICAL_TOKEN") }
+
 // startBroker runs the broker's own start flow: the config from YAML, the CA from files, the token from the
 // environment, a login and a secret fetch against the mock, and listeners on real sockets. Only the ports and
 // the upstream host are the test's own.
@@ -278,16 +281,10 @@ func (s *started) listens() bool {
 	return true
 }
 
-func TestStartSetsTheSecret(t *testing.T) {
-	t.Setenv(startJWTVariable, "start-jwt")
-	s := startBroker(t, nil)
-	if s.err != nil {
-		t.Fatal(s.err)
-	}
-	if got := s.mock.logins.Load(); got != 1 {
-		t.Errorf("%d logins, want 1", got)
-	}
-	// The broker made the CA, and the workload trusts the certificate file, as the config says.
+// wantSecret sends a request as a workload that trusts the certificate file, as the config says, and checks
+// that the broker set the secret on it.
+func (s *started) wantSecret(t *testing.T) {
+	t.Helper()
 	certPEM, err := os.ReadFile(s.files.CACert)
 	if err != nil {
 		t.Fatal(err)
@@ -296,10 +293,6 @@ func TestStartSetsTheSecret(t *testing.T) {
 	if !roots.AppendCertsFromPEM(certPEM) {
 		t.Fatal("tls.caCert holds no certificate")
 	}
-	if info, err := os.Stat(s.files.CAKey); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
-		t.Errorf("tls.caKey: %v", err)
-	}
-
 	resp, err := s.client(t, roots).Get("https://" + testHost + "/headers")
 	if err != nil {
 		t.Fatal(err)
@@ -309,6 +302,45 @@ func TestStartSetsTheSecret(t *testing.T) {
 	if !strings.Contains(string(body), `app="start-secret"`) {
 		t.Errorf("the request reached the host without the secret: %s", body)
 	}
+}
+
+// With an access token in INFISICAL_TOKEN the broker does not log in, and the config needs no auth block.
+func TestStartWithAnAccessToken(t *testing.T) {
+	withoutAuth := func(yaml string) string {
+		return yaml[:strings.Index(yaml, "    auth:\n")] + yaml[strings.Index(yaml, "  mappings:\n"):]
+	}
+	if s := startBroker(t, withoutAuth); s.err == nil || !strings.Contains(s.err.Error(), "INFISICAL_TOKEN is not set") || s.listens() {
+		t.Fatalf("with no token and no auth block: error = %v", s.err)
+	}
+	t.Setenv("INFISICAL_TOKEN", "start-access-token")
+	// The token also wins over a login that the config and the environment have all the parts for.
+	t.Setenv(startJWTVariable, "start-jwt")
+	for name, edit := range map[string]func(string) string{"no auth block": withoutAuth, "an auth block too": nil} {
+		s := startBroker(t, edit)
+		if s.err != nil {
+			t.Fatalf("%s: %v", name, s.err)
+		}
+		if got := s.mock.logins.Load(); got != 0 {
+			t.Errorf("%s: %d logins, want none", name, got)
+		}
+		s.wantSecret(t)
+	}
+}
+
+func TestStartSetsTheSecret(t *testing.T) {
+	t.Setenv(startJWTVariable, "start-jwt")
+	s := startBroker(t, nil)
+	if s.err != nil {
+		t.Fatal(s.err)
+	}
+	if got := s.mock.logins.Load(); got != 1 {
+		t.Errorf("%d logins, want 1", got)
+	}
+	if info, err := os.Stat(s.files.CAKey); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
+		t.Errorf("tls.caKey: %v", err)
+	}
+
+	s.wantSecret(t)
 	if strings.Contains(s.log.String(), "start-secret") || !strings.Contains(s.log.String(), `"action":"replace"`) {
 		t.Errorf("the log: %s", s.log.String())
 	}

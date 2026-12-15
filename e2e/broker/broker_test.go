@@ -183,6 +183,8 @@ type runningBroker struct{ addrs broker.Addresses }
 // packages/broker runs that command on those ports.
 func startBroker(t *testing.T, ctx context.Context, config, jwt string) (runningBroker, error) {
 	t.Setenv(jwtVariable, jwt)
+	// An access token here would take the place of the login.
+	t.Setenv("INFISICAL_TOKEN", "")
 	cfg, err := broker.ParseConfig([]byte(config))
 	require.NoError(t, err)
 	free := func() string {

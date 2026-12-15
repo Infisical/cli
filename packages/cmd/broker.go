@@ -53,8 +53,9 @@ The broker is one process with two parts. Its DNS server answers every name with
 (dns.proxyIp). Its proxy listens on ports 80 and 443 of that address, checks each request against the
 allowlist, and sets the secrets that the config maps to that request. When the config has a secrets block, the
 broker first logs in to Infisical with the OIDC token in the environment variable that
-secrets.infisical.auth.oidc.jwt.env names, and reads the mapped secrets. Its ports open after that, so an open
-port means the broker is ready. It writes one JSON line for each decision to stdout.
+secrets.infisical.auth.oidc.jwt.env names, and reads the mapped secrets. When INFISICAL_TOKEN holds an access
+token, the broker uses that token and does not log in, and the config needs no auth block. Its ports open
+after that, so an open port means the broker is ready. It writes one JSON line for each decision to stdout.
 
 The broker changes nothing on the machine. For a workload to use it:
   - Point the workload's DNS resolver at the broker. When the workload is on the broker's own machine, do
