@@ -1299,6 +1299,7 @@ type RelayHeartbeatRequest struct {
 
 type GatewayHeartbeatRequest struct {
 	Capabilities map[string]any `json:"capabilities,omitempty"`
+	Status       any            `json:"status,omitempty"`
 }
 
 type GatewayMetricsReportRequest struct {

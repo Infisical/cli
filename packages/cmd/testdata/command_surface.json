@@ -382,6 +382,14 @@
     "token": "|string|"
   },
   "infisical gateway": {},
+  "infisical gateway diagnostics": {
+    "output-file": "|string|",
+    "relay-host": "|string|"
+  },
+  "infisical gateway doctor": {
+    "output": "o|string|text",
+    "relay-host": "|string|"
+  },
   "infisical gateway start": {
     "auth-method": "|string|",
     "bind": "|string|",
