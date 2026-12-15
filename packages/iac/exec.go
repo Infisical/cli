@@ -25,7 +25,6 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -645,8 +644,6 @@ func download(ctx context.Context, address string, limit int64) ([]byte, error) 
 	return data, nil
 }
 
-var hclStringPattern = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
-
 // maskingWriter replaces sensitive variable values and the job token in the engine's output. It holds back output
 // that could be the start of a value, so one split across writes or lines is still caught. It is a safety net, not
 // a boundary: an encoded value passes through.
@@ -664,20 +661,7 @@ func newMaskingWriter(out io.Writer, variables []Variable, credentials ...string
 		if !variable.IsSensitive {
 			continue
 		}
-		if len(variable.Value) >= minMaskedValueLength {
-			secrets = append(secrets, variable.Value)
-		}
-		// The engine prints a member of a collection by itself, never the expression it was written in.
-		if variable.IsHcl {
-			for _, match := range hclStringPattern.FindAllStringSubmatch(variable.Value, -1) {
-				if member, err := strconv.Unquote(`"` + match[1] + `"`); err == nil && len(member) >= minMaskedValueLength {
-					secrets = append(secrets, member)
-				}
-				if len(match[1]) >= minMaskedValueLength {
-					secrets = append(secrets, match[1])
-				}
-			}
-		}
+		secrets = append(secrets, sensitiveStringsOf(variable.Value, variable.IsHcl)...)
 	}
 	// Longest first, so a value containing another is replaced whole.
 	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
