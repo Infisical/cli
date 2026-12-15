@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"hash/fnv"
 	"io"
 	"os"
 	"strconv"
@@ -145,9 +146,37 @@ func (b *logBacklog) sent(size int) time.Time {
 	return resumeAfter
 }
 
+// logRecord identifies a record of a run's output, so two reads of it can be checked to start at the same record.
+type logRecord struct {
+	seen     bool
+	at       time.Time
+	complete bool
+	sum      uint64
+}
+
+func recordOf(msg logMessage) logRecord {
+	h := fnv.New64a()
+	_, _ = h.Write(msg.text)
+	return logRecord{seen: true, at: msg.at, complete: msg.complete, sum: h.Sum64()}
+}
+
+func (r logRecord) same(other logRecord) bool {
+	return r.seen == other.seen && r.at.Equal(other.at) && r.complete == other.complete && r.sum == other.sum
+}
+
+// logCheckpoint is where the saved line sits in one read of a run's output. index counts records from first, so it
+// only applies to a read that starts at that same record.
+type logCheckpoint struct {
+	index   int64
+	found   bool
+	scanned bool
+	first   logRecord
+}
+
 // scanForCheckpoint finds the first complete line stamped at in a run's output, counted in the records Logs gives.
-func scanForCheckpoint(r io.Reader, at time.Time) (index int64, found bool, err error) {
+func scanForCheckpoint(r io.Reader, at time.Time) (logCheckpoint, error) {
 	messages := newLogMessageReader(r)
+	var checkpoint logCheckpoint
 	var lastAt time.Time
 	for {
 		msg, readErr := messages.next()
@@ -156,16 +185,21 @@ func scanForCheckpoint(r io.Reader, at time.Time) (index int64, found bool, err 
 		}
 		lastAt = msg.at
 		if len(msg.text) > 0 {
-			if msg.complete && msg.at.Equal(at) {
-				return index, true, nil
+			if !checkpoint.first.seen {
+				checkpoint.first = recordOf(msg)
 			}
-			index++
+			if msg.complete && msg.at.Equal(at) {
+				checkpoint.found = true
+				return checkpoint, nil
+			}
+			checkpoint.index++
 		}
 		if errors.Is(readErr, io.EOF) {
-			return 0, false, nil
+			checkpoint.index = 0
+			return checkpoint, nil
 		}
 		if readErr != nil {
-			return 0, false, readErr
+			return logCheckpoint{}, readErr
 		}
 	}
 }

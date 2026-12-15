@@ -470,7 +470,8 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 		// line came before or after the saved one.
 		after, legacySkip := from.after, from.legacyBytes
 		seeking := !after.IsZero()
-		checkpoint, found, scanned := w.findCheckpoint(ctx, handle, after, seeking)
+		checkpoint := w.findCheckpoint(ctx, handle, after, seeking)
+		realigned := 0
 		var index int64
 		var lastAt, relayedAt time.Time
 		failures := 0
@@ -483,19 +484,37 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 			}
 			lastAt = msg.at
 			text := msg.text
+			if seeking && len(text) > 0 && index == 0 && checkpoint.scanned && checkpoint.first.seen && !checkpoint.first.same(recordOf(msg)) {
+				// Docker rotated its log between the scan and this read, so the scan's count no longer lines up
+				// with it. Scanning again and reading after it lines them up unless Docker rotates again in between.
+				if realigned < logReopenAttempts {
+					realigned++
+					reader.Close()
+					checkpoint = w.findCheckpoint(ctx, handle, after, seeking)
+					reopened, openErr := w.runtime.Logs(ctx, handle, from.known)
+					if openErr != nil {
+						log.Warn().Err(openErr).Str("jobId", handle.JobID).Msg("IaC: could not read the run's output")
+						return
+					}
+					reader, messages = reopened, newLogMessageReader(reopened)
+					lastAt = time.Time{}
+					continue
+				}
+				checkpoint.scanned = false
+			}
 			if seeking && len(text) > 0 {
 				switch {
-				case scanned && found:
+				case checkpoint.scanned && checkpoint.found:
 					text = nil
 					// Docker rotating its log since the scan moves the saved line earlier, never later. Reaching
 					// where it was without passing it means rotation took it, and the output after it, away.
 					if msg.complete && msg.at.Equal(after) {
 						seeking = false
-					} else if index == checkpoint {
+					} else if index == checkpoint.index {
 						seeking = false
 						chunk.data = append(chunk.data, logsLostNotice...)
 					}
-				case scanned:
+				case checkpoint.scanned:
 					// Rotation drops the oldest output first, so everything kept was written after the saved line.
 					seeking = false
 					chunk.data = append(chunk.data, logsLostNotice...)
@@ -554,7 +573,7 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 			} else {
 				after, legacySkip, seeking = from.after, from.legacyBytes, !from.after.IsZero()
 			}
-			checkpoint, found, scanned = w.findCheckpoint(ctx, handle, after, seeking)
+			checkpoint = w.findCheckpoint(ctx, handle, after, seeking)
 			index = 0
 			lastAt = time.Time{}
 		}
@@ -637,27 +656,29 @@ func (w *Worker) relayLogs(ctx context.Context, handle RunHandle, client *JobCli
 
 // findCheckpoint looks for the saved line in the output the runtime keeps. scanned is false when that could not be
 // read, and the stream is then searched by stamp alone.
-func (w *Worker) findCheckpoint(ctx context.Context, handle RunHandle, after time.Time, seeking bool) (index int64, found, scanned bool) {
+func (w *Worker) findCheckpoint(ctx context.Context, handle RunHandle, after time.Time, seeking bool) logCheckpoint {
 	if !seeking {
-		return 0, false, false
+		return logCheckpoint{}
 	}
 	for attempt := 1; ; attempt++ {
 		reader, err := w.runtime.RetainedLogs(ctx, handle)
 		if err == nil {
-			index, found, err = scanForCheckpoint(reader, after)
+			var checkpoint logCheckpoint
+			checkpoint, err = scanForCheckpoint(reader, after)
 			reader.Close()
 			if err == nil {
-				return index, found, true
+				checkpoint.scanned = true
+				return checkpoint
 			}
 		}
 		log.Warn().Err(err).Str("jobId", handle.JobID).Msg("IaC: could not read the run's kept output")
 		if attempt == logReopenAttempts {
-			return 0, false, false
+			return logCheckpoint{}
 		}
 		select {
 		case <-time.After(readyRetryDelay):
 		case <-ctx.Done():
-			return 0, false, false
+			return logCheckpoint{}
 		}
 	}
 }

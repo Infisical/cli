@@ -160,6 +160,8 @@ type fakeLog struct {
 	more   *sync.Cond
 	data   []byte
 	closed bool
+	// The furthest any follower has read, which tells a test the worker has taken in what it wrote.
+	read int
 }
 
 func newFakeLog() *fakeLog {
@@ -190,6 +192,25 @@ func (l *fakeLog) snapshot() []byte {
 	return append([]byte(nil), l.data...)
 }
 
+// waitTakenIn waits until a follower has read everything written so far. The worker passes what it reads on to its
+// backlog before reading more, so by then the backlog holds, or has dropped, all but the last of it.
+func (l *fakeLog) waitTakenIn(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		l.mu.Lock()
+		done := l.read >= len(l.data)
+		l.mu.Unlock()
+		if done {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the worker did not read the run's output")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func (l *fakeLog) follow() io.ReadCloser {
 	return &fakeLogReader{log: l}
 }
@@ -212,6 +233,7 @@ func (r *fakeLogReader) Read(p []byte) (int, error) {
 	}
 	n := copy(p, l.data[r.offset:])
 	r.offset += n
+	l.read = max(l.read, r.offset)
 	return n, nil
 }
 
@@ -950,6 +972,26 @@ func TestWorkerFindsTheSavedLineWhenDockerRotatesBetweenTheScanAndTheFollow(t *t
 	}
 }
 
+func TestWorkerRelaysWhatDockerKeptWhenItRotatedTheSavedLineAwayBetweenTheScanAndTheFollow(t *testing.T) {
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	left := runtime.add(RunSpec{JobID: jid("old"), Token: "iacjob.old.secret"})
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	left.output.next = base
+	stateDir := t.TempDir()
+	writePosition(t, stateDir, jid("old"), "@"+base.Add(time.Second).Format(time.RFC3339Nano))
+
+	_, _ = left.output.Write([]byte("old\nsaved\nerror\ndone\n"))
+	runtime.rotateAfterScan = 2*(logTimestampBytes+1) + len("old\nsaved\n")
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
+	left.finish(0)
+	_, _, logs := platform.waitForResult(t)
+
+	if logs != logsLostNotice+"error\ndone\n" {
+		t.Fatalf("logs=%q", logs)
+	}
+}
+
 func TestWorkerResendsALongLineItUploadedOnlyInPart(t *testing.T) {
 	platform := newFakePlatform(t)
 	runtime := newFakeRuntime()
@@ -1134,6 +1176,7 @@ func TestWorkerDropsOutputItCannotUploadInsteadOfHoldingAllOfIt(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	run.log.waitTakenIn(t)
 	platform.mu.Lock()
 	platform.failLogs = false
 	platform.mu.Unlock()
@@ -1160,6 +1203,7 @@ func TestWorkerResumesAfterOutputItHadToDrop(t *testing.T) {
 		}
 	}
 	last := run.output.lastStamp()
+	run.log.waitTakenIn(t)
 	platform.mu.Lock()
 	platform.failLogs = false
 	platform.mu.Unlock()
