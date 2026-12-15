@@ -51,9 +51,9 @@ func (s *syncBuffer) String() string {
 }
 
 func echo(w http.ResponseWriter, r *http.Request) {
-	fmt.Fprintf(w, "path=%s auth=%q app=%q upgrade=%q connection=%q settings=%q original=%q rewrite=%q", r.URL.Path, r.Header.Get("Authorization"),
+	fmt.Fprintf(w, "path=%s auth=%q app=%q upgrade=%q connection=%q settings=%q original=%q rewrite=%q method=%s", r.URL.Path, r.Header.Get("Authorization"),
 		r.Header.Get("X-App-Key"), r.Header.Get("Upgrade"), r.Header.Get("Connection"), r.Header.Get("HTTP2-Settings"),
-		r.Header.Get("X-Original-URL"), r.Header.Get("X-Rewrite-URL"))
+		r.Header.Get("X-Original-URL"), r.Header.Get("X-Rewrite-URL"), r.Method)
 }
 
 func newHarness(t *testing.T, cfg *Config, secrets map[string]string) *harness {
@@ -111,7 +111,11 @@ func (h *harness) client(brokerCA bool) *http.Client {
 }
 
 func (h *harness) get(client *http.Client, url string, headers ...string) (int, string, error) {
-	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	return h.do(client, http.MethodGet, url, headers...)
+}
+
+func (h *harness) do(client *http.Client, method, url string, headers ...string) (int, string, error) {
+	req, _ := http.NewRequest(method, url, nil)
 	for i := 0; i+1 < len(headers); i += 2 {
 		req.Header.Set(headers[i], headers[i+1])
 	}
@@ -181,9 +185,23 @@ func baseConfig() *Config {
 	return &Config{Version: 1}
 }
 
+func on(domain string, paths ...string) RequestRule {
+	return RequestRule{Domain: domain, Paths: paths}
+}
+
+// bearer is a mapping that sets the headers to "Bearer <secret>".
+func bearer(ref string, headers []string, rules ...RequestRule) Mapping {
+	return Mapping{Source: Sources{{Name: "token", Ref: ref}}, Replace: &Replace{Headers: headers, Format: "Bearer {{ .token }}"}, Rules: rules}
+}
+
+// asIs is a mapping with no format: the header gets the secret as it is.
+func asIs(ref string, headers []string, rules ...RequestRule) Mapping {
+	return Mapping{Source: Sources{{Name: "value", Ref: ref}}, Replace: &Replace{Headers: headers}, Rules: rules}
+}
+
 func TestOpenHostIsCopiedNotIntercepted(t *testing.T) {
 	cfg := baseConfig()
-	cfg.AllowedHosts = []string{testHost}
+	cfg.AllowedHosts.Domains = []string{testHost}
 	h := newHarness(t, cfg, nil)
 
 	// The client trusts only the upstream's certificate, so success proves the broker did not terminate TLS.
@@ -216,7 +234,7 @@ func TestClosedHostIsRefused(t *testing.T) {
 
 func TestWarnLetsAClosedHostThrough(t *testing.T) {
 	cfg := baseConfig()
-	cfg.Warn = true
+	cfg.AllowedHosts.Warn = true
 	h := newHarness(t, cfg, nil)
 	status, _, err := h.get(h.client(false), "https://"+testHost+"/")
 	if err != nil || status != 200 {
@@ -227,9 +245,27 @@ func TestWarnLetsAClosedHostThrough(t *testing.T) {
 	}
 }
 
+// Brokering with no allowlist: warn mode lets every host through, and a mapping still sets its secret,
+// because a mapping opens its own requests.
+func TestWarnModeStillSetsSecrets(t *testing.T) {
+	cfg, secrets := secretConfig()
+	cfg.AllowedHosts.Warn = true
+	h := newHarness(t, cfg, secrets)
+	if status, body, _ := h.get(h.client(true), "https://"+testHost+"/token"); status != 200 || !strings.Contains(body, `auth="Bearer s3cret"`) {
+		t.Errorf("a request the mapping names: status %d, body %q, want the secret", status, body)
+	}
+	// A request the mapping does not name passes as any other request does in warn mode, with no secret.
+	if status, body, _ := h.get(h.client(true), "https://"+testHost+"/other"); status != 200 || !strings.Contains(body, `auth=""`) {
+		t.Errorf("a request outside the mapping: status %d, body %q, want it through with no secret", status, body)
+	}
+	if log := h.log.String(); !strings.Contains(log, `"action":"replace"`) || !strings.Contains(log, `"action":"warn"`) {
+		t.Errorf("the log needs one replace line and one warn line: %s", log)
+	}
+}
+
 func secretConfig() (*Config, map[string]string) {
 	cfg := baseConfig()
-	cfg.SecretMap = []SecretRule{{Host: testHost + "/token*", Header: &HeaderAction{Name: "Authorization", Bearer: "/ci/TOKEN"}}}
+	cfg.Secrets = &Secrets{Mappings: []Mapping{bearer("/ci/TOKEN", []string{"Authorization"}, on(testHost, "/token*"))}}
 	return cfg, map[string]string{"/ci/TOKEN": "s3cret"}
 }
 
@@ -244,8 +280,8 @@ func TestSecretIsSetOnAMatchingRequest(t *testing.T) {
 	if strings.Contains(h.log.String(), "s3cret") {
 		t.Errorf("the log holds the secret: %s", h.log.String())
 	}
-	if !strings.Contains(h.log.String(), `"action":"inject"`) {
-		t.Errorf("no inject line in the log: %s", h.log.String())
+	if !strings.Contains(h.log.String(), `"action":"replace"`) || !strings.Contains(h.log.String(), `"rule":"secrets.mappings[0].rules[0]"`) {
+		t.Errorf("no replace line that names the mapping in the log: %s", h.log.String())
 	}
 
 	// The rule has a path, so another path on the same host is closed.
@@ -255,19 +291,19 @@ func TestSecretIsSetOnAMatchingRequest(t *testing.T) {
 }
 
 // A service can need two credentials, such as an API key and an application key.
-func TestEveryMatchingSecretRuleApplies(t *testing.T) {
+func TestEveryMatchingMappingApplies(t *testing.T) {
 	cfg := baseConfig()
-	cfg.SecretMap = []SecretRule{
-		{Host: testHost + "/token*", Header: &HeaderAction{Name: "Authorization", Bearer: "/ci/TOKEN"}},
-		{Host: testHost, Header: &HeaderAction{Name: "X-App-Key", Value: "/ci/APP"}},
-		// The host pattern overlaps the first rule's and names the same header: the first rule wins.
-		{Host: testHost, Header: &HeaderAction{Name: "authorization", Value: "/ci/LATER"}},
-	}
+	cfg.Secrets = &Secrets{Mappings: []Mapping{
+		bearer("/ci/TOKEN", []string{"Authorization"}, on(testHost, "/token*")),
+		asIs("/ci/APP", []string{"X-App-Key"}, on(testHost)),
+		// The rule overlaps the first mapping's and names the same header: the first mapping wins.
+		asIs("/ci/LATER", []string{"authorization"}, on(testHost)),
+	}}
 	h := newHarness(t, cfg, map[string]string{"/ci/TOKEN": "s3cret", "/ci/APP": "app-key", "/ci/LATER": "later"})
 
 	status, body, err := h.get(h.client(true), "https://"+testHost+"/token")
 	if err != nil || status != 200 || !strings.Contains(body, `auth="Bearer s3cret" app="app-key"`) {
-		t.Fatalf("status %d, body %q, err %v: want both headers, with the first rule's Authorization", status, body, err)
+		t.Fatalf("status %d, body %q, err %v: want both headers, with the first mapping's Authorization", status, body, err)
 	}
 	if !strings.Contains(h.log.String(), `"header":"Authorization,X-App-Key"`) {
 		t.Errorf("the log does not name both headers: %s", h.log.String())
@@ -278,9 +314,9 @@ func TestEveryMatchingSecretRuleApplies(t *testing.T) {
 		}
 	}
 
-	// Outside the first rule's path, only the rules without a path apply.
+	// Outside the first mapping's path, only the mappings without a path apply.
 	if _, body, _ := h.get(h.client(true), "https://"+testHost+"/other"); !strings.Contains(body, `auth="later" app="app-key"`) {
-		t.Errorf("body %q: want the rules that match this path", body)
+		t.Errorf("body %q: want the mappings that match this path", body)
 	}
 }
 
@@ -288,10 +324,10 @@ func TestNoSecretOnPlainHTTP(t *testing.T) {
 	cfg, secrets := secretConfig()
 	h := newHarness(t, cfg, secrets)
 	if status, _, _ := h.get(h.client(true), "http://"+testHost+"/token"); status != 403 {
-		t.Errorf("a secretMap rule opened port 80: status %d", status)
+		t.Errorf("a mapping opened port 80: status %d", status)
 	}
 
-	cfg.AllowedHosts = []string{testHost}
+	cfg.AllowedHosts.Domains = []string{testHost}
 	h = newHarness(t, cfg, secrets)
 	status, body, err := h.get(h.client(true), "http://"+testHost+"/token")
 	if err != nil || status != 200 || !strings.Contains(body, `auth=""`) {
@@ -301,7 +337,7 @@ func TestNoSecretOnPlainHTTP(t *testing.T) {
 
 func TestPathRule(t *testing.T) {
 	cfg := baseConfig()
-	cfg.AllowedHosts = []string{testHost + "/Infisical/*"}
+	cfg.AllowedHosts.Rules = []RequestRule{on(testHost, "/Infisical/*")}
 	h := newHarness(t, cfg, nil)
 	client := h.client(true)
 
@@ -351,7 +387,7 @@ func TestInterceptedRequestIsChecked(t *testing.T) {
 func TestPathRuleEndsOnASegment(t *testing.T) {
 	for _, pattern := range []string{"/Infisical", "/Infisical/", "/Infisical*", "/Infisical/*"} {
 		cfg := baseConfig()
-		cfg.AllowedHosts = []string{testHost + pattern}
+		cfg.AllowedHosts.Rules = []RequestRule{on(testHost, pattern)}
 		h := newHarness(t, cfg, nil)
 		client := h.client(true)
 		for path, want := range map[string]int{"/Infisical": 200, "/Infisical/cli": 200, "/InfisicalEvil/repo": 403, "/Infisical-x": 403, "/infisical/cli": 403} {
@@ -362,13 +398,183 @@ func TestPathRuleEndsOnASegment(t *testing.T) {
 	}
 
 	cfg := baseConfig()
-	cfg.SecretMap = []SecretRule{{Host: testHost + "/v1/users", Header: &HeaderAction{Name: "Authorization", Bearer: "/ci/TOKEN"}}}
+	cfg.Secrets = &Secrets{Mappings: []Mapping{bearer("/ci/TOKEN", []string{"Authorization"}, on(testHost, "/v1/users"))}}
 	h := newHarness(t, cfg, map[string]string{"/ci/TOKEN": "s3cret"})
 	if status, body, _ := h.get(h.client(true), "https://"+testHost+"/v1/users/7"); status != 200 || !strings.Contains(body, `auth="Bearer s3cret"`) {
 		t.Errorf("a path below the rule: status %d, body %q", status, body)
 	}
 	if status, body, _ := h.get(h.client(true), "https://"+testHost+"/v1/users-export/all"); status != 403 || strings.Contains(body, "s3cret") {
 		t.Errorf("/v1/users-export/all: status %d, body %q, want 403 and no secret", status, body)
+	}
+}
+
+// A method rule opens only the methods it names, on both ports.
+func TestMethodRule(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AllowedHosts.Rules = []RequestRule{{Domain: testHost, Methods: []string{"get", "POST"}, Paths: []string{"/repos"}}}
+	h := newHarness(t, cfg, nil)
+	client := h.client(true)
+	for request, want := range map[[2]string]int{
+		{"GET", "/repos/x"}: 200, {"POST", "/repos/x"}: 200, {"DELETE", "/repos/x"}: 403, {"HEAD", "/repos/x"}: 403, {"PUT", "/repos/x"}: 403,
+		{"GET", "/user"}: 403, {"POST", "/user"}: 403,
+	} {
+		if status, _, _ := h.do(client, request[0], "https://"+testHost+request[1]); status != want {
+			t.Errorf("%s %s: status %d, want %d", request[0], request[1], status, want)
+		}
+	}
+	// The method is compared in upper case, as for TRACE: a server can match it without case.
+	if status := h.raw("delete /repos/x HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n"); status != 403 {
+		t.Errorf("a lower-case method outside the rule returned %d, want 403", status)
+	}
+	if status, body := h.rawBody("get /repos/x HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n"); status != 200 || !strings.Contains(body, "method=get") {
+		t.Errorf("a lower-case method inside the rule: status %d, body %q", status, body)
+	}
+	if status, _ := h.rawPlain("DELETE /repos/x HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n"); status != 403 {
+		t.Errorf("port 80, a method outside the rule: status %d, want 403", status)
+	}
+	if status, _ := h.rawPlain("GET /repos/x HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n"); status != 200 {
+		t.Errorf("port 80, a method inside the rule: status %d, want 200", status)
+	}
+}
+
+// Rails, Laravel and Symfony perform the method that a header or the query names. A rule that judged the
+// method on the wire would open a DELETE to a host that allows only POST.
+func TestMethodOverrideIsRefused(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AllowedHosts.Rules = []RequestRule{{Domain: testHost, Methods: []string{"GET", "POST"}}}
+	h := newHarness(t, cfg, nil)
+	post := func(target, header string) string {
+		return "POST " + target + " HTTP/1.1\r\nHost: " + testHost + "\r\n" + header + "Content-Length: 0\r\n\r\n"
+	}
+	for name, request := range map[string]string{
+		"X-HTTP-Method-Override":   post("/x", "X-HTTP-Method-Override: DELETE\r\n"),
+		"X-Method-Override":        post("/x", "x-method-override: DELETE\r\n"),
+		"X-HTTP-Method":            post("/x", "X-HTTP-Method: DELETE\r\n"),
+		"an override with no name": post("/x", "X-HTTP-Method-Override:\r\n"),
+		"the query":                post("/x?a=1&_method=DELETE", ""),
+		// A framework may still read a query that Go can't.
+		"a query Go can't parse": post("/x?a=1;_method=DELETE", ""),
+	} {
+		if status := h.raw(request); status != 400 {
+			t.Errorf("%s: status %d, want 400", name, status)
+		}
+		if status, _ := h.rawPlain(request); status != 400 {
+			t.Errorf("%s on port 80: status %d, want 400", name, status)
+		}
+	}
+	h.noDial("a request with a method override")
+	if status := h.raw(post("/x?method=DELETE", "")); status != 200 {
+		t.Errorf("a request with no override returned %d, want 200", status)
+	}
+
+	// On a host with no method rule the header is the application's own business.
+	cfg = baseConfig()
+	cfg.AllowedHosts.Rules = []RequestRule{on(testHost, "/x")}
+	h = newHarness(t, cfg, nil)
+	if status := h.raw(post("/x?_method=DELETE", "X-HTTP-Method-Override: DELETE\r\n")); status != 200 {
+		t.Errorf("a host with no method rule returned %d, want 200", status)
+	}
+}
+
+// When two lines of the config name a host, the one that opens less decides.
+func TestTheStricterLineWins(t *testing.T) {
+	// A wildcard in domains covers the host of a rule. The rule decides, and the host is decrypted for it.
+	cfg := baseConfig()
+	cfg.AllowedHosts.Domains = []string{"*.com"}
+	cfg.AllowedHosts.Rules = []RequestRule{on(testHost, "/Infisical")}
+	h := newHarness(t, cfg, nil)
+	if status, _, _ := h.get(h.client(true), "https://"+testHost+"/Infisical/cli"); status != 200 {
+		t.Errorf("a request the rule opens: status %d, want 200", status)
+	}
+	if status, _, _ := h.get(h.client(true), "https://"+testHost+"/other"); status != 403 {
+		t.Errorf("a request that only the wildcard in domains opens: status %d, want 403", status)
+	}
+	if status, _ := h.rawPlain("GET /other HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n"); status != 403 {
+		t.Errorf("the same on port 80: status %d, want 403", status)
+	}
+	if !strings.Contains(h.log.String(), `"rule":"allowedHosts.rules[0]"`) || strings.Contains(h.log.String(), "allowedHosts.domains[0]") {
+		t.Errorf("the log does not name the rule as the line that decided: %s", h.log.String())
+	}
+
+	// A rule limits the host of a mapping. The mapping sets its secret only on a request the rule opens, and
+	// opens nothing more.
+	cfg = baseConfig()
+	cfg.AllowedHosts.Rules = []RequestRule{{Domain: testHost, Methods: []string{"GET"}, Paths: []string{"/v1"}}}
+	cfg.Secrets = &Secrets{Mappings: []Mapping{bearer("/ci/TOKEN", []string{"Authorization"}, on(testHost))}}
+	secrets := map[string]string{"/ci/TOKEN": "s3cret"}
+	h = newHarness(t, cfg, secrets)
+	if status, body, _ := h.get(h.client(true), "https://"+testHost+"/v1/x"); status != 200 || !strings.Contains(body, `auth="Bearer s3cret"`) {
+		t.Errorf("a request that the rule opens and the mapping names: status %d, body %q", status, body)
+	}
+	for _, request := range [][2]string{{"POST", "/v1/x"}, {"GET", "/other"}} {
+		if status, body, _ := h.do(h.client(true), request[0], "https://"+testHost+request[1]); status != 403 || strings.Contains(body, "s3cret") {
+			t.Errorf("%s %s, which only the mapping names: status %d, body %q, want 403", request[0], request[1], status, body)
+		}
+	}
+
+	// Warn mode lets that request through. It must not also give it the secret: then warn mode would hand
+	// out more than the config does.
+	cfg.AllowedHosts.Warn = true
+	h = newHarness(t, cfg, secrets)
+	if status, body, _ := h.do(h.client(true), "POST", "https://"+testHost+"/v1/x"); status != 200 || !strings.Contains(body, `auth=""`) {
+		t.Errorf("warn mode, a request the rule does not open: status %d, body %q, want it through with no secret", status, body)
+	}
+	if !strings.Contains(h.log.String(), `"action":"warn"`) {
+		t.Errorf("no warn line in the log: %s", h.log.String())
+	}
+}
+
+func TestOneMappingSetsSeveralHeaders(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Secrets = &Secrets{Mappings: []Mapping{bearer("/ci/TOKEN", []string{"authorization", "X-App-Key"}, on(testHost, "/a"), on(testHost, "/b"))}}
+	h := newHarness(t, cfg, map[string]string{"/ci/TOKEN": "s3cret"})
+	for _, path := range []string{"/a", "/b/c"} {
+		if status, body, _ := h.get(h.client(true), "https://"+testHost+path); status != 200 || !strings.Contains(body, `auth="Bearer s3cret" app="Bearer s3cret"`) {
+			t.Errorf("%s: status %d, body %q, want both headers", path, status, body)
+		}
+	}
+	if !strings.Contains(h.log.String(), `"rule":"secrets.mappings[0].rules[1]","header":"Authorization,X-App-Key"`) {
+		t.Errorf("the log does not name the rule and both headers: %s", h.log.String())
+	}
+	if status, body, _ := h.get(h.client(true), "https://"+testHost+"/c"); status != 403 || strings.Contains(body, "s3cret") {
+		t.Errorf("a path outside both rules: status %d, body %q", status, body)
+	}
+}
+
+func TestMappingWithAMethod(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Secrets = &Secrets{Mappings: []Mapping{bearer("/ci/TOKEN", []string{"Authorization"}, RequestRule{Domain: testHost, Methods: []string{"POST"}, Paths: []string{"/hook"}})}}
+	secrets := map[string]string{"/ci/TOKEN": "s3cret"}
+	h := newHarness(t, cfg, secrets)
+	if status, body, _ := h.do(h.client(true), "POST", "https://"+testHost+"/hook"); status != 200 || !strings.Contains(body, `auth="Bearer s3cret"`) {
+		t.Errorf("the method of the mapping: status %d, body %q", status, body)
+	}
+	if status, body, _ := h.get(h.client(true), "https://"+testHost+"/hook"); status != 403 || strings.Contains(body, "s3cret") {
+		t.Errorf("another method: status %d, body %q, want 403", status, body)
+	}
+
+	// With the host in domains, the other method is open, and still gets no secret.
+	cfg.AllowedHosts.Domains = []string{testHost}
+	h = newHarness(t, cfg, secrets)
+	if status, body, _ := h.get(h.client(true), "https://"+testHost+"/hook"); status != 200 || !strings.Contains(body, `auth=""`) {
+		t.Errorf("another method on an open host: status %d, body %q, want it through with no secret", status, body)
+	}
+	if status, body, _ := h.do(h.client(true), "POST", "https://"+testHost+"/hook"); status != 200 || !strings.Contains(body, `auth="Bearer s3cret"`) {
+		t.Errorf("the method of the mapping on an open host: status %d, body %q", status, body)
+	}
+}
+
+// With no secrets block there is no Infisical host to keep closed, so warn mode treats the cloud host as
+// any other host.
+func TestFirewallOnlyHasNoInfisicalHost(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AllowedHosts.Warn = true
+	h := newHarness(t, cfg, nil)
+	if h.server.infisicalHost != "" {
+		t.Errorf("infisicalHost = %q, want none", h.server.infisicalHost)
+	}
+	if status, _ := h.rawPlain("GET / HTTP/1.1\r\nHost: app.infisical.com\r\n\r\n"); status != 200 {
+		t.Errorf("warn mode with no secrets block: status %d, want 200", status)
 	}
 }
 
@@ -386,8 +592,8 @@ func TestPathOverrideHeadersAreRemoved(t *testing.T) {
 // exception: a step can get an OIDC token of its own, and with that host open it could log in.
 func TestWarnModeKeepsTheInfisicalHostClosed(t *testing.T) {
 	cfg := baseConfig()
-	cfg.Warn = true
-	cfg.Infisical.Domain = "https://" + strings.ToUpper(testHost) + "."
+	cfg.AllowedHosts.Warn = true
+	cfg.Secrets = &Secrets{Infisical: InfisicalConfig{Domain: "https://" + strings.ToUpper(testHost) + "."}}
 	h := newHarness(t, cfg, nil)
 	if _, _, err := h.get(h.client(false), "https://"+testHost+"/api/v1/auth/oidc-auth/login"); err == nil {
 		t.Error("warn mode opened the Infisical host on port 443")
@@ -404,7 +610,7 @@ func TestWarnModeKeepsTheInfisicalHostClosed(t *testing.T) {
 // "::ffff:101:101%a.example.com" matches *.example.com as text, and a dialer reads it as the address 1.1.1.1.
 func TestAServerNameThatIsNotAHostNameIsRefused(t *testing.T) {
 	cfg := baseConfig()
-	cfg.AllowedHosts = []string{"*.example.com"}
+	cfg.AllowedHosts.Domains = []string{"*.example.com"}
 	h := newHarness(t, cfg, nil)
 	for _, host := range []string{"::ffff:101:101%a.example.com", "[::ffff:101:101%25a.example.com]", "a/b.example.com"} {
 		if status, _ := h.rawPlain("GET / HTTP/1.1\r\nHost: " + host + "\r\n\r\n"); status != 400 {
@@ -483,7 +689,7 @@ func TestOnlyWebSocketUpgradesReachTheUpstream(t *testing.T) {
 
 func TestNoServerNameIsRefused(t *testing.T) {
 	cfg := baseConfig()
-	cfg.AllowedHosts = []string{testHost}
+	cfg.AllowedHosts.Domains = []string{testHost}
 	h := newHarness(t, cfg, nil)
 	conn, err := tls.Dial("tcp", h.tlsAddr, &tls.Config{InsecureSkipVerify: true})
 	if err == nil {
@@ -499,10 +705,20 @@ func TestSecretWithALineBreakIsRefused(t *testing.T) {
 	}
 }
 
-func TestBasicHeaderValue(t *testing.T) {
-	value, err := headerValue(&HeaderAction{Name: "Authorization", Basic: &BasicAuth{Username: "/u", Password: "/p"}}, map[string]string{"/u": "user", "/p": "pass"})
-	if err != nil || value != "Basic dXNlcjpwYXNz" {
+func TestFormat(t *testing.T) {
+	basic := Mapping{Source: Sources{{Name: "username", Ref: "/u"}, {Name: "password", Ref: "/p"}}, Replace: &Replace{Format: `Basic {{ base64 .username ":" .password }}`}}
+	if value, err := basic.render(map[string]string{"username": "user", "password": "pass"}); err != nil || value != "Basic dXNlcjpwYXNz" {
 		t.Errorf("value %q, err %v", value, err)
+	}
+	// With no format, the header gets the one secret as it is.
+	if value, err := asIs("/k", nil).render(map[string]string{"value": "k3y"}); err != nil || value != "k3y" {
+		t.Errorf("value %q, err %v", value, err)
+	}
+	// The engine's default for a name it does not know is the text "<no value>", which would go out as
+	// the credential.
+	typo := Mapping{Source: Sources{{Name: "token", Ref: "/t"}}, Replace: &Replace{Format: "Bearer {{ .tokn }}"}}
+	if value, err := typo.render(map[string]string{"token": "s3cret"}); err == nil {
+		t.Errorf("a name that is not a source gave %q", value)
 	}
 }
 

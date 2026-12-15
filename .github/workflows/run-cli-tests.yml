@@ -92,5 +92,10 @@ jobs:
         run: .github/scripts/broker-firewall-test.sh "$RUNNER_TEMP/broker"
         env:
           BROKER_TEST_DOCKER_AUTH: "1"
+      # A config with no secrets block, and a job with no OIDC token endpoint.
+      - name: Firewall only, with no login to Infisical
+        run: .github/scripts/broker-firewall-test.sh "$RUNNER_TEMP/broker"
+        env:
+          BROKER_TEST_FIREWALL_ONLY: "1"
       - name: Start refuses a machine whose uplink has a bridge name
         run: .github/scripts/broker-firewall-test.sh "$RUNNER_TEMP/broker" TestStartRefusesABridgeUplink

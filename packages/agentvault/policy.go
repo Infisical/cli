@@ -74,6 +74,19 @@ func stripMethodOverrideHeaders(header http.Header) {
 	}
 }
 
+// HasMethodOverride reports whether the request asks for another method than the one on the wire, in an
+// override header or in a `_method` query parameter. A query that can't be parsed counts: a framework may
+// still read it. A `_method` field in a form body is not seen.
+func HasMethodOverride(req *http.Request) bool {
+	for _, name := range methodOverrideHeaders {
+		if len(req.Header.Values(name)) > 0 {
+			return true
+		}
+	}
+	query, err := url.ParseQuery(req.URL.RawQuery)
+	return err != nil || query.Has("_method")
+}
+
 // Whether Go would escape a byte appearing unescaped in a path. Derived from the standard library rather
 // than transcribed from it: the table behind encodePath is generated, so a copy would be one Go release
 // away from disagreeing with the rebuild this guards against.

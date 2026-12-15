@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -16,14 +17,15 @@ import (
 
 	"github.com/Infisical/infisical-merge/packages/agentproxy"
 	"github.com/Infisical/infisical-merge/packages/agentvault"
+	"golang.org/x/net/http/httpguts"
 )
 
 const (
-	actionAllow  = "allow"
-	actionInject = "inject"
-	actionDeny   = "deny"
-	actionWarn   = "warn"
-	actionError  = "error"
+	actionAllow   = "allow"
+	actionReplace = "replace"
+	actionDeny    = "deny"
+	actionWarn    = "warn"
+	actionError   = "error"
 
 	helloTimeout = 10 * time.Second
 	dialTimeout  = 30 * time.Second
@@ -53,40 +55,71 @@ func (l *eventLog) write(e event) {
 	_ = json.NewEncoder(l.w).Encode(e)
 }
 
+// rule is one compiled line of the config: an entry of allowedHosts.domains, of allowedHosts.rules, or a rule
+// of a mapping.
 type rule struct {
-	raw     string
+	name    string // where the config has it, for the log
 	host    agentproxy.HostPattern
-	path    string // a prefix that ends on a segment boundary; empty: every path
-	hasPath bool   // the rule names a path, so the host is intercepted and its paths are judged
-	header  string // empty: the rule only opens the host
+	methods map[string]bool // nil: every method
+	paths   []string        // prefixes that end on a segment boundary; empty: every path
+	// From allowedHosts.rules. When one names a host, only such rules open that host: the stricter line wins
+	// over allowedHosts.domains and over a mapping.
+	limit   bool
+	mapping *mapping // set for a rule of a mapping; nil: the rule only opens
+}
+
+type mapping struct {
+	headers []string
 	value   string
 }
 
-func newRule(raw string) rule {
-	host, path, hasPath := splitRule(raw)
-	pattern, _ := agentproxy.ParseHostPattern(host)
-	return rule{raw: raw, host: pattern, path: path, hasPath: hasPath && path != ""}
+func newRule(name string, cfg RequestRule, limit bool, m *mapping) rule {
+	host, _ := agentproxy.ParseHostPattern(cfg.Domain)
+	r := rule{name: name, host: host, limit: limit, mapping: m}
+	for _, method := range cfg.Methods {
+		if r.methods == nil {
+			r.methods = map[string]bool{}
+		}
+		r.methods[strings.ToUpper(method)] = true
+	}
+	for _, raw := range cfg.Paths {
+		prefix, _ := cleanPath(raw)
+		if prefix == "" {
+			r.paths = nil
+			break
+		}
+		r.paths = append(r.paths, prefix)
+	}
+	return r
 }
 
-// matchesPath compares the escaped path byte for byte, and only on a segment boundary: /v1/users covers
-// /v1/users/7 and never /v1/users-export.
-func (r *rule) matchesPath(escaped string) bool {
-	if r.path == "" {
-		return true
-	}
-	if !strings.HasPrefix(escaped, r.path) {
+// matches takes the method in upper case and the path in the escaped form that goes upstream. It compares
+// the path byte for byte, and only on a segment boundary: /v1/users covers /v1/users/7 and never
+// /v1/users-export.
+func (r *rule) matches(method, escaped string) bool {
+	if r.methods != nil && !r.methods[method] {
 		return false
 	}
-	rest := escaped[len(r.path):]
-	return rest == "" || rest[0] == '/'
+	if len(r.paths) == 0 {
+		return true
+	}
+	for _, prefix := range r.paths {
+		if strings.HasPrefix(escaped, prefix) {
+			if rest := escaped[len(prefix):]; rest == "" || rest[0] == '/' {
+				return true
+			}
+		}
+	}
+	return false
 }
 
+type headerValue struct{ name, value string }
+
 type decision struct {
-	action string
-	allow  *rule
-	inject []*rule
-	host   string
-	scheme string
+	action  string
+	headers []headerValue
+	host    string
+	scheme  string
 }
 
 type decisionKey struct{}
@@ -120,19 +153,37 @@ func NewServer(cfg *Config, secrets map[string]string, dial DialFunc, upstreamTL
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{warn: cfg.Warn, infisicalHost: infisicalHost, ca: ca, dial: dial, log: &eventLog{w: logWriter}, intercepted: make(chan net.Conn)}
+	s := &Server{warn: cfg.AllowedHosts.Warn, infisicalHost: infisicalHost, ca: ca, dial: dial, log: &eventLog{w: logWriter}, intercepted: make(chan net.Conn)}
 
-	for _, entry := range cfg.SecretMap {
-		value, err := headerValue(entry.Header, secrets)
-		if err != nil {
-			return nil, err
+	// The order is the order of the decision: for one header name, the first mapping in the config wins.
+	if cfg.Secrets != nil {
+		for i, entry := range cfg.Secrets.Mappings {
+			values := map[string]string{}
+			for _, source := range entry.Source {
+				values[source.Name] = secrets[source.Ref]
+			}
+			value, err := entry.render(values)
+			if err != nil {
+				return nil, fmt.Errorf("secrets.mappings[%d].replace.format %w", i, err)
+			}
+			// A line break in the value would let it add headers of its own.
+			if !httpguts.ValidHeaderFieldValue(value) {
+				return nil, fmt.Errorf("the value for secrets.mappings[%d] has a character a header can't hold, such as a line break", i)
+			}
+			m := &mapping{value: value}
+			for _, name := range entry.Replace.Headers {
+				m.headers = append(m.headers, http.CanonicalHeaderKey(name))
+			}
+			for j, r := range entry.Rules {
+				s.rules = append(s.rules, newRule(fmt.Sprintf("secrets.mappings[%d].rules[%d]", i, j), r, false, m))
+			}
 		}
-		r := newRule(entry.Host)
-		r.header, r.value = entry.Header.Name, value
-		s.rules = append(s.rules, r)
 	}
-	for _, host := range cfg.AllowedHosts {
-		s.rules = append(s.rules, newRule(host))
+	for i, r := range cfg.AllowedHosts.Rules {
+		s.rules = append(s.rules, newRule(fmt.Sprintf("allowedHosts.rules[%d]", i), r, true, nil))
+	}
+	for i, domain := range cfg.AllowedHosts.Domains {
+		s.rules = append(s.rules, newRule(fmt.Sprintf("allowedHosts.domains[%d]", i), RequestRule{Domain: domain}, false, nil))
 	}
 
 	s.proxy = &httputil.ReverseProxy{
@@ -151,8 +202,8 @@ func NewServer(cfg *Config, secrets map[string]string, dial DialFunc, upstreamTL
 			pr.Out.URL.Scheme = d.scheme
 			pr.Out.URL.Host = d.host
 			pr.Out.Host = d.host
-			for _, rule := range d.inject {
-				pr.Out.Header.Set(rule.header, rule.value)
+			for _, header := range d.headers {
+				pr.Out.Header.Set(header.name, header.value)
 			}
 			// ReverseProxy puts the client's Upgrade headers back and, after a 101, copies bytes that this
 			// handler never sees. A WebSocket only talks to the endpoint its handshake named. Any other
@@ -229,10 +280,16 @@ func (s *Server) handleTLS(conn net.Conn) {
 		conn.Close()
 		return
 	}
-	rules := s.hostRules(host)
-	intercept := false
-	for _, r := range rules {
-		intercept = intercept || r.header != "" || r.hasPath
+	// A host with a limit or a mapping is decrypted, because the request decides. A host that only
+	// allowedHosts.domains names is not.
+	var intercept bool
+	var plain *rule
+	for _, r := range s.hostRules(host) {
+		if r.limit || r.mapping != nil {
+			intercept = true
+		} else if plain == nil {
+			plain = r
+		}
 	}
 	switch {
 	case intercept:
@@ -245,8 +302,8 @@ func (s *Server) handleTLS(conn net.Conn) {
 				return &leaf, err
 			},
 		})
-	case len(rules) > 0:
-		s.log.write(event{Action: actionAllow, Host: host, Port: "443", Rule: rules[0].raw})
+	case plain != nil:
+		s.log.write(event{Action: actionAllow, Host: host, Port: "443", Rule: plain.name})
 		s.splice(conn, hello, host)
 	case s.warn && host != s.infisicalHost:
 		s.log.write(event{Action: actionWarn, Host: host, Port: "443"})
@@ -316,49 +373,67 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 		// some raw bytes on the way out, and a check of the request line would never see that form.
 		escaped, ambiguous := agentvault.NormalizedRequestPath(r)
 		rules := s.hostRules(host)
+		limited := false
 		for _, rule := range rules {
-			if rule.hasPath && ambiguous {
+			limited = limited || rule.limit
+			if len(rule.paths) > 0 && ambiguous {
 				refuse(http.StatusBadRequest, "the path has dot segments or encoded separators, which a path rule can't judge")
+				return
+			}
+			// Some frameworks perform the method that a header or the query names, not the one on the wire.
+			if rule.methods != nil && agentvault.HasMethodOverride(r) {
+				refuse(http.StatusBadRequest, "the request names another method in a header or in its query, which a method rule can't judge")
 				return
 			}
 		}
 
-		d := decision{action: actionDeny, host: host, scheme: scheme}
-		if s.warn && host != s.infisicalHost {
-			d.action = actionWarn
-		}
-		// Every matching secret rule applies, so one host can get several headers. When two rules name the
-		// same header (their host patterns overlap), the first one in the config wins.
-		set := map[string]bool{}
+		// Every matching mapping applies, so one request can get several headers. When two mappings name
+		// the same header, the first one in the config wins.
+		var opened *rule
+		var mapped []*rule
 		for _, rule := range rules {
-			if !rule.matchesPath(escaped) {
-				continue
-			}
-			switch name := http.CanonicalHeaderKey(rule.header); {
-			case rule.header == "":
-				if d.allow == nil {
-					d.allow = rule
+			switch {
+			case !rule.matches(method, escaped):
+			// A secret is never set on plain HTTP, and a mapping alone does not open port 80.
+			case rule.mapping != nil:
+				if secure {
+					mapped = append(mapped, rule)
 				}
-			// A secret is never set on plain HTTP, and a secretMap rule alone does not open port 80.
-			case secure && !set[name]:
-				set[name] = true
-				d.inject = append(d.inject, rule)
+			case opened == nil && (rule.limit || !limited):
+				opened = rule
 			}
 		}
-		e := event{Action: d.action, Host: host, Port: port, Method: r.Method, Path: r.URL.Path}
-		var matched, headers []string
-		for _, rule := range d.inject {
-			matched, headers = append(matched, rule.raw), append(headers, rule.header)
+		// The stricter line wins: on a host with a limit, a mapping only sets its secret on a request that a
+		// limit opens.
+		if opened == nil && limited {
+			mapped = nil
+		}
+		d := decision{action: actionDeny, host: host, scheme: scheme}
+		var matched, names []string
+		set := map[string]bool{}
+		for _, rule := range mapped {
+			used := false
+			for _, name := range rule.mapping.headers {
+				if !set[name] {
+					set[name], used = true, true
+					d.headers = append(d.headers, headerValue{name, rule.mapping.value})
+					names = append(names, name)
+				}
+			}
+			if used {
+				matched = append(matched, rule.name)
+			}
 		}
 		switch {
-		case len(d.inject) > 0:
-			d.action = actionInject
-		case d.allow != nil:
+		case len(mapped) > 0:
+			d.action = actionReplace
+		case opened != nil:
 			d.action = actionAllow
-			matched = []string{d.allow.raw}
+			matched = []string{opened.name}
+		case s.warn && host != s.infisicalHost:
+			d.action = actionWarn
 		}
-		e.Action, e.Rule, e.Header = d.action, strings.Join(matched, ","), strings.Join(headers, ",")
-		s.log.write(e)
+		s.log.write(event{Action: d.action, Host: host, Port: port, Method: r.Method, Path: r.URL.Path, Rule: strings.Join(matched, ","), Header: strings.Join(names, ",")})
 		if d.action == actionDeny {
 			http.Error(w, "Blocked by the Infisical CI broker: "+host+r.URL.Path+" is not open.", http.StatusForbidden)
 			return

@@ -145,20 +145,26 @@ func setupBroker(t *testing.T, ctx context.Context) brokerSetup {
 func (s brokerSetup) config(secretRef string) string {
 	return fmt.Sprintf(`
 version: 1
-auth:
-  method: oidc
-  oidc:
-    identityId: %s
-infisical:
-  domain: %s
-  projectId: %s
-  environment: dev
-secretMap:
-  - host: %s/headers*
-    header:
-      name: X-Broker-E2E
-      bearer: %s
-`, s.identityID, s.apiURL, s.projectID, echoHost, secretRef)
+secrets:
+  infisical:
+    domain: %s
+    projectId: %s
+    environment: dev
+    auth:
+      method: oidc
+      oidc:
+        identityId: %s
+  mappings:
+    - source:
+        token: %s
+      replace:
+        headers: [X-Broker-E2E, X-Broker-E2E-Second]
+        format: "Bearer {{ .token }}"
+      rules:
+        - domain: %s
+          methods: [GET]
+          paths: [/headers]
+`, s.apiURL, s.projectID, s.identityID, secretRef, echoHost)
 }
 
 // The resolver the daemon uses to find the upstream host. On a runner, `ci-broker start` reads it from
@@ -212,10 +218,14 @@ func startDaemon(t *testing.T, ctx context.Context, config, jwt string) broker.R
 	}
 }
 
-// through sends a request to the daemon's TLS port, as the firewall redirect does on a runner.
+// through sends a request to the daemon's TLS port, as the firewall redirect does on a runner. With no CA,
+// the client trusts only the public CAs, so it only accepts the certificate of the real host.
 func through(caPEM, serverName string) *http.Client {
-	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM([]byte(caPEM))
+	var roots *x509.CertPool
+	if caPEM != "" {
+		roots = x509.NewCertPool()
+		roots.AppendCertsFromPEM([]byte(caPEM))
+	}
 	return &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: serverName},
 		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -242,13 +252,19 @@ func TestBroker_SetsSecretFromInfisical(t *testing.T) {
 		Headers map[string]string `json:"headers"`
 	}
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&echoed))
+	// One mapping names two headers, and its format builds the value.
 	require.Equal(t, "Bearer "+secretValue, echoed.Headers["x-broker-e2e"])
+	require.Equal(t, "Bearer "+secretValue, echoed.Headers["x-broker-e2e-second"])
 
-	// The rule names a path, so another path on the same host is closed.
+	// The rule names a path and a method, so another path or method on the same host is closed.
 	other, err := through(ready.CAPEM, echoHost).Get("https://" + echoHost + "/get")
 	require.NoError(t, err)
 	other.Body.Close()
 	require.Equal(t, http.StatusForbidden, other.StatusCode)
+	post, err := through(ready.CAPEM, echoHost).Post("https://"+echoHost+"/headers", "text/plain", nil)
+	require.NoError(t, err)
+	post.Body.Close()
+	require.Equal(t, http.StatusForbidden, post.StatusCode)
 
 	// A host that no rule names gets no connection at all.
 	_, err = through(ready.CAPEM, "example.com").Get("https://example.com/")
@@ -262,9 +278,28 @@ func TestBroker_StopsWhenASecretIsMissing(t *testing.T) {
 
 	ready := startDaemon(t, ctx, setup.config("/NO_SUCH_SECRET"), setup.issuer.token(t, oidcSubject))
 	// The error names the config field, never the reference: a secret can be put there by mistake.
-	require.Contains(t, ready.Error, "secretMap[0].header.bearer")
+	require.Contains(t, ready.Error, "secrets.mappings[0].source (line 14)")
 	require.NotContains(t, ready.Error, "NO_SUCH_SECRET")
 	require.Empty(t, ready.CAPEM)
+}
+
+// A config with no secrets block makes the daemon a firewall only. It gets no token and no Infisical is
+// set up for this test, so a login attempt would fail the start.
+func TestBroker_FirewallOnlyNeedsNoLogin(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	ready := startDaemon(t, ctx, "version: 1\nallowedHosts:\n  domains: ["+echoHost+"]\n", "")
+	require.Empty(t, ready.Error, "the daemon did not start")
+
+	// The client trusts only the public CAs, so success proves the daemon did not decrypt the connection.
+	resp, err := through("", echoHost).Get("https://" + echoHost + "/headers")
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	_, err = through("", "example.com").Get("https://example.com/")
+	require.Error(t, err)
 }
 
 func TestBroker_StopsWhenTheTokenIsNotBound(t *testing.T) {

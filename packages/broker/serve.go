@@ -49,16 +49,19 @@ func prepare(ctx context.Context, payload Payload, ports Ports, logWriter io.Wri
 	if err != nil {
 		return nil, nil, err
 	}
-	// The domain comes only from the broker config: a .infisical.yaml in the repository must not be able
-	// to send the login to another server.
-	config.INFISICAL_URL = util.AppendAPIEndpoint(cfg.Infisical.Domain)
-	token, err := login(ctx, cfg, payload.JWT)
-	if err != nil {
-		return nil, nil, err
-	}
-	secrets, err := fetchSecrets(token, cfg)
-	if err != nil {
-		return nil, nil, err
+	// Without a secrets block the daemon is a firewall only: it never logs in and holds no secret.
+	var secrets map[string]string
+	if cfg.Secrets != nil {
+		// The domain comes only from the broker config: a .infisical.yaml in the repository must not be able
+		// to send the login to another server.
+		config.INFISICAL_URL = util.AppendAPIEndpoint(cfg.Secrets.Infisical.Domain)
+		token, err := login(ctx, cfg, payload.JWT)
+		if err != nil {
+			return nil, nil, err
+		}
+		if secrets, err = fetchSecrets(token, cfg); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	return listen(cfg, secrets, payload.DNSUpstream, ports, logWriter)
@@ -95,7 +98,7 @@ func listen(cfg *Config, secrets map[string]string, dnsUpstream string, ports Po
 	if err != nil {
 		return nil, nil, err
 	}
-	filter := &dnsFilter{open: server.Open, warn: cfg.Warn, never: server.infisicalHost, upstream: dnsUpstream, log: server.log}
+	filter := &dnsFilter{open: server.Open, warn: cfg.AllowedHosts.Warn, never: server.infisicalHost, upstream: dnsUpstream, log: server.log}
 
 	// All interfaces: a redirect from a container arrives on the bridge address. The firewall closes these
 	// ports to anything outside the machine, and it does so before the daemon starts.

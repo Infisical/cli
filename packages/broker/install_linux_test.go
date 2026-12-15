@@ -28,45 +28,62 @@ import (
 var integrationSecrets = map[string]string{"KEY": "integration-secret", "DOCKER_USER": "infisical-broker-test", "DOCKER_PASSWORD": "wrong-password"}
 
 // BROKER_TEST_WARN=1 runs in warn mode, which shows the hosts a job needs. BROKER_TEST_DOCKER_AUTH=1 adds a
-// Docker Hub credential rule with a wrong password, to prove the header reaches the token endpoint.
+// Docker Hub mapping with a wrong password, to prove the header reaches the token endpoint.
+// BROKER_TEST_FIREWALL_ONLY=1 runs a config with no secrets block, for a job that has no OIDC permission.
 func integrationConfig(infisicalURL string) string {
 	config := fmt.Sprintf(`
 version: 1
-auth:
-  method: oidc
-  oidc:
-    identityId: integration-identity
-    audience: integration-audience
-infisical:
-  domain: %s
-  projectId: integration-project
-  environment: integration
-warn: %v
 allowedHosts:
-  - example.com
-  - registry-1.docker.io
-  - auth.docker.io
-  # Docker Hub serves image layers from a CDN host that differs by region. Warn mode shows which one.
-  - production.cloudfront.docker.com
-  - production.cloudflare.docker.com
-  - "*.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com"
-secretMap:
-  - host: postman-echo.com/headers
-    header:
-      name: X-Broker-Test
-      value: /ci/KEY
-`, infisicalURL, os.Getenv("BROKER_TEST_WARN") == "1")
+  warn: %v
+  domains:
+    - example.com
+    - registry-1.docker.io
+    - auth.docker.io
+    # Docker Hub serves image layers from a CDN host that differs by region. Warn mode shows which one.
+    - production.cloudfront.docker.com
+    - production.cloudflare.docker.com
+    - "*.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com"
+`, os.Getenv("BROKER_TEST_WARN") == "1")
+	if firewallOnly() {
+		return config
+	}
+	config += fmt.Sprintf(`secrets:
+  infisical:
+    domain: %s
+    projectId: integration-project
+    environment: integration
+    auth:
+      method: oidc
+      oidc:
+        identityId: integration-identity
+        audience: integration-audience
+  mappings:
+    - source:
+        key: /ci/KEY
+      replace:
+        headers: [X-Broker-Test, X-Broker-Second]
+      rules:
+        - domain: postman-echo.com
+          methods: [GET]
+          paths: [/headers]
+`, infisicalURL)
 	if os.Getenv("BROKER_TEST_DOCKER_AUTH") == "1" {
-		config += `  - host: auth.docker.io/token
-    header:
-      name: Authorization
-      basic:
+		config += `    - source:
         username: /ci/DOCKER_USER
         password: /ci/DOCKER_PASSWORD
+      replace:
+        headers: [Authorization]
+        format: 'Basic {{ base64 .username ":" .password }}'
+      rules:
+        - domain: auth.docker.io
+          methods: [GET]
+          paths: [/token]
 `
 	}
 	return config
 }
+
+func firewallOnly() bool { return os.Getenv("BROKER_TEST_FIREWALL_ONLY") == "1" }
 
 type mocks struct {
 	oidcURL      string
@@ -130,10 +147,10 @@ func runStart(t *testing.T, m *mocks) (string, error) {
 		t.Fatal(err)
 	}
 	start := exec.Command(binary, "ci-broker", "start", "--config", configFile, "--telemetry=false")
-	start.Env = []string{
-		"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(),
-		"GITHUB_ACTIONS=true", "GITHUB_EVENT_NAME=push",
-		"ACTIONS_ID_TOKEN_REQUEST_URL=" + m.oidcURL + "/token?api-version=2.0", "ACTIONS_ID_TOKEN_REQUEST_TOKEN=runtime-token",
+	start.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), "GITHUB_ACTIONS=true", "GITHUB_EVENT_NAME=push"}
+	// A job with no id-token permission has no token endpoint. A firewall-only start must not need one.
+	if !firewallOnly() {
+		start.Env = append(start.Env, "ACTIONS_ID_TOKEN_REQUEST_URL="+m.oidcURL+"/token?api-version=2.0", "ACTIONS_ID_TOKEN_REQUEST_TOKEN=runtime-token")
 	}
 	out, err := start.CombinedOutput()
 	return string(out), err
@@ -223,10 +240,14 @@ func TestRunnerIntegration(t *testing.T) {
 		daemonLog, _ := os.ReadFile(LogPath)
 		t.Fatalf("start failed: %v\n%s\ndaemon log:\n%s", err, out, daemonLog)
 	}
-	if !strings.Contains(out, "The CI broker is running") || m.logins.Load() != 1 {
-		t.Errorf("start output %q, logins %d", out, m.logins.Load())
+	warn, secrets := os.Getenv("BROKER_TEST_WARN") == "1", !firewallOnly()
+	wantLogins := int32(1)
+	if !secrets {
+		wantLogins = 0
 	}
-	warn := os.Getenv("BROKER_TEST_WARN") == "1"
+	if !strings.Contains(out, "The CI broker is running") || m.logins.Load() != wantLogins {
+		t.Errorf("start output %q, logins %d, want %d", out, m.logins.Load(), wantLogins)
+	}
 
 	// curl runs as root here: the rules exempt only the broker's user, so root is filtered like the job.
 	curl := func(args ...string) (string, error) {
@@ -245,12 +266,27 @@ func TestRunnerIntegration(t *testing.T) {
 	if out, err := curl("http://1.1.1.1:8080/"); err == nil || time.Since(started) > 5*time.Second {
 		t.Errorf("another port: err %v after %s, want a fast refusal: %.80s", err, time.Since(started), out)
 	}
-	if out, err := curl("https://postman-echo.com/headers"); err != nil || !strings.Contains(out, "integration-secret") {
-		t.Errorf("the secret was not set on the request: %v: %s", err, out)
+	status := func(args ...string) string {
+		out, _ := curl(append([]string{"-o", "/dev/null", "-w", "%{http_code}"}, args...)...)
+		return out
 	}
-	// The secret rule names /headers. A plain prefix match would send the secret here too.
-	if out, _ := curl("https://postman-echo.com/headers-of-another-kind"); strings.Contains(out, "integration-secret") {
-		t.Errorf("the secret went to a path that only shares a prefix with the rule: %.200s", out)
+	if secrets {
+		// One mapping names two headers, so the secret is in the echo twice.
+		if out, err := curl("https://postman-echo.com/headers"); err != nil || strings.Count(out, "integration-secret") != 2 {
+			t.Errorf("the secret was not set on both headers of the request: %v: %s", err, out)
+		}
+		// The mapping names /headers. A plain prefix match would send the secret here too.
+		if out, _ := curl("https://postman-echo.com/headers-of-another-kind"); strings.Contains(out, "integration-secret") {
+			t.Errorf("the secret went to a path that only shares a prefix with the rule: %.200s", out)
+		}
+		// The mapping names GET. Another method gets no secret, in warn mode too.
+		if out, _ := curl("-X", "POST", "https://postman-echo.com/headers"); strings.Contains(out, "integration-secret") {
+			t.Errorf("the secret went out with a method the rule does not name: %.200s", out)
+		}
+		// A framework could run this GET as a DELETE, so a host with a method rule refuses it.
+		if got := status("-H", "X-HTTP-Method-Override: DELETE", "https://postman-echo.com/headers"); got != "400" {
+			t.Errorf("a request with a method override returned %q, want 400", got)
+		}
 	}
 
 	if !warn {
@@ -260,14 +296,21 @@ func TestRunnerIntegration(t *testing.T) {
 		if out, err := curl("--resolve", "www.wikipedia.org:443:1.1.1.1", "https://www.wikipedia.org/"); err == nil {
 			t.Errorf("a closed host answered when its DNS lookup was skipped: %.80s", out)
 		}
-		if out, _ := curl("-o", "/dev/null", "-w", "%{http_code}", "http://1.1.1.1/"); out != "403" {
-			t.Errorf("plain HTTP to a raw address returned %q, want 403", out)
+		if got := status("http://1.1.1.1/"); got != "403" {
+			t.Errorf("plain HTTP to a raw address returned %q, want 403", got)
 		}
 		if exec.Command("getent", "ahostsv4", "www.wikipedia.org").Run() == nil {
 			t.Error("a closed name resolved")
 		}
-		if out, _ := curl("-o", "/dev/null", "-w", "%{http_code}", "https://postman-echo.com/get"); out != "403" {
-			t.Errorf("a path outside the secret rule returned %q, want 403", out)
+		if secrets {
+			if got := status("https://postman-echo.com/get"); got != "403" {
+				t.Errorf("a path outside the mapping returned %q, want 403", got)
+			}
+			if got := status("-X", "POST", "https://postman-echo.com/headers"); got != "403" {
+				t.Errorf("a method outside the mapping returned %q, want 403", got)
+			}
+		} else if out, err := curl("https://postman-echo.com/headers"); err == nil {
+			t.Errorf("a host that the firewall-only config does not name answered: %.80s", out)
 		}
 
 		resolvConf, _ := os.ReadFile("/etc/resolv.conf")

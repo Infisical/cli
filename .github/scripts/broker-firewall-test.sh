@@ -12,7 +12,8 @@ dir=${1:?usage: broker-firewall-test.sh <directory that holds infisical and brok
 test=${2:-TestRunnerIntegration}
 
 docker run --rm --privileged --entrypoint sh -v "$dir:/w:ro" \
-  -e BROKER_TEST_WARN="${BROKER_TEST_WARN:-}" -e BROKER_TEST_DOCKER_AUTH="${BROKER_TEST_DOCKER_AUTH:-}" -e BROKER_TEST_NAME="$test" \
+  -e BROKER_TEST_WARN="${BROKER_TEST_WARN:-}" -e BROKER_TEST_DOCKER_AUTH="${BROKER_TEST_DOCKER_AUTH:-}" \
+  -e BROKER_TEST_FIREWALL_ONLY="${BROKER_TEST_FIREWALL_ONLY:-}" -e BROKER_TEST_NAME="$test" \
   docker:27-dind -c '
     set -eu
     apk add -q curl ca-certificates shadow

@@ -40,9 +40,12 @@ func Start(ctx context.Context, cfg *Config, rawConfig []byte) error {
 	if iface := bridgeUplink(string(routes)); iface != "" {
 		return fmt.Errorf("this machine's default route uses the interface %s, and the broker treats interfaces named docker0 or br-* as container bridges, so it can't close this network", iface)
 	}
-	jwt, err := GitHubOIDCToken(ctx, cfg.Auth.OIDC.Audience)
-	if err != nil {
-		return err
+	// A config with no secrets block never logs in, so the job needs no OIDC permission.
+	jwt := ""
+	if cfg.Secrets != nil {
+		if jwt, err = GitHubOIDCToken(ctx, cfg.Secrets.Infisical.Auth.OIDC.Audience); err != nil {
+			return err
+		}
 	}
 	upstream := ""
 	for _, file := range []string{"/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"} {
@@ -91,7 +94,7 @@ func closeRunner(cfg *Config, caPEM string, uid int) error {
 	// The Docker daemon reads the system CAs once, so it needs a restart to trust the broker's.
 	// shortcut: the restart stops containers that started before the broker, such as a job's service
 	// containers; switch to live-restore when a job needs both.
-	if docker && !cfg.Hardening.DockerDisabled() && len(cfg.SecretMap) > 0 {
+	if docker && !cfg.Hardening.DockerDisabled() && cfg.intercepts() {
 		if err := run("systemctl", "restart", "docker"); err != nil {
 			return err
 		}

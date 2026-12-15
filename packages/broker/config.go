@@ -4,6 +4,7 @@ package broker
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"text/template"
 
 	"github.com/Infisical/infisical-merge/packages/agentproxy"
 	"github.com/Infisical/infisical-merge/packages/agentvault"
@@ -26,13 +28,45 @@ const AuthMethodOIDC = "oidc"
 const defaultDomain = "https://app.infisical.com"
 
 type Config struct {
-	Version      int             `yaml:"version"`
-	Auth         AuthConfig      `yaml:"auth"`
-	Infisical    InfisicalConfig `yaml:"infisical"`
-	Warn         bool            `yaml:"warn"`
-	Hardening    Hardening       `yaml:"hardening"`
-	AllowedHosts []string        `yaml:"allowedHosts"`
-	SecretMap    []SecretRule    `yaml:"secretMap"`
+	Version      int          `yaml:"version"`
+	Hardening    Hardening    `yaml:"hardening"`
+	AllowedHosts AllowedHosts `yaml:"allowedHosts"`
+	// Without this block the broker is a firewall only: no login, no secret.
+	Secrets *Secrets `yaml:"secrets"`
+}
+
+type Hardening struct {
+	DisableSudo   *bool `yaml:"disableSudo"`
+	DisableDocker *bool `yaml:"disableDocker"`
+}
+
+func (h Hardening) SudoDisabled() bool   { return h.DisableSudo == nil || *h.DisableSudo }
+func (h Hardening) DockerDisabled() bool { return h.DisableDocker == nil || *h.DisableDocker }
+
+type AllowedHosts struct {
+	Warn    bool          `yaml:"warn"`
+	Domains []string      `yaml:"domains"`
+	Rules   []RequestRule `yaml:"rules"`
+}
+
+// RequestRule is the one match shape of the config. allowedHosts.rules and a mapping's rules both use it,
+// so a new limit is a new key here and works in both places.
+type RequestRule struct {
+	Domain  string   `yaml:"domain"`
+	Methods []string `yaml:"methods"`
+	Paths   []string `yaml:"paths"`
+}
+
+type Secrets struct {
+	Infisical InfisicalConfig `yaml:"infisical"`
+	Mappings  []Mapping       `yaml:"mappings"`
+}
+
+type InfisicalConfig struct {
+	Domain      string     `yaml:"domain"`
+	ProjectID   string     `yaml:"projectId"`
+	Environment string     `yaml:"environment"`
+	Auth        AuthConfig `yaml:"auth"`
 }
 
 // Each method has its own block, so a new method adds a block and changes nothing here.
@@ -46,50 +80,48 @@ type OIDCAuth struct {
 	Audience   string `yaml:"audience"`
 }
 
-type InfisicalConfig struct {
-	Domain      string `yaml:"domain"`
-	ProjectID   string `yaml:"projectId"`
-	Environment string `yaml:"environment"`
+// Mapping has one block per question: which secrets (source), what the broker does with them (replace),
+// and on which requests (rules). A new action is a new block beside replace.
+type Mapping struct {
+	Source  Sources       `yaml:"source"`
+	Replace *Replace      `yaml:"replace"`
+	Rules   []RequestRule `yaml:"rules"`
 }
 
-type Hardening struct {
-	DisableSudo   *bool `yaml:"disableSudo"`
-	DisableDocker *bool `yaml:"disableDocker"`
+type Replace struct {
+	Headers []string `yaml:"headers"`
+	Format  string   `yaml:"format"`
 }
 
-func (h Hardening) SudoDisabled() bool   { return h.DisableSudo == nil || *h.DisableSudo }
-func (h Hardening) DockerDisabled() bool { return h.DisableDocker == nil || *h.DisableDocker }
-
-// A rule has exactly one action block. `header` is the only action today.
-type SecretRule struct {
-	Host   string        `yaml:"host"`
-	Header *HeaderAction `yaml:"header"`
+// Source is one `name: /path/KEY` line. The name is the user's own text, and a secret swapped with its name
+// is an easy mistake, so errors point at the line and never print the name.
+type Source struct {
+	Name string
+	Ref  string
+	Line int
 }
 
-type HeaderAction struct {
-	Name   string     `yaml:"name"`
-	Value  string     `yaml:"value"`
-	Bearer string     `yaml:"bearer"`
-	Basic  *BasicAuth `yaml:"basic"`
-}
+type Sources []Source
 
-type BasicAuth struct {
-	Username string `yaml:"username"`
-	Password string `yaml:"password"`
+// UnmarshalYAML keeps the order and the line of each entry, which a map would lose.
+func (s *Sources) UnmarshalYAML(node *yaml.Node) error {
+	invalid := func(n *yaml.Node) error {
+		return &yaml.TypeError{Errors: []string{fmt.Sprintf("line %d: not a name and a reference", n.Line)}}
+	}
+	if node.Kind != yaml.MappingNode {
+		return invalid(node)
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		name, ref := node.Content[i], node.Content[i+1]
+		if name.Kind != yaml.ScalarNode || ref.Kind != yaml.ScalarNode {
+			return invalid(name)
+		}
+		*s = append(*s, Source{Name: name.Value, Ref: ref.Value, Line: name.Line})
+	}
+	return nil
 }
 
 type namedRef struct{ field, ref string }
-
-func (h *HeaderAction) refs() []namedRef {
-	switch {
-	case h.Basic != nil:
-		return []namedRef{{"basic.username", h.Basic.Username}, {"basic.password", h.Basic.Password}}
-	case h.Bearer != "":
-		return []namedRef{{"bearer", h.Bearer}}
-	default:
-		return []namedRef{{"value", h.Value}}
-	}
-}
 
 const maxConfigBytes = 1 << 20
 
@@ -152,8 +184,8 @@ func ParseConfig(data []byte) (*Config, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	if cfg.Infisical.Domain == "" {
-		cfg.Infisical.Domain = defaultDomain
+	if cfg.Secrets != nil && cfg.Secrets.Infisical.Domain == "" {
+		cfg.Secrets.Infisical.Domain = defaultDomain
 	}
 	return &cfg, nil
 }
@@ -162,25 +194,54 @@ func (c *Config) validate() error {
 	if c.Version != 1 {
 		return fmt.Errorf("version must be 1")
 	}
-	switch c.Auth.Method {
+	plain := map[string]bool{}
+	for i, domain := range c.AllowedHosts.Domains {
+		if err := validateDomain(domain); err != nil {
+			return fmt.Errorf("allowedHosts.domains[%d] %w", i, err)
+		}
+		plain[strings.ToLower(domain)] = true
+	}
+	for i, rule := range c.AllowedHosts.Rules {
+		field := fmt.Sprintf("allowedHosts.rules[%d]", i)
+		if err := rule.validate(); err != nil {
+			return fmt.Errorf("%s.%w", field, err)
+		}
+		if rule.Methods == nil && rule.Paths == nil {
+			return fmt.Errorf("%s needs methods or paths; a domain with no limit belongs in allowedHosts.domains", field)
+		}
+		// The rule decides for its domain, so the line in domains would do nothing. Someone who wrote both
+		// expects one of them to do something else.
+		if plain[strings.ToLower(rule.Domain)] {
+			return fmt.Errorf("%s.domain is also in allowedHosts.domains, where it would open every request; remove one of the two", field)
+		}
+	}
+	if c.Secrets == nil {
+		return nil
+	}
+	return c.validateSecrets()
+}
+
+func (c *Config) validateSecrets() error {
+	infisical := c.Secrets.Infisical
+	switch infisical.Auth.Method {
 	case "":
-		return fmt.Errorf("auth.method is required (supported: %s)", AuthMethodOIDC)
+		return fmt.Errorf("secrets.infisical.auth.method is required (supported: %s)", AuthMethodOIDC)
 	case AuthMethodOIDC:
-		if c.Auth.OIDC == nil || c.Auth.OIDC.IdentityID == "" {
-			return errors.New("auth.oidc.identityId is required")
+		if infisical.Auth.OIDC == nil || infisical.Auth.OIDC.IdentityID == "" {
+			return errors.New("secrets.infisical.auth.oidc.identityId is required")
 		}
 	default:
-		return fmt.Errorf("auth.method is not a supported method (supported: %s)", AuthMethodOIDC)
+		return fmt.Errorf("secrets.infisical.auth.method is not a supported method (supported: %s)", AuthMethodOIDC)
 	}
-	if c.Infisical.ProjectID == "" || c.Infisical.Environment == "" {
-		return errors.New("infisical.projectId and infisical.environment are required")
+	if infisical.ProjectID == "" || infisical.Environment == "" {
+		return errors.New("secrets.infisical.projectId and secrets.infisical.environment are required")
 	}
-	if d := c.Infisical.Domain; d != "" {
+	if d := infisical.Domain; d != "" {
 		u, err := url.Parse(d)
 		// The login sends the job's OIDC token, so plain HTTP is only for an instance on this machine.
 		local := err == nil && u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback())
 		if err != nil || u.Host == "" || (u.Scheme != "https" && !local) {
-			return errors.New("infisical.domain must be an https:// URL (http:// only for localhost)")
+			return errors.New("secrets.infisical.domain must be an https:// URL (http:// only for localhost)")
 		}
 	}
 	// Every step of the job can ask GitHub for an OIDC token of its own. That token is only worth something
@@ -189,64 +250,69 @@ func (c *Config) validate() error {
 	if err != nil {
 		return err
 	}
-	opensInfisical := func(raw string) bool {
-		host, _, _ := splitRule(raw)
-		pattern, ok := agentproxy.ParseHostPattern(host)
+	opensInfisical := func(domain string) bool {
+		pattern, ok := agentproxy.ParseHostPattern(domain)
 		return ok && pattern.MatchHost(infisicalHost, "")
 	}
-	for i, host := range c.AllowedHosts {
-		if err := validateHostPattern(host); err != nil {
-			return fmt.Errorf("allowedHosts[%d] %w", i, err)
-		}
-		if opensInfisical(host) {
-			return fmt.Errorf("allowedHosts[%d] opens the Infisical host to the job; remove it, the broker reaches Infisical itself", i)
+	const reachesItself = "opens the Infisical host to the job; remove it, the broker reaches Infisical itself"
+	for i, domain := range c.AllowedHosts.Domains {
+		if opensInfisical(domain) {
+			return fmt.Errorf("allowedHosts.domains[%d] %s", i, reachesItself)
 		}
 	}
+	for i, rule := range c.AllowedHosts.Rules {
+		if opensInfisical(rule.Domain) {
+			return fmt.Errorf("allowedHosts.rules[%d].domain %s", i, reachesItself)
+		}
+	}
+	if len(c.Secrets.Mappings) == 0 {
+		return errors.New("secrets.mappings is required; remove the secrets block to use the broker as a firewall only")
+	}
 	sameHeader := map[string]int{}
-	for i, rule := range c.SecretMap {
-		if err := rule.validate(); err != nil {
-			return fmt.Errorf("secretMap[%d].%w", i, err)
+	for i, mapping := range c.Secrets.Mappings {
+		field := fmt.Sprintf("secrets.mappings[%d]", i)
+		if err := mapping.validate(); err != nil {
+			return fmt.Errorf("%s.%w", field, err)
 		}
-		if opensInfisical(rule.Host) {
-			return fmt.Errorf("secretMap[%d].host opens the Infisical host to the job; remove the rule, the broker reaches Infisical itself", i)
+		for j, rule := range mapping.Rules {
+			if opensInfisical(rule.Domain) {
+				return fmt.Errorf("%s.rules[%d].domain %s", field, j, reachesItself)
+			}
+			// Several mappings can set different headers on one request. Two that set the same header on the
+			// same requests can't both apply, so that is a mistake in the config.
+			for _, key := range rule.headerKeys(mapping.Replace.Headers) {
+				if first, found := sameHeader[key]; found && first != i {
+					return fmt.Errorf("%s sets the same header on the same requests as secrets.mappings[%d]", field, first)
+				}
+				sameHeader[key] = i
+			}
 		}
-		// Several rules can set different headers on one host. Two that set the same header on the same
-		// host and path can't both apply, so that is a mistake in the config. Only the host is compared
-		// without case: the proxy matches the path with exact case, so /API and /api are two rules.
-		host, path, _ := splitRule(rule.Host)
-		key := strings.ToLower(host) + path + "\n" + http.CanonicalHeaderKey(rule.Header.Name)
-		if first, found := sameHeader[key]; found {
-			return fmt.Errorf("secretMap[%d] sets the same header on the same host as secretMap[%d]", i, first)
-		}
-		sameHeader[key] = i
 	}
 	return nil
 }
 
-// infisicalHost is the host of infisical.domain in the form the proxy compares: lower case, no trailing dot,
-// ASCII. Any other form would let a rule pass the check in validate and still open the host at run time.
+// infisicalHost is the host of secrets.infisical.domain in the form the proxy compares: lower case, no
+// trailing dot, ASCII. Any other form would let a rule pass the check in validate and still open the host at
+// run time. It is empty when the config has no secrets block: then there is no login to keep from the job.
 func (c *Config) infisicalHost() (string, error) {
+	if c.Secrets == nil {
+		return "", nil
+	}
 	host := "app.infisical.com"
-	if u, err := url.Parse(c.Infisical.Domain); err == nil && u.Hostname() != "" {
+	if u, err := url.Parse(c.Secrets.Infisical.Domain); err == nil && u.Hostname() != "" {
 		host = normalizeHost(u.Hostname())
 		if !isASCII(host) {
 			if host, err = idna.Lookup.ToASCII(host); err != nil {
-				return "", errors.New("infisical.domain has a host name that is not valid")
+				return "", errors.New("secrets.infisical.domain has a host name that is not valid")
 			}
 		}
 	}
 	return host, nil
 }
 
-// splitRule splits a rule such as "example.com/v1/users*" into its host and its path. The path is a prefix
-// that ends on a segment boundary: /v1/users matches /v1/users and /v1/users/7, and never /v1/users-export.
-// The final "*" and a final "/" are optional and change nothing. An empty path means every path.
-func splitRule(raw string) (host, path string, hasPath bool) {
-	host, rest, found := strings.Cut(raw, "/")
-	if !found {
-		return host, "", false
-	}
-	return host, strings.TrimRight(strings.TrimSuffix("/"+rest, "*"), "/"), true
+// intercepts reports whether the broker decrypts any connection, which makes clients need its CA.
+func (c *Config) intercepts() bool {
+	return c.Secrets != nil || len(c.AllowedHosts.Rules) > 0
 }
 
 // validHostName accepts what a DNS name or an IPv4 address can hold. A server name comes from the job, and
@@ -270,33 +336,45 @@ func validHostName(host string) bool {
 	return true
 }
 
-func validateHostPattern(raw string) error {
-	host, path, hasPath := splitRule(raw)
+func validateDomain(host string) error {
 	switch {
-	case host == "" || strings.ContainsAny(raw, " ,\t"):
+	case host == "" || strings.ContainsAny(host, " ,\t"):
 		return errors.New("is not a host")
+	case strings.Contains(host, ":"):
+		return errors.New("has a scheme or a port; write only the host")
+	case strings.Contains(host, "/"):
+		return errors.New("has a path; write only the host, and put the path in the paths of a rule")
 	// The proxy compares a name without a trailing dot and in ASCII, so a rule in another form would never
 	// match: it would be dead, and the check that keeps the Infisical host closed could not see it.
 	case strings.HasSuffix(host, "."):
 		return errors.New("ends with a dot; write the host without it")
 	case !isASCII(host):
 		return errors.New("has characters outside ASCII; write the host in its punycode form (xn--...)")
-	case strings.Contains(host, ":"):
-		return errors.New("has a scheme or a port; write only the host, and a path if you need one")
 	case strings.Contains(strings.TrimPrefix(host, "*."), "*"):
 		return errors.New("has a wildcard that is not the first label (*.example.com)")
 	}
 	if _, ok := agentproxy.ParseHostPattern(host); !ok || !validHostName(strings.TrimPrefix(host, "*.")) {
 		return errors.New("is not a host")
 	}
+	return nil
+}
+
+// cleanPath turns a path of a rule into the prefix that the proxy compares. The prefix ends on a segment
+// boundary: /v1/users matches /v1/users and /v1/users/7, and never /v1/users-export. The final "*" and a
+// final "/" are optional and change nothing. "/" alone gives the empty prefix, which is every path.
+func cleanPath(raw string) (string, error) {
+	if !strings.HasPrefix(raw, "/") {
+		return "", errors.New("must start with /")
+	}
+	prefix := strings.TrimRight(strings.TrimSuffix(raw, "*"), "/")
 	// The proxy compares the path of a request in its escaped form, byte for byte. So the rule's path must be
 	// in that form too, and must not be one that servers read in different ways.
-	if hasPath && path != "" {
-		if u, err := url.Parse("http://host" + path); err != nil || u.EscapedPath() != path || agentvault.IsAmbiguousPath(path) || strings.ContainsAny(path, "?#*") {
-			return errors.New("has a path that is not in the plain form a URL shows it in (no dot segments, no ';', no '*' except at the end)")
+	if prefix != "" {
+		if u, err := url.Parse("http://host" + prefix); err != nil || u.EscapedPath() != prefix || agentvault.IsAmbiguousPath(prefix) || strings.ContainsAny(prefix, "?#*") {
+			return "", errors.New("is not in the plain form a URL shows it in (no dot segments, no ';', no '*' except at the end)")
 		}
 	}
-	return nil
+	return prefix, nil
 }
 
 func isASCII(s string) bool {
@@ -308,29 +386,158 @@ func isASCII(s string) bool {
 	return true
 }
 
-func (r SecretRule) validate() error {
-	if err := validateHostPattern(r.Host); err != nil {
-		return fmt.Errorf("host %w", err)
+func (r RequestRule) validate() error {
+	if err := validateDomain(r.Domain); err != nil {
+		return fmt.Errorf("domain %w", err)
 	}
-	h := r.Header
-	if h == nil {
-		return errors.New("header is required: a rule needs a header block")
+	// An empty list could mean "none" as easily as "all", so the config has to say which.
+	if r.Methods != nil && len(r.Methods) == 0 {
+		return errors.New("methods is empty; remove the key to match every method")
 	}
-	if !httpguts.ValidHeaderFieldName(h.Name) {
-		return errors.New("header.name is not a header name")
+	if r.Paths != nil && len(r.Paths) == 0 {
+		return errors.New("paths is empty; remove the key to match every path")
 	}
-	set := 0
-	for _, present := range []bool{h.Value != "", h.Bearer != "", h.Basic != nil} {
-		if present {
-			set++
+	for i, method := range r.Methods {
+		// A method is a token, the same grammar as a header name.
+		if !httpguts.ValidHeaderFieldName(method) {
+			return fmt.Errorf("methods[%d] is not an HTTP method", i)
+		}
+		if upper := strings.ToUpper(method); upper == http.MethodTrace || upper == "TRACK" {
+			return fmt.Errorf("methods[%d] is a method the broker never forwards", i)
 		}
 	}
-	if set != 1 {
-		return errors.New("header needs exactly one of value, bearer or basic")
+	for i, raw := range r.Paths {
+		if _, err := cleanPath(raw); err != nil {
+			return fmt.Errorf("paths[%d] %w", i, err)
+		}
 	}
-	for _, named := range h.refs() {
-		if _, _, err := splitRef(named.ref); err != nil {
-			return fmt.Errorf("header.%s %w", named.field, err)
+	return nil
+}
+
+// headerKeys gives one key per request shape and header that the rule covers, to find two mappings that set
+// the same header on the same requests. Only the domain and the method compare without case: the proxy
+// matches the path with exact case, so /API and /api are two rules.
+func (r RequestRule) headerKeys(headers []string) []string {
+	methods, paths := r.Methods, r.Paths
+	if methods == nil {
+		methods = []string{""}
+	}
+	if paths == nil {
+		paths = []string{"/"}
+	}
+	var keys []string
+	for _, method := range methods {
+		for _, raw := range paths {
+			prefix, _ := cleanPath(raw)
+			for _, header := range headers {
+				keys = append(keys, strings.Join([]string{strings.ToLower(r.Domain), strings.ToUpper(method), prefix, http.CanonicalHeaderKey(header)}, "\n"))
+			}
+		}
+	}
+	return keys
+}
+
+var sourceName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func (m Mapping) validate() error {
+	if len(m.Source) == 0 {
+		return errors.New("source is required: name each secret, as <name>: /<path>/<KEY>")
+	}
+	names := map[string]bool{}
+	for _, source := range m.Source {
+		field := fmt.Sprintf("source (line %d)", source.Line)
+		if !sourceName.MatchString(source.Name) {
+			return fmt.Errorf("%s has a name with characters other than letters, digits and _", field)
+		}
+		if names[source.Name] {
+			return fmt.Errorf("%s has a name that another line of this source uses", field)
+		}
+		names[source.Name] = true
+		if _, _, err := splitRef(source.Ref); err != nil {
+			return fmt.Errorf("%s %w", field, err)
+		}
+	}
+	if m.Replace == nil || len(m.Replace.Headers) == 0 {
+		return errors.New("replace.headers is required: name the headers that get the secret")
+	}
+	headers := map[string]bool{}
+	for i, name := range m.Replace.Headers {
+		if !httpguts.ValidHeaderFieldName(name) {
+			return fmt.Errorf("replace.headers[%d] is not a header name", i)
+		}
+		canonical := http.CanonicalHeaderKey(name)
+		if headers[canonical] {
+			return fmt.Errorf("replace.headers[%d] is in the list twice", i)
+		}
+		headers[canonical] = true
+	}
+	if err := m.checkFormat(); err != nil {
+		return fmt.Errorf("replace.format %w", err)
+	}
+	if len(m.Rules) == 0 {
+		return errors.New("rules is required: name the requests that get the secret")
+	}
+	for i, rule := range m.Rules {
+		if err := rule.validate(); err != nil {
+			return fmt.Errorf("rules[%d].%w", i, err)
+		}
+	}
+	return nil
+}
+
+var formatFuncs = template.FuncMap{"base64": func(parts ...string) string {
+	return base64.StdEncoding.EncodeToString([]byte(strings.Join(parts, "")))
+}}
+
+// render builds the header value from the values of the sources, by name. Its errors never hold the
+// template engine's own text, which quotes the format and can quote a value.
+func (m Mapping) render(values map[string]string) (string, error) {
+	if m.Replace.Format == "" {
+		return values[m.Source[0].Name], nil
+	}
+	// missingkey=error: a name that is not a source must stop the broker. The default would send the
+	// text "<no value>" as the credential.
+	format, err := template.New("").Funcs(formatFuncs).Option("missingkey=error").Parse(m.Replace.Format)
+	if err != nil {
+		return "", errors.New("is not a template the broker can read; a source is {{ .name }}, and the only function is base64")
+	}
+	var out strings.Builder
+	if err := format.Execute(&out, values); err != nil {
+		return "", errors.New("can't be filled in; it uses a name that is not in source, or a function in a way that does not work")
+	}
+	return out.String(), nil
+}
+
+// checkFormat renders the format with stand-in values, so a mistake stops the start and not the first request.
+func (m Mapping) checkFormat() error {
+	if m.Replace.Format == "" {
+		if len(m.Source) > 1 {
+			return errors.New("is required when source has more than one secret")
+		}
+		return nil
+	}
+	sample := func(changed int) (string, error) {
+		values := map[string]string{}
+		for i, source := range m.Source {
+			values[source.Name] = "a"
+			if i == changed {
+				values[source.Name] = "b"
+			}
+		}
+		return m.render(values)
+	}
+	base, err := sample(-1)
+	if err != nil {
+		return err
+	}
+	if !httpguts.ValidHeaderFieldValue(base) {
+		return errors.New("has a character a header can't hold, such as a line break")
+	}
+	// A format that gives the same text for another value does not carry that secret. With one source that
+	// is a format with no secret in it, which is how a real token ends up written in the config.
+	for i := range m.Source {
+		if out, err := sample(i); err != nil || out == base {
+			return errors.New("does not use every secret in source; a format must be built from the sources, never from a value written in the config")
 		}
 	}
 	return nil
@@ -346,13 +553,16 @@ func splitRef(ref string) (folder, key string, err error) {
 
 // secretRefs returns each reference once, with the config field that names it first.
 func (c *Config) secretRefs() []namedRef {
+	if c.Secrets == nil {
+		return nil
+	}
 	seen := map[string]bool{}
 	var refs []namedRef
-	for i, rule := range c.SecretMap {
-		for _, named := range rule.Header.refs() {
-			if !seen[named.ref] {
-				seen[named.ref] = true
-				refs = append(refs, namedRef{field: fmt.Sprintf("secretMap[%d].header.%s", i, named.field), ref: named.ref})
+	for i, mapping := range c.Secrets.Mappings {
+		for _, source := range mapping.Source {
+			if !seen[source.Ref] {
+				seen[source.Ref] = true
+				refs = append(refs, namedRef{field: fmt.Sprintf("secrets.mappings[%d].source (line %d)", i, source.Line), ref: source.Ref})
 			}
 		}
 	}

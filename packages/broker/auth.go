@@ -55,7 +55,7 @@ func login(ctx context.Context, cfg *Config, jwt string) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	client := infisicalSdk.NewInfisicalClient(ctx, infisicalSdk.Config{SiteUrl: config.INFISICAL_URL, UserAgent: api.USER_AGENT})
-	credential, err := client.Auth().OidcAuthLogin(cfg.Auth.OIDC.IdentityID, jwt)
+	credential, err := client.Auth().OidcAuthLogin(cfg.Secrets.Infisical.Auth.OIDC.IdentityID, jwt)
 	if err != nil {
 		return "", fmt.Errorf("the OIDC login to Infisical failed: %w", err)
 	}
