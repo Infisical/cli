@@ -52,10 +52,12 @@ const (
 var jobIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
 
 var (
-	readyRetryDelay    = 5 * time.Second
-	runtimeLostAfter   = time.Minute
-	envReadRetryDelay  = 2 * time.Second
-	finalLogRetryDelay = 2 * time.Second
+	readyRetryDelay  = 5 * time.Second
+	runtimeLostAfter = time.Minute
+	// Reading back the most a run's log keeps (3 files of 32 MB) takes seconds; a read still going after this is stuck.
+	checkpointScanTimeout = time.Minute
+	envReadRetryDelay     = 2 * time.Second
+	finalLogRetryDelay    = 2 * time.Second
 
 	// Infisical holds an empty claim open for 25 seconds. An empty answer that comes sooner (a proxy that cuts long
 	// requests, or a server that stops holding) would otherwise have every idle gateway ask in a tight loop.
@@ -661,18 +663,14 @@ func (w *Worker) findCheckpoint(ctx context.Context, handle RunHandle, after tim
 		return logCheckpoint{}
 	}
 	for attempt := 1; ; attempt++ {
-		reader, err := w.runtime.RetainedLogs(ctx, handle)
+		checkpoint, err := w.scanRetainedLogs(ctx, handle, after)
 		if err == nil {
-			var checkpoint logCheckpoint
-			checkpoint, err = scanForCheckpoint(reader, after)
-			reader.Close()
-			if err == nil {
-				checkpoint.scanned = true
-				return checkpoint
-			}
+			checkpoint.scanned = true
+			return checkpoint
 		}
 		log.Warn().Err(err).Str("jobId", handle.JobID).Msg("IaC: could not read the run's kept output")
-		if attempt == logReopenAttempts {
+		// A runtime that did not answer in time is not asked again: the relay, and the job's slot with it, would wait.
+		if attempt == logReopenAttempts || errors.Is(err, context.DeadlineExceeded) {
 			return logCheckpoint{}
 		}
 		select {
@@ -681,6 +679,25 @@ func (w *Worker) findCheckpoint(ctx context.Context, handle RunHandle, after tim
 			return logCheckpoint{}
 		}
 	}
+}
+
+// scanRetainedLogs reads the kept output within checkpointScanTimeout. The reader is closed when time runs out, so a
+// runtime whose read ignores the context cannot hold the relay either.
+func (w *Worker) scanRetainedLogs(ctx context.Context, handle RunHandle, after time.Time) (logCheckpoint, error) {
+	scanCtx, cancel := context.WithTimeout(ctx, checkpointScanTimeout)
+	defer cancel()
+	reader, err := w.runtime.RetainedLogs(scanCtx, handle)
+	if err != nil {
+		return logCheckpoint{}, err
+	}
+	defer reader.Close()
+	stopClosing := context.AfterFunc(scanCtx, func() { reader.Close() })
+	defer stopClosing()
+	checkpoint, err := scanForCheckpoint(reader, after)
+	if scanErr := scanCtx.Err(); scanErr != nil && ctx.Err() == nil {
+		return logCheckpoint{}, scanErr
+	}
+	return checkpoint, err
 }
 
 func (w *Worker) report(client *JobClient, exitCode int, message string) {

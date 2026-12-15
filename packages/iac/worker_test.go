@@ -150,7 +150,9 @@ type fakeRuntime struct {
 	stallStart bool
 	// Drops this much of the oldest output once it was scanned, as Docker rotating its log right then would.
 	rotateAfterScan int
-	notReady        atomic.Bool
+	// Makes reading the kept output hang until the reader is closed, as a stuck Docker daemon would.
+	stallRetained bool
+	notReady      atomic.Bool
 }
 
 // fakeLog keeps a run's output as Docker does: written without waiting for a reader, and read from the start any
@@ -373,6 +375,10 @@ func (f *fakeRuntime) Logs(_ context.Context, handle RunHandle, _ bool) (io.Read
 }
 
 func (f *fakeRuntime) RetainedLogs(_ context.Context, handle RunHandle) (io.ReadCloser, error) {
+	if f.stallRetained {
+		reader, _ := io.Pipe()
+		return reader, nil
+	}
 	output := f.get(handle).log
 	kept := output.snapshot()
 	if f.rotateAfterScan > 0 {
@@ -988,6 +994,29 @@ func TestWorkerRelaysWhatDockerKeptWhenItRotatedTheSavedLineAwayBetweenTheScanAn
 	_, _, logs := platform.waitForResult(t)
 
 	if logs != logsLostNotice+"error\ndone\n" {
+		t.Fatalf("logs=%q", logs)
+	}
+}
+
+func TestWorkerRelaysByStampWhenReadingTheKeptOutputHangs(t *testing.T) {
+	previous := checkpointScanTimeout
+	checkpointScanTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { checkpointScanTimeout = previous })
+	platform := newFakePlatform(t)
+	runtime := newFakeRuntime()
+	runtime.stallRetained = true
+	left := runtime.add(RunSpec{JobID: jid("old"), Token: "iacjob.old.secret"})
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	left.output.next = base
+	stateDir := t.TempDir()
+	writePosition(t, stateDir, jid("old"), "@"+base.Add(time.Second).Format(time.RFC3339Nano))
+
+	_, _ = left.output.Write([]byte("old\nsaved\nerror\ndone\n"))
+	startWorker(t, platform, runtime, WorkerConfig{StateDir: stateDir})
+	left.finish(0)
+	_, _, logs := platform.waitForResult(t)
+
+	if logs != "error\ndone\n" {
 		t.Fatalf("logs=%q", logs)
 	}
 }
