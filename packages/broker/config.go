@@ -1,5 +1,7 @@
-// Package broker is the CI secrets broker: an egress filter for a CI runner that sets secrets from
-// Infisical on outbound requests, so the job never holds them.
+// Package broker is the egress broker: a DNS server that answers every name with the broker's address, and a
+// proxy that checks each request against an allowlist and sets secrets from Infisical on it, so the workload
+// never holds them. It changes nothing on the machine. What makes a workload use it, and what stops traffic
+// that goes around it, is set up outside this package.
 package broker
 
 import (
@@ -10,9 +12,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"text/template"
 
@@ -29,19 +33,37 @@ const defaultDomain = "https://app.infisical.com"
 
 type Config struct {
 	Version      int          `yaml:"version"`
-	Hardening    Hardening    `yaml:"hardening"`
+	DNS          DNS          `yaml:"dns"`
+	TLS          TLS          `yaml:"tls"`
 	AllowedHosts AllowedHosts `yaml:"allowedHosts"`
-	// Without this block the broker is a firewall only: no login, no secret.
+	// Without this block the broker only applies the allowlist: no login, no secret.
 	Secrets *Secrets `yaml:"secrets"`
 }
 
-type Hardening struct {
-	DisableSudo   *bool `yaml:"disableSudo"`
-	DisableDocker *bool `yaml:"disableDocker"`
+type DNS struct {
+	// Listen is the address and port of the DNS server. The default is port 53 on ProxyIP.
+	Listen string `yaml:"listen"`
+	// ProxyIP is the answer to every lookup: the address that clients reach the broker on. The proxy
+	// listens on ports 80 and 443 of this address.
+	ProxyIP string `yaml:"proxyIp"`
 }
 
-func (h Hardening) SudoDisabled() bool   { return h.DisableSudo == nil || *h.DisableSudo }
-func (h Hardening) DockerDisabled() bool { return h.DisableDocker == nil || *h.DisableDocker }
+// TLS names the CA that signs the certificates of the hosts the broker decrypts. Clients must trust it.
+type TLS struct {
+	CACert string `yaml:"caCert"`
+	CAKey  string `yaml:"caKey"`
+}
+
+// Addresses are where the broker listens.
+type Addresses struct{ DNS, HTTP, HTTPS string }
+
+func (c *Config) Addresses() Addresses {
+	dns := c.DNS.Listen
+	if dns == "" {
+		dns = net.JoinHostPort(c.DNS.ProxyIP, "53")
+	}
+	return Addresses{DNS: dns, HTTP: net.JoinHostPort(c.DNS.ProxyIP, "80"), HTTPS: net.JoinHostPort(c.DNS.ProxyIP, "443")}
+}
 
 type AllowedHosts struct {
 	Warn    bool          `yaml:"warn"`
@@ -76,8 +98,14 @@ type AuthConfig struct {
 }
 
 type OIDCAuth struct {
-	IdentityID string `yaml:"identityId"`
-	Audience   string `yaml:"audience"`
+	IdentityID string     `yaml:"identityId"`
+	JWT        *JWTSource `yaml:"jwt"`
+}
+
+// JWTSource says where the broker reads the OIDC token. Each source is a key of its own, so a new source
+// adds a key and changes nothing here.
+type JWTSource struct {
+	Env string `yaml:"env"`
 }
 
 // Mapping has one block per question: which secrets (source), what the broker does with them (replace),
@@ -139,10 +167,11 @@ func ReadConfig(r io.Reader) ([]byte, error) {
 }
 
 // Config errors name the field and the problem, never the content: a secret that someone put in the wrong
-// field must not reach the CI log. That includes the YAML library's own errors, which quote the value.
+// field must not reach a log. That includes the YAML library's own errors, which quote the value.
 var (
 	yamlUnknownKey = regexp.MustCompile(`^line (\d+): field .* not found in type`)
 	yamlLine       = regexp.MustCompile(`line (\d+)`)
+	envName        = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
 func safeYAMLError(err error) error {
@@ -194,6 +223,23 @@ func (c *Config) validate() error {
 	if c.Version != 1 {
 		return fmt.Errorf("version must be 1")
 	}
+	// Not an IPv4-mapped IPv6 address: the DNS answer is an A record.
+	if ip, err := netip.ParseAddr(c.DNS.ProxyIP); err != nil || !ip.Is4() || ip.IsUnspecified() {
+		return errors.New("dns.proxyIp must be the IPv4 address that clients reach the broker on")
+	}
+	if listen := c.DNS.Listen; listen != "" {
+		host, port, err := net.SplitHostPort(listen)
+		ip, ipErr := netip.ParseAddr(host)
+		if n, portErr := strconv.Atoi(port); err != nil || portErr != nil || n < 1 || n > 65535 || (host != "" && (ipErr != nil || !ip.Is4())) {
+			return errors.New("dns.listen must be an IPv4 address and a port, such as 127.0.0.1:53, or a port on every address, such as :53")
+		}
+	}
+	if (c.TLS.CACert == "") != (c.TLS.CAKey == "") {
+		return errors.New("tls.caCert and tls.caKey must be set together")
+	}
+	if c.intercepts() && c.TLS.CACert == "" {
+		return errors.New("tls.caCert and tls.caKey are required: the broker decrypts the hosts that a mapping or an allowedHosts rule names")
+	}
 	plain := map[string]bool{}
 	for i, domain := range c.AllowedHosts.Domains {
 		if err := validateDomain(domain); err != nil {
@@ -230,6 +276,10 @@ func (c *Config) validateSecrets() error {
 		if infisical.Auth.OIDC == nil || infisical.Auth.OIDC.IdentityID == "" {
 			return errors.New("secrets.infisical.auth.oidc.identityId is required")
 		}
+		// A token pasted here in place of the name has dots and dashes, so it is refused and never printed.
+		if jwt := infisical.Auth.OIDC.JWT; jwt == nil || !envName.MatchString(jwt.Env) {
+			return errors.New("secrets.infisical.auth.oidc.jwt.env must be the name of the environment variable that holds the OIDC token")
+		}
 	default:
 		return fmt.Errorf("secrets.infisical.auth.method is not a supported method (supported: %s)", AuthMethodOIDC)
 	}
@@ -238,14 +288,14 @@ func (c *Config) validateSecrets() error {
 	}
 	if d := infisical.Domain; d != "" {
 		u, err := url.Parse(d)
-		// The login sends the job's OIDC token, so plain HTTP is only for an instance on this machine.
+		// The login sends the OIDC token, so plain HTTP is only for an instance on this machine.
 		local := err == nil && u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback())
 		if err != nil || u.Host == "" || (u.Scheme != "https" && !local) {
 			return errors.New("secrets.infisical.domain must be an https:// URL (http:// only for localhost)")
 		}
 	}
-	// Every step of the job can ask GitHub for an OIDC token of its own. That token is only worth something
-	// at Infisical, so the job must never reach Infisical. The broker reaches it as its own user.
+	// A workload that can get an OIDC token of its own can log in with it. That token is only worth
+	// something at Infisical, so the broker never sends a request of the workload there.
 	infisicalHost, err := c.infisicalHost()
 	if err != nil {
 		return err
@@ -254,7 +304,7 @@ func (c *Config) validateSecrets() error {
 		pattern, ok := agentproxy.ParseHostPattern(domain)
 		return ok && pattern.MatchHost(infisicalHost, "")
 	}
-	const reachesItself = "opens the Infisical host to the job; remove it, the broker reaches Infisical itself"
+	const reachesItself = "opens the Infisical host; remove it, the broker reaches Infisical itself"
 	for i, domain := range c.AllowedHosts.Domains {
 		if opensInfisical(domain) {
 			return fmt.Errorf("allowedHosts.domains[%d] %s", i, reachesItself)
@@ -266,7 +316,7 @@ func (c *Config) validateSecrets() error {
 		}
 	}
 	if len(c.Secrets.Mappings) == 0 {
-		return errors.New("secrets.mappings is required; remove the secrets block to use the broker as a firewall only")
+		return errors.New("secrets.mappings is required; remove the secrets block to use the broker with the allowlist only")
 	}
 	sameHeader := map[string]int{}
 	for i, mapping := range c.Secrets.Mappings {
@@ -293,7 +343,7 @@ func (c *Config) validateSecrets() error {
 
 // infisicalHost is the host of secrets.infisical.domain in the form the proxy compares: lower case, no
 // trailing dot, ASCII. Any other form would let a rule pass the check in validate and still open the host at
-// run time. It is empty when the config has no secrets block: then there is no login to keep from the job.
+// run time. It is empty when the config has no secrets block: then there is no login to keep from the workload.
 func (c *Config) infisicalHost() (string, error) {
 	if c.Secrets == nil {
 		return "", nil
@@ -315,7 +365,7 @@ func (c *Config) intercepts() bool {
 	return c.Secrets != nil || len(c.AllowedHosts.Rules) > 0
 }
 
-// validHostName accepts what a DNS name or an IPv4 address can hold. A server name comes from the job, and
+// validHostName accepts what a DNS name or an IPv4 address can hold. A server name comes from the workload, and
 // a string such as "::ffff:101:101%a.example.com" is an address in disguise: it matches *.example.com, and a
 // dialer reads it as 1.1.1.1.
 func validHostName(host string) bool {
@@ -567,22 +617,4 @@ func (c *Config) secretRefs() []namedRef {
 		}
 	}
 	return refs
-}
-
-// CheckSource refuses a config file on events where the workflow is trusted but the working tree can hold
-// files from an untrusted pull request. An inline config comes from the workflow file itself.
-func CheckSource(fromFile bool, githubEvent string) error {
-	if !fromFile || fileConfigEvents[githubEvent] {
-		return nil
-	}
-	if githubEvent == "" {
-		return errors.New("GITHUB_EVENT_NAME is not set, so the broker can't tell if the checked-out files are trusted; keep the environment with sudo -E, or pass the config on stdin with --config -")
-	}
-	return errors.New("a config file is only read on push, pull_request, workflow_dispatch, schedule, merge_group and release events; on any other event the checked-out files can come from an untrusted source, so pass the config on stdin with --config -")
-}
-
-// The events on which the checked-out tree is the commit the workflow itself came from. A list of bad events
-// would miss the next one: issue_comment, for example, runs the default branch's workflow for anyone's comment.
-var fileConfigEvents = map[string]bool{
-	"push": true, "pull_request": true, "workflow_dispatch": true, "schedule": true, "merge_group": true, "release": true,
 }

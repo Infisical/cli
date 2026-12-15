@@ -1,22 +1,5 @@
 package agentproxy
 
-import "crypto/tls"
-
-// LocalCA is an in-memory root CA that signs one leaf certificate per hostname.
-type LocalCA struct{ m *caManager }
-
-func NewLocalCA() (*LocalCA, error) {
-	m, err := newLocalCaManager()
-	if err != nil {
-		return nil, err
-	}
-	return &LocalCA{m: m}, nil
-}
-
-func (c *LocalCA) RootPEM() []byte { return c.m.RootPEM() }
-
-func (c *LocalCA) Leaf(hostname string) (tls.Certificate, error) { return c.m.mintLeaf(hostname) }
-
 // HostPattern is one `host[:port][/path*]` rule.
 type HostPattern struct{ p hostPattern }
 

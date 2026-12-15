@@ -60,9 +60,8 @@ func everyConstructedError() []*util.CLIError {
 		errInvalidFolderName("app/api", ""),
 		errInvalidFolderName("my folder", "name"),
 		errNothingToUpdate([]string{"name", "slug"}),
-		errCIBrokerNotSupported("The CI broker only runs on Linux."),
-		errCIBrokerConfigInvalid(errors.New("version must be 1")),
-		errCIBrokerStartFailed(errors.New("the OIDC login to Infisical failed")),
+		errBrokerConfigInvalid(errors.New("version must be 1")),
+		errBrokerStartFailed(errors.New("the OIDC login to Infisical failed")),
 		errConfirmationRequired(action, "infisical secrets-manager environments delete qa --yes"),
 		errConfirmationDeclined(action),
 	}, append(append(agentVaultConstructedErrors(), pamConstructedErrors()...), certManagerConstructedErrors()...)...)

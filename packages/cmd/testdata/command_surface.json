@@ -206,6 +206,10 @@
     "password": "|string|",
     "setup-token": "|string|"
   },
+  "infisical broker": {},
+  "infisical broker start": {
+    "config": "|string|"
+  },
   "infisical cert-manager": {},
   "infisical cert-manager agent": {
     "config": "|string|certificate-agent-config.yaml",
@@ -319,10 +323,6 @@
     "timeout": "|duration|5m0s",
     "token": "|string|",
     "yes": "y|bool|false"
-  },
-  "infisical ci-broker": {},
-  "infisical ci-broker start": {
-    "config": "|string|"
   },
   "infisical dynamic-secrets": {
     "env": "|string|dev",

@@ -25,6 +25,7 @@ const testHost = "example.com"
 type harness struct {
 	t        *testing.T
 	server   *Server
+	ca       *certAuthority
 	upstream *httptest.Server
 	plain    *httptest.Server
 	tlsAddr  string
@@ -74,7 +75,8 @@ func newHarness(t *testing.T, cfg *Config, secrets map[string]string) *harness {
 		}
 		return (&net.Dialer{}).DialContext(ctx, "tcp", target)
 	}
-	server, err := NewServer(cfg, secrets, dial, &tls.Config{RootCAs: roots}, h.log)
+	h.ca = testCA(t)
+	server, err := NewServer(cfg, secrets, h.ca, dial, &tls.Config{RootCAs: roots}, h.log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,12 +91,12 @@ func newHarness(t *testing.T, cfg *Config, secrets map[string]string) *harness {
 	return h
 }
 
-// client sends every connection to the broker, as the firewall redirect does. brokerCA selects which CA the
+// client sends every connection to the broker, as a client does after the broker's DNS answer. brokerCA selects which CA the
 // client trusts: the broker's (an intercepted host) or the upstream's own (a host the broker only copies).
 func (h *harness) client(brokerCA bool) *http.Client {
 	roots := x509.NewCertPool()
 	if brokerCA {
-		roots.AppendCertsFromPEM(h.server.RootPEM())
+		roots.AddCert(h.ca.cert)
 	} else {
 		roots.AddCert(h.upstream.Certificate())
 	}
@@ -138,7 +140,7 @@ func (h *harness) raw(request string) int {
 func (h *harness) rawBody(request string) (int, string) {
 	h.t.Helper()
 	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM(h.server.RootPEM())
+	roots.AddCert(h.ca.cert)
 	conn, err := tls.Dial("tcp", h.tlsAddr, &tls.Config{RootCAs: roots, ServerName: testHost})
 	if err != nil {
 		h.t.Fatal(err)
@@ -636,7 +638,7 @@ func (l *flakyListener) Accept() (net.Conn, error) {
 	return l.Listener.Accept()
 }
 
-// A job can make accept fail with "too many open files". If the loop returned, the daemon would exit.
+// A workload can make accept fail with "too many open files". If the loop returned, the broker would stop.
 func TestAcceptLoopSurvivesErrors(t *testing.T) {
 	inner, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -698,9 +700,17 @@ func TestNoServerNameIsRefused(t *testing.T) {
 	}
 }
 
+// Without a CA the broker would fail at the first handshake of a host it must decrypt, not at start.
+func TestAConfigThatDecryptsNeedsACA(t *testing.T) {
+	cfg, secrets := secretConfig()
+	if _, err := NewServer(cfg, secrets, nil, nil, nil, io.Discard); err == nil {
+		t.Fatal("a server that decrypts a host was built with no CA")
+	}
+}
+
 func TestSecretWithALineBreakIsRefused(t *testing.T) {
 	cfg, _ := secretConfig()
-	if _, err := NewServer(cfg, map[string]string{"/ci/TOKEN": "a\r\nX-Evil: 1"}, nil, nil, io.Discard); err == nil {
+	if _, err := NewServer(cfg, map[string]string{"/ci/TOKEN": "a\r\nX-Evil: 1"}, testCA(t), nil, nil, io.Discard); err == nil {
 		t.Fatal("a secret with a line break was accepted as a header value")
 	}
 }
@@ -722,8 +732,8 @@ func TestFormat(t *testing.T) {
 	}
 }
 
-// The broker is the one user the firewall exempts, so it must not become a route to internal addresses. This
-// tests the dialer that the daemon really uses, with a listener that would answer: with a plain dialer in
+// The workload chooses the host name, so the broker must not become a route to internal addresses. This
+// tests the dialer that the broker really uses, with a listener that would answer: with a plain dialer in
 // its place, the first case connects.
 func TestUpstreamDialRefusesInternalAddresses(t *testing.T) {
 	local, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -731,7 +741,7 @@ func TestUpstreamDialRefusesInternalAddresses(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer local.Close()
-	dial, err := upstreamDialer("127.0.0.1:53")
+	dial, err := upstreamDialer(net.DefaultResolver)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -741,7 +751,7 @@ func TestUpstreamDialRefusesInternalAddresses(t *testing.T) {
 		cancel()
 		if err == nil {
 			conn.Close()
-			t.Errorf("the daemon's dialer connected to %s", address)
+			t.Errorf("the broker's dialer connected to %s", address)
 		}
 	}
 }

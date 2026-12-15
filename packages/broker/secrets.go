@@ -8,8 +8,8 @@ import (
 	"github.com/Infisical/infisical-merge/packages/util"
 )
 
-// shortcut: secrets are read one time at start, so a rotation during a job is not seen; re-read on a timer
-// when jobs run long enough for that to matter.
+// shortcut: secrets are read one time at start, so a rotation is not seen until a restart; re-read on a
+// timer when a broker runs long enough for that to matter.
 func fetchSecrets(token string, cfg *Config) (map[string]string, error) {
 	values := map[string]string{}
 	for _, named := range cfg.secretRefs() {

@@ -14,6 +14,11 @@ import (
 // The tests name lines of this config, so a new line moves the numbers below it.
 const validConfig = `
 version: 1
+dns:
+  proxyIp: 127.0.0.1
+tls:
+  caCert: /etc/broker/ca.crt
+  caKey: /etc/broker/ca.key
 allowedHosts:
   domains:
     - "*.actions.githubusercontent.com"
@@ -28,6 +33,8 @@ secrets:
       method: oidc
       oidc:
         identityId: 3f1c2a3e-0000-4000-8000-000000000000
+        jwt:
+          env: INFISICAL_JWT
   mappings:
     - source:
         username: /services/ci/DOCKER_USERNAME
@@ -62,10 +69,20 @@ func TestParseConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Secrets.Infisical.Domain != defaultDomain || !cfg.Hardening.SudoDisabled() || !cfg.Hardening.DockerDisabled() || cfg.AllowedHosts.Warn {
+	if cfg.Secrets.Infisical.Domain != defaultDomain || cfg.AllowedHosts.Warn {
 		t.Errorf("defaults not applied: %+v", cfg)
 	}
-	if refs := cfg.secretRefs(); len(refs) != 2 || refs[0].ref != "/services/ci/DOCKER_USERNAME" || refs[1].field != "secrets.mappings[0].source (line 20)" {
+	// The DNS server and the proxy listen on the address that the DNS server answers with.
+	if got, want := cfg.Addresses(), (Addresses{DNS: "127.0.0.1:53", HTTP: "127.0.0.1:80", HTTPS: "127.0.0.1:443"}); got != want {
+		t.Errorf("addresses = %+v, want %+v", got, want)
+	}
+	for _, listen := range []string{`":53"`, "0.0.0.0:5353", "10.0.0.5:53"} {
+		cfg, err := ParseConfig([]byte(change(t, "  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  listen: "+listen+"\n")))
+		if err != nil || cfg.Addresses().DNS != strings.Trim(listen, `"`) || cfg.Addresses().HTTPS != "127.0.0.1:443" {
+			t.Errorf("dns.listen %s: %v", listen, err)
+		}
+	}
+	if refs := cfg.secretRefs(); len(refs) != 2 || refs[0].ref != "/services/ci/DOCKER_USERNAME" || refs[1].field != "secrets.mappings[0].source (line 27)" {
 		t.Errorf("secret refs = %v", refs)
 	}
 	if source := cfg.Secrets.Mappings[0].Source; len(source) != 2 || source[0].Name != "username" || source[1].Name != "password" {
@@ -79,10 +96,12 @@ func TestParseConfig(t *testing.T) {
 	}
 }
 
-// A config with no secrets block is a firewall only. It has no login, so it names no Infisical host to keep
-// closed, and the cloud host is an ordinary host.
+// A config with no secrets block only applies the allowlist. It has no login, so it names no Infisical host
+// to keep closed, and the cloud host is an ordinary host. With no rule either, it decrypts nothing and needs
+// no CA.
 func TestParseConfigWithoutSecrets(t *testing.T) {
-	cfg, err := ParseConfig([]byte("version: 1\nallowedHosts:\n  warn: true\n  domains: [example.com, app.infisical.com]\n"))
+	const head = "version: 1\ndns:\n  proxyIp: 127.0.0.1\n"
+	cfg, err := ParseConfig([]byte(head + "allowedHosts:\n  warn: true\n  domains: [example.com, app.infisical.com]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,23 +111,31 @@ func TestParseConfigWithoutSecrets(t *testing.T) {
 	if host, err := cfg.infisicalHost(); host != "" || err != nil {
 		t.Errorf("infisicalHost = %q, %v", host, err)
 	}
-	if cfg, err := ParseConfig([]byte("version: 1\nallowedHosts:\n  rules:\n    - domain: example.com\n      methods: [GET]\n")); err != nil || !cfg.intercepts() {
+	const rule = "allowedHosts:\n  rules:\n    - domain: example.com\n      methods: [GET]\n"
+	if cfg, err := ParseConfig([]byte(head + "tls:\n  caCert: ca.crt\n  caKey: ca.key\n" + rule)); err != nil || !cfg.intercepts() {
 		t.Errorf("a config with only a rule: %v", err)
 	}
+	// A rule judges the method and the path, so its host is decrypted, also with no secret.
+	if _, err := ParseConfig([]byte(head + rule)); err == nil || !strings.Contains(err.Error(), "tls.caCert and tls.caKey are required") {
+		t.Errorf("a rule with no CA: error = %v", err)
+	}
 	// The secrets block is all or nothing: a login with nothing to fetch is a mistake.
-	if _, err := ParseConfig([]byte(strings.SplitAfter(validConfig, "identityId: 3f1c2a3e-0000-4000-8000-000000000000\n")[0])); err == nil || !strings.Contains(err.Error(), "secrets.mappings is required") {
+	if _, err := ParseConfig([]byte(strings.SplitAfter(validConfig, "          env: INFISICAL_JWT\n")[0])); err == nil || !strings.Contains(err.Error(), "secrets.mappings is required") {
 		t.Errorf("a secrets block with no mapping: error = %v", err)
 	}
 }
 
 func TestParseConfigRejects(t *testing.T) {
 	cases := map[string]struct{ from, to, want string }{
-		"unknown key":          {"allowedHosts:", "alowedHosts:", "line 3: unknown key"},
-		"the old format":       {"secrets:", "secretMap:", "line 9: unknown key"},
+		"unknown key":          {"allowedHosts:", "alowedHosts:", "line 8: unknown key"},
+		"the old format":       {"secrets:", "secretMap:", "line 14: unknown key"},
 		"wrong version":        {"version: 1", "version: 2", "version"},
 		"missing auth method":  {"      method: oidc\n", "", "secrets.infisical.auth.method is required"},
 		"unsupported method":   {"method: oidc", "method: universal-auth", "not a supported method"},
-		"missing identity":     {"        identityId: 3f1c2a3e-0000-4000-8000-000000000000\n", "        audience: x\n", "identityId"},
+		"missing identity":     {"        identityId: 3f1c2a3e-0000-4000-8000-000000000000\n", "", "identityId"},
+		"no token variable":    {"        jwt:\n          env: INFISICAL_JWT\n", "", "secrets.infisical.auth.oidc.jwt.env must be"},
+		"a removed key":        {"        jwt:\n", "        audience: x\n        jwt:\n", "line 22: unknown key"},
+		"a removed block":      {"allowedHosts:", "hardening: {}\nallowedHosts:", "line 8: unknown key"},
 		"missing project":      {"    projectId: proj\n", "", "secrets.infisical.projectId"},
 		"plain http domain":    {"    projectId: proj", "    projectId: proj\n    domain: http://infisical.internal", "https://"},
 		"host with a scheme":   {"domain: github.com", "domain: https://github.com", "allowedHosts.rules[0].domain has a scheme or a port"},
@@ -119,6 +146,21 @@ func TestParseConfigRejects(t *testing.T) {
 		"every host":           {`"*.actions.githubusercontent.com"`, `"*"`, "allowedHosts.domains[0] has a wildcard"},
 		"mapping host dot":     {"domain: auth.docker.io", "domain: auth.docker.io.", "secrets.mappings[0].rules[0].domain ends with a dot"},
 
+		"no proxy address":        {"  proxyIp: 127.0.0.1\n", "  listen: \":53\"\n", "dns.proxyIp must be"},
+		"a name as proxy address": {"proxyIp: 127.0.0.1", "proxyIp: broker.internal", "dns.proxyIp must be"},
+		"an IPv6 proxy address":   {"proxyIp: 127.0.0.1", `proxyIp: "::1"`, "dns.proxyIp must be"},
+		"an IPv4 address in IPv6": {"proxyIp: 127.0.0.1", `proxyIp: "::ffff:127.0.0.1"`, "dns.proxyIp must be"},
+		"every address as answer": {"proxyIp: 127.0.0.1", "proxyIp: 0.0.0.0", "dns.proxyIp must be"},
+		"a DNS address, no port":  {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  listen: 127.0.0.1\n", "dns.listen must be"},
+		"a DNS address by name":   {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  listen: localhost:53\n", "dns.listen must be"},
+		"a DNS port out of range": {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  listen: \":70000\"\n", "dns.listen must be"},
+		"a DNS port of zero":      {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  listen: \":0\"\n", "dns.listen must be"},
+		"an IPv6 DNS address":     {"  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  listen: \"[::1]:53\"\n", "dns.listen must be"},
+		"a CA with no key":        {"  caKey: /etc/broker/ca.key\n", "", "tls.caCert and tls.caKey must be set together"},
+		"a CA key with no CA":     {"  caCert: /etc/broker/ca.crt\n", "", "tls.caCert and tls.caKey must be set together"},
+		"a mapping and no CA":     {"tls:\n  caCert: /etc/broker/ca.crt\n  caKey: /etc/broker/ca.key\n", "", "tls.caCert and tls.caKey are required"},
+		"a token as its variable": {"env: INFISICAL_JWT", "env: eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl", "secrets.infisical.auth.oidc.jwt.env must be"},
+
 		"a rule with no limit":        {"      paths: [\"/Infisical/*\"]\n", "", "allowedHosts.rules[0] needs methods or paths"},
 		"a domain with a rule":        {`"*.actions.githubusercontent.com"`, "github.com", "allowedHosts.rules[0].domain is also in allowedHosts.domains"},
 		"the same in another case":    {`"*.actions.githubusercontent.com"`, "GitHub.com", "allowedHosts.rules[0].domain is also in allowedHosts.domains"},
@@ -126,15 +168,15 @@ func TestParseConfigRejects(t *testing.T) {
 		"an empty path list":          {`paths: ["/Infisical/*"]`, "paths: []", "allowedHosts.rules[0].paths is empty"},
 		"a method that is no token":   {`paths: ["/Infisical/*"]`, `methods: ["GE T"]`, "allowedHosts.rules[0].methods[0] is not an HTTP method"},
 		"a method never forwarded":    {`paths: ["/Infisical/*"]`, "methods: [GET, trace]", "allowedHosts.rules[0].methods[1] is a method the broker never forwards"},
-		"methods as one string":       {`paths: ["/Infisical/*"]`, "methods: POST", "line 8: a key or a value is not valid here"},
+		"methods as one string":       {`paths: ["/Infisical/*"]`, "methods: POST", "line 13: a key or a value is not valid here"},
 		"a path with no first slash":  {`paths: ["/Infisical/*"]`, "paths: [Infisical]", "allowedHosts.rules[0].paths[0] must start with /"},
 		"a path with a dot segment":   {"paths: [/token]", "paths: [/a/../token]", "secrets.mappings[0].rules[0].paths[0] is not in the plain form"},
 		"a method on a mapping rule":  {"paths: [/token]", "methods: [TRACK]", "secrets.mappings[0].rules[0].methods[0] is a method the broker never forwards"},
 		"no source":                   {validSource, "    - source:\n", "secrets.mappings[0].source is required"},
-		"a source list":               {validSource, "    - source: [/services/ci/A]\n", "line 18: a key or a value is not valid here"},
-		"bad secret reference":        {"/services/ci/DOCKER_USERNAME", "DOCKER_USERNAME", "secrets.mappings[0].source (line 19) must be a reference"},
-		"a source name with a dash":   {"        username: /", "        user-name: /", "secrets.mappings[0].source (line 19) has a name with characters"},
-		"a source name twice":         {"        password: /", "        username: /", "secrets.mappings[0].source (line 20) has a name that another line"},
+		"a source list":               {validSource, "    - source: [/services/ci/A]\n", "line 25: a key or a value is not valid here"},
+		"bad secret reference":        {"/services/ci/DOCKER_USERNAME", "DOCKER_USERNAME", "secrets.mappings[0].source (line 26) must be a reference"},
+		"a source name with a dash":   {"        username: /", "        user-name: /", "secrets.mappings[0].source (line 26) has a name with characters"},
+		"a source name twice":         {"        password: /", "        username: /", "secrets.mappings[0].source (line 27) has a name that another line"},
 		"no replace block":            {validReplace, "", "secrets.mappings[0].replace.headers is required"},
 		"no headers":                  {"        headers: [Authorization]\n", "", "secrets.mappings[0].replace.headers is required"},
 		"a header twice":              {"headers: [Authorization]", "headers: [Authorization, authorization]", "secrets.mappings[0].replace.headers[1] is in the list twice"},
@@ -179,7 +221,7 @@ func TestFormatsThatAreAccepted(t *testing.T) {
 	}
 }
 
-// Someone can put a secret in the wrong field. The error goes to the CI log, so it must name the field and
+// Someone can put a secret in the wrong field. The error goes to a log, so it must name the field and
 // never repeat what the field holds. That includes the YAML library's errors and the template engine's, which
 // quote the value. Each case runs with several forms of secret, because a secret can look like an identifier.
 func TestConfigErrorsNeverRepeatContent(t *testing.T) {
@@ -194,10 +236,10 @@ func TestConfigErrorsNeverRepeatContent(t *testing.T) {
 		want string
 	}
 	cases := map[string]leak{
-		"a literal as a secret reference": {"username: /services/ci/DOCKER_USERNAME", func(p string) string { return "username: " + p }, "secrets.mappings[0].source (line 19)"},
+		"a literal as a secret reference": {"username: /services/ci/DOCKER_USERNAME", func(p string) string { return "username: " + p }, "secrets.mappings[0].source (line 26)"},
 		// The name and the reference swapped. A token is often a valid name, so the name is never printed.
-		"a literal as a source name":     {"username: /services/ci/DOCKER_USERNAME", func(p string) string { return `"` + p + `": username` }, "secrets.mappings[0].source (line 19)"},
-		"a scalar where a block belongs": {validSource, func(p string) string { return "    - source: " + p + "\n" }, "line 18"},
+		"a literal as a source name":     {"username: /services/ci/DOCKER_USERNAME", func(p string) string { return `"` + p + `": username` }, "secrets.mappings[0].source (line 26)"},
+		"a scalar where a block belongs": {validSource, func(p string) string { return "    - source: " + p + "\n" }, "line 25"},
 		"credentials in a host URL":      {"domain: auth.docker.io", func(p string) string { return "domain: https://deploy:" + p + "@auth.docker.io" }, "secrets.mappings[0].rules[0].domain"},
 		"a header line as the name":      {"headers: [Authorization]", func(p string) string { return `headers: ["Authorization: Bearer ` + p + `"]` }, "secrets.mappings[0].replace.headers[0]"},
 		"a token written in the format":  {validFormat, func(p string) string { return `"Bearer ` + p + `"` }, "secrets.mappings[0].replace.format"},
@@ -208,7 +250,10 @@ func TestConfigErrorsNeverRepeatContent(t *testing.T) {
 		"a literal in a typed field":     {"version: 1", func(p string) string { return "version: " + p }, "line 2"},
 		"a literal as the auth method":   {"method: oidc", func(p string) string { return "method: " + p }, "secrets.infisical.auth.method"},
 		"a literal as an open host":      {`"*.actions.githubusercontent.com"`, func(p string) string { return `"user:` + p + `@github.com"` }, "allowedHosts.domains[0]"},
-		"a literal as a key":             {"allowedHosts:", func(p string) string { return `"` + p + `":` }, "line 3: unknown key"},
+		"a literal as the proxy address": {"proxyIp: 127.0.0.1", func(p string) string { return `proxyIp: "` + p + `"` }, "dns.proxyIp"},
+		"a literal as the DNS address":   {"  proxyIp: 127.0.0.1\n", func(p string) string { return "  proxyIp: 127.0.0.1\n  listen: \"" + p + "\"\n" }, "dns.listen"},
+		"a literal after the token name": {"env: INFISICAL_JWT", func(p string) string { return `env: "INFISICAL_JWT ` + p + `"` }, "secrets.infisical.auth.oidc.jwt.env"},
+		"a literal as a key":             {"allowedHosts:", func(p string) string { return `"` + p + `":` }, "line 8: unknown key"},
 		"broken YAML":                    {"version: 1", func(p string) string { return "version: [" + p }, "not valid YAML"},
 	}
 	for name, tc := range cases {
@@ -256,7 +301,7 @@ func TestUnreadableSecretIsNamedByItsField(t *testing.T) {
 			t.Errorf("the error repeats a reference or a name: %v", err)
 		}
 	}
-	if !strings.Contains(err.Error(), "secrets.mappings[0].source (line 19)") || !strings.Contains(err.Error(), "status 404") {
+	if !strings.Contains(err.Error(), "secrets.mappings[0].source (line 26)") || !strings.Contains(err.Error(), "status 404") {
 		t.Errorf("error = %v, want the field and the status", err)
 	}
 }
@@ -297,7 +342,7 @@ func TestMappingsForOneHost(t *testing.T) {
 	}
 }
 
-// A step can get an OIDC token of its own from GitHub, so the job must not be able to reach Infisical with it.
+// A workload can get an OIDC token of its own, so it must not be able to reach Infisical with it.
 func TestConfigNeverOpensTheInfisicalHost(t *testing.T) {
 	const wildcard, project = `"*.actions.githubusercontent.com"`, "    projectId: proj\n"
 	selfHosted := func(domain, opened string) []string {
@@ -341,31 +386,13 @@ func TestConfigNeverOpensTheInfisicalHost(t *testing.T) {
 }
 
 func TestReadConfigRefusesAnOversizedConfig(t *testing.T) {
-	// The cut would land between two rules, so the start of this config parses on its own.
+	// The start of this config parses on its own, so a cut at the limit would drop its last rule in silence.
 	padding := strings.Repeat("# padding\n", maxConfigBytes/10)
-	if _, err := ReadConfig(strings.NewReader(validConfig + padding + "hardening: {}\n")); err == nil {
+	if _, err := ReadConfig(strings.NewReader(validConfig + padding + "    - domain: example.com\n")); err == nil {
 		t.Error("a config over the size limit was read")
 	}
 	if data, err := ReadConfig(strings.NewReader(validConfig)); err != nil || string(data) != validConfig {
 		t.Errorf("a normal config was not read whole: %v", err)
-	}
-}
-
-func TestCheckSource(t *testing.T) {
-	// A file is only read on events where the checked-out tree is the workflow's own commit. An event that
-	// is missing from the list, or not set at all, is refused: the guard must not depend on a list of bad ones.
-	for _, event := range []string{"pull_request_target", "workflow_run", "issue_comment", "discussion_comment", ""} {
-		if CheckSource(true, event) == nil {
-			t.Errorf("a config file was accepted on the event %q", event)
-		}
-		if err := CheckSource(false, event); err != nil {
-			t.Errorf("an inline config was refused on the event %q: %v", event, err)
-		}
-	}
-	for _, event := range []string{"push", "pull_request", "workflow_dispatch", "schedule", "merge_group", "release"} {
-		if err := CheckSource(true, event); err != nil {
-			t.Errorf("a config file was refused on %s: %v", event, err)
-		}
 	}
 }
 
@@ -389,7 +416,7 @@ func TestRulePaths(t *testing.T) {
 	}
 }
 
-// A server name comes from the job. Only what a DNS name can hold may reach the rules and the dialer.
+// A server name comes from the workload. Only what a DNS name can hold may reach the rules and the dialer.
 func TestValidHostName(t *testing.T) {
 	for _, host := range []string{"example.com", "a-b.example.com", "_dmarc.example.com", "localhost", "1.2.3.4", "xn--bcher-kva.example"} {
 		if !validHostName(host) {

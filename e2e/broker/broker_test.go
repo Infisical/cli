@@ -17,7 +17,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
@@ -39,8 +38,8 @@ const (
 	secretValue = "broker-e2e-secret-value"
 )
 
-// oidcIssuer stands in for GitHub's OIDC provider. The Infisical backend runs in a container and reaches
-// this process through host.docker.internal.
+// oidcIssuer stands in for an OIDC provider, such as the one of a CI system. The Infisical backend runs in a
+// container and reaches this process through host.docker.internal.
 type oidcIssuer struct {
 	key *rsa.PrivateKey
 	url string
@@ -142,9 +141,16 @@ func setupBroker(t *testing.T, ctx context.Context) brokerSetup {
 	return brokerSetup{apiURL: apiURL, identityID: identity.Id, projectID: projectID, issuer: issuer}
 }
 
-func (s brokerSetup) config(secretRef string) string {
+const jwtVariable = "BROKER_E2E_JWT"
+
+func (s brokerSetup) config(caDir, secretRef string) string {
 	return fmt.Sprintf(`
 version: 1
+dns:
+  proxyIp: 127.0.0.1
+tls:
+  caCert: %s/ca.crt
+  caKey: %s/ca.key
 secrets:
   infisical:
     domain: %s
@@ -154,6 +160,8 @@ secrets:
       method: oidc
       oidc:
         identityId: %s
+        jwt:
+          env: %s
   mappings:
     - source:
         token: %s
@@ -164,72 +172,54 @@ secrets:
         - domain: %s
           methods: [GET]
           paths: [/headers]
-`, s.apiURL, s.projectID, s.identityID, secretRef, echoHost)
+`, caDir, caDir, s.apiURL, s.projectID, s.identityID, jwtVariable, secretRef, echoHost)
 }
 
-// The resolver the daemon uses to find the upstream host. On a runner, `ci-broker start` reads it from
-// resolv.conf in the same way.
-func dnsUpstream() string {
-	data, _ := os.ReadFile("/etc/resolv.conf")
-	for _, line := range strings.Split(string(data), "\n") {
-		if fields := strings.Fields(line); len(fields) >= 2 && fields[0] == "nameserver" && net.ParseIP(fields[1]).To4() != nil {
-			return net.JoinHostPort(fields[1], "53")
-		}
-	}
-	return "8.8.8.8:53"
-}
+type runningBroker struct{ addrs broker.Addresses }
 
-// startDaemon runs the real `infisical ci-broker serve` the way `ci-broker start` does: the input on stdin,
-// and the answer on file descriptor 3. It returns what the daemon reported.
-func startDaemon(t *testing.T, ctx context.Context, config, jwt string) broker.Ready {
-	input, err := json.Marshal(broker.Payload{Config: []byte(config), JWT: jwt, DNSUpstream: dnsUpstream()})
+// startBroker runs the broker's own start: the config from YAML, the token from the environment, the login
+// and the secret fetch against Infisical, the CA files and the listeners. Only the ports are the test's own:
+// `infisical broker start` listens on 53, 80 and 443, which need root. The integration test of
+// packages/broker runs that command on those ports.
+func startBroker(t *testing.T, ctx context.Context, config, jwt string) (runningBroker, error) {
+	t.Setenv(jwtVariable, jwt)
+	cfg, err := broker.ParseConfig([]byte(config))
 	require.NoError(t, err)
-	readyRead, readyWrite, err := os.Pipe()
-	require.NoError(t, err)
-	t.Cleanup(func() { readyRead.Close() })
-
-	daemon := helpers.Command{
-		Test:       t,
-		Args:       []string{"ci-broker", "serve", "--silent"},
-		Env:        map[string]string{},
-		RunMethod:  helpers.RunMethodSubprocess,
-		Stdin:      bytes.NewReader(input),
-		ExtraFiles: []*os.File{readyWrite},
+	free := func() string {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer listener.Close()
+		return listener.Addr().String()
 	}
-	daemon.Start(ctx)
-	readyWrite.Close()
-	t.Cleanup(daemon.Stop)
-
-	result := make(chan broker.Ready, 1)
-	go func() {
-		var ready broker.Ready
-		if err := json.NewDecoder(readyRead).Decode(&ready); err != nil {
-			ready.Error = "the daemon stopped before it reported: " + err.Error()
-		}
-		result <- ready
-	}()
-	select {
-	case ready := <-result:
-		return ready
-	case <-time.After(90 * time.Second):
-		daemon.DumpOutput()
-		t.Fatal("the daemon did not report in time")
-		return broker.Ready{}
-	}
+	running := runningBroker{addrs: broker.Addresses{DNS: free(), HTTP: free(), HTTPS: free()}}
+	_, err = broker.Start(ctx, cfg, running.addrs, io.Discard)
+	return running, err
 }
 
-// through sends a request to the daemon's TLS port, as the firewall redirect does on a runner. With no CA,
-// the client trusts only the public CAs, so it only accepts the certificate of the real host.
-func through(caPEM, serverName string) *http.Client {
+// through does what a workload does: it asks the broker's DNS server where the host is, and connects to that
+// address. The test's port stands in for 443. With no CA file, the client trusts only the public CAs, so it
+// only accepts the certificate of the real host.
+func (b runningBroker) through(t *testing.T, caFile string) *http.Client {
 	var roots *x509.CertPool
-	if caPEM != "" {
+	if caFile != "" {
+		certPEM, err := os.ReadFile(caFile)
+		require.NoError(t, err)
 		roots = x509.NewCertPool()
-		roots.AppendCertsFromPEM([]byte(caPEM))
+		require.True(t, roots.AppendCertsFromPEM(certPEM))
 	}
+	resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, b.addrs.DNS)
+	}}
 	return &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
-		TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: serverName},
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, network, fmt.Sprintf("127.0.0.1:%d", broker.DefaultPorts.TLS))
+		TLSClientConfig: &tls.Config{RootCAs: roots},
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			host, _, _ := net.SplitHostPort(address)
+			found, err := resolver.LookupHost(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			_, port, _ := net.SplitHostPort(b.addrs.HTTPS)
+			return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(found[0], port))
 		},
 	}}
 }
@@ -238,13 +228,15 @@ func TestBroker_SetsSecretFromInfisical(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	setup := setupBroker(t, ctx)
+	caDir := t.TempDir()
 
-	ready := startDaemon(t, ctx, setup.config("/"+secretName), setup.issuer.token(t, oidcSubject))
-	require.Empty(t, ready.Error, "the daemon did not start")
-	require.NotEmpty(t, ready.CAPEM)
+	running, err := startBroker(t, ctx, setup.config(caDir, "/"+secretName), setup.issuer.token(t, oidcSubject))
+	require.NoError(t, err, "the broker did not start")
+	// The broker made the CA that the workload trusts.
+	client := running.through(t, caDir+"/ca.crt")
 
-	// The job sends no credential. The broker sets the one it read from Infisical.
-	resp, err := through(ready.CAPEM, echoHost).Get("https://" + echoHost + "/headers")
+	// The workload sends no credential. The broker sets the one it read from Infisical.
+	resp, err := client.Get("https://" + echoHost + "/headers")
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -257,17 +249,17 @@ func TestBroker_SetsSecretFromInfisical(t *testing.T) {
 	require.Equal(t, "Bearer "+secretValue, echoed.Headers["x-broker-e2e-second"])
 
 	// The rule names a path and a method, so another path or method on the same host is closed.
-	other, err := through(ready.CAPEM, echoHost).Get("https://" + echoHost + "/get")
+	other, err := client.Get("https://" + echoHost + "/get")
 	require.NoError(t, err)
 	other.Body.Close()
 	require.Equal(t, http.StatusForbidden, other.StatusCode)
-	post, err := through(ready.CAPEM, echoHost).Post("https://"+echoHost+"/headers", "text/plain", nil)
+	post, err := client.Post("https://"+echoHost+"/headers", "text/plain", nil)
 	require.NoError(t, err)
 	post.Body.Close()
 	require.Equal(t, http.StatusForbidden, post.StatusCode)
 
 	// A host that no rule names gets no connection at all.
-	_, err = through(ready.CAPEM, "example.com").Get("https://example.com/")
+	_, err = client.Get("https://example.com/")
 	require.Error(t, err)
 }
 
@@ -276,29 +268,28 @@ func TestBroker_StopsWhenASecretIsMissing(t *testing.T) {
 	t.Cleanup(cancel)
 	setup := setupBroker(t, ctx)
 
-	ready := startDaemon(t, ctx, setup.config("/NO_SUCH_SECRET"), setup.issuer.token(t, oidcSubject))
+	_, err := startBroker(t, ctx, setup.config(t.TempDir(), "/NO_SUCH_SECRET"), setup.issuer.token(t, oidcSubject))
 	// The error names the config field, never the reference: a secret can be put there by mistake.
-	require.Contains(t, ready.Error, "secrets.mappings[0].source (line 14)")
-	require.NotContains(t, ready.Error, "NO_SUCH_SECRET")
-	require.Empty(t, ready.CAPEM)
+	require.ErrorContains(t, err, "secrets.mappings[0].source (line 21)")
+	require.NotContains(t, err.Error(), "NO_SUCH_SECRET")
 }
 
-// A config with no secrets block makes the daemon a firewall only. It gets no token and no Infisical is
-// set up for this test, so a login attempt would fail the start.
-func TestBroker_FirewallOnlyNeedsNoLogin(t *testing.T) {
+// A config with no secrets block only applies the allowlist. It gets no token and no Infisical is set up for
+// this test, so a login attempt would fail the start.
+func TestBroker_AllowlistOnlyNeedsNoLogin(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	ready := startDaemon(t, ctx, "version: 1\nallowedHosts:\n  domains: ["+echoHost+"]\n", "")
-	require.Empty(t, ready.Error, "the daemon did not start")
+	running, err := startBroker(t, ctx, "version: 1\ndns:\n  proxyIp: 127.0.0.1\nallowedHosts:\n  domains: ["+echoHost+"]\n", "")
+	require.NoError(t, err, "the broker did not start")
 
-	// The client trusts only the public CAs, so success proves the daemon did not decrypt the connection.
-	resp, err := through("", echoHost).Get("https://" + echoHost + "/headers")
+	// The client trusts only the public CAs, so success proves the broker did not decrypt the connection.
+	resp, err := running.through(t, "").Get("https://" + echoHost + "/headers")
 	require.NoError(t, err)
 	resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
-	_, err = through("", "example.com").Get("https://example.com/")
+	_, err = running.through(t, "").Get("https://example.com/")
 	require.Error(t, err)
 }
 
@@ -307,8 +298,7 @@ func TestBroker_StopsWhenTheTokenIsNotBound(t *testing.T) {
 	t.Cleanup(cancel)
 	setup := setupBroker(t, ctx)
 
-	// A token from the right issuer for another repository, such as a fork.
-	ready := startDaemon(t, ctx, setup.config("/"+secretName), setup.issuer.token(t, "repo:attacker/cli:ref:refs/heads/main"))
-	require.Contains(t, ready.Error, "OIDC login")
-	require.Empty(t, ready.CAPEM)
+	// A token from the right issuer for another subject, such as a fork of the repository.
+	_, err := startBroker(t, ctx, setup.config(t.TempDir(), "/"+secretName), setup.issuer.token(t, "repo:attacker/cli:ref:refs/heads/main"))
+	require.ErrorContains(t, err, "OIDC login")
 }

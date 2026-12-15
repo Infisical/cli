@@ -83,7 +83,7 @@ jobs:
           CLI_E2E_DEFAULT_RUN_METHOD: subprocess
   broker-test:
     runs-on: ubuntu-latest
-    name: CI Broker End-to-End Testing
+    name: Broker End-to-End Testing
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -108,7 +108,7 @@ jobs:
           sudo rm -rf /opt/hostedtoolcache/CodeQL
           docker system prune -af
           df -h
-      - name: Test CI Broker
+      - name: Test Broker
         run: go test -v -timeout 30m -count=1 github.com/infisical/cli/e2e-tests/broker
         working-directory: ./e2e
         env:

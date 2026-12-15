@@ -126,15 +126,15 @@ type decisionKey struct{}
 
 type DialFunc func(ctx context.Context, network, address string) (net.Conn, error)
 
-// Server is the data plane. It decides from the TLS server name or the Host header only, never from the
-// address the client connected to, so it works behind a redirect and behind a DNS answer alike.
+// Server is the data plane. Every client connects to the broker's own address, so it decides from the TLS
+// server name or the Host header only.
 type Server struct {
 	rules []rule
 	warn  bool
-	// Warn mode lets a closed host through, but never this one: a step can get an OIDC token of its own,
-	// and Infisical is the one place where that token is worth something.
+	// Warn mode lets a closed host through, but never this one: a workload can get an OIDC token of its
+	// own, and Infisical is the one place where that token is worth something.
 	infisicalHost string
-	ca            *agentproxy.LocalCA
+	ca            *certAuthority
 	dial          DialFunc
 	log           *eventLog
 	proxy         *httputil.ReverseProxy
@@ -143,11 +143,11 @@ type Server struct {
 	intercepted   chan net.Conn
 }
 
-// NewServer builds the rules from the config and the fetched secret values. upstreamTLS is nil outside tests.
-func NewServer(cfg *Config, secrets map[string]string, dial DialFunc, upstreamTLS *tls.Config, logWriter io.Writer) (*Server, error) {
-	ca, err := agentproxy.NewLocalCA()
-	if err != nil {
-		return nil, err
+// NewServer builds the rules from the config and the fetched secret values. ca is nil when the config
+// decrypts no host, and upstreamTLS is nil outside tests.
+func NewServer(cfg *Config, secrets map[string]string, ca *certAuthority, dial DialFunc, upstreamTLS *tls.Config, logWriter io.Writer) (*Server, error) {
+	if ca == nil && cfg.intercepts() {
+		return nil, errors.New("tls.caCert and tls.caKey are required")
 	}
 	infisicalHost, err := cfg.infisicalHost()
 	if err != nil {
@@ -220,7 +220,7 @@ func NewServer(cfg *Config, secrets map[string]string, dial DialFunc, upstreamTL
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			s.log.write(event{Action: actionError, Host: hostOnly(r.Host), Method: r.Method, Path: r.URL.Path, Reason: err.Error()})
-			http.Error(w, "The Infisical CI broker can't reach this host.", http.StatusBadGateway)
+			http.Error(w, "The Infisical broker can't reach this host.", http.StatusBadGateway)
 		},
 	}
 	s.https = &http.Server{Handler: s.handler(true), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
@@ -229,16 +229,11 @@ func NewServer(cfg *Config, secrets map[string]string, dial DialFunc, upstreamTL
 	return s, nil
 }
 
-func (s *Server) RootPEM() []byte { return s.ca.RootPEM() }
-
-// Open reports whether any rule names the host. The DNS filter answers only for these.
-func (s *Server) Open(host string) bool { return len(s.hostRules(host)) > 0 }
-
 // ServeTLS takes the connections that were meant for port 443.
 func (s *Server) ServeTLS(l net.Listener) error { return acceptLoop(l, s.handleTLS) }
 
-// acceptLoop keeps accepting through errors such as "too many open files", which a job can cause with many
-// idle connections. If it returned, the daemon would exit and leave its ports to any other process.
+// acceptLoop keeps accepting through errors such as "too many open files", which a workload can cause with
+// many idle connections. If it returned, the broker would stop and leave its ports to any other process.
 func acceptLoop(l net.Listener, handle func(net.Conn)) error {
 	var delay time.Duration
 	for {
@@ -295,12 +290,9 @@ func (s *Server) handleTLS(conn net.Conn) {
 	case intercept:
 		replay := &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(hello), conn)}
 		s.intercepted <- tls.Server(replay, &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			NextProtos: []string{"http/1.1"},
-			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-				leaf, err := s.ca.Leaf(host)
-				return &leaf, err
-			},
+			MinVersion:     tls.VersionTLS12,
+			NextProtos:     []string{"http/1.1"},
+			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.ca.leaf(host) },
 		})
 	case plain != nil:
 		s.log.write(event{Action: actionAllow, Host: host, Port: "443", Rule: plain.name})
@@ -350,7 +342,7 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 		host, port, scheme := hostOnly(r.Host), "80", "http"
 		refuse := func(status int, reason string) {
 			s.log.write(event{Action: actionDeny, Host: host, Port: port, Method: r.Method, Path: r.URL.Path, Reason: reason})
-			http.Error(w, "Blocked by the Infisical CI broker: "+reason+".", status)
+			http.Error(w, "Blocked by the Infisical broker: "+reason+".", status)
 		}
 		if secure {
 			port, scheme = "443", "https"
@@ -361,7 +353,7 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 				return
 			}
 		}
-		// TRACE and TRACK make the upstream echo the request, which would hand the set header back to the job.
+		// TRACE and TRACK make the upstream echo the request, which would hand the set header back to the workload.
 		// Upper-cased first, as Agent Vault does: some servers match the method without case, so a lowercase
 		// "trace" would walk past an exact comparison.
 		method := strings.ToUpper(r.Method)
@@ -369,7 +361,7 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 			refuse(http.StatusBadRequest, "the request is not one the broker forwards")
 			return
 		}
-		// The path is judged in the escaped form that goes upstream, not as the job wrote it: Go escapes
+		// The path is judged in the escaped form that goes upstream, not as the workload wrote it: Go escapes
 		// some raw bytes on the way out, and a check of the request line would never see that form.
 		escaped, ambiguous := agentvault.NormalizedRequestPath(r)
 		rules := s.hostRules(host)
@@ -435,7 +427,7 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 		}
 		s.log.write(event{Action: d.action, Host: host, Port: port, Method: r.Method, Path: r.URL.Path, Rule: strings.Join(matched, ","), Header: strings.Join(names, ",")})
 		if d.action == actionDeny {
-			http.Error(w, "Blocked by the Infisical CI broker: "+host+r.URL.Path+" is not open.", http.StatusForbidden)
+			http.Error(w, "Blocked by the Infisical broker: "+host+r.URL.Path+" is not open.", http.StatusForbidden)
 			return
 		}
 		s.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), decisionKey{}, d)))
