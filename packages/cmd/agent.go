@@ -375,19 +375,19 @@ func NewCacheManager(ctx context.Context, cacheConfig *CacheConfig) (*CacheManag
 	hash := sha256.Sum256(serviceAccountToken)
 	encryptionKey := memguard.NewBufferFromBytes(hash[:]) // the hash (source) is wiped after copied to the secure buffer
 
-	defer encryptionKey.Destroy()
-
+	// The storage keeps encryptionKey for every read and write and destroys it in
+	// Close, so destroy it here only if the storage was never created.
 	cacheStorage, err := cache.NewEncryptedStorage(cache.EncryptedStorageOptions{
 		DBPath:        cacheConfig.Persistent.Path,
 		EncryptionKey: encryptionKey,
 		InMemory:      false,
 	})
-
-	go cacheStorage.StartPeriodicGarbageCollection(ctx)
-
 	if err != nil {
+		encryptionKey.Destroy()
 		return nil, fmt.Errorf("unable to create cache storage: %v", err)
 	}
+
+	go cacheStorage.StartPeriodicGarbageCollection(ctx)
 
 	return &CacheManager{
 		IsEnabled:    true,
