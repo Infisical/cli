@@ -1197,3 +1197,15 @@ func TestFilterRefusesTheServerLogOnlyWithColumnRules(t *testing.T) {
 	patterns := testFilter(MongoDBProxyConfig{OutputMasker: masking.NewMatcherMasker([]masking.Matcher{masking.CardNumbers()})})
 	require.False(t, patterns.readsServerLog(getLog("global")), "patterns mask the log's lines like any other text")
 }
+
+func TestFilterReadsTheRequestsWordsOnlyForAnErrorThatNeedsThem(t *testing.T) {
+	f := testFilter(MongoDBProxyConfig{ColumnRules: rules(t, masking.ColumnModeShowOnlyListed, "crm.customers.name")})
+	f.command = marshal(t, bson.D{
+		{Key: "insert", Value: "customers"}, {Key: "documents", Value: bson.A{bson.D{{Key: "name", Value: "Ana"}}}},
+	})
+	f.filterError(bson.D{{Key: "n", Value: int32(1)}, {Key: "ok", Value: 1.0}})
+	require.Nil(t, f.commandWords, "a large insert's reply would scan the whole insert")
+
+	f.filterError(bson.D{{Key: "ok", Value: 0.0}, {Key: "errmsg", Value: "unknown operator: $eqq"}})
+	require.NotNil(t, f.commandWords)
+}

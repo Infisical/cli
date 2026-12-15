@@ -520,10 +520,13 @@ func maskErrorMessages(value any) any {
 // filterError masks the parts of an error document that can quote a value: the message, and the colliding key and
 // validation details a write error carries.
 func (f *responseFilter) filterError(doc bson.D) bson.D {
-	// The request's words, which an error about the request quotes back, such as a mistyped field.
-	var sent []masking.KnownWords
-	if f.rules != nil && !f.readDocuments(doc) {
-		sent = []masking.KnownWords{f.requestWords()}
+	// The request's words, which an error about the request quotes back, such as a mistyped field. Reading them can
+	// scan a large insert, so only an error field that needs them does.
+	sent := func() []masking.KnownWords {
+		if f.readDocuments(doc) {
+			return nil
+		}
+		return []masking.KnownWords{f.requestWords()}
 	}
 	for i, elem := range doc {
 		switch elem.Key {
@@ -534,7 +537,7 @@ func (f *responseFilter) filterError(doc bson.D) bson.D {
 			}
 			if f.rules != nil {
 				head := documentErrorHead.FindString(message)
-				known := append([]masking.KnownWords{errorWords(doc)}, sent...)
+				known := append([]masking.KnownWords{errorWords(doc)}, sent()...)
 				message = head + masking.MaskMessage(message[len(head):], known...)
 			}
 			if f.masker != nil {
@@ -545,7 +548,7 @@ func (f *responseFilter) filterError(doc bson.D) bson.D {
 			value := elem.Value
 			if f.rules != nil {
 				// The key can come from documents the request never named, such as those a $merge copies.
-				value = maskUnknownValues(value, sent)
+				value = maskUnknownValues(value, sent())
 			}
 			doc[i].Value = f.walkValue(value, "", "", nil, masking.FieldVisible, false)
 		case "errInfo":
