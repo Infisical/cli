@@ -43,6 +43,8 @@ const (
 	categoryTerraform = "terraform"
 
 	planFileName = "infisical.tfplan"
+	// Infisical refuses a plan whose saved file and JSON together are larger, so nothing past it is read into memory.
+	maxPlanBytes = 64 * 1024 * 1024
 	// Largest file accepted out of a source archive or an engine download.
 	maxExtractedFileBytes = 512 * 1024 * 1024
 	maxSourceBytes        = 1024 * 1024 * 1024
@@ -192,18 +194,32 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 		if err := run(engine, args...); err != nil {
 			return err
 		}
-		var planJSON bytes.Buffer
-		show := exec.CommandContext(ctx, engine, "show", "-json", planFileName)
-		show.Dir = workDir
-		show.Env = append(os.Environ(), env...)
-		show.Stdout = &planJSON
-		show.Stderr = masked
-		if err := show.Run(); err != nil {
-			return fmt.Errorf("could not render the plan: %w", err)
+		info, err := os.Stat(planPath)
+		if err != nil {
+			return err
+		}
+		if info.Size() > maxPlanBytes {
+			return errPlanTooLarge
 		}
 		planFile, err := os.ReadFile(planPath)
 		if err != nil {
 			return err
+		}
+		showCtx, stopShow := context.WithCancel(ctx)
+		defer stopShow()
+		planJSON := &cappedBuffer{limit: maxPlanBytes - len(planFile), onExceeded: stopShow}
+		show := exec.CommandContext(showCtx, engine, "show", "-json", planFileName)
+		show.Dir = workDir
+		show.Env = append(os.Environ(), env...)
+		show.Stdout = planJSON
+		show.Stderr = masked
+		err = show.Run()
+		// Checked first: the engine is killed, so its own error says nothing about why.
+		if planJSON.exceeded {
+			return errPlanTooLarge
+		}
+		if err != nil {
+			return fmt.Errorf("could not render the plan: %w", err)
 		}
 		if err := client.UploadPlan(ctx, planFile, planJSON.Bytes()); err != nil {
 			return fmt.Errorf("could not upload the plan: %w", err)
@@ -679,3 +695,30 @@ func (m *maskingWriter) Flush() {
 		m.pending = nil
 	}
 }
+
+var errPlanTooLarge = fmt.Errorf("the plan is larger than the %d MB Infisical accepts; split the configuration across smaller projects", maxPlanBytes/(1024*1024))
+
+// cappedBuffer refuses the write that would take it past limit and calls onExceeded to stop the command writing to it:
+// a closed pipe alone does not stop a process that ignores SIGPIPE. The buffer is a named field, not embedded, so
+// io.Copy cannot reach bytes.Buffer's ReadFrom and read past the limit.
+type cappedBuffer struct {
+	buf        bytes.Buffer
+	limit      int
+	onExceeded func()
+	exceeded   bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len()+len(p) > b.limit {
+		if !b.exceeded && b.onExceeded != nil {
+			b.onExceeded()
+		}
+		b.exceeded = true
+		return 0, errPlanTooLarge
+	}
+	return b.buf.Write(p)
+}
+
+func (b *cappedBuffer) Bytes() []byte { return b.buf.Bytes() }
+
+func (b *cappedBuffer) Len() int { return b.buf.Len() }

@@ -16,7 +16,8 @@ import (
 
 const (
 	jobTokenHeader = "x-infisical-iac-job-token"
-	// The largest answer is a saved plan; anything bigger is refused rather than read into memory.
+	// A project's variables are the largest answer besides a saved plan, which has its own limit. Anything bigger is
+	// refused rather than read into memory.
 	maxResponseBytes = maxExtractedFileBytes
 )
 
@@ -87,6 +88,10 @@ func (e *statusError) Error() string {
 func (c *JobClient) url(path string) string { return c.apiURL + "/v1/iac/executor/job" + path }
 
 func (c *JobClient) do(ctx context.Context, method, path, contentType string, body []byte) ([]byte, error) {
+	return c.doWithLimit(ctx, method, path, contentType, body, maxResponseBytes)
+}
+
+func (c *JobClient) doWithLimit(ctx context.Context, method, path, contentType string, body []byte, limit int) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.url(path), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -103,11 +108,11 @@ func (c *JobClient) do(ctx context.Context, method, path, contentType string, bo
 		return nil, err
 	}
 	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
+	data, err := io.ReadAll(io.LimitReader(res.Body, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxResponseBytes {
+	if len(data) > limit {
 		return nil, errors.New("Infisical's answer is larger than a run accepts")
 	}
 	if res.StatusCode >= 300 {
@@ -204,5 +209,5 @@ func (c *JobClient) UploadPlan(ctx context.Context, planFile, planJSON []byte) e
 }
 
 func (c *JobClient) PlanFile(ctx context.Context) ([]byte, error) {
-	return c.do(ctx, http.MethodGet, "/plan", "", nil)
+	return c.doWithLimit(ctx, http.MethodGet, "/plan", "", nil, maxPlanBytes)
 }

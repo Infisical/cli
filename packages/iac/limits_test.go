@@ -5,10 +5,15 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseResourceLimitsAcceptsDockerSizesAndCPUCounts(t *testing.T) {
@@ -89,5 +94,47 @@ func TestExtractTarGzRefusesARepositoryWithTooManyEntries(t *testing.T) {
 
 	if err == nil || !strings.Contains(err.Error(), "more than") {
 		t.Fatalf("expected an entry-count refusal, got %v", err)
+	}
+}
+
+func TestCappedBufferStopsACommandThatWritesPastItsLimit(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	out := &cappedBuffer{limit: 64 * 1024, onExceeded: stop}
+	// Ignores SIGPIPE, as a process can, so only the limit stops it.
+	cmd := exec.CommandContext(ctx, "sh", "-c", "trap '' PIPE; while :; do printf '%01024d' 0; done")
+	cmd.Stdout = out
+
+	done := make(chan struct{})
+	go func() {
+		_ = cmd.Run()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("the command kept running after its output passed the limit")
+	}
+	if !out.exceeded || out.Len() > 64*1024 {
+		t.Fatalf("exceeded=%v, kept %d bytes", out.exceeded, out.Len())
+	}
+}
+
+func TestPlanFileRefusesAPlanLargerThanInfisicalAccepts(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(make([]byte, maxPlanBytes+1))
+	}))
+	defer server.Close()
+
+	_, err := NewJobClient(server.URL, "token").PlanFile(context.Background())
+
+	if err == nil || !strings.Contains(err.Error(), "larger than a run accepts") {
+		t.Fatalf("got %v", err)
+	}
+	var status *statusError
+	if errors.As(err, &status) {
+		t.Fatalf("refused as a status, not by size: %v", err)
 	}
 }
