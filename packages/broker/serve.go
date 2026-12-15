@@ -9,8 +9,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strconv"
-	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/agentvault"
 	"github.com/Infisical/infisical-merge/packages/config"
@@ -18,23 +16,17 @@ import (
 	"golang.org/x/net/netutil"
 )
 
-// systemd-resolved keeps the machine's real DNS servers in the first file when the second only names its
-// local stub.
-var resolverFiles = []string{"/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"}
-
 // Start opens the broker's ports and returns when it serves. The ports open only after the login and the
 // secret fetch pass, so an open port means the broker is ready. The returned function waits until ctx ends
 // or a listener fails.
 func Start(ctx context.Context, cfg *Config, addrs Addresses, logWriter io.Writer) (wait func() error, err error) {
 	lockDown()
+	// The system resolver, unless dns.upstream names a server. On a machine that uses the broker as its
+	// resolver, the system resolver would send the broker's own lookups back to the broker.
 	resolver := net.DefaultResolver
-	server, err := lookupServer(cfg, addrs, resolverFiles)
-	if err != nil {
-		return nil, err
-	}
-	if server != "" {
+	if upstream := cfg.DNS.Upstream; upstream != "" {
 		resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return (&net.Dialer{Timeout: dnsTimeout}).DialContext(ctx, network, server)
+			return (&net.Dialer{Timeout: dnsTimeout}).DialContext(ctx, network, upstream)
 		}}
 		// The login and the secret fetch look names up with the default resolver.
 		net.DefaultResolver = resolver
@@ -44,86 +36,6 @@ func Start(ctx context.Context, cfg *Config, addrs Addresses, logWriter io.Write
 		return nil, err
 	}
 	return start(ctx, cfg, addrs, dial, nil, logWriter)
-}
-
-// lookupServer returns the DNS server for the broker's own lookups: dns.upstream, or else a server of this
-// machine. The broker must never ask itself: every lookup it makes would come back with its own address.
-func lookupServer(cfg *Config, addrs Addresses, files []string) (string, error) {
-	isBroker := brokerListensOn(addrs.DNS)
-	if cfg.DNS.Upstream == "" {
-		return ownResolver(files, isBroker)
-	}
-	server, err := netip.ParseAddrPort(cfg.DNS.Upstream)
-	if err != nil {
-		return "", errors.New(upstreamFormat)
-	}
-	if isBroker(server) {
-		return "", errors.New("dns.upstream is the broker's own DNS server, so the broker would ask itself")
-	}
-	return cfg.DNS.Upstream, nil
-}
-
-// ownResolver returns the first DNS server of this machine that is not the broker. The broker reads it one
-// time and keeps it, because the machine's resolver is pointed at the broker after the start. It returns ""
-// when the files name no server; then the system resolver is used as it is.
-// shortcut: one server and no reload, so a machine whose DNS server changes needs a broker restart; read
-// the files again on a timer when a deployment needs that.
-func ownResolver(files []string, isBroker func(netip.AddrPort) bool) (string, error) {
-	pointsAtBroker := false
-	for _, file := range files {
-		data, err := os.ReadFile(file)
-		if err != nil {
-			continue
-		}
-		for line := range strings.SplitSeq(string(data), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) < 2 || fields[0] != "nameserver" {
-				continue
-			}
-			server, err := netip.ParseAddr(fields[1])
-			if err != nil {
-				continue
-			}
-			// A resolver file can only name port 53.
-			if isBroker(netip.AddrPortFrom(server, 53)) {
-				pointsAtBroker = true
-				continue
-			}
-			return net.JoinHostPort(server.String(), "53"), nil
-		}
-	}
-	if pointsAtBroker {
-		return "", errors.New("this machine's resolver already points at the broker, so the broker has no DNS server for its own lookups; set dns.upstream, or point the resolver at its usual server, start the broker, then point the resolver at the broker again")
-	}
-	return "", nil
-}
-
-// brokerListensOn reports whether the address of a DNS server is the broker's own DNS server.
-func brokerListensOn(dnsAddress string) func(netip.AddrPort) bool {
-	host, port, _ := net.SplitHostPort(dnsAddress)
-	listen, _ := netip.ParseAddr(host)
-	local := map[netip.Addr]bool{}
-	if addrs, err := net.InterfaceAddrs(); err == nil {
-		for _, addr := range addrs {
-			if network, ok := addr.(*net.IPNet); ok {
-				if ip, ok := netip.AddrFromSlice(network.IP); ok {
-					local[ip.Unmap()] = true
-				}
-			}
-		}
-	}
-	return func(server netip.AddrPort) bool {
-		ip := server.Addr().Unmap()
-		switch {
-		// The broker's DNS server has no IPv6 socket.
-		case strconv.Itoa(int(server.Port())) != port || !ip.Is4():
-			return false
-		case listen.IsValid() && !listen.IsUnspecified():
-			return ip == listen
-		default:
-			return ip.IsLoopback() || local[ip]
-		}
-	}
 }
 
 // upstreamDialer is the only way out for a request. The workload chooses the host name, so this dialer is

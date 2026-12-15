@@ -58,8 +58,8 @@ token, the broker uses that token and does not log in, and the config needs no a
 after that, so an open port means the broker is ready. It writes one JSON line for each decision to stdout.
 
 The broker changes nothing on the machine. For a workload to use it:
-  - Point the workload's DNS resolver at the broker. When the workload is on the broker's own machine, do
-    that after the start, or set dns.upstream.
+  - Point the workload's DNS resolver at the broker. When the broker's own machine uses the broker as its
+    resolver, set dns.upstream.
   - Make the workload trust the certificate in tls.caCert. The broker decrypts the hosts that a mapping or
     an allowedHosts rule names, and it creates the two tls files when neither exists.
 
@@ -75,9 +75,8 @@ Limits:
     IPs.
   - Every name gets the broker's address, so a workload that uses the broker as its resolver only reaches
     hosts on ports 80 and 443.
-  - For its own lookups the broker uses the DNS server in dns.upstream. Without that key it reads this
-    machine's DNS servers one time, at start, and it does not start when the machine's resolver already
-    points at the broker.
+  - For its own lookups the broker uses the DNS server in dns.upstream, or else the resolver of its machine.
+    If that resolver is the broker, the broker asks itself, and its requests and the Infisical login fail.
   - The broker does not connect to private, loopback or cloud metadata addresses.
   - Secrets are read one time. Restart the broker to read them again.
   - A path in a rule is matched as whole segments: /v1/users covers /v1/users and /v1/users/7, and not

@@ -25,7 +25,6 @@ esac
 
 docker run --rm $flags --entrypoint sh -v "$dir:/w:ro" \
   -e BROKER_TEST_ALLOWLIST_ONLY="${BROKER_TEST_ALLOWLIST_ONLY:-}" -e BROKER_TEST_DOCKER_AUTH="${BROKER_TEST_DOCKER_AUTH:-}" \
-  -e BROKER_TEST_UPSTREAM="${BROKER_TEST_UPSTREAM:-}" \
   "$image" -c "
     set -eu
     $setup

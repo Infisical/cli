@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,112 +21,25 @@ import (
 	"github.com/Infisical/infisical-merge/packages/config"
 )
 
-func resolverFile(t *testing.T, content string) string {
-	t.Helper()
-	file := filepath.Join(t.TempDir(), "resolv.conf")
-	if err := os.WriteFile(file, []byte(content), 0o644); err != nil {
+// With dns.upstream, every lookup that the broker makes itself goes to that server, also the ones of the login
+// and the secret fetch, which use the default resolver. The server here answers every name with one address.
+func TestStartUsesTheUpstreamDNSServer(t *testing.T) {
+	previous := net.DefaultResolver
+	t.Cleanup(func() { net.DefaultResolver = previous })
+	upstream := net.JoinHostPort("127.0.0.1", serveDNS(t, "127.0.0.1:0"))
+	cfg, err := ParseConfig([]byte("version: 1\ndns:\n  proxyIp: 127.0.0.1\n  upstream: " + upstream + "\nallowedHosts:\n  domains: [example.com]\n"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	return file
-}
-
-// The broker keeps the machine's DNS server from before the resolver was pointed at the broker. If it took
-// its own address, every lookup it makes would come back with that address.
-func TestOwnResolver(t *testing.T) {
-	isBroker := func(server netip.AddrPort) bool { return server == netip.MustParseAddrPort("127.0.0.1:53") }
-	missing := filepath.Join(t.TempDir(), "none")
-	cases := map[string]struct {
-		files []string
-		want  string
-	}{
-		"the machine's server":               {[]string{resolverFile(t, "# made by the network\nsearch corp.example\nnameserver 10.0.0.2\nnameserver 10.0.0.3\n")}, "10.0.0.2:53"},
-		"the broker, then another server":    {[]string{resolverFile(t, "nameserver 127.0.0.1\nnameserver 10.0.0.2\n")}, "10.0.0.2:53"},
-		"the real servers in the first file": {[]string{resolverFile(t, "nameserver 10.0.0.2\n"), resolverFile(t, "nameserver 127.0.0.1\n")}, "10.0.0.2:53"},
-		"a first file that does not exist":   {[]string{missing, resolverFile(t, "nameserver 10.0.0.2\n")}, "10.0.0.2:53"},
-		"a local server that is not ours":    {[]string{resolverFile(t, "nameserver 127.0.0.11\noptions ndots:0\n")}, "127.0.0.11:53"},
-		"an IPv6 server":                     {[]string{resolverFile(t, "nameserver fd00::2\n")}, "[fd00::2]:53"},
-		"lines that are no server":           {[]string{resolverFile(t, "nameserver\nnameserver not-an-address\nnameserver 10.0.0.2\n")}, "10.0.0.2:53"},
-		"no file at all":                     {[]string{missing}, ""},
-		"a file with no server":              {[]string{resolverFile(t, "search corp.example\n")}, ""},
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := Start(ctx, cfg, Addresses{DNS: "127.0.0.1:0", HTTP: "127.0.0.1:0", HTTPS: "127.0.0.1:0"}, io.Discard); err != nil {
+		t.Fatal(err)
 	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			if got, err := ownResolver(tc.files, isBroker); err != nil || got != tc.want {
-				t.Errorf("ownResolver = %q, %v, want %q", got, err, tc.want)
-			}
-		})
+	found, err := net.DefaultResolver.LookupHost(ctx, "app.infisical.example")
+	if err != nil || len(found) != 1 || found[0] != "10.9.8.7" {
+		t.Errorf("a lookup of the broker went to %v, %v, want the answer of dns.upstream", found, err)
 	}
-	// Only the broker is left: the machine's resolver was pointed at it before this start.
-	if got, err := ownResolver([]string{missing, resolverFile(t, "nameserver 127.0.0.1\n")}, isBroker); err == nil || !strings.Contains(err.Error(), "already points at the broker") {
-		t.Errorf("ownResolver = %q, %v, want it to refuse", got, err)
-	}
-}
-
-// With dns.upstream the broker does not read the machine's resolver, so it also starts when that resolver
-// already points at the broker.
-func TestLookupServer(t *testing.T) {
-	onlyTheBroker := []string{resolverFile(t, "nameserver 127.0.0.1\n")}
-	lookup := func(listen, upstream string, files []string) (string, error) {
-		return lookupServer(&Config{DNS: DNS{ProxyIP: "127.0.0.1", Upstream: upstream}}, Addresses{DNS: listen}, files)
-	}
-	if got, err := lookup("127.0.0.1:53", "10.0.0.2:53", onlyTheBroker); err != nil || got != "10.0.0.2:53" {
-		t.Errorf("with dns.upstream: %q, %v, want 10.0.0.2:53", got, err)
-	}
-	if got, err := lookup("127.0.0.1:53", "", onlyTheBroker); err == nil {
-		t.Errorf("with no dns.upstream and a resolver that names only the broker: %q, want it to refuse", got)
-	}
-	if got, err := lookup("127.0.0.1:53", "", []string{resolverFile(t, "nameserver 10.0.0.9\n")}); err != nil || got != "10.0.0.9:53" {
-		t.Errorf("with no dns.upstream: %q, %v, want the machine's server", got, err)
-	}
-	// The key must not name the broker itself, in any form of its address.
-	for _, c := range [][2]string{{"127.0.0.1:53", "127.0.0.1:53"}, {":53", "127.0.0.1:53"}, {"0.0.0.0:5353", "127.0.0.53:5353"}, {"127.0.0.1:53", "[::ffff:127.0.0.1]:53"}} {
-		if got, err := lookup(c[0], c[1], nil); err == nil || !strings.Contains(err.Error(), "dns.upstream is the broker's own DNS server") {
-			t.Errorf("a DNS server on %s with dns.upstream %s: %q, %v, want it to refuse", c[0], c[1], got, err)
-		}
-	}
-	// Another DNS server on the same machine is not the broker.
-	for _, c := range [][2]string{{"127.0.0.1:53", "127.0.0.53:53"}, {":53", "127.0.0.1:5353"}, {"127.0.0.1:53", "[::1]:53"}} {
-		if got, err := lookup(c[0], c[1], nil); err != nil || got != c[1] {
-			t.Errorf("a DNS server on %s with dns.upstream %s: %q, %v", c[0], c[1], got, err)
-		}
-	}
-}
-
-func TestBrokerListensOn(t *testing.T) {
-	addr := func(ip string) netip.AddrPort { return netip.AddrPortFrom(netip.MustParseAddr(ip), 53) }
-	onOneAddress := brokerListensOn("127.0.0.1:53")
-	if !onOneAddress(addr("127.0.0.1")) || onOneAddress(addr("127.0.0.53")) || onOneAddress(addr("10.0.0.2")) {
-		t.Error("a DNS server on 127.0.0.1 is the server at 127.0.0.1 and no other")
-	}
-	// A resolver file can only name port 53, so a server there is never a broker on another port.
-	if brokerListensOn("127.0.0.1:5353")(addr("127.0.0.1")) {
-		t.Error("a DNS server on port 5353 was taken for the machine's server on port 53")
-	}
-	onEveryAddress := brokerListensOn(":53")
-	if !onEveryAddress(addr("127.0.0.1")) || !onEveryAddress(addr("127.0.0.53")) || onEveryAddress(addr("8.8.8.8")) || onEveryAddress(addr("::1")) {
-		t.Error("a DNS server on every address is the server at each IPv4 address of this machine, and no other")
-	}
-	interfaces, _ := net.InterfaceAddrs()
-	for _, address := range interfaces {
-		if network, ok := address.(*net.IPNet); ok && network.IP.To4() != nil && !network.IP.IsLoopback() {
-			own, _ := netip.AddrFromSlice(network.IP.To4())
-			at := func(ip netip.Addr) netip.AddrPort { return netip.AddrPortFrom(ip, 53) }
-			// Its neighbor in the same network is another machine, such as the network's own DNS server.
-			if !onEveryAddress(at(own)) || !brokerListensOn("0.0.0.0:53")(at(own)) || (onEveryAddress(at(own.Next())) && !isLocal(interfaces, own.Next())) {
-				t.Errorf("a DNS server on every address, asked about %s and the address after it", own)
-			}
-			return
-		}
-	}
-}
-
-func isLocal(interfaces []net.Addr, ip netip.Addr) bool {
-	for _, address := range interfaces {
-		if network, ok := address.(*net.IPNet); ok && network.IP.Equal(net.IP(ip.AsSlice())) {
-			return true
-		}
-	}
-	return false
 }
 
 // infisicalMock stands in for the Infisical API. It refuses what the real one would refuse, so a pass shows
