@@ -45,6 +45,24 @@ func TestSensitiveStringsOf(t *testing.T) {
 			want:  []string{"café-key", "emoji😀x", "a${b}c", "tab\there"},
 		},
 		{name: "raw form of a member it cannot decode", value: `["bad\qescape"]`, isHcl: true, want: []string{`bad\qescape`}},
+		{
+			name:  "Unicode spaces stripped from an indented heredoc, one per character",
+			value: "<<-EOT\n\u00a0secret-canary\n  second-line\nEOT",
+			isHcl: true,
+			want:  []string{"secret-canary\n second-line\n"},
+		},
+		{
+			name:  "a quoted member after a heredoc whose quote never closes",
+			value: "{\n  a = <<EOT\n\"\\\nEOT\n  b = \"secret-canary\"\n}",
+			isHcl: true,
+			want:  []string{"secret-canary"},
+		},
+		{
+			name:  "a quoted member after an unclosed quote on an earlier line",
+			value: "{\n  a = <<EOT\nsay \"hi\nEOT\n  b = \"secret-canary\"\n}",
+			isHcl: true,
+			want:  []string{"secret-canary"},
+		},
 		{name: "non-HCL value left undecoded", value: "<<EOT\nsecret-canary\nEOT", not: []string{"secret-canary\n"}},
 	}
 	for _, c := range cases {

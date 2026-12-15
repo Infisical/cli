@@ -5,11 +5,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
 var (
-	hclQuotedPattern     = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"`)
+	// HCL ends a quoted string at its line, so a quote left open (one inside a heredoc) never swallows a later member.
+	hclQuotedPattern     = regexp.MustCompile(`"((?:[^"\\\n]|\\[^\n])*)"`)
 	hclHeredocIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*$`)
 	hclTemplateMarker    = regexp.MustCompile(`\$\$\{|%%\{`)
 )
@@ -131,21 +133,14 @@ func heredocsOf(value string) []string {
 		}
 		body := append([]string{}, lines[index+1:closer]...)
 		if indented {
-			strip, first := 0, true
+			strip := -1
 			for _, bodyLine := range body {
-				if strings.Trim(bodyLine, " \t") == "" {
-					continue
-				}
-				if width := len(bodyLine) - len(strings.TrimLeft(bodyLine, " \t")); first || width < strip {
-					strip, first = width, false
+				if width := leadingSpaces(bodyLine); width < utf8.RuneCountInString(bodyLine) && (strip == -1 || width < strip) {
+					strip = width
 				}
 			}
 			for at, bodyLine := range body {
-				if len(bodyLine) >= strip {
-					body[at] = bodyLine[strip:]
-				} else {
-					body[at] = strings.TrimLeft(bodyLine, " \t")
-				}
+				body[at] = dropRunes(bodyLine, min(max(strip, 0), leadingSpaces(bodyLine)))
 			}
 		}
 		// A heredoc's string ends in a newline, which the engine drops when it prints the value as a heredoc again.
@@ -154,4 +149,27 @@ func heredocsOf(value string) []string {
 		index = closer
 	}
 	return found
+}
+
+// leadingSpaces counts the characters HCL strips from the start of a `<<-` heredoc's line: unicode.IsSpace, one per
+// character rather than per byte.
+func leadingSpaces(line string) int {
+	count := 0
+	for _, char := range line {
+		if !unicode.IsSpace(char) {
+			break
+		}
+		count++
+	}
+	return count
+}
+
+func dropRunes(line string, count int) string {
+	for at := range line {
+		if count == 0 {
+			return line[at:]
+		}
+		count--
+	}
+	return ""
 }
