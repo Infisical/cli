@@ -34,6 +34,8 @@ type JobSpec struct {
 	CustomCommand    *string `json:"customCommand"`
 	WorkingDirectory string  `json:"workingDirectory"`
 	LeaseSeconds     int     `json:"leaseSeconds"`
+	// Infisical stops the job after this long from its claim. Zero from a server that sets no limit.
+	MaxDurationSeconds int `json:"maxDurationSeconds"`
 }
 
 type ClaimedJob struct {

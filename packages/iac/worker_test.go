@@ -677,3 +677,36 @@ func TestJobClientDoesNotFollowARedirectToAnotherHost(t *testing.T) {
 		t.Fatalf("the other host received the job token %q", token)
 	}
 }
+
+func TestWorkerStopsARunAtItsTimeLimitWithoutBeingAsked(t *testing.T) {
+	limited := job("a")
+	limited.Spec.MaxDurationSeconds = 1
+	platform := newFakePlatform(t, limited)
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	waitStarted(t, runtime)
+	_, result, _ := platform.waitForResult(t)
+
+	if stopped, _ := runtime.state(jid("a")); !stopped {
+		t.Fatal("the run was not stopped at its time limit")
+	}
+	if result["exitCode"] != float64(143) {
+		t.Fatalf("result = %v", result)
+	}
+}
+
+func TestWorkerLeavesARunWithoutATimeLimitRunning(t *testing.T) {
+	platform := newFakePlatform(t, job("a"))
+	runtime := newFakeRuntime()
+	startWorker(t, platform, runtime, WorkerConfig{})
+
+	run := waitStarted(t, runtime)
+	time.Sleep(1500 * time.Millisecond)
+
+	if stopped, _ := runtime.state(jid("a")); stopped {
+		t.Fatal("a run with no time limit was stopped")
+	}
+	run.finish(0)
+	platform.waitForResult(t)
+}

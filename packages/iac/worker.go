@@ -240,6 +240,11 @@ func (w *Worker) Run(ctx context.Context) {
 }
 
 func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
+	// Measured from the claim, as Infisical measures it, so pulling the image counts too.
+	var deadline time.Time
+	if job.Spec.MaxDurationSeconds > 0 {
+		deadline = time.Now().Add(time.Duration(job.Spec.MaxDurationSeconds) * time.Second)
+	}
 	logger := log.With().Str("jobId", job.Spec.JobID).Str("runId", job.Spec.RunID).Logger()
 	client := w.jobClient(job.Token)
 
@@ -306,7 +311,7 @@ func (w *Worker) execute(ctx context.Context, job *ClaimedJob) {
 		w.report(client, -1, "The executor could not start the run: "+err.Error())
 		return
 	}
-	w.follow(ctx, handle, client, 0, every, false)
+	w.follow(ctx, handle, client, 0, every, false, deadline)
 }
 
 // stopRequested reads a heartbeat or upload answer: the user canceled, or the platform no longer recognises the job
@@ -348,7 +353,7 @@ func (w *Worker) saveUploadedBytes(jobID string, uploaded int64) {
 
 // follow relays a run's output, stops it on request, and reports how it ended. skip is how much of the output is
 // already uploaded, or -1 to relay only what is written from now on.
-func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient, skip int64, every time.Duration, stopNow bool) {
+func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient, skip int64, every time.Duration, stopNow bool, deadline time.Time) {
 	logger := log.With().Str("jobId", handle.JobID).Logger()
 	// A gateway shutdown must not kill the run mid-apply: the container keeps going and the next start recovers it.
 	runCtx := context.WithoutCancel(ctx)
@@ -381,6 +386,14 @@ func (w *Worker) follow(ctx context.Context, handle RunHandle, client *JobClient
 	// The gateway was away while the run was canceled or its token ended.
 	if stopNow {
 		stop()
+	}
+	// Infisical asks for the same stop through the heartbeat. This one works when Infisical cannot be reached.
+	if !deadline.IsZero() {
+		timer := time.AfterFunc(time.Until(deadline), func() {
+			logger.Warn().Msg("IaC: the run reached its time limit")
+			stop()
+		})
+		defer timer.Stop()
 	}
 
 	logsDone := make(chan struct{})
@@ -630,7 +643,9 @@ func (w *Worker) recover(ctx context.Context, pool *slotPool, running *sync.Wait
 			defer pool.release()
 			// The lease went unrenewed while the gateway was down, so it is renewed before the first tick.
 			stopNow := stopRequested(heartbeat(ctx, client, every))
-			w.follow(ctx, handle, client, w.uploadedBytes(handle.JobID), every, stopNow)
+			// No deadline of its own: how long the run went on while the gateway was down is not known here, and
+			// Infisical still stops it through the heartbeat.
+			w.follow(ctx, handle, client, w.uploadedBytes(handle.JobID), every, stopNow, time.Time{})
 		}()
 	}
 }
