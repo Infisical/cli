@@ -109,3 +109,30 @@ func TestTheHTTPDoorAtTheFreeLimitPassesOnTheServersMessageAndLogsItOnceAMinute(
 		t.Fatalf("got %d refusal lines, want each one at warn or debug: %s", n, out)
 	}
 }
+
+func TestTheHTTPDoorPassesOnABlockInInfisical(t *testing.T) {
+	const message = "This account has been blocked."
+	resolver := &stubResolver{err: &api.APIError{StatusCode: http.StatusForbidden, Name: accountBlockedName, ErrorMessage: message}}
+	ps := &proxyServer{transport: newUpstreamTransport()}
+	ps.setConfig(ProxyConfig{TrafficPolicy: TrafficPolicyAnyHost})
+	ps.cache = newSessionCache(resolver, ps.pollInterval)
+	front := httptest.NewServer(http.HandlerFunc(ps.dispatch))
+	t.Cleanup(front.Close)
+	proxyURL, _ := url.Parse(front.URL)
+	proxyURL.User = url.UserPassword(ProxyAuthUsername, "agv_tok")
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+
+	resp, err := client.Get("http://api.example.com/v1/things")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got proxyErrorBody
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusForbidden || got.Error != errorCodeBlockedInInfisical || got.Message != message ||
+		got.Hint != proxyErrorHints[errorCodeBlockedInInfisical] {
+		t.Fatalf("got %d %+v, want 403 %s with the server's message", resp.StatusCode, got, errorCodeBlockedInInfisical)
+	}
+}

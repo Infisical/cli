@@ -247,6 +247,11 @@ func refusesSession(code string) bool {
 	return code == errorCodeSessionInvalid || code == errorCodeSessionUnresolvable || code == errorCodeProxyRevoked
 }
 
+// refusesInInfisical reports whether a refusal with code is Infisical refusing the session's org or user.
+func refusesInInfisical(code string) bool {
+	return code == errorCodeFreeLimitReached || code == errorCodeBlockedInInfisical
+}
+
 // IsProxyRefusal reports whether decision marks an answer the proxy wrote itself rather than one it passed on.
 func IsProxyRefusal(decision string) bool {
 	return decision == decisionBlocked || decision == decisionError
@@ -284,9 +289,12 @@ const (
 	errorCodeHookDenied           = "hook_denied"
 	errorCodeHookFailed           = "hook_failed"
 	errorCodeFreeLimitReached     = "free_limit_reached"
+	errorCodeBlockedInInfisical   = "blocked_in_infisical"
 )
 
 var proxyErrorHints = map[string]string{
+	errorCodeBlockedInInfisical: "This is the Agent Vault proxy, not the API: Infisical blocked this account or organization, so " +
+		"every request is refused. Pass the message on to the user; nothing in this environment can fix it.",
 	errorCodeFreeLimitReached: "This is the Agent Vault proxy, not the API: this organization used its free Agent Vault requests " +
 		"for this month, so every request is refused. Pass the message on to the user: an admin can add a payment method in " +
 		"Infisical under Usage & Billing, or the user can wait for the monthly reset; nothing in this environment can fix it.",
