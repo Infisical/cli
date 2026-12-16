@@ -115,7 +115,7 @@ func (e *mcpEndpoint) callTool(w http.ResponseWriter, r *http.Request, rc *mcpRe
 		}
 		// Once per app call, however many exchanges the era probe, a forgotten session or a listing for headers took,
 		// and only when the exchange handed back is the call: a legacy initialize that failed comes back instead.
-		if x.method == mcpMethodToolsCall && x.verdict.decision == decisionBrokered {
+		if x.method == mcpMethodToolsCall && countsAsBrokered(x.verdict.decision, x.outcome) {
 			rc.e.ps.usage.add(1)
 		}
 		done <- x
@@ -235,6 +235,8 @@ func (rc *mcpRequestCtx) callReply(svc *resolvedService, x mcpExchange) ([]byte,
 		return toolError(decisionBlocked, firstNonEmpty(x.verdict.body, unreachableText(svc)))
 	case errorCodeHookFailed:
 		return toolError(decisionError, hookFailedRequestMessage)
+	case errorCodeResponseUnmaskable:
+		return toolError(decisionBlocked, withheldReplyText(x.verdict.body))
 	}
 	if x.err != nil || x.reply == nil || x.status < 200 || x.status >= 300 {
 		if x.reply == nil || x.status >= 500 || x.err != nil {

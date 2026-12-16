@@ -358,7 +358,10 @@ func (rc *mcpRequestCtx) send(ctx context.Context, svc *resolvedService, msg mcp
 		resp, err = nil, errMCPSwitchedProtocols
 	}
 	verdict := classifyForward(resp, outcome, err)
-	e.ps.recordForward(t, matched, outcome, verdict, record, nil)
+	stream := pendingReplyStream(outcome)
+	if held := e.ps.recordForward(t, matched, outcome, verdict, record, nil, stream); held != nil {
+		defer func() { e.ps.sessionLogs.releaseHeldWithheld(held, nil, stream.withheld) }()
+	}
 	rc.noteUpstream(verdict)
 
 	x := mcpExchange{method: msg.method, id: msg.id, verdict: verdict, outcome: outcome, err: err, forwardErr: err, status: verdict.status}

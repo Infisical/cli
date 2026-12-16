@@ -3398,3 +3398,47 @@ func TestMCPServiceWithoutAnIDIsNotServed(t *testing.T) {
 		t.Fatalf("notes = %q", notes)
 	}
 }
+
+func TestMCPEndpointMasksAToolCallsReply(t *testing.T) {
+	up := newFakeMCPServer(t, true)
+	svc := mcpEndpointService(up)
+	masker, err := newResponseMasker(&api.AgentVaultResponseMasking{Patterns: []string{`\d{3}-\d{2}-\d{4}`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	masker.jsonRPC = true
+	svc.masking = masker
+	te := newMCPTestEndpoint(t, up, svc)
+	te.ps.usage = newUsageReporter(nil, nil)
+
+	up.mu.Lock()
+	up.callResult = map[string]any{"content": []map[string]any{{"type": "text", "text": "ssn 123-45-6789"}}}
+	up.mu.Unlock()
+	body, header := modernCall(1, "tools/call", map[string]any{"name": "linear__create_issue", "arguments": map[string]any{}})
+	reply := te.post(t, te.token(), body, header)
+	if reply.status != http.StatusOK || strings.Contains(reply.body, "123-45-6789") || !strings.Contains(reply.body, "ssn [MASKED]") {
+		t.Fatalf("call answered %d: %s", reply.status, reply.body)
+	}
+
+	// Nested deeper than the masker reads, so the reply can't be masked and is withheld, whether it comes as JSON or
+	// as an event stream. The server still ran the call, so each one is billed.
+	var deep any = "123-45-6789"
+	for range maxMaskedJSONDepth + 1 {
+		deep = []any{deep}
+	}
+	for i, streamed := range []bool{false, true} {
+		up.mu.Lock()
+		up.callResult = map[string]any{"content": []map[string]any{{"type": "text", "text": "x"}}, "deep": deep}
+		up.streamProgress = streamed
+		up.mu.Unlock()
+		body, header = modernCall(i+2, "tools/call", map[string]any{"name": "linear__create_issue", "arguments": map[string]any{}})
+		reply = te.post(t, te.token(), body, header)
+		result, _ := reply.json["result"].(map[string]any)
+		if strings.Contains(reply.body, "123-45-6789") || result == nil || result["isError"] != true || !strings.Contains(reply.body, "Agent Vault withheld the response") {
+			t.Fatalf("streamed %v: an unmaskable reply answered %d: %s", streamed, reply.status, reply.body)
+		}
+	}
+	if n := te.ps.usage.brokered.Load(); n != 3 {
+		t.Fatalf("billed %d for three calls the server ran", n)
+	}
+}

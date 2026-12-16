@@ -196,8 +196,9 @@ func (r *sessionLogRecorder) record(g *sessionLogGrant, rec sessionLogRecord) {
 	}
 }
 
-// A row whose usage arrives only when its response body is through. Close writes it with ifCut if the body
-// hasn't finished by then; releaseHeld and close each write it at most once between them.
+// A row whose usage, or whether its masked reply was withheld, is known only when its response body is through. Close
+// writes it with ifCut if the body hasn't finished by then; releaseHeld and close each write it at most once between
+// them.
 type heldSessionLogRecord struct {
 	grant   *sessionLogGrant
 	rec     sessionLogRecord
@@ -217,6 +218,10 @@ func (r *sessionLogRecorder) holdForBody(g *sessionLogGrant, rec sessionLogRecor
 }
 
 func (r *sessionLogRecorder) releaseHeld(h *heldSessionLogRecord, llm *llmDetail) {
+	r.releaseHeldWithheld(h, llm, false)
+}
+
+func (r *sessionLogRecorder) releaseHeldWithheld(h *heldSessionLogRecord, llm *llmDetail, withheld bool) {
 	if r == nil || h == nil {
 		return
 	}
@@ -228,6 +233,7 @@ func (r *sessionLogRecorder) releaseHeld(h *heldSessionLogRecord, llm *llmDetail
 	h.written = true
 	delete(r.held, h)
 	h.rec.LLM = llm
+	h.rec.Withheld = h.rec.Withheld || withheld
 	r.record(h.grant, h.rec)
 }
 

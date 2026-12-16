@@ -90,6 +90,10 @@ type resolvedService struct {
 	credentialNotConnected bool
 	// Asked before the credential is attached. Nil when the service has none.
 	hook *serviceHook
+	// Replaces matches in the service's response bodies with [MASKED]. Nil when the service masks nothing.
+	masking *responseMasker
+	// Infisical sent masking rules this proxy can't apply, so every request is refused rather than answered unmasked.
+	maskingUnavailable bool
 	// Where an MCP service's server is, for the MCP endpoint. Nil for other services and from older servers.
 	mcp *mcpServer
 }

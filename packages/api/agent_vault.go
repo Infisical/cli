@@ -155,8 +155,20 @@ type AgentVaultService struct {
 	AccessBundleID *string `json:"accessBundleId"`
 	// Asked before each request its narrowing picks, or each database or SSH connection. Nil when the service has none.
 	Hook *AgentVaultServiceHook `json:"hook"`
+	// What to replace with [MASKED] in the service's response bodies. Nil masks nothing, and is all older servers send.
+	ResponseMasking *AgentVaultResponseMasking `json:"responseMasking"`
+	// The server couldn't read the service's masking rules. Sent only to a proxy that announced masking.
+	ResponseMaskingUnavailable bool `json:"responseMaskingUnavailable"`
 	// Where an MCP service's server is and how it talks. Nil for other services, and from older servers.
 	MCP *AgentVaultServiceMCP `json:"mcp"`
+}
+
+// Presets arrive expanded into patterns, so a proxy that masks at all masks every preset the server knows, except card
+// numbers, which need a checksum no pattern can express.
+type AgentVaultResponseMasking struct {
+	Patterns    []string `json:"patterns"`
+	JSONKeys    []string `json:"jsonKeys"`
+	CardNumbers bool     `json:"cardNumbers"`
 }
 
 type AgentVaultServiceMCP struct {
@@ -235,6 +247,9 @@ type AgentVaultSessionLogGrant struct {
 
 type ResolveAgentVaultSessionRequest struct {
 	HasSessionLogKey bool `json:"hasSessionLogKey"`
+	// What this proxy enforces beyond what every released proxy does. A server refuses a masked service to a proxy that
+	// doesn't name response-masking.
+	Capabilities []string `json:"capabilities"`
 }
 
 type ResolveAgentVaultSessionResponse struct {
