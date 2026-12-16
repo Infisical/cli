@@ -329,25 +329,26 @@ func writeXrayNamespaces(stdout, stderr io.Writer, kubeContext string, res xray.
 	if kubeContext != "" {
 		where = "context " + kubeContext
 	}
+	var err error
 	if len(namespaces) == 0 {
-		fmt.Fprintf(stdout, "No Infisical resources in %s.\n", where)
+		_, err = fmt.Fprintf(stdout, "No Infisical resources in %s.\n", where)
 	} else {
 		t := table.NewWriter()
-		t.SetOutputMirror(stdout)
 		t.SetStyle(table.StyleLight)
 		t.AppendHeader(table.Row{"NAMESPACE", "RESOURCES", "FAILING", "PENDING", "USES"})
 		for _, n := range namespaces {
 			t.AppendRow(table.Row{n.Name, n.Resources, n.Failing, n.Pending, strings.Join(n.Kinds, ", ")})
 		}
-		t.Render()
+		_, err = fmt.Fprintln(stdout, t.Render())
 	}
+
 	for _, note := range notes {
 		fmt.Fprintln(stderr, xrayDim.Sprint(note))
 	}
 	if len(namespaces) > 0 && !opts.silent {
 		fmt.Fprintf(stderr, "To map one of the namespaces in %s, run: infisical kubernetes xray <namespace>\n", util.SanitizeDisplay(where))
 	}
-	return nil
+	return err
 }
 
 var (

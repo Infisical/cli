@@ -382,3 +382,21 @@ func TestXrayNotes(t *testing.T) {
 		t.Fatalf("json notes = %s (%v)", out, err)
 	}
 }
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+// A failed write to stdout must fail the command, even when there's nothing to list.
+func TestXrayNamespaceListWriteError(t *testing.T) {
+	for _, lists := range []map[string]string{{}, xrayFixture(time.Now())} {
+		opts, err := parseXrayArgs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		if _, err := runXray(context.Background(), &fakeXrayReader{lists: lists}, opts, failingWriter{}, &stderr); err == nil || !strings.Contains(err.Error(), "broken pipe") {
+			t.Fatalf("err = %v", err)
+		}
+	}
+}

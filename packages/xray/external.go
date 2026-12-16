@@ -611,6 +611,9 @@ func link(all []Resource) []Resource {
 			if len(produced[name]) > 0 && !contains(r.Parents, "Secret/"+name) {
 				r.Via = append(r.Via, "Secret "+name)
 				r.Parents = append(r.Parents, "Secret/"+name)
+				for _, w := range produced[name] {
+					addSources(r, all[w])
+				}
 			}
 		}
 		for _, name := range r.tplConfigMaps {

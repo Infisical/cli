@@ -113,13 +113,19 @@ func TestPushSecretAndTemplateInputsAreEdges(t *testing.T) {
 					map[string]any{"configMap": map[string]any{"name": "app-settings"}},
 				}}}}})},
 		"InfisicalStaticSecret": {{"metadata": map[string]any{"namespace": "api", "name": "backend"},
-			"spec": map[string]any{"targets": []any{map[string]any{"name": "backend-env"}}}}},
+			"spec": map[string]any{"sources": []any{map[string]any{"projectSlug": "payments", "environmentSlug": "prod", "secretPath": "/backend"}},
+				"targets": []any{map[string]any{"name": "backend-env"}}}}},
 	}}
 	res, err := Fetch(t.Context(), f, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	g := Build(res.Resources, Inputs{Namespace: "api", Now: time.Now()})
+	for _, r := range res.Resources {
+		if r.Name == "config" && len(r.Sources) < 2 {
+			t.Errorf("ExternalSecret config lacks the template Secret's Infisical source: %+v", r.Sources)
+		}
+	}
 	for _, e := range [][2]string{
 		{"Secret/api/jwt-keypair", "PushSecret.external-secrets.io/api/push-jwt"},
 		{"Secret/api/backend-env", "ExternalSecret.external-secrets.io/api/config"},
