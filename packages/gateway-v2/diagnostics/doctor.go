@@ -357,7 +357,8 @@ func checkAPI(ctx context.Context, apiURL *url.URL) (c Check, skew *time.Duratio
 
 	client, err := util.GetRestyClientWithPolicy(util.RetryPolicy{})
 	if err != nil {
-		return failed(c, err, hopAPI, apiURL.Host), nil
+		// The parse error quotes the whole variable, header values included.
+		return failed(c, errors.New("invalid INFISICAL_CUSTOM_HEADERS configuration"), hopAPI, apiURL.Host), nil
 	}
 	client.SetTimeout(2 * checkTimeout)
 
