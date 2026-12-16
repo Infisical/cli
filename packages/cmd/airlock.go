@@ -60,10 +60,14 @@ after that, so an open port means Airlock is ready. It writes one JSON line for 
 Airlock changes nothing on the machine. For a workload to use it:
   - Point the workload's DNS resolver at Airlock. When Airlock's own machine uses Airlock as its
     resolver, set dns.upstream.
-  - Make the workload trust the certificate in tls.caCert. Airlock decrypts the hosts that a mapping or
-    an allowedHosts rule names, and it creates the two tls files when neither exists.
+  - Make the workload trust the certificate in tls.caCert. Airlock decrypts every allowed host, except
+    the hosts in allowedHosts.passthrough, and it creates the two tls files when neither exists.
 
 Limits:
+  - A host in allowedHosts.passthrough is not decrypted, so Airlock sees only the server name of the
+    connection. On a server that holds many sites, such as a CDN or object storage, a workload can send a
+    request for another site of that server through such a connection. Use it only for a client that can't
+    trust the CA or that needs HTTP/2: on a decrypted host, Airlock speaks HTTP/1.1 only.
   - Airlock does not stop traffic that goes around it. A workload that connects to an IP address, or that
     uses another resolver, is not checked. A firewall or the network layout must close that traffic.
   - Every request that reaches the proxy gets the secrets that the config maps to it. Keep dns.proxyIp out of

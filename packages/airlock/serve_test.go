@@ -27,7 +27,7 @@ func TestStartUsesTheUpstreamDNSServer(t *testing.T) {
 	previous := net.DefaultResolver
 	t.Cleanup(func() { net.DefaultResolver = previous })
 	upstream := net.JoinHostPort("127.0.0.1", serveDNS(t, "127.0.0.1:0"))
-	cfg, err := ParseConfig([]byte("version: 1\ndns:\n  proxyIp: 127.0.0.1\n  upstream: " + upstream + "\nallowedHosts:\n  domains: [example.com]\n"))
+	cfg, err := ParseConfig([]byte("version: 1\ndns:\n  proxyIp: 127.0.0.1\n  upstream: " + upstream + "\nallowedHosts:\n  passthrough: [example.com]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,10 +273,11 @@ func TestStartSetsTheSecret(t *testing.T) {
 	}
 }
 
-// With no secrets block there is no login, and with no rule there is nothing to decrypt and no CA.
+// With no secrets block there is no login, and with only passthrough hosts there is nothing to decrypt and
+// no CA.
 func TestStartWithTheAllowlistOnly(t *testing.T) {
 	s := startAirlock(t, func(yaml string) string {
-		return strings.SplitAfter(yaml, "proxyIp: 127.0.0.1\n")[0] + "allowedHosts:\n  domains: [" + testHost + "]\n"
+		return strings.SplitAfter(yaml, "proxyIp: 127.0.0.1\n")[0] + "allowedHosts:\n  passthrough: [" + testHost + "]\n"
 	})
 	if s.err != nil {
 		t.Fatal(s.err)
@@ -352,7 +353,7 @@ func TestStartClosesItsPortsWhenOneIsTaken(t *testing.T) {
 	free.Close()
 
 	// The HTTPS port opens first. When a later port is taken, it must close again.
-	cfg, err := ParseConfig([]byte("version: 1\ndns:\n  proxyIp: 127.0.0.1\nallowedHosts:\n  domains: [example.com]\n"))
+	cfg, err := ParseConfig([]byte("version: 1\ndns:\n  proxyIp: 127.0.0.1\nallowedHosts:\n  passthrough: [example.com]\n"))
 	if err != nil {
 		t.Fatal(err)
 	}

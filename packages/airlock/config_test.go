@@ -76,6 +76,11 @@ func TestParseConfig(t *testing.T) {
 	if got, want := cfg.Addresses(), (Addresses{DNS: "127.0.0.1:53", HTTP: "127.0.0.1:80", HTTPS: "127.0.0.1:443"}); got != want {
 		t.Errorf("addresses = %+v, want %+v", got, want)
 	}
+	// A passthrough line under a wider domain line is the stated exception, not a conflict.
+	exception := change(t, "  domains:\n", "  passthrough: [pipelines.actions.githubusercontent.com]\n  domains:\n")
+	if cfg, err := ParseConfig([]byte(exception)); err != nil || len(cfg.AllowedHosts.Passthrough) != 1 {
+		t.Errorf("a passthrough host under a domain wildcard: %v", err)
+	}
 	for _, upstream := range []string{"10.0.0.2:53", "127.0.0.53:5353", `"[fd00::2]:53"`} {
 		if _, err := ParseConfig([]byte(change(t, "  proxyIp: 127.0.0.1\n", "  proxyIp: 127.0.0.1\n  upstream: "+upstream+"\n"))); err != nil {
 			t.Errorf("dns.upstream %s: %v", upstream, err)
@@ -102,13 +107,17 @@ func TestParseConfig(t *testing.T) {
 }
 
 // A config with no secrets block only applies the allowlist. It has no login, so it names no Infisical host
-// to keep closed, and the cloud host is an ordinary host. With no rule either, it decrypts nothing and needs
-// no CA.
+// to keep closed, and the cloud host is an ordinary host. With only passthrough hosts, it decrypts nothing and
+// needs no CA.
 func TestParseConfigWithoutSecrets(t *testing.T) {
 	const head = "version: 1\ndns:\n  proxyIp: 127.0.0.1\n"
-	cfg, err := ParseConfig([]byte(head + "allowedHosts:\n  warn: true\n  domains: [example.com, app.infisical.com]\n"))
+	cfg, err := ParseConfig([]byte(head + "allowedHosts:\n  warn: true\n  passthrough: [example.com, app.infisical.com]\n"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	// An open domain is decrypted, so it needs the CA.
+	if _, err := ParseConfig([]byte(head + "allowedHosts:\n  domains: [example.com]\n")); err == nil || !strings.Contains(err.Error(), "tls.caCert and tls.caKey are required") {
+		t.Errorf("a domain with no CA: error = %v", err)
 	}
 	if cfg.Secrets != nil || len(cfg.secretRefs()) != 0 || cfg.intercepts() || !cfg.AllowedHosts.Warn {
 		t.Errorf("config = %+v", cfg)
@@ -173,6 +182,12 @@ func TestParseConfigRejects(t *testing.T) {
 		"a CA key with no CA":     {"  caCert: /etc/airlock/ca.crt\n", "", "tls.caCert and tls.caKey must be set together"},
 		"a mapping and no CA":     {"tls:\n  caCert: /etc/airlock/ca.crt\n  caKey: /etc/airlock/ca.key\n", "", "tls.caCert and tls.caKey are required"},
 		"a token as its variable": {"env: INFISICAL_JWT", "env: eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl", "secrets.infisical.auth.oidc.jwt.env must be"},
+
+		"a domain in passthrough too": {"  domains:\n", "  passthrough: [\"*.actions.githubusercontent.com\"]\n  domains:\n", "allowedHosts.domains[0] is also covered by allowedHosts.passthrough"},
+		"a domain under passthrough":  {"  domains:\n    - \"*.actions.githubusercontent.com\"\n", "  passthrough: [\"*.githubusercontent.com\"]\n  domains:\n    - objects.githubusercontent.com\n", "allowedHosts.domains[0] is also covered by allowedHosts.passthrough"},
+		"a rule host in passthrough":  {"  domains:\n", "  passthrough: [GitHub.com]\n  domains:\n", "allowedHosts.rules[0].domain is also in allowedHosts.passthrough"},
+		"a mapping in passthrough":    {"  domains:\n", "  passthrough: [auth.docker.io]\n  domains:\n", "secrets.mappings[0].rules[0].domain is also in allowedHosts.passthrough"},
+		"a passthrough with a path":   {"  domains:\n", "  passthrough: [example.com/x]\n  domains:\n", "allowedHosts.passthrough[0] has a path"},
 
 		"a rule with no limit":        {"      paths: [\"/Infisical/*\"]\n", "", "allowedHosts.rules[0] needs methods or paths"},
 		"a domain with a rule":        {`"*.actions.githubusercontent.com"`, "github.com", "allowedHosts.rules[0].domain is also in allowedHosts.domains"},
@@ -267,6 +282,7 @@ func TestConfigErrorsNeverRepeatContent(t *testing.T) {
 		"a literal as the DNS address":   {"  proxyIp: 127.0.0.1\n", func(p string) string { return "  proxyIp: 127.0.0.1\n  listen: \"" + p + "\"\n" }, "dns.listen"},
 		"a literal as the DNS server":    {"  proxyIp: 127.0.0.1\n", func(p string) string { return "  proxyIp: 127.0.0.1\n  upstream: \"" + p + "\"\n" }, "dns.upstream"},
 		"a literal after the token name": {"env: INFISICAL_JWT", func(p string) string { return `env: "INFISICAL_JWT ` + p + `"` }, "secrets.infisical.auth.oidc.jwt.env"},
+		"a literal as a passthrough":     {"  domains:\n", func(p string) string { return "  passthrough: [\"user:" + p + "@github.com\"]\n  domains:\n" }, "allowedHosts.passthrough[0]"},
 		"a literal as a key":             {"allowedHosts:", func(p string) string { return `"` + p + `":` }, "line 8: unknown key"},
 		"broken YAML":                    {"version: 1", func(p string) string { return "version: [" + p }, "not valid YAML"},
 	}
@@ -371,6 +387,7 @@ func TestConfigNeverOpensTheInfisicalHost(t *testing.T) {
 		"a wildcard over it":     {wildcard, `"*.infisical.com"`},
 		"in another letter case": {wildcard, "APP.Infisical.com"},
 		"as a rule":              {"domain: github.com", "domain: app.infisical.com"},
+		"as a passthrough host":  {"  domains:\n", "  passthrough: [\"*.infisical.com\"]\n  domains:\n"},
 		"as a rule of a mapping": {"domain: auth.docker.io", "domain: app.infisical.com"},
 		"a self-hosted domain":   selfHosted("https://secrets.example.com", "secrets.example.com"),
 		// The same host written in another form: the proxy compares names in lower case, with no trailing

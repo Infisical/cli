@@ -69,9 +69,14 @@ func (c *Config) Addresses() Addresses {
 }
 
 type AllowedHosts struct {
-	Warn    bool          `yaml:"warn"`
-	Domains []string      `yaml:"domains"`
-	Rules   []RequestRule `yaml:"rules"`
+	Warn bool `yaml:"warn"`
+	// Domains are open on every path, and decrypted: only then can Airlock see that the request is for the
+	// host that the TLS server name names.
+	Domains []string `yaml:"domains"`
+	// Passthrough hosts are open and not decrypted, for a client that can't use Airlock's CA. On a server
+	// that holds many sites, such a connection can carry a request for another site of that server.
+	Passthrough []string      `yaml:"passthrough"`
+	Rules       []RequestRule `yaml:"rules"`
 }
 
 // RequestRule is the one match shape of the config. allowedHosts.rules and a mapping's rules both use it,
@@ -246,12 +251,22 @@ func (c *Config) validate() error {
 		return errors.New("tls.caCert and tls.caKey must be set together")
 	}
 	if c.intercepts() && c.TLS.CACert == "" {
-		return errors.New("tls.caCert and tls.caKey are required: Airlock decrypts the hosts that a mapping or an allowedHosts rule names")
+		return errors.New("tls.caCert and tls.caKey are required: Airlock decrypts every allowed host that is not in allowedHosts.passthrough")
+	}
+	for i, domain := range c.AllowedHosts.Passthrough {
+		if err := validateDomain(domain); err != nil {
+			return fmt.Errorf("allowedHosts.passthrough[%d] %w", i, err)
+		}
 	}
 	plain := map[string]bool{}
 	for i, domain := range c.AllowedHosts.Domains {
 		if err := validateDomain(domain); err != nil {
 			return fmt.Errorf("allowedHosts.domains[%d] %w", i, err)
+		}
+		// A passthrough line wins over a line here, so this host would not be decrypted. Someone who wrote
+		// both expects that it is.
+		if c.passesThrough(domain) {
+			return fmt.Errorf("allowedHosts.domains[%d] is also covered by allowedHosts.passthrough, where it would not be decrypted; remove one of the two", i)
 		}
 		plain[strings.ToLower(domain)] = true
 	}
@@ -267,6 +282,9 @@ func (c *Config) validate() error {
 		// expects one of them to do something else.
 		if plain[strings.ToLower(rule.Domain)] {
 			return fmt.Errorf("%s.domain is also in allowedHosts.domains, where it would open every request; remove one of the two", field)
+		}
+		if c.namedInPassthrough(rule.Domain) {
+			return fmt.Errorf("%s.domain is also in allowedHosts.passthrough, but a rule needs the host decrypted; remove one of the two", field)
 		}
 	}
 	if c.Secrets == nil {
@@ -321,6 +339,11 @@ func (c *Config) validateSecrets() error {
 			return fmt.Errorf("allowedHosts.domains[%d] %s", i, reachesItself)
 		}
 	}
+	for i, domain := range c.AllowedHosts.Passthrough {
+		if opensInfisical(domain) {
+			return fmt.Errorf("allowedHosts.passthrough[%d] %s", i, reachesItself)
+		}
+	}
 	for i, rule := range c.AllowedHosts.Rules {
 		if opensInfisical(rule.Domain) {
 			return fmt.Errorf("allowedHosts.rules[%d].domain %s", i, reachesItself)
@@ -338,6 +361,9 @@ func (c *Config) validateSecrets() error {
 		for j, rule := range mapping.Rules {
 			if opensInfisical(rule.Domain) {
 				return fmt.Errorf("%s.rules[%d].domain %s", field, j, reachesItself)
+			}
+			if c.namedInPassthrough(rule.Domain) {
+				return fmt.Errorf("%s.rules[%d].domain is also in allowedHosts.passthrough, but a secret is only set on a decrypted request; remove one of the two", field, j)
 			}
 			// Several mappings can set different headers on one request. Two that set the same header on the
 			// same requests can't both apply, so that is a mistake in the config.
@@ -373,7 +399,30 @@ func (c *Config) infisicalHost() (string, error) {
 
 // intercepts reports whether Airlock decrypts any connection, which makes clients need its CA.
 func (c *Config) intercepts() bool {
-	return c.Secrets != nil || len(c.AllowedHosts.Rules) > 0
+	return c.Secrets != nil || len(c.AllowedHosts.Rules) > 0 || len(c.AllowedHosts.Domains) > 0
+}
+
+func (c *Config) namedInPassthrough(domain string) bool {
+	for _, line := range c.AllowedHosts.Passthrough {
+		if strings.EqualFold(line, domain) {
+			return true
+		}
+	}
+	return false
+}
+
+// passesThrough reports whether allowedHosts.passthrough covers a line of allowedHosts.domains: the same
+// line, or a wildcard over a name.
+func (c *Config) passesThrough(domain string) bool {
+	if c.namedInPassthrough(domain) {
+		return true
+	}
+	for _, line := range c.AllowedHosts.Passthrough {
+		if pattern, ok := agentproxy.ParseHostPattern(line); ok && !strings.HasPrefix(domain, "*") && pattern.MatchHost(strings.ToLower(domain), "") {
+			return true
+		}
+	}
+	return false
 }
 
 // validHostName accepts what a DNS name or an IPv4 address can hold. A server name comes from the workload, and

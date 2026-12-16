@@ -34,6 +34,8 @@ tls:
   caCert: %s
   caKey: %s
 allowedHosts:
+  passthrough:
+    - example.org
   domains:
     - example.com
     - registry-1.docker.io
@@ -166,13 +168,12 @@ func TestAirlockIntegration(t *testing.T) {
 		t.Errorf("start output %q, logins %d, want %d", airlock.stderr.String(), m.logins.Load(), wantLogins)
 	}
 
-	// The CA is the other thing that Airlock leaves to its operator.
-	if secrets {
-		sh(t, "cp "+files.CACert+" /usr/local/share/ca-certificates/infisical-airlock.crt && update-ca-certificates")
-	} else if _, err := os.Stat(files.CACert); err == nil {
-		t.Error("Airlock made a CA for a config that decrypts no host")
-	}
-	if docker && os.Getenv("AIRLOCK_TEST_DOCKER_AUTH") == "1" {
+	// The CA is the other thing that Airlock leaves to its operator. A copy of the public CAs from before
+	// stands for a client that does not trust Airlock.
+	const publicCAs = "/tmp/public-cas.crt"
+	sh(t, "cp /etc/ssl/certs/ca-certificates.crt "+publicCAs)
+	sh(t, "cp "+files.CACert+" /usr/local/share/ca-certificates/infisical-airlock.crt && update-ca-certificates")
+	if docker {
 		// The Docker daemon reads the system CAs once, so it needs a restart to trust Airlock's.
 		sh(t, `kill "$(cat /var/run/docker.pid)"; while [ -e /var/run/docker.pid ]; do sleep 0.2; done
 			(dockerd >/var/log/dockerd.log 2>&1 &); for i in $(seq 1 60); do docker info >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1`)
@@ -202,6 +203,18 @@ func TestAirlockIntegration(t *testing.T) {
 	}
 	if got := status("http://www.wikipedia.org/"); got != "403" {
 		t.Errorf("plain HTTP to a closed host returned %q, want 403", got)
+	}
+	// An open domain is decrypted: a client that trusts only the public CAs refuses the certificate. So
+	// Airlock sees the Host header, and refuses a request for another site inside that connection.
+	if out, err := curl("--cacert", publicCAs, "--capath", "/nonexistent", "https://example.com/"); err == nil {
+		t.Errorf("a client that does not trust Airlock reached a decrypted domain: %.80s", out)
+	}
+	if got := status("-H", "Host: example.org", "https://example.com/"); got != "421" {
+		t.Errorf("a request for another site in a connection for example.com returned %q, want 421", got)
+	}
+	// A passthrough host is copied as it is, so that client gets the host's own certificate.
+	if out, err := curl("--cacert", publicCAs, "--capath", "/nonexistent", "https://example.org/"); err != nil || !strings.Contains(out, "Example Domain") {
+		t.Errorf("a passthrough host failed for a client that does not trust Airlock: %v: %.200s", err, out)
 	}
 	// A false server name sent straight to Airlock's address reaches the real host of that name.
 	if out, err := curl("--resolve", "example.com:443:"+proxyIP, "https://example.com/"); err != nil || !strings.Contains(out, "Example Domain") {

@@ -201,9 +201,9 @@ func asIs(ref string, headers []string, rules ...RequestRule) Mapping {
 	return Mapping{Source: Sources{{Name: "value", Ref: ref}}, Replace: &Replace{Headers: headers}, Rules: rules}
 }
 
-func TestOpenHostIsCopiedNotIntercepted(t *testing.T) {
+func TestPassthroughHostIsCopiedNotDecrypted(t *testing.T) {
 	cfg := baseConfig()
-	cfg.AllowedHosts.Domains = []string{testHost}
+	cfg.AllowedHosts.Passthrough = []string{testHost}
 	h := newHarness(t, cfg, nil)
 
 	// The client trusts only the upstream's certificate, so success proves Airlock did not terminate TLS.
@@ -214,8 +214,62 @@ func TestOpenHostIsCopiedNotIntercepted(t *testing.T) {
 	if dialed := <-h.dialed; dialed != testHost+":443" {
 		t.Errorf("Airlock dialed %q, want the host by name", dialed)
 	}
-	if !strings.Contains(h.log.String(), `"action":"allow"`) {
-		t.Errorf("no allow line in the log: %s", h.log.String())
+	if !strings.Contains(h.log.String(), `"action":"allow"`) || !strings.Contains(h.log.String(), `"rule":"allowedHosts.passthrough[0]"`) {
+		t.Errorf("no allow line for the passthrough line in the log: %s", h.log.String())
+	}
+}
+
+// An open domain is decrypted. Inside a connection that Airlock only copies, a client can name another site
+// in the Host header, and a server that holds many sites would serve it.
+func TestOpenDomainIsDecrypted(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AllowedHosts.Domains = []string{testHost}
+	h := newHarness(t, cfg, nil)
+
+	if _, _, err := h.get(h.client(false), "https://"+testHost+"/a"); err == nil {
+		t.Fatal("a client that trusts only the host's own certificate connected: the domain was not decrypted")
+	}
+	if status, body, err := h.get(h.client(true), "https://"+testHost+"/a"); err != nil || status != 200 || !strings.Contains(body, "path=/a") {
+		t.Fatalf("status %d, body %q, err %v", status, body, err)
+	}
+	if !strings.Contains(h.log.String(), `"rule":"allowedHosts.domains[0]"`) {
+		t.Errorf("no allow line for the domain in the log: %s", h.log.String())
+	}
+	if status := h.raw("GET /private HTTP/1.1\r\nHost: restricted.example\r\n\r\n"); status != http.StatusMisdirectedRequest {
+		t.Errorf("a request for another site in a connection for %s returned %d, want 421", testHost, status)
+	}
+}
+
+// A passthrough line is the stated exception to a wider domain line. But a rule and a mapping decide by the
+// request, so their hosts are decrypted also when a passthrough line covers them.
+func TestPassthroughAndTheOtherLines(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AllowedHosts.Domains = []string{"*.com"}
+	cfg.AllowedHosts.Passthrough = []string{testHost}
+	h := newHarness(t, cfg, nil)
+	if status, _, err := h.get(h.client(false), "https://"+testHost+"/a"); err != nil || status != 200 {
+		t.Errorf("a passthrough host under a domain wildcard was decrypted: status %d, err %v", status, err)
+	}
+
+	cfg, secrets := secretConfig()
+	cfg.AllowedHosts.Passthrough = []string{"*.com"}
+	h = newHarness(t, cfg, secrets)
+	if _, _, err := h.get(h.client(false), "https://"+testHost+"/token"); err == nil {
+		t.Error("the host of a mapping was copied and not decrypted, because a passthrough wildcard covers it")
+	}
+	if status, body, _ := h.get(h.client(true), "https://"+testHost+"/token"); status != 200 || !strings.Contains(body, `auth="Bearer s3cret"`) {
+		t.Errorf("the mapping did not set its secret: status %d, body %q", status, body)
+	}
+
+	cfg = baseConfig()
+	cfg.AllowedHosts.Passthrough = []string{"*.com"}
+	cfg.AllowedHosts.Rules = []RequestRule{on(testHost, "/open")}
+	h = newHarness(t, cfg, nil)
+	if _, _, err := h.get(h.client(false), "https://"+testHost+"/closed"); err == nil {
+		t.Error("the host of a rule was copied and not decrypted, because a passthrough wildcard covers it")
+	}
+	if status, _, _ := h.get(h.client(true), "https://"+testHost+"/closed"); status != 403 {
+		t.Errorf("a path outside the rule returned %d, want 403", status)
 	}
 }
 

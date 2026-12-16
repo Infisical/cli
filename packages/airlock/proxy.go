@@ -55,8 +55,8 @@ func (l *eventLog) write(e event) {
 	_ = json.NewEncoder(l.w).Encode(e)
 }
 
-// rule is one compiled line of the config: an entry of allowedHosts.domains, of allowedHosts.rules, or a rule
-// of a mapping.
+// rule is one compiled line of the config: an entry of allowedHosts.domains, of allowedHosts.passthrough, of
+// allowedHosts.rules, or a rule of a mapping.
 type rule struct {
 	name    string // where the config has it, for the log
 	host    agentproxy.HostPattern
@@ -64,8 +64,10 @@ type rule struct {
 	paths   []string        // prefixes that end on a segment boundary; empty: every path
 	// From allowedHosts.rules. When one names a host, only such rules open that host: the stricter line wins
 	// over allowedHosts.domains and over a mapping.
-	limit   bool
-	mapping *mapping // set for a rule of a mapping; nil: the rule only opens
+	limit bool
+	// From allowedHosts.passthrough: the host is not decrypted, unless a limit or a mapping also names it.
+	passthrough bool
+	mapping     *mapping // set for a rule of a mapping; nil: the rule only opens
 }
 
 type mapping struct {
@@ -182,6 +184,11 @@ func NewServer(cfg *Config, secrets map[string]string, ca *certAuthority, dial D
 	for i, r := range cfg.AllowedHosts.Rules {
 		s.rules = append(s.rules, newRule(fmt.Sprintf("allowedHosts.rules[%d]", i), r, true, nil))
 	}
+	for i, domain := range cfg.AllowedHosts.Passthrough {
+		r := newRule(fmt.Sprintf("allowedHosts.passthrough[%d]", i), RequestRule{Domain: domain}, false, nil)
+		r.passthrough = true
+		s.rules = append(s.rules, r)
+	}
 	for i, domain := range cfg.AllowedHosts.Domains {
 		s.rules = append(s.rules, newRule(fmt.Sprintf("allowedHosts.domains[%d]", i), RequestRule{Domain: domain}, false, nil))
 	}
@@ -275,27 +282,30 @@ func (s *Server) handleTLS(conn net.Conn) {
 		conn.Close()
 		return
 	}
-	// A host with a limit or a mapping is decrypted, because the request decides. A host that only
-	// allowedHosts.domains names is not.
-	var intercept bool
-	var plain *rule
+	// An open host is decrypted: inside the connection, a client can ask for another site than the server
+	// name says, and many servers hold more than one site. Only a host that allowedHosts.passthrough names
+	// is copied as it is, and only when no limit and no mapping names it too: those decide by the request.
+	var open, strict bool
+	var passthrough *rule
 	for _, r := range s.hostRules(host) {
-		if r.limit || r.mapping != nil {
-			intercept = true
-		} else if plain == nil {
-			plain = r
+		open = true
+		switch {
+		case r.limit || r.mapping != nil:
+			strict = true
+		case r.passthrough && passthrough == nil:
+			passthrough = r
 		}
 	}
 	switch {
-	case intercept:
+	case open && (strict || passthrough == nil):
 		replay := &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(hello), conn)}
 		s.intercepted <- tls.Server(replay, &tls.Config{
 			MinVersion:     tls.VersionTLS12,
 			NextProtos:     []string{"http/1.1"},
 			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.ca.leaf(host) },
 		})
-	case plain != nil:
-		s.log.write(event{Action: actionAllow, Host: host, Port: "443", Rule: plain.name})
+	case passthrough != nil:
+		s.log.write(event{Action: actionAllow, Host: host, Port: "443", Rule: passthrough.name})
 		s.splice(conn, hello, host)
 	case s.warn && host != s.infisicalHost:
 		s.log.write(event{Action: actionWarn, Host: host, Port: "443"})

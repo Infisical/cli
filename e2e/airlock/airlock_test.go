@@ -277,12 +277,12 @@ func TestAirlock_StopsWhenASecretIsMissing(t *testing.T) {
 }
 
 // A config with no secrets block only applies the allowlist. It gets no token and no Infisical is set up for
-// this test, so a login attempt would fail the start.
+// this test, so a login attempt would fail the start. Its one host is a passthrough host, so it needs no CA.
 func TestAirlock_AllowlistOnlyNeedsNoLogin(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	running, err := startAirlock(t, ctx, "version: 1\ndns:\n  proxyIp: 127.0.0.1\nallowedHosts:\n  domains: ["+echoHost+"]\n", "")
+	running, err := startAirlock(t, ctx, "version: 1\ndns:\n  proxyIp: 127.0.0.1\nallowedHosts:\n  passthrough: ["+echoHost+"]\n", "")
 	require.NoError(t, err, "Airlock did not start")
 
 	// The client trusts only the public CAs, so success proves Airlock did not decrypt the connection.
