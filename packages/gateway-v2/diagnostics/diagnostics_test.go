@@ -401,3 +401,17 @@ func TestDoctorRunningGatewayChecks(t *testing.T) {
 		t.Errorf("a named gateway that is not running should fail: %+v", missing.Checks[0])
 	}
 }
+
+func TestRenderDoctorDropsControlCharacters(t *testing.T) {
+	out := RenderDoctor(DoctorReport{Checks: []Check{{Name: "Relay SSH handshake", Result: CheckPass, Detail: "SSH-2.0-x\x1b]52;c;ZXZpbA==\x07"}}})
+	if strings.ContainsAny(out, "\x1b\x07") {
+		t.Fatalf("control characters reached the terminal: %q", out)
+	}
+}
+
+func TestScrubStripsQueriesFromURLsInText(t *testing.T) {
+	in := "Proxying GET /o to https://storage.googleapis.com/b/o?X-Goog-Signature=abc123&X-Goog-Expires=900 now"
+	if got := Scrub(in); got != "Proxying GET /o to https://storage.googleapis.com/b/o?[REDACTED] now" {
+		t.Fatalf("Scrub = %q", got)
+	}
+}

@@ -113,11 +113,11 @@ func RenderDoctor(report DoctorReport) string {
 	for _, c := range report.Checks {
 		fmt.Fprintf(&b, "[%s] %s", symbols[c.Result], c.Name)
 		if c.Detail != "" {
-			fmt.Fprintf(&b, ": %s", c.Detail)
+			fmt.Fprintf(&b, ": %s", printable(c.Detail))
 		}
 		b.WriteString("\n")
 		if c.Hint != "" && c.Result != CheckPass {
-			fmt.Fprintf(&b, "       %s\n", c.Hint)
+			fmt.Fprintf(&b, "       %s\n", printable(c.Hint))
 		}
 	}
 	summary := report.summarize()
@@ -139,4 +139,14 @@ func DefaultBundleName(gatewayName string) string {
 
 func CreateBundleFile(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+}
+
+// Details quote what a relay or proxy sent, which could hold terminal escape sequences.
+func printable(text string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return '?'
+		}
+		return r
+	}, text)
 }

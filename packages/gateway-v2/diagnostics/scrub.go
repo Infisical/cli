@@ -21,6 +21,7 @@ var scrubRules = []struct {
 	{regexp.MustCompile(`st\.[A-Za-z0-9]+\.[A-Za-z0-9]+\.[A-Za-z0-9]+`), redacted},
 	{regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=\-]{8,}`), "${1} " + redacted},
 	{regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s:@"]+:[^/\s@"]+@`), "${1}" + redacted + "@"},
+	{regexp.MustCompile(`(\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s?#"]*)[?#][^\s"]*`), "${1}?" + redacted},
 	{regexp.MustCompile(`(?i)(\bpassword\s+)'(?:[^']|'')*'`), "${1}'" + redacted + "'"},
 	{regexp.MustCompile(`(?i)\b([A-Za-z_\-]*(?:secret|password|passwd|passphrase|pwd|token|api[_-]?key|access[_-]?key|private[_-]?key|pin|jwt|credentials?|cookie))(\\?"?\s*[:=]\s*\\?"?)[^\s"\\&,;]+`), "${1}${2}" + redacted},
 }
