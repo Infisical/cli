@@ -1,6 +1,7 @@
 package snowflake
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
@@ -92,15 +93,20 @@ func statementReadsListedTable(statement masking.SQLStatement, rules *masking.Co
 	if readsUnnamedTable(statement) {
 		return true
 	}
-	for _, reference := range statement.References() {
-		last := reference.Parts[len(reference.Parts)-1]
-		if reference.Call {
-			if snowflakeDynamicReadFunctions[strings.ToLower(last.Text)] {
-				return true
-			}
-			continue
+	references := statement.References()
+	for _, reference := range references {
+		if reference.Call && snowflakeDynamicReadFunctions[strings.ToLower(reference.Parts[len(reference.Parts)-1].Text)] {
+			return true
 		}
-		if len(reference.Parts) == 1 && !last.Quoted && snowflakeReservedKeywords[last.Text] {
+	}
+	// Any other statement reads a table through FROM, so without one its names are aliases, columns and keywords, as
+	// in SELECT 1 AS ok, which a rule with a * in its table name would otherwise match.
+	if !slices.ContainsFunc(statement, func(token masking.SQLToken) bool { return isWord(token, "from") }) {
+		return false
+	}
+	for _, reference := range references {
+		last := reference.Parts[len(reference.Parts)-1]
+		if reference.Call || (len(reference.Parts) == 1 && !last.Quoted && snowflakeReservedKeywords[last.Text]) {
 			continue
 		}
 		name := make([]string, len(reference.Parts))

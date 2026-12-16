@@ -52,7 +52,14 @@ func TestReadsListedTableCountsAnyTableAWildcardRuleCanMatch(t *testing.T) {
 	if !readsListedTable("SELECT COUNT(*) FROM orders", rules) {
 		t.Error("a table the rule's pattern matches didn't count")
 	}
-	for _, statement := range []string{"SELECT 1", "SELECT CURRENT_DATE", "SELECT CURRENT_TIMESTAMP()"} {
+	for _, statement := range []string{
+		"SELECT 1",
+		"SELECT CURRENT_DATE",
+		"SELECT CURRENT_TIMESTAMP()",
+		"SELECT 1 AS ok",
+		"SELECT CURRENT_VERSION() version",
+		"SELECT DATEADD(day, -1, CURRENT_DATE()) AS yesterday",
+	} {
 		if readsListedTable(statement, rules) {
 			t.Errorf("%s: a statement naming no table counted", statement)
 		}
