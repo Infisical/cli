@@ -104,7 +104,8 @@ type airlockProcess struct {
 	exited         chan error
 }
 
-func startAirlockProcess(t *testing.T, config string) *airlockProcess {
+// Each extra value is an argument when it starts with "--", and a variable for the process when it does not.
+func startAirlockProcess(t *testing.T, config string, extra ...string) *airlockProcess {
 	t.Helper()
 	configFile := filepath.Join(t.TempDir(), "airlock.yaml")
 	if err := os.WriteFile(configFile, []byte(config), 0o600); err != nil {
@@ -113,6 +114,13 @@ func startAirlockProcess(t *testing.T, config string) *airlockProcess {
 	p := &airlockProcess{exited: make(chan error, 1)}
 	p.cmd = exec.Command("infisical", "airlock", "start", "--config", configFile, "--telemetry=false")
 	p.cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), startJWTVariable + "=start-jwt"}
+	for _, value := range extra {
+		if strings.HasPrefix(value, "--") {
+			p.cmd.Args = append(p.cmd.Args, value)
+		} else {
+			p.cmd.Env = append(p.cmd.Env, value)
+		}
+	}
 	p.cmd.Stdout, p.cmd.Stderr = &p.stdout, &p.stderr
 	if err := p.cmd.Start(); err != nil {
 		t.Fatalf("the integration test needs the infisical binary in PATH: %v", err)
@@ -168,6 +176,51 @@ func TestAirlockStopsDuringTheStart(t *testing.T) {
 	}
 }
 
+// Airlock takes the Infisical server from its config only. A flag or a variable that names another server
+// must stop the start: with no error, the token would go to a server that the operator did not mean.
+func TestAirlockRefusesAnotherServer(t *testing.T) {
+	requireThrowawayMachine(t)
+	if allowlistOnly() {
+		t.Skip("a config with no secrets block has no Infisical server")
+	}
+	m := startInfisicalMock(t)
+	config := integrationConfig("127.0.0.1", m.url, caFiles(t.TempDir()))
+	for name, extra := range map[string]string{
+		"the flag":            "--domain=https://other.example.com",
+		"INFISICAL_DOMAIN":    "INFISICAL_DOMAIN=https://other.example.com",
+		"INFISICAL_API_URL":   "INFISICAL_API_URL=https://other.example.com/api",
+		"the default by name": "--domain=https://app.infisical.com",
+	} {
+		airlock := startAirlockProcess(t, config, extra)
+		select {
+		case err := <-airlock.exited:
+			if err == nil || !strings.Contains(airlock.stderr.String(), "names another Infisical server") {
+				t.Errorf("%s: exit %v, output %q", name, err, airlock.stderr.String())
+			}
+		case <-time.After(30 * time.Second):
+			t.Errorf("%s: Airlock started with another server named", name)
+		}
+	}
+	if got := m.logins.Load(); got != 0 {
+		t.Errorf("%d logins, want none before the check", got)
+	}
+
+	// The same server in the variable and in the config is no conflict.
+	airlock := startAirlockProcess(t, config, "INFISICAL_DOMAIN="+m.url+"/")
+	for deadline := time.Now().Add(30 * time.Second); m.logins.Load() == 0; time.Sleep(50 * time.Millisecond) {
+		select {
+		case err := <-airlock.exited:
+			t.Fatalf("Airlock stopped with the same server in the variable: %v\n%s", err, airlock.stderr.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Airlock did not log in\n%s", airlock.stderr.String())
+		}
+	}
+	_ = airlock.cmd.Process.Kill()
+	<-airlock.exited
+}
+
 func TestAirlockIntegration(t *testing.T) {
 	requireThrowawayMachine(t)
 	docker, secrets := os.Getenv("AIRLOCK_TEST_DOCKER") == "1", !allowlistOnly()
@@ -187,7 +240,8 @@ func TestAirlockIntegration(t *testing.T) {
 	}
 	airlock := startAirlockProcess(t, config)
 
-	// An open port means that Airlock is ready.
+	// An open port 443 means that Airlock is ready. The line that it prints counts every line of
+	// allowedHosts, the passthrough host too.
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
 		if conn, err := net.DialTimeout("tcp", net.JoinHostPort(proxyIP, "443"), time.Second); err == nil {
 			conn.Close()
@@ -206,7 +260,7 @@ func TestAirlockIntegration(t *testing.T) {
 	if !secrets {
 		wantLogins = 0
 	}
-	if !strings.Contains(airlock.stderr.String(), "Airlock is ready") || m.logins.Load() != wantLogins {
+	if !strings.Contains(airlock.stderr.String(), "Airlock is ready") || !strings.Contains(airlock.stderr.String(), "7 open hosts") || m.logins.Load() != wantLogins {
 		t.Errorf("start output %q, logins %d, want %d", airlock.stderr.String(), m.logins.Load(), wantLogins)
 	}
 

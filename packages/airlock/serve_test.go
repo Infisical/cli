@@ -396,29 +396,45 @@ func TestStartStopsOnAnError(t *testing.T) {
 	}
 }
 
-func TestStartClosesItsPortsWhenOneIsTaken(t *testing.T) {
+// A caller takes an open port 443 as the sign that Airlock is ready. So it opens last, and a start that fails
+// on it leaves no other port open.
+func TestPort443OpensLast(t *testing.T) {
+	var order []string
+	previous := listen
+	listen = func(network, address string) (net.Listener, error) {
+		order = append(order, address)
+		return previous(network, address)
+	}
+	defer func() { listen = previous }()
+
+	cfg, err := ParseConfig([]byte("version: 1\ndns:\n  proxyIp: 127.0.0.1\nallowedHosts:\n  passthrough: [example.com]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	free := func() string {
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+		return l.Addr().String()
+	}
 	taken, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer taken.Close()
-	free, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	https := free.Addr().String()
-	free.Close()
-
-	// The HTTPS port opens first. When a later port is taken, it must close again.
-	cfg, err := ParseConfig([]byte("version: 1\ndns:\n  proxyIp: 127.0.0.1\nallowedHosts:\n  passthrough: [example.com]\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := start(context.Background(), cfg, Addresses{DNS: "127.0.0.1:0", HTTP: taken.Addr().String(), HTTPS: https}, nil, nil, io.Discard); err == nil {
+	addrs := Addresses{DNS: free(), HTTP: free(), HTTPS: taken.Addr().String()}
+	if _, err := start(context.Background(), cfg, addrs, nil, nil, io.Discard); err == nil {
 		t.Fatal("Airlock started on a port that another program holds")
 	}
-	if conn, err := net.DialTimeout("tcp", https, time.Second); err == nil {
-		conn.Close()
-		t.Error("the HTTPS port stayed open after the start failed")
+	if len(order) != 3 || order[2] != addrs.HTTPS {
+		t.Errorf("the ports opened in the order %v, want port 443 (%s) last", order, addrs.HTTPS)
+	}
+	for name, address := range map[string]string{"DNS": addrs.DNS, "HTTP": addrs.HTTP} {
+		if conn, err := net.DialTimeout("tcp", address, time.Second); err == nil {
+			conn.Close()
+			t.Errorf("the %s port stayed open after the start failed", name)
+		}
 	}
 }

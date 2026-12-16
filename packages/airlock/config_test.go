@@ -195,6 +195,7 @@ func TestParseConfigRejects(t *testing.T) {
 		"an empty method list":        {"      paths: [\"/Infisical/*\"]\n", "      methods: []\n", "allowedHosts.rules[0].methods is empty"},
 		"an empty path list":          {`paths: ["/Infisical/*"]`, "paths: []", "allowedHosts.rules[0].paths is empty"},
 		"a method that is no token":   {`paths: ["/Infisical/*"]`, `methods: ["GE T"]`, "allowedHosts.rules[0].methods[0] is not an HTTP method"},
+		"a star as a method":          {`paths: ["/Infisical/*"]`, `methods: ["*"]`, "allowedHosts.rules[0].methods[0] is not an HTTP method; remove the key"},
 		"a method never forwarded":    {`paths: ["/Infisical/*"]`, "methods: [GET, trace]", "allowedHosts.rules[0].methods[1] is a method Airlock never forwards"},
 		"methods as one string":       {`paths: ["/Infisical/*"]`, "methods: POST", "line 13: a key or a value is not valid here"},
 		"a path with no first slash":  {`paths: ["/Infisical/*"]`, "paths: [Infisical]", "allowedHosts.rules[0].paths[0] must start with /"},
@@ -389,6 +390,8 @@ func TestConfigNeverOpensTheInfisicalHost(t *testing.T) {
 		"a wildcard over it":     {wildcard, `"*.infisical.com"`},
 		"in another letter case": {wildcard, "APP.Infisical.com"},
 		"as a rule":              {"domain: github.com", "domain: app.infisical.com"},
+		"by its other name":      {wildcard, "us.infisical.com"},
+		"the other name, as set": selfHosted("https://us.infisical.com", "app.infisical.com"),
 		"as a passthrough host":  {"  domains:\n", "  passthrough: [\"*.infisical.com\"]\n  domains:\n"},
 		"as a rule of a mapping": {"domain: auth.docker.io", "domain: app.infisical.com"},
 		"a self-hosted domain":   selfHosted("https://secrets.example.com", "secrets.example.com"),
@@ -415,6 +418,51 @@ func TestConfigNeverOpensTheInfisicalHost(t *testing.T) {
 	ordinary := strings.NewReplacer(selfHosted("https://secrets.example.com", "app.infisical.com")...).Replace(validConfig)
 	if _, err := ParseConfig([]byte(ordinary)); err != nil {
 		t.Errorf("another host was refused: %v", err)
+	}
+}
+
+// A rule or a mapping wins over a passthrough line, so a passthrough host under their wildcard would be
+// decrypted. Someone who wrote that line expects that it is not.
+func TestPassthroughUnderAWildcardIsRefused(t *testing.T) {
+	passthrough := []string{"  domains:\n", "  passthrough: [api.example.com]\n  domains:\n"}
+	for name, pairs := range map[string][]string{
+		"a rule":    append([]string{"domain: github.com", `domain: "*.example.com"`}, passthrough...),
+		"a mapping": append([]string{"domain: auth.docker.io", `domain: "*.EXAMPLE.com"`}, passthrough...),
+	} {
+		_, err := ParseConfig([]byte(strings.NewReplacer(pairs...).Replace(validConfig)))
+		if err == nil || !strings.Contains(err.Error(), "is also in allowedHosts.passthrough") {
+			t.Errorf("a passthrough host under the wildcard of %s: error = %v", name, err)
+		}
+	}
+	// The other way is the stated exception: a wide passthrough line, and one host of it with a rule.
+	exception := strings.NewReplacer("  domains:\n", "  passthrough: [\"*.github.com\"]\n  domains:\n", "domain: github.com", "domain: api.github.com").Replace(validConfig)
+	if _, err := ParseConfig([]byte(exception)); err != nil {
+		t.Errorf("a rule for one host under a passthrough wildcard was refused: %v", err)
+	}
+}
+
+// A 200 answer is not always a secret: the page of another server, or a secret with no value. As a
+// credential it would be an empty header in place of the workload's own, so it stops the start.
+func TestAnswerThatIsNoSecretStopsTheStart(t *testing.T) {
+	for name, body := range map[string]string{"other JSON": `{"hello":"world"}`, "an empty value": `{"secret":{"secretKey":"X","secretValue":""}}`, "a page": "<html>sign in</html>"} {
+		infisical := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if name != "a page" {
+				w.Header().Set("Content-Type", "application/json")
+			}
+			fmt.Fprint(w, body)
+		}))
+		previous := config.INFISICAL_URL
+		config.INFISICAL_URL = infisical.URL + "/api"
+		cfg, err := ParseConfig([]byte(validConfig))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = fetchSecrets("token", cfg)
+		config.INFISICAL_URL = previous
+		infisical.Close()
+		if err == nil || !strings.Contains(err.Error(), "the secret that secrets.mappings[0].source (line 26) names is empty") {
+			t.Errorf("%s: error = %v, want the start stopped", name, err)
+		}
 	}
 }
 

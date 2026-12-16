@@ -32,5 +32,5 @@ docker run --rm $flags --entrypoint sh -v "$dir:/w:ro" \
     set -eu
     $setup
     cp /w/infisical /w/airlock.test /usr/local/bin/
-    INFISICAL_AIRLOCK_INTEGRATION=1 airlock.test -test.run '^TestAirlock(Integration|StopsDuringTheStart)\$' -test.v
+    INFISICAL_AIRLOCK_INTEGRATION=1 airlock.test -test.run '^TestAirlock(Integration|StopsDuringTheStart|RefusesAnotherServer)\$' -test.v
   "

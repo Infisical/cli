@@ -53,6 +53,9 @@ func upstreamDialer(resolver *net.Resolver) (DialFunc, error) {
 	}, nil
 }
 
+// A variable so that a test can see the order in which the ports open.
+var listen = net.Listen
+
 // A workload can open connections and leave them idle. The limit keeps Airlock inside its descriptor and
 // memory budget; past it, new connections wait, which only slows the workload that caused it.
 const maxConnections = 2048
@@ -105,21 +108,13 @@ func start(ctx context.Context, cfg *Config, addrs Addresses, dial DialFunc, ups
 		server.Close()
 	}
 	listenTCP := func(address string) (net.Listener, error) {
-		l, err := net.Listen("tcp4", address)
+		l, err := listen("tcp4", address)
 		if err != nil {
 			closeAll()
 			return nil, err
 		}
 		open = append(open, l)
 		return netutil.LimitListener(l, maxConnections), nil
-	}
-	tlsListener, err := listenTCP(addrs.HTTPS)
-	if err != nil {
-		return nil, err
-	}
-	httpListener, err := listenTCP(addrs.HTTP)
-	if err != nil {
-		return nil, err
 	}
 	dnsListener, err := listenTCP(addrs.DNS)
 	if err != nil {
@@ -131,6 +126,15 @@ func start(ctx context.Context, cfg *Config, addrs Addresses, dial DialFunc, ups
 		return nil, err
 	}
 	open = append(open, dnsPackets)
+	httpListener, err := listenTCP(addrs.HTTP)
+	if err != nil {
+		return nil, err
+	}
+	// Last: a caller takes an open port 443 as the sign that Airlock is ready, so no port may fail after it.
+	tlsListener, err := listenTCP(addrs.HTTPS)
+	if err != nil {
+		return nil, err
+	}
 
 	failed := make(chan error, 4)
 	go func() { failed <- server.ServeTLS(tlsListener) }()

@@ -52,9 +52,9 @@ func (s *syncBuffer) String() string {
 }
 
 func echo(w http.ResponseWriter, r *http.Request) {
-	fmt.Fprintf(w, "path=%s auth=%q app=%q upgrade=%q connection=%q settings=%q original=%q rewrite=%q method=%s", r.URL.Path, r.Header.Get("Authorization"),
+	fmt.Fprintf(w, "path=%s auth=%q app=%q upgrade=%q connection=%q settings=%q original=%q rewrite=%q method=%s query=%s", r.URL.Path, r.Header.Get("Authorization"),
 		r.Header.Get("X-App-Key"), r.Header.Get("Upgrade"), r.Header.Get("Connection"), r.Header.Get("HTTP2-Settings"),
-		r.Header.Get("X-Original-URL"), r.Header.Get("X-Rewrite-URL"), r.Method)
+		r.Header.Get("X-Original-URL")+r.Header.Get("X_Original_URL"), r.Header.Get("X-Rewrite-URL")+r.Header.Get("X_Rewrite_URL"), r.Method, r.URL.RawQuery)
 }
 
 func newHarness(t *testing.T, cfg *Config, secrets map[string]string) *harness {
@@ -508,7 +508,10 @@ func TestMethodOverrideIsRefused(t *testing.T) {
 		"X-Method-Override":        post("/x", "x-method-override: DELETE\r\n"),
 		"X-HTTP-Method":            post("/x", "X-HTTP-Method: DELETE\r\n"),
 		"an override with no name": post("/x", "X-HTTP-Method-Override:\r\n"),
-		"the query":                post("/x?a=1&_method=DELETE", ""),
+		// Some servers read a name with "_" as the name with "-".
+		"a name with underscores": post("/x", "X_HTTP_Method_Override: DELETE\r\n"),
+		"in lower case too":       post("/x", "x_method_override: DELETE\r\n"),
+		"the query":               post("/x?a=1&_method=DELETE", ""),
 		// A framework may still read a query that Go can't.
 		"a query Go can't parse": post("/x?a=1;_method=DELETE", ""),
 	} {
@@ -627,8 +630,8 @@ func TestFirewallOnlyHasNoInfisicalHost(t *testing.T) {
 	cfg := baseConfig()
 	cfg.AllowedHosts.Warn = true
 	h := newHarness(t, cfg, nil)
-	if h.server.infisicalHost != "" {
-		t.Errorf("infisicalHost = %q, want none", h.server.infisicalHost)
+	if len(h.server.infisicalHosts) != 0 {
+		t.Errorf("infisicalHosts = %q, want none", h.server.infisicalHosts)
 	}
 	if status, _ := h.rawPlain("GET / HTTP/1.1\r\nHost: app.infisical.com\r\n\r\n"); status != 200 {
 		t.Errorf("warn mode with no secrets block: status %d, want 200", status)
@@ -642,6 +645,66 @@ func TestPathOverrideHeadersAreRemoved(t *testing.T) {
 	status, body := h.rawBody("GET /token HTTP/1.1\r\nHost: " + testHost + "\r\nX-Original-URL: /admin\r\nX-Rewrite-URL: /admin\r\n\r\n")
 	if status != 200 || !strings.Contains(body, `original="" rewrite=""`) {
 		t.Errorf("status %d, body %q, want both headers removed", status, body)
+	}
+	// Some servers read a name with "_" as the name with "-".
+	status, body = h.rawBody("GET /token HTTP/1.1\r\nHost: " + testHost + "\r\nX_Original_URL: /admin\r\nx_rewrite_url: /admin\r\n\r\n")
+	if status != 200 || !strings.Contains(body, `original="" rewrite=""`) {
+		t.Errorf("status %d, body %q, want both headers removed in the form with \"_\"", status, body)
+	}
+}
+
+// The query goes to the host as the workload sent it. The standard proxy drops every parameter that it
+// can't parse, which changes the request of a workload that did nothing wrong.
+func TestQueryIsNotChanged(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AllowedHosts.Domains = []string{testHost}
+	h := newHarness(t, cfg, nil)
+	const query = "a=1;b=2&c=3&d=%zz"
+	if status, body := h.rawBody("GET /a?" + query + " HTTP/1.1\r\nHost: " + testHost + "\r\n\r\n"); status != 200 || !strings.HasSuffix(body, "query="+query) {
+		t.Errorf("status %d, body %q, want the query %q", status, body, query)
+	}
+}
+
+// The workload chooses the path, so it must not choose the size of a log line.
+func TestLoggedPathHasALimit(t *testing.T) {
+	h := newHarness(t, baseConfig(), nil)
+	if status, _ := h.rawPlain("GET /" + strings.Repeat("a", 20000) + " HTTP/1.1\r\nHost: closed.example\r\n\r\n"); status != 403 {
+		t.Fatalf("status %d, want 403", status)
+	}
+	if line := h.log.String(); len(line) > maxLoggedPath+500 || !strings.Contains(line, `aaa..."`) {
+		t.Errorf("the log line has %d bytes, want the path cut at %d", len(line), maxLoggedPath)
+	}
+}
+
+// Port 80 must go on after an accept error that the standard server loop returns on.
+func TestPort80SurvivesAcceptErrors(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AllowedHosts.Passthrough = []string{testHost}
+	h := newHarness(t, cfg, nil)
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inner.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- h.server.ServeHTTP(&flakyListener{Listener: inner, failures: 3, failure: syscall.ENOBUFS})
+	}()
+	answered := make(chan error, 1)
+	go func() {
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://" + inner.Addr().String() + "/a")
+		if err == nil {
+			resp.Body.Close()
+		}
+		answered <- err
+	}()
+	select {
+	case err := <-answered:
+		if err != nil {
+			t.Errorf("no answer after the accept errors: %v", err)
+		}
+	case err := <-done:
+		t.Fatalf("the server loop returned after an accept error: %v", err)
 	}
 }
 
@@ -659,6 +722,15 @@ func TestWarnModeKeepsTheInfisicalHostClosed(t *testing.T) {
 		t.Errorf("warn mode on port 80: status %d, want 403", status)
 	}
 	h.noDial("the Infisical host in warn mode")
+
+	// The cloud instance has two names. Warn mode keeps both closed.
+	cfg.Secrets.Infisical.Domain = "https://app.infisical.com"
+	h = newHarness(t, cfg, nil)
+	for _, name := range []string{"app.infisical.com", "us.infisical.com"} {
+		if status, _ := h.rawPlain("GET /api HTTP/1.1\r\nHost: " + name + "\r\n\r\n"); status != 403 {
+			t.Errorf("warn mode, %s on port 80: status %d, want 403", name, status)
+		}
+	}
 	if !strings.Contains(h.log.String(), `"action":"deny"`) || strings.Contains(h.log.String(), `"action":"warn"`) {
 		t.Errorf("log: %s", h.log.String())
 	}
@@ -683,11 +755,15 @@ func TestAServerNameThatIsNotAHostNameIsRefused(t *testing.T) {
 type flakyListener struct {
 	net.Listener
 	failures int
+	failure  syscall.Errno // EMFILE when it is not set
 }
 
 func (l *flakyListener) Accept() (net.Conn, error) {
 	if l.failures > 0 {
 		l.failures--
+		if l.failure != 0 {
+			return nil, l.failure
+		}
 		return nil, syscall.EMFILE
 	}
 	return l.Listener.Accept()

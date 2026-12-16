@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -48,8 +49,14 @@ type eventLog struct {
 	w  io.Writer
 }
 
+// The workload chooses the path, so without a limit it would choose the size of every log line too.
+const maxLoggedPath = 1024
+
 func (l *eventLog) write(e event) {
 	e.Time = time.Now().UTC().Format(time.RFC3339)
+	if len(e.Path) > maxLoggedPath {
+		e.Path = e.Path[:maxLoggedPath] + "..."
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	_ = json.NewEncoder(l.w).Encode(e)
@@ -133,16 +140,16 @@ type DialFunc func(ctx context.Context, network, address string) (net.Conn, erro
 type Server struct {
 	rules []rule
 	warn  bool
-	// Warn mode lets a closed host through, but never this one: a workload can get an OIDC token of its
+	// Warn mode lets a closed host through, but never these: a workload can get an OIDC token of its
 	// own, and Infisical is the one place where that token is worth something.
-	infisicalHost string
-	ca            *certAuthority
-	dial          DialFunc
-	log           *eventLog
-	proxy         *httputil.ReverseProxy
-	https         *http.Server
-	plain         *http.Server
-	intercepted   *chanListener
+	infisicalHosts []string
+	ca             *certAuthority
+	dial           DialFunc
+	log            *eventLog
+	proxy          *httputil.ReverseProxy
+	https          *http.Server
+	plain          *http.Server
+	intercepted    *chanListener
 	// Ends with the server, and every request in flight ends with it.
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -157,11 +164,11 @@ func NewServer(cfg *Config, secrets map[string]string, ca *certAuthority, dial D
 	if ca == nil && cfg.intercepts() {
 		return nil, errors.New("tls.caCert and tls.caKey are required")
 	}
-	infisicalHost, err := cfg.infisicalHost()
+	infisicalHosts, err := cfg.infisicalHosts()
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{warn: cfg.AllowedHosts.Warn, infisicalHost: infisicalHost, ca: ca, dial: dial, log: &eventLog{w: logWriter},
+	s := &Server{warn: cfg.AllowedHosts.Warn, infisicalHosts: infisicalHosts, ca: ca, dial: dial, log: &eventLog{w: logWriter},
 		intercepted: &chanListener{conns: make(chan net.Conn), done: make(chan struct{})}, copied: map[net.Conn]struct{}{}}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 
@@ -217,6 +224,9 @@ func NewServer(cfg *Config, secrets map[string]string, ca *certAuthority, dial D
 			pr.Out.URL.Scheme = d.scheme
 			pr.Out.URL.Host = d.host
 			pr.Out.Host = d.host
+			// The query as the workload sent it. The proxy drops every parameter that it can't parse, such as
+			// one with a ";", and no rule reads the query.
+			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			for _, header := range d.headers {
 				pr.Out.Header.Set(header.name, header.value)
 			}
@@ -229,9 +239,13 @@ func NewServer(cfg *Config, secrets map[string]string, ca *certAuthority, dial D
 			}
 			pr.Out.Header.Del("HTTP2-Settings")
 			// Some servers and frameworks route on these headers and not on the path, so a request for an
-			// open path could ask for a closed one.
-			pr.Out.Header.Del("X-Original-URL")
-			pr.Out.Header.Del("X-Rewrite-URL")
+			// open path could ask for a closed one. Some read a name with "_" as the name with "-".
+			for name := range pr.Out.Header {
+				switch http.CanonicalHeaderKey(strings.ReplaceAll(name, "_", "-")) {
+				case "X-Original-Url", "X-Rewrite-Url":
+					delete(pr.Out.Header, name)
+				}
+			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			s.log.write(event{Action: actionError, Host: hostOnly(r.Host), Method: r.Method, Path: r.URL.Path, Reason: err.Error()})
@@ -283,27 +297,36 @@ func (s *Server) release(conns ...net.Conn) {
 // ServeTLS takes the connections that were meant for port 443.
 func (s *Server) ServeTLS(l net.Listener) error { return acceptLoop(l, s.handleTLS) }
 
-// acceptLoop keeps accepting through errors such as "too many open files", which a workload can cause with
-// many idle connections. If it returned, Airlock would stop and leave its ports to any other process.
-func acceptLoop(l net.Listener, handle func(net.Conn)) error {
+// retryListener keeps accepting through errors such as "too many open files", which a workload can cause
+// with many idle connections. A loop that returned on them would stop Airlock and leave its ports to any
+// other process. The standard server loop returns on some of them.
+type retryListener struct{ net.Listener }
+
+func (l retryListener) Accept() (net.Conn, error) {
 	var delay time.Duration
+	for {
+		conn, err := l.Listener.Accept()
+		if err == nil || errors.Is(err, net.ErrClosed) {
+			return conn, err
+		}
+		delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+		time.Sleep(delay)
+	}
+}
+
+func acceptLoop(l net.Listener, handle func(net.Conn)) error {
+	l = retryListener{l}
 	for {
 		conn, err := l.Accept()
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				return err
-			}
-			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
-			time.Sleep(delay)
-			continue
+			return err
 		}
-		delay = 0
 		go handle(conn)
 	}
 }
 
 // ServeHTTP takes the connections that were meant for port 80.
-func (s *Server) ServeHTTP(l net.Listener) error { return s.plain.Serve(l) }
+func (s *Server) ServeHTTP(l net.Listener) error { return s.plain.Serve(retryListener{l}) }
 
 func (s *Server) hostRules(host string) []*rule {
 	var matched []*rule
@@ -356,7 +379,7 @@ func (s *Server) handleTLS(conn net.Conn) {
 	case passthrough != nil:
 		s.log.write(event{Action: actionAllow, Host: host, Port: "443", Rule: passthrough.name})
 		s.splice(conn, hello, host)
-	case s.warn && host != s.infisicalHost:
+	case s.warn && !slices.Contains(s.infisicalHosts, host):
 		s.log.write(event{Action: actionWarn, Host: host, Port: "443"})
 		s.splice(conn, hello, host)
 	default:
@@ -437,7 +460,7 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 			}
 			// Some frameworks perform the method that a header or the query names, not the one on the wire.
 			if rule.methods != nil && agentvault.HasMethodOverride(r) {
-				refuse(http.StatusBadRequest, "the request names another method in a header or in its query, which a method rule can't judge")
+				refuse(http.StatusBadRequest, "the request names another method in a header or in its query, or has a query that can't be read, so a method rule can't judge it")
 				return
 			}
 		}
@@ -485,7 +508,7 @@ func (s *Server) handler(secure bool) http.HandlerFunc {
 		case opened != nil:
 			d.action = actionAllow
 			matched = []string{opened.name}
-		case s.warn && host != s.infisicalHost:
+		case s.warn && !slices.Contains(s.infisicalHosts, host):
 			d.action = actionWarn
 		}
 		s.log.write(event{Action: d.action, Host: host, Port: port, Method: r.Method, Path: r.URL.Path, Rule: strings.Join(matched, ","), Header: strings.Join(names, ",")})

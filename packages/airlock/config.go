@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
@@ -283,7 +284,7 @@ func (c *Config) validate() error {
 		if plain[strings.ToLower(rule.Domain)] {
 			return fmt.Errorf("%s.domain is also in allowedHosts.domains, where it would open every request; remove one of the two", field)
 		}
-		if c.namedInPassthrough(rule.Domain) {
+		if c.namedInPassthrough(rule.Domain) || c.coversPassthrough(rule.Domain) {
 			return fmt.Errorf("%s.domain is also in allowedHosts.passthrough, but a rule needs the host decrypted; remove one of the two", field)
 		}
 	}
@@ -325,13 +326,13 @@ func (c *Config) validateSecrets() error {
 	}
 	// A workload that can get an OIDC token of its own can log in with it. That token is only worth
 	// something at Infisical, so Airlock never sends a request of the workload there.
-	infisicalHost, err := c.infisicalHost()
+	infisicalHosts, err := c.infisicalHosts()
 	if err != nil {
 		return err
 	}
 	opensInfisical := func(domain string) bool {
 		pattern, ok := agentproxy.ParseHostPattern(domain)
-		return ok && pattern.MatchHost(infisicalHost, "")
+		return ok && slices.ContainsFunc(infisicalHosts, func(host string) bool { return pattern.MatchHost(host, "") })
 	}
 	const reachesItself = "opens the Infisical host; remove it, Airlock reaches Infisical itself"
 	for i, domain := range c.AllowedHosts.Domains {
@@ -362,7 +363,7 @@ func (c *Config) validateSecrets() error {
 			if opensInfisical(rule.Domain) {
 				return fmt.Errorf("%s.rules[%d].domain %s", field, j, reachesItself)
 			}
-			if c.namedInPassthrough(rule.Domain) {
+			if c.namedInPassthrough(rule.Domain) || c.coversPassthrough(rule.Domain) {
 				return fmt.Errorf("%s.rules[%d].domain is also in allowedHosts.passthrough, but a secret is only set on a decrypted request; remove one of the two", field, j)
 			}
 			// Several mappings can set different headers on one request. Two that set the same header on the
@@ -397,6 +398,22 @@ func (c *Config) infisicalHost() (string, error) {
 	return host, nil
 }
 
+// The names of one Infisical instance. A line that opens one of them opens the login behind the other too.
+var sameInfisicalInstance = []string{"app.infisical.com", "us.infisical.com"}
+
+// infisicalHosts are the names that must stay closed: the host of secrets.infisical.domain, and every other
+// name of that instance.
+func (c *Config) infisicalHosts() ([]string, error) {
+	host, err := c.infisicalHost()
+	if err != nil || host == "" {
+		return nil, err
+	}
+	if slices.Contains(sameInfisicalInstance, host) {
+		return sameInfisicalInstance, nil
+	}
+	return []string{host}, nil
+}
+
 // intercepts reports whether Airlock decrypts any connection, which makes clients need its CA.
 func (c *Config) intercepts() bool {
 	return c.Secrets != nil || len(c.AllowedHosts.Rules) > 0 || len(c.AllowedHosts.Domains) > 0
@@ -405,6 +422,22 @@ func (c *Config) intercepts() bool {
 func (c *Config) namedInPassthrough(domain string) bool {
 	for _, line := range c.AllowedHosts.Passthrough {
 		if strings.EqualFold(line, domain) {
+			return true
+		}
+	}
+	return false
+}
+
+// coversPassthrough reports whether the wildcard domain of a rule or a mapping covers a name in
+// allowedHosts.passthrough. The rule or the mapping wins, so that host would be decrypted. Someone who wrote
+// the passthrough line expects that it is not.
+func (c *Config) coversPassthrough(domain string) bool {
+	pattern, ok := agentproxy.ParseHostPattern(domain)
+	if !ok || !strings.HasPrefix(domain, "*") {
+		return false
+	}
+	for _, line := range c.AllowedHosts.Passthrough {
+		if !strings.HasPrefix(line, "*") && pattern.MatchHost(strings.ToLower(line), "") {
 			return true
 		}
 	}
@@ -511,6 +544,9 @@ func (r RequestRule) validate() error {
 		// A method is a token, the same grammar as a header name.
 		if !httpguts.ValidHeaderFieldName(method) {
 			return fmt.Errorf("methods[%d] is not an HTTP method", i)
+		}
+		if method == "*" {
+			return fmt.Errorf("methods[%d] is not an HTTP method; remove the key to match every method", i)
 		}
 		if upper := strings.ToUpper(method); upper == http.MethodTrace || upper == "TRACK" {
 			return fmt.Errorf("methods[%d] is a method Airlock never forwards", i)

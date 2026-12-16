@@ -61,6 +61,7 @@ func everyConstructedError() []*util.CLIError {
 		errInvalidFolderName("my folder", "name"),
 		errNothingToUpdate([]string{"name", "slug"}),
 		errAirlockConfigInvalid(errors.New("version must be 1")),
+		errAirlockAnotherServer(),
 		errAirlockStartFailed(errors.New("the OIDC login to Infisical failed")),
 		errConfirmationRequired(action, "infisical secrets-manager environments delete qa --yes"),
 		errConfirmationDeclined(action),

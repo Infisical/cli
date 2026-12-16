@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 
 	"github.com/Infisical/infisical-merge/packages/airlock"
+	"github.com/Infisical/infisical-merge/packages/config"
 	"github.com/Infisical/infisical-merge/packages/util"
 	"github.com/posthog/posthog-go"
 	"github.com/spf13/cobra"
@@ -25,10 +27,17 @@ func errAirlockConfigInvalid(cause error) *util.CLIError {
 
 func errAirlockStartFailed(cause error) *util.CLIError {
 	message := fmt.Sprintf("Airlock didn't start: %s.", strings.TrimSuffix(cause.Error(), "."))
-	if errors.Is(cause, os.ErrPermission) {
+	// Only for a port: a CA file that can't be read is a permission error too.
+	var network *net.OpError
+	if errors.As(cause, &network) && network.Op == "listen" && errors.Is(cause, os.ErrPermission) {
 		message += " Ports 53, 80 and 443 need root, or the CAP_NET_BIND_SERVICE capability on Linux."
 	}
 	return &util.CLIError{Code: errCodeAirlockStartFailed, Cause: cause, Message: message}
+}
+
+func errAirlockAnotherServer() *util.CLIError {
+	return &util.CLIError{Code: errCodeInvalidFlagValue,
+		Message: "--domain, INFISICAL_DOMAIN or INFISICAL_API_URL names another Infisical server than secrets.infisical.domain in the config. Airlock takes the server from the config only. Set secrets.infisical.domain to that server, or remove the flag or the variable."}
 }
 
 var airlockCmd = &cobra.Command{
@@ -55,7 +64,8 @@ allowlist, and sets the secrets that the config maps to that request. When the c
 Airlock first logs in to Infisical with the OIDC token in the environment variable that
 secrets.infisical.auth.oidc.jwt.env names, and reads the mapped secrets. When INFISICAL_TOKEN holds an access
 token, Airlock uses that token and does not log in, and the config needs no auth block. Its ports open
-after that, so an open port means Airlock is ready. It writes one JSON line for each decision to stdout.
+after that, and port 443 opens last, so an open port 443 means Airlock is ready. It writes one JSON line for
+each decision to stdout.
 
 Airlock changes nothing on the machine. For a workload to use it:
   - Point the workload's DNS resolver at Airlock. When Airlock's own machine uses Airlock as its
@@ -68,6 +78,14 @@ Limits:
     connection. On a server that holds many sites, such as a CDN or object storage, a workload can send a
     request for another site of that server through such a connection. Use it only for a client that can't
     trust the CA or that needs HTTP/2: on a decrypted host, Airlock speaks HTTP/1.1 only.
+  - On a decrypted host, Airlock makes its own connection to the host, so a client certificate of the
+    workload does not reach the host. A host that needs one belongs in allowedHosts.passthrough.
+  - Something must read stdout. Airlock writes each decision there before it acts on it, so a reader that
+    stops makes every request wait, and a reader that exits stops Airlock.
+  - The Infisical server comes from secrets.infisical.domain only. Airlock does not read .infisical.yaml,
+    and it does not start when --domain, INFISICAL_DOMAIN or INFISICAL_API_URL names another server.
+  - A rule can't limit the query of a request. So a mapping on a token endpoint gives a token for every
+    scope that the credential has, not only for the scope that the workload needs.
   - Airlock does not stop traffic that goes around it. A workload that connects to an IP address, or that
     uses another resolver, is not checked. A firewall or the network layout must close that traffic.
   - Every request that reaches the proxy gets the secrets that the config maps to it. Keep dns.proxyIp out of
@@ -126,6 +144,14 @@ func runAirlockStart(cmd *cobra.Command, args []string) {
 		exitWithError(cmd, errAirlockConfigInvalid(err))
 	}
 
+	// The config is the one place that names the Infisical server. A flag or a variable that names another
+	// one must stop the start: Airlock would not use it, and the token would go to a server that the
+	// operator did not mean. The root command has put the flag or the variable in config.INFISICAL_URL.
+	if _, inEnv := util.GetEnvDomain(); cfg.Secrets != nil && (inEnv || cmd.Flags().Changed("domain")) &&
+		config.INFISICAL_URL != util.AppendAPIEndpoint(cfg.Secrets.Infisical.Domain) {
+		exitWithError(cmd, errAirlockAnotherServer())
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	addrs := cfg.Addresses()
@@ -144,7 +170,7 @@ func runAirlockStart(cmd *cobra.Command, args []string) {
 		cancel()
 	}()
 
-	openHosts, mappings := len(cfg.AllowedHosts.Domains)+len(cfg.AllowedHosts.Rules), 0
+	openHosts, mappings := len(cfg.AllowedHosts.Domains)+len(cfg.AllowedHosts.Passthrough)+len(cfg.AllowedHosts.Rules), 0
 	if cfg.Secrets != nil {
 		mappings = len(cfg.Secrets.Mappings)
 	}

@@ -53,6 +53,9 @@ jobs:
         run: go test -count=1 ./packages/cmd/ ./packages/util/
       - name: Race-check Airlock
         run: go test -race -count=1 ./packages/airlock/
+      # Airlock matches host names with this package.
+      - name: Test the host patterns
+        run: go test -count=1 ./packages/agentproxy/
       - name: Test with the Go CLI
         env:
           CLI_TESTS_UA_CLIENT_ID: ${{ secrets.CLI_TESTS_UA_CLIENT_ID }}
@@ -72,6 +75,9 @@ jobs:
   airlock-integration-test:
     runs-on: ubuntu-latest
     name: Airlock Integration Test
+    timeout-minutes: 20
+    permissions:
+      contents: read
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1

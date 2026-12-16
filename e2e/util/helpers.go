@@ -306,8 +306,6 @@ type Command struct {
 	RunMethod          RunMethod
 	DisableTempHomeDir bool
 	Stdin              io.Reader
-	// ExtraFiles become file descriptors 3 and up in the subprocess. The function call method ignores them.
-	ExtraFiles []*os.File
 
 	stdoutFilePath string
 	stdoutFile     *os.File
@@ -485,7 +483,6 @@ func (c *Command) Start(ctx context.Context) {
 		if c.Stdin != nil {
 			c.cmd.Stdin = c.Stdin
 		}
-		c.cmd.ExtraFiles = c.ExtraFiles
 
 		err := c.cmd.Start()
 		go func() {

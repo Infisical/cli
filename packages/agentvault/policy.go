@@ -78,9 +78,13 @@ func stripMethodOverrideHeaders(header http.Header) {
 // override header or in a `_method` query parameter. A query that can't be parsed counts: a framework may
 // still read it. A `_method` field in a form body is not seen.
 func HasMethodOverride(req *http.Request) bool {
-	for _, name := range methodOverrideHeaders {
-		if len(req.Header.Values(name)) > 0 {
-			return true
+	for name := range req.Header {
+		// Some servers read a name with "_" as the name with "-".
+		name = http.CanonicalHeaderKey(strings.ReplaceAll(name, "_", "-"))
+		for _, override := range methodOverrideHeaders {
+			if name == http.CanonicalHeaderKey(override) {
+				return true
+			}
 		}
 	}
 	query, err := url.ParseQuery(req.URL.RawQuery)

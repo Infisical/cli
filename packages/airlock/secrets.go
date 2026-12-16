@@ -28,6 +28,11 @@ func fetchSecrets(token string, cfg *Config) (map[string]string, error) {
 			}
 			return nil, fmt.Errorf("can't read the secret that %s names: %s", named.field, reason)
 		}
+		// An answer that is no secret, such as the page of another server, has no value. As a credential it
+		// would be an empty header in place of the workload's own.
+		if secret.Value == "" {
+			return nil, fmt.Errorf("the secret that %s names is empty, or the answer was not a secret", named.field)
+		}
 		values[named.ref] = secret.Value
 	}
 	return values, nil
