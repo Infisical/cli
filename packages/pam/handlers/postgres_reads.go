@@ -200,7 +200,6 @@ func (r *pgReads) bound() {
 	}
 }
 
-// declares reports whether the SQL makes run.
 func (r *pgReads) declares(run pgRun) bool {
 	return slices.ContainsFunc(r.changes, func(change pgChange) bool { return !change.drop && change.pgRun == run })
 }
