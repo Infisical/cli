@@ -840,7 +840,12 @@ func (ps *proxyServer) forwardHTTP(w http.ResponseWriter, r *http.Request, t tun
 		return
 	}
 	if err != nil {
-		writeProxyError(w, status, decision, code, body)
+		hint := proxyErrorHint(code)
+		var setup *credentialSetupError
+		if errors.As(err, &setup) {
+			hint = credentialSetupHint
+		}
+		writeProxyErrorHint(w, status, decision, code, body, hint)
 		return
 	}
 	defer resp.Body.Close()
