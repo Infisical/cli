@@ -65,7 +65,7 @@ var airlockCmd = &cobra.Command{
 	Short: "Run a DNS server and a proxy that set Infisical secrets on outbound requests",
 	Long: `Run a DNS server and a proxy that check outbound requests against an allowlist and set secrets from
 Infisical on them, so the workload that sends the requests never holds the secrets.`,
-	Example:               `infisical airlock start --config airlock.yaml`,
+	Example:               `infisical secrets-manager airlock start --config airlock.yaml`,
 	DisableFlagsInUseLine: true,
 	Args:                  cobra.NoArgs,
 	Run: func(cmd *cobra.Command, args []string) {
@@ -127,10 +127,10 @@ Limits:
     request that names another method in an override header or in a _method query parameter. It does not
     read request bodies, so it does not see a _method field in a form.`,
 	Example: `# From a file
-infisical airlock start --config airlock.yaml
+infisical secrets-manager airlock start --config airlock.yaml
 
 # From stdin
-infisical airlock start --config -`,
+infisical secrets-manager airlock start --config -`,
 	DisableFlagsInUseLine: true,
 	Args:                  cobra.NoArgs,
 	Run:                   runAirlockStart,
@@ -214,5 +214,4 @@ func runAirlockStart(cmd *cobra.Command, args []string) {
 func init() {
 	airlockStartCmd.Flags().String("config", "", "Path to Airlock config, or - to read it from stdin")
 	airlockCmd.AddCommand(airlockStartCmd)
-	RootCmd.AddCommand(airlockCmd)
 }

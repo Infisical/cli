@@ -179,7 +179,7 @@ type runningAirlock struct{ addrs airlock.Addresses }
 
 // startAirlock runs Airlock's own start: the config from YAML, the token from the environment, the login
 // and the secret fetch against Infisical, the CA files and the listeners. Only the ports are the test's own:
-// `infisical airlock start` listens on 53, 80 and 443, which need root. The integration test of
+// `infisical secrets-manager airlock start` listens on 53, 80 and 443, which need root. The integration test of
 // packages/airlock runs that command on those ports.
 func startAirlock(t *testing.T, ctx context.Context, config, jwt string) (runningAirlock, error) {
 	t.Setenv(jwtVariable, jwt)

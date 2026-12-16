@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// The integration test runs the real `infisical airlock start` on its real ports, trusts its CA and points
+// The integration test runs the real `infisical secrets-manager airlock start` on its real ports, trusts its CA and points
 // this machine's resolver at it. So it only runs when asked, as root, in a container that is thrown away.
 // .github/scripts/airlock-test.sh runs it that way, with curl as the workload: the unit tests can't show what
 // a system resolver does with Airlock's answers.
@@ -112,7 +112,7 @@ func startAirlockProcess(t *testing.T, config string, extra ...string) *airlockP
 		t.Fatal(err)
 	}
 	p := &airlockProcess{exited: make(chan error, 1)}
-	p.cmd = exec.Command("infisical", "airlock", "start", "--config", configFile, "--telemetry=false")
+	p.cmd = exec.Command("infisical", "secrets-manager", "airlock", "start", "--config", configFile, "--telemetry=false")
 	p.cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir(), startJWTVariable + "=start-jwt"}
 	for _, value := range extra {
 		if strings.HasPrefix(value, "--") {

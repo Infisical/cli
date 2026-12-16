@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs the integration test of packages/airlock in a throwaway container. The test runs the real
-# `infisical airlock start` on ports 53, 80 and 443 and points the container's resolver at it, so it must
+# `infisical secrets-manager airlock start` on ports 53, 80 and 443 and points the container's resolver at it, so it must
 # never run on the host itself.
 #
 #   CGO_ENABLED=0 GOOS=linux go build -o /tmp/airlock/infisical .

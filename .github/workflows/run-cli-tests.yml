@@ -69,7 +69,7 @@ jobs:
 
         run: go test -v -count=1 ./test
 
-  # The real `infisical airlock start` listens on ports 53, 80 and 443, and its test points the machine's
+  # The real `infisical secrets-manager airlock start` listens on ports 53, 80 and 443, and its test points the machine's
   # resolver at it. So the test runs inside containers that are thrown away afterwards, with curl as the
   # workload. It needs no Infisical instance.
   airlock-integration-test:
