@@ -60,7 +60,7 @@ var switchCmd = &cobra.Command{
 			Items: labels,
 			Size:  7,
 		}
-		idx, _, err := prompt.Run()
+		idx, _, err := runSelect(prompt)
 		if err != nil {
 			util.HandleError(err, "[infisical user switch]: Prompt error")
 		}
@@ -201,7 +201,7 @@ cleared and you are asked to sign in again.`,
 			Items: labels,
 			Size:  7,
 		}
-		index, _, err := prompt.Run()
+		index, _, err := runSelect(prompt)
 		if err != nil {
 			util.HandleError(err, "[infisical user update domain]: Prompt error")
 		}

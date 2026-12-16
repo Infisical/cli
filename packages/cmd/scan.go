@@ -615,7 +615,7 @@ func overrideDefaultHooksPath(managedHook string) (bool, error) {
 		Size:  2,
 	}
 
-	_, selectedOption, err := optionsPrompt.Run()
+	_, selectedOption, err := runSelect(optionsPrompt)
 	if err != nil {
 		return false, err
 	}
