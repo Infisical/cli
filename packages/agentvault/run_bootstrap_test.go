@@ -66,7 +66,7 @@ func TestProxyTokenServesTheCaInfisicalReturns(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(bootstrapResponse(&api.AgentVaultProxyRootCa{Certificate: certPEM, PrivateKey: pkcs8}))
 	})
 
-	state, ca, err := loadFromProxyToken("pxt", nil)
+	state, ca, err := loadFromProxyToken("pxt", nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestProxyTokenWithItsOwnCaReportsAndServesIt(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(bootstrapResponse(nil))
 	})
 
-	_, ca, err := loadFromProxyToken("pxt", own)
+	_, ca, err := loadFromProxyToken("pxt", own, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestProxyTokenRetriesUntilInfisicalAnswers(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(bootstrapResponse(&api.AgentVaultProxyRootCa{Certificate: certPEM, PrivateKey: pkcs8}))
 	})
 
-	if _, _, err := loadFromProxyToken("pxt", nil); err != nil {
+	if _, _, err := loadFromProxyToken("pxt", nil, false); err != nil {
 		t.Fatalf("bootstrap gave up while Infisical was coming back: %v", err)
 	}
 	if attempts.Load() != 3 {
@@ -130,7 +130,7 @@ func TestProxyTokenStopsRetryingAndDoesNotServe(t *testing.T) {
 		})
 
 		start := time.Now()
-		_, ca, err := loadFromProxyToken("pxt", nil)
+		_, ca, err := loadFromProxyToken("pxt", nil, false)
 		if !errors.Is(err, errBootstrapUnreachable) {
 			t.Fatalf("%d: expected the not-serving message, got %v", status, err)
 		}
@@ -158,7 +158,7 @@ func TestProxyTokenExitsAtOnceOnAClientError(t *testing.T) {
 			_, _ = w.Write([]byte(`{"message":"` + message + `"}`))
 		})
 
-		_, _, err := loadFromProxyToken("pxt", nil)
+		_, _, err := loadFromProxyToken("pxt", nil, false)
 		var apiErr *api.APIError
 		if !errors.As(err, &apiErr) || apiErr.StatusCode != status {
 			t.Fatalf("%d: expected the API error, got %v", status, err)
@@ -176,7 +176,7 @@ func TestProxyTokenRefusesAnAnswerWithoutACa(t *testing.T) {
 	fakeBootstrap(t, func(w http.ResponseWriter, _ int32, _ api.AgentVaultProxyBootstrapRequest) {
 		_ = json.NewEncoder(w).Encode(bootstrapResponse(nil))
 	})
-	if _, ca, err := loadFromProxyToken("pxt", nil); err == nil || ca != nil {
+	if _, ca, err := loadFromProxyToken("pxt", nil, false); err == nil || ca != nil {
 		t.Fatal("bootstrap without a CA must not serve")
 	}
 }
@@ -251,7 +251,7 @@ func TestProxyTokenSendsNoServedCaKeyWithoutItsOwnCa(t *testing.T) {
 	config.INFISICAL_URL = srv.URL
 	t.Cleanup(func() { config.INFISICAL_URL = prev })
 
-	if _, _, err := loadFromProxyToken("pxt", nil); err != nil {
+	if _, _, err := loadFromProxyToken("pxt", nil, false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -268,7 +268,7 @@ func TestProxyTokenRefusesUnusableSettings(t *testing.T) {
 			res.Config = cfg
 			_ = json.NewEncoder(w).Encode(res)
 		})
-		_, ca, err := loadFromProxyToken("pxt", nil)
+		_, ca, err := loadFromProxyToken("pxt", nil, false)
 		if err == nil || ca != nil || !strings.Contains(err.Error(), "no usable proxy settings") {
 			t.Fatalf("%s: unusable settings were served: %v", name, err)
 		}
@@ -306,7 +306,7 @@ func TestBootstrapBacksOffAndGivesUpWithinTheWindow(t *testing.T) {
 	})
 
 	start := time.Now()
-	_, _, err := loadFromProxyToken("pxt", nil)
+	_, _, err := loadFromProxyToken("pxt", nil, false)
 	elapsed := time.Since(start)
 	if !errors.Is(err, errBootstrapUnreachable) {
 		t.Fatalf("expected the not-serving message, got %v", err)
@@ -346,7 +346,7 @@ func TestBootstrapGivesUpBeforeSendingWhenNoTimeIsLeft(t *testing.T) {
 		w.WriteHeader(http.StatusBadGateway)
 	})
 
-	_, _, err := loadFromProxyToken("pxt", nil)
+	_, _, err := loadFromProxyToken("pxt", nil, false)
 	if !errors.Is(err, errBootstrapUnreachable) {
 		t.Fatalf("expected the not-serving message, got %v", err)
 	}
@@ -363,7 +363,7 @@ func TestBootstrapRetriesARejectedTokenBrieflyThenFails(t *testing.T) {
 	})
 
 	start := time.Now()
-	_, _, err := loadFromProxyToken("pxt", nil)
+	_, _, err := loadFromProxyToken("pxt", nil, false)
 	elapsed := time.Since(start)
 	if !errors.Is(err, errProxyTokenRejected) {
 		t.Fatalf("expected the rejected-token message, got %v", err)
@@ -387,7 +387,7 @@ func TestBootstrapRidesOutAReplicaThatHasNotSeenTheTokenYet(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(bootstrapResponse(&api.AgentVaultProxyRootCa{Certificate: certPEM, PrivateKey: pkcs8}))
 	})
 
-	if _, _, err := loadFromProxyToken("pxt", nil); err != nil {
+	if _, _, err := loadFromProxyToken("pxt", nil, false); err != nil {
 		t.Fatalf("bootstrap gave up on a token the replica had not seen yet: %v", err)
 	}
 	if attempts.Load() != 3 {

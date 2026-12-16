@@ -31,6 +31,9 @@ import (
 const (
 	hookPayloadVersion = "1"
 
+	sessionSourceToken = "token"
+	sessionSourceApp   = "app"
+
 	// Starts once the agent's body prefix is read, and covers the hook's whole answer, headers and body.
 	hookTimeout             = 3 * time.Second
 	hookTLSHandshakeTimeout = 2 * time.Second
@@ -284,6 +287,10 @@ type hookPayloadSession struct {
 	Actor      *api.AgentVaultSessionActor      `json:"actor"`
 	OnBehalfOf *api.AgentVaultSessionOnBehalfOf `json:"onBehalfOf"`
 	Metadata   map[string]string                `json:"metadata"`
+	// "token" or "app", the same words resolve and the audit log use.
+	Source string `json:"source"`
+	// The app the session signed in from, never what an MCP client says about itself. Null for token sessions.
+	Client *api.AgentVaultSessionClient `json:"client"`
 }
 
 type hookPayloadService struct {
@@ -364,7 +371,7 @@ func (ps *proxyServer) newHookPayload(svc *resolvedService, found cacheLookup) h
 		Version: hookPayloadVersion,
 		Proxy:   hookPayloadProxy{ID: ps.opts.ProxyID, Version: util.CLI_VERSION},
 		// Always an object, so a hook server can read a key without first checking for null.
-		Session: hookPayloadSession{ID: found.sessionID, Metadata: map[string]string{}},
+		Session: hookPayloadSession{ID: found.sessionID, Metadata: map[string]string{}, Source: sessionSourceToken},
 		Service: hookPayloadService{ID: svc.id, Name: svc.name, Type: toServiceKind(svc.kind)},
 	}
 	if hook := svc.hook; hook != nil {
@@ -376,6 +383,10 @@ func (ps *proxyServer) newHookPayload(svc *resolvedService, found cacheLookup) h
 		if session.Metadata != nil {
 			payload.Session.Metadata = session.Metadata
 		}
+		if session.Source != "" {
+			payload.Session.Source = session.Source
+		}
+		payload.Session.Client = session.Client
 	}
 	if svc.accessBundleID != "" || svc.accessBundleName != "" {
 		payload.Service.AccessBundle = &hookPayloadBundle{ID: svc.accessBundleID, Name: svc.accessBundleName}
@@ -583,6 +594,23 @@ func hookHeaders(header http.Header) map[string][]string {
 	return out
 }
 
+// hookHeadersFor leaves out what the proxy itself puts on the MCP endpoint's requests: the upstream session id, which
+// a server that takes no credential would accept alone, and the Mcp-Param headers, which carry body values with
+// their substitutions already applied. The body the hook sees still has the placeholders.
+func hookHeadersFor(t tunnel, header http.Header) map[string][]string {
+	out := hookHeaders(header)
+	if t.via == viaMCPEndpoint {
+		delete(out, strings.ToLower(mcpSessionIDHeader))
+		prefix := strings.ToLower(mcpParamHeaderPrefix)
+		for name := range out {
+			if strings.HasPrefix(name, prefix) {
+				delete(out, name)
+			}
+		}
+	}
+	return out
+}
+
 // The messages in a body the proxy read whole, so a refusal can answer each one. A body declared in a charset other
 // than UTF-8 is left unparsed, for the reason requestMediaType gives: the server may decode a different tool name.
 func hookMCPOf(prefix []byte, truncated bool, header http.Header) (*hookPayloadMCP, []jsonrpcMessage) {
@@ -627,6 +655,11 @@ func (ps *proxyServer) askHook(req *http.Request, t tunnel, svc *resolvedService
 		}
 	}
 	body, encoding := hookBodyText(prefix, truncated, req.Header)
+	// The MCP endpoint's query comes from the service's configured URL, not the app, and may hold a key.
+	query := req.URL.RawQuery
+	if t.via == viaMCPEndpoint {
+		query = ""
+	}
 	payload := ps.newHookPayload(svc, found)
 	payload.MCP = mcp
 	payload.Request = &hookPayloadRequest{
@@ -635,8 +668,8 @@ func (ps *proxyServer) askHook(req *http.Request, t tunnel, svc *resolvedService
 		Host:          strings.ToLower(t.hostname),
 		Port:          t.port,
 		Path:          requestPath(req),
-		Query:         req.URL.RawQuery,
-		Headers:       hookHeaders(req.Header),
+		Query:         query,
+		Headers:       hookHeadersFor(t, req.Header),
 		Body:          body,
 		BodyEncoding:  encoding,
 		BodyTruncated: truncated,
