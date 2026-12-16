@@ -215,6 +215,7 @@ func TestParseConfigRejects(t *testing.T) {
 		"a format with no dot":        {validFormat, `'{{ username }}:{{ password }}'`, "secrets.mappings[0].replace.format is not a template"},
 		"a function that is not ours": {validFormat, `'{{ sha256 .username }}{{ .password }}'`, "secrets.mappings[0].replace.format is not a template"},
 		"a name that is no source":    {validFormat, `'Basic {{ base64 .usernme ":" .password }}'`, "secrets.mappings[0].replace.format can't be filled in"},
+		"a name for index, no source": {validFormat, `'Basic {{ base64 (index . "usernme") .username ":" .password }}'`, "secrets.mappings[0].replace.format can't be filled in"},
 		"a format with a line break":  {validFormat, `"{{ .username }}\n{{ .password }}"`, "secrets.mappings[0].replace.format has a character a header can't hold"},
 		"a source the format drops":   {validFormat, `'Basic {{ base64 .username ":" .username }}'`, "secrets.mappings[0].replace.format does not use every secret"},
 		"a format with no source":     {validFormat, `"Basic dXNlcjpwYXNz"`, "secrets.mappings[0].replace.format does not use every secret"},
@@ -238,7 +239,7 @@ func TestParseConfigRejects(t *testing.T) {
 
 func TestFormatsThatAreAccepted(t *testing.T) {
 	one := strings.NewReplacer("        password: /services/ci/DOCKER_PASSWORD\n", "", validFormat, "%s").Replace(validConfig)
-	for _, format := range []string{`"Bearer {{ .username }}"`, `"token {{.username}}"`, `'{{ base64 .username }}'`, `'{{ printf "%%s" .username }}'`} {
+	for _, format := range []string{`"Bearer {{ .username }}"`, `"token {{.username}}"`, `'{{ base64 .username }}'`, `'{{ index . "username" }}'`, `'{{ printf "%%s" .username }}'`} {
 		if _, err := ParseConfig([]byte(fmt.Sprintf(one, format))); err != nil {
 			t.Errorf("the format %s was refused: %v", format, err)
 		}
@@ -274,6 +275,7 @@ func TestConfigErrorsNeverRepeatContent(t *testing.T) {
 		"a token beside a wrong name":    {validFormat, func(p string) string { return `"Bearer ` + p + ` {{ .nope }}"` }, "secrets.mappings[0].replace.format"},
 		"a token inside the braces":      {validFormat, func(p string) string { return `"{{ ` + p + ` }}"` }, "secrets.mappings[0].replace.format"},
 		"a token as a name in a format":  {validFormat, func(p string) string { return `"{{ .` + p + ` }}"` }, "secrets.mappings[0].replace.format"},
+		"a token as a name for index":    {validFormat, func(p string) string { return `'{{ index . "` + p + `" }}'` }, "secrets.mappings[0].replace.format"},
 		"a literal as a path":            {"paths: [/token]", func(p string) string { return `paths: ["` + p + `"]` }, "secrets.mappings[0].rules[0].paths[0]"},
 		"a literal in a typed field":     {"version: 1", func(p string) string { return "version: " + p }, "line 2"},
 		"a literal as the auth method":   {"method: oidc", func(p string) string { return "method: " + p }, "secrets.infisical.auth.method"},

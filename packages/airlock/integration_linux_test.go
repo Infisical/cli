@@ -1,9 +1,10 @@
 package airlock
 
 import (
-	"bytes"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -97,8 +98,9 @@ func sh(t *testing.T, script string) string {
 }
 
 type airlockProcess struct {
-	cmd            *exec.Cmd
-	stdout, stderr bytes.Buffer
+	cmd *exec.Cmd
+	// The test reads these while the process writes them.
+	stdout, stderr syncBuffer
 	exited         chan error
 }
 
@@ -120,7 +122,7 @@ func startAirlockProcess(t *testing.T, config string) *airlockProcess {
 	return p
 }
 
-func TestAirlockIntegration(t *testing.T) {
+func requireThrowawayMachine(t *testing.T) {
 	if os.Getenv("INFISICAL_AIRLOCK_INTEGRATION") != "1" {
 		t.Skip("set INFISICAL_AIRLOCK_INTEGRATION=1 and run as root in a throwaway container")
 	}
@@ -128,6 +130,46 @@ func TestAirlockIntegration(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Fatal("the integration test needs root")
 	}
+}
+
+// A signal during the start must stop the process. Here Infisical takes the login request and never answers
+// it, and the login does not watch a context.
+func TestAirlockStopsDuringTheStart(t *testing.T) {
+	requireThrowawayMachine(t)
+	if allowlistOnly() {
+		t.Skip("a config with no secrets block does not log in")
+	}
+	reached, release := make(chan struct{}, 1), make(chan struct{})
+	infisical := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		select {
+		case reached <- struct{}{}:
+		default:
+		}
+		<-release
+	}))
+	t.Cleanup(infisical.Close)
+	t.Cleanup(func() { close(release) })
+
+	airlock := startAirlockProcess(t, integrationConfig("127.0.0.1", infisical.URL, caFiles(t.TempDir())))
+	select {
+	case <-reached:
+	case err := <-airlock.exited:
+		t.Fatalf("Airlock stopped before its login: %v\n%s", err, airlock.stderr.String())
+	case <-time.After(30 * time.Second):
+		t.Fatalf("Airlock did not log in\n%s", airlock.stderr.String())
+	}
+	if err := airlock.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-airlock.exited:
+	case <-time.After(10 * time.Second):
+		t.Error("Airlock did not stop on SIGTERM while it waited for Infisical")
+	}
+}
+
+func TestAirlockIntegration(t *testing.T) {
+	requireThrowawayMachine(t)
 	docker, secrets := os.Getenv("AIRLOCK_TEST_DOCKER") == "1", !allowlistOnly()
 	proxyIP := "127.0.0.1"
 	if docker {

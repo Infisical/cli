@@ -595,9 +595,20 @@ func (m Mapping) validate() error {
 	return nil
 }
 
-var formatFuncs = template.FuncMap{"base64": func(parts ...string) string {
-	return base64.StdEncoding.EncodeToString([]byte(strings.Join(parts, "")))
-}}
+var formatFuncs = template.FuncMap{
+	"base64": func(parts ...string) string {
+		return base64.StdEncoding.EncodeToString([]byte(strings.Join(parts, "")))
+	},
+	// In place of the built-in index, which gives an empty string for a name that is not a source.
+	// missingkey=error does not cover it.
+	"index": func(values map[string]string, name string) (string, error) {
+		value, found := values[name]
+		if !found {
+			return "", errors.New("not a source")
+		}
+		return value, nil
+	},
+}
 
 // render builds the header value from the values of the sources, by name. Its errors never hold the
 // template engine's own text, which quotes the format and can quote a value.

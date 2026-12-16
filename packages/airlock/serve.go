@@ -102,6 +102,7 @@ func start(ctx context.Context, cfg *Config, addrs Addresses, dial DialFunc, ups
 		for _, listener := range open {
 			listener.Close()
 		}
+		server.Close()
 	}
 	listenTCP := func(address string) (net.Listener, error) {
 		l, err := net.Listen("tcp4", address)

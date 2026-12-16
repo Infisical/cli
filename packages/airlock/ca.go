@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -64,6 +65,10 @@ func loadCA(files TLS) (*certAuthority, error) {
 		return nil, errors.New("tls.caKey is not a key that can sign")
 	case !cert.IsCA || !cert.BasicConstraintsValid || (cert.KeyUsage != 0 && cert.KeyUsage&x509.KeyUsageCertSign == 0):
 		return nil, errors.New("tls.caCert is not a CA certificate")
+	// Every certificate that Airlock signs is for a server. A client checks that use against the CA too.
+	case (len(cert.ExtKeyUsage) > 0 || len(cert.UnknownExtKeyUsage) > 0) &&
+		!slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageServerAuth) && !slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageAny):
+		return nil, errors.New("tls.caCert is a CA that may not sign certificates for servers")
 	case time.Now().Before(cert.NotBefore) || time.Now().After(cert.NotAfter):
 		return nil, errors.New("tls.caCert is expired or not valid yet")
 	}
@@ -116,11 +121,15 @@ func writeNew(path string, data []byte, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if _, err := file.Write(data); err != nil {
-		file.Close()
-		return err
+	_, err = file.Write(data)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
 	}
-	return file.Close()
+	// Half a file would stop every later start: the CA is only created when both files are missing.
+	if err != nil {
+		_ = os.Remove(path)
+	}
+	return err
 }
 
 func fileError(problem string, err error) error {

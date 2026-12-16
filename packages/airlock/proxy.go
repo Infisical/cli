@@ -142,7 +142,13 @@ type Server struct {
 	proxy         *httputil.ReverseProxy
 	https         *http.Server
 	plain         *http.Server
-	intercepted   chan net.Conn
+	intercepted   *chanListener
+	// Ends with the server, and every request in flight ends with it.
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.Mutex
+	// The connections that Airlock copies. No http.Server holds them, so Close ends them. nil after Close.
+	copied map[net.Conn]struct{}
 }
 
 // NewServer builds the rules from the config and the fetched secret values. ca is nil when the config
@@ -155,7 +161,9 @@ func NewServer(cfg *Config, secrets map[string]string, ca *certAuthority, dial D
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{warn: cfg.AllowedHosts.Warn, infisicalHost: infisicalHost, ca: ca, dial: dial, log: &eventLog{w: logWriter}, intercepted: make(chan net.Conn)}
+	s := &Server{warn: cfg.AllowedHosts.Warn, infisicalHost: infisicalHost, ca: ca, dial: dial, log: &eventLog{w: logWriter},
+		intercepted: &chanListener{conns: make(chan net.Conn), done: make(chan struct{})}, copied: map[net.Conn]struct{}{}}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 
 	// The order is the order of the decision: for one header name, the first mapping in the config wins.
 	if cfg.Secrets != nil {
@@ -230,10 +238,46 @@ func NewServer(cfg *Config, secrets map[string]string, ca *certAuthority, dial D
 			http.Error(w, "Infisical Airlock can't reach this host.", http.StatusBadGateway)
 		},
 	}
-	s.https = &http.Server{Handler: s.handler(true), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
-	s.plain = &http.Server{Handler: s.handler(false), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
-	go func() { _ = s.https.Serve(chanListener(s.intercepted)) }()
+	// The base context ends a WebSocket too: http.Server.Close does not close a connection that a handler took over.
+	base := func(net.Listener) context.Context { return s.ctx }
+	s.https = &http.Server{Handler: s.handler(true), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, BaseContext: base}
+	s.plain = &http.Server{Handler: s.handler(false), ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, BaseContext: base}
+	go func() { _ = s.https.Serve(s.intercepted) }()
 	return s, nil
+}
+
+// Close ends every connection of the server. Closed listeners alone would leave a client with an open
+// connection in a position to go on through an Airlock that was stopped.
+func (s *Server) Close() {
+	s.cancel()
+	s.mu.Lock()
+	for conn := range s.copied {
+		conn.Close()
+	}
+	s.copied = nil
+	s.mu.Unlock()
+	s.intercepted.Close()
+	_ = s.https.Close()
+	_ = s.plain.Close()
+}
+
+// hold takes a connection that Airlock copies. It reports false after Close.
+func (s *Server) hold(conn net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.copied == nil {
+		return false
+	}
+	s.copied[conn] = struct{}{}
+	return true
+}
+
+func (s *Server) release(conns ...net.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, conn := range conns {
+		delete(s.copied, conn)
+	}
 }
 
 // ServeTLS takes the connections that were meant for port 443.
@@ -299,11 +343,16 @@ func (s *Server) handleTLS(conn net.Conn) {
 	switch {
 	case open && (strict || passthrough == nil):
 		replay := &prefixConn{Conn: conn, r: io.MultiReader(bytes.NewReader(hello), conn)}
-		s.intercepted <- tls.Server(replay, &tls.Config{
+		decrypted := tls.Server(replay, &tls.Config{
 			MinVersion:     tls.VersionTLS12,
 			NextProtos:     []string{"http/1.1"},
 			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return s.ca.leaf(host) },
 		})
+		select {
+		case s.intercepted.conns <- decrypted:
+		case <-s.intercepted.done:
+			conn.Close()
+		}
 	case passthrough != nil:
 		s.log.write(event{Action: actionAllow, Host: host, Port: "443", Rule: passthrough.name})
 		s.splice(conn, hello, host)
@@ -320,7 +369,7 @@ func (s *Server) handleTLS(conn net.Conn) {
 // address reaches the real host.
 func (s *Server) splice(client net.Conn, hello []byte, host string) {
 	defer client.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+	ctx, cancel := context.WithTimeout(s.ctx, dialTimeout)
 	defer cancel()
 	upstream, err := s.dial(ctx, "tcp", net.JoinHostPort(host, "443"))
 	if err != nil {
@@ -328,6 +377,10 @@ func (s *Server) splice(client net.Conn, hello []byte, host string) {
 		return
 	}
 	defer upstream.Close()
+	if !s.hold(client) || !s.hold(upstream) {
+		return
+	}
+	defer s.release(client, upstream)
 	if _, err := upstream.Write(hello); err != nil {
 		return
 	}
@@ -487,14 +540,25 @@ type prefixConn struct {
 
 func (c *prefixConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
-type chanListener chan net.Conn
+// chanListener gives the decrypted connections to the http.Server.
+type chanListener struct {
+	conns chan net.Conn
+	done  chan struct{}
+	once  sync.Once
+}
 
-func (l chanListener) Accept() (net.Conn, error) {
-	conn, ok := <-l
-	if !ok {
+func (l *chanListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-l.conns:
+		return conn, nil
+	case <-l.done:
 		return nil, net.ErrClosed
 	}
-	return conn, nil
 }
-func (chanListener) Close() error   { return nil }
-func (chanListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func (l *chanListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+
+func (*chanListener) Addr() net.Addr { return &net.TCPAddr{} }

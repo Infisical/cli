@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -270,6 +271,62 @@ func TestStartSetsTheSecret(t *testing.T) {
 	}
 	if s.listens() {
 		t.Error("the port is still open after the stop")
+	}
+}
+
+// A stop must end the connections that are open, not only the ports. With the ports closed and a connection
+// from before still served, a client would go on through an Airlock that its caller stopped.
+func TestStopEndsOpenConnections(t *testing.T) {
+	t.Setenv(startJWTVariable, "start-jwt")
+	s := startAirlock(t, func(yaml string) string {
+		return strings.Replace(yaml, "secrets:\n", "allowedHosts:\n  passthrough: [passthrough.example]\nsecrets:\n", 1)
+	})
+	if s.err != nil {
+		t.Fatal(s.err)
+	}
+	certPEM, err := os.ReadFile(s.files.CACert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(certPEM)
+	request := func(conn net.Conn, host string) (string, error) {
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if _, err := fmt.Fprintf(conn, "GET /headers HTTP/1.1\r\nHost: %s\r\n\r\n", host); err != nil {
+			return "", err
+		}
+		buf := make([]byte, 4096)
+		n, err := conn.Read(buf)
+		return string(buf[:n]), err
+	}
+	// One connection that Airlock decrypts, and one that it copies to the host.
+	conns := map[string]*tls.Config{
+		testHost:              {RootCAs: roots, ServerName: testHost},
+		"passthrough.example": {InsecureSkipVerify: true, ServerName: "passthrough.example"},
+	}
+	open := map[string]net.Conn{}
+	for host, config := range conns {
+		conn, err := tls.Dial("tcp", s.addrs.HTTPS, config)
+		if err != nil {
+			t.Fatalf("%s: %v", host, err)
+		}
+		defer conn.Close()
+		if answer, err := request(conn, host); err != nil || !strings.HasPrefix(answer, "HTTP/1.1 200") {
+			t.Fatalf("%s before the stop: %q, %v", host, answer, err)
+		}
+		open[host] = conn
+	}
+
+	s.cancel()
+	if err := s.wait(); err != nil {
+		t.Fatal(err)
+	}
+	for host, conn := range open {
+		answer, err := request(conn, host)
+		var timeout net.Error
+		if err == nil || (errors.As(err, &timeout) && timeout.Timeout()) || strings.HasPrefix(answer, "HTTP/1.1") {
+			t.Errorf("%s after the stop: the connection is still open (answer %q, err %v)", host, answer, err)
+		}
 	}
 }
 

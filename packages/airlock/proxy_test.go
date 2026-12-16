@@ -81,6 +81,7 @@ func newHarness(t *testing.T, cfg *Config, secrets map[string]string) *harness {
 		t.Fatal(err)
 	}
 	h.server = server
+	t.Cleanup(server.Close)
 
 	tlsListener, _ := net.Listen("tcp", "127.0.0.1:0")
 	httpListener, _ := net.Listen("tcp", "127.0.0.1:0")

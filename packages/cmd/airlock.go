@@ -126,13 +126,21 @@ func runAirlockStart(cmd *cobra.Command, args []string) {
 		exitWithError(cmd, errAirlockConfigInvalid(err))
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	addrs := cfg.Addresses()
 	wait, err := airlock.Start(ctx, cfg, addrs, os.Stdout)
 	if err != nil {
 		exitWithError(cmd, errAirlockStartFailed(err))
 	}
+	// Only now. During the start, a signal must end the process at once: the login and the secret fetch
+	// do not watch the context, so a request that gets no answer would keep the process alive.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-signals
+		cancel()
+	}()
 
 	openHosts, mappings := len(cfg.AllowedHosts.Domains)+len(cfg.AllowedHosts.Rules), 0
 	if cfg.Secrets != nil {

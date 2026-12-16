@@ -135,6 +135,31 @@ func TestCAFromTheUser(t *testing.T) {
 	}
 }
 
+// A CA that is limited to certificates for servers is what Airlock needs.
+func TestCAForServerCertificates(t *testing.T) {
+	files := caFiles(t.TempDir())
+	signer, keyPEM := ecKey(t)
+	writeCA(t, files, signer, keyPEM, func(c *x509.Certificate) { c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth} })
+	ca, err := loadCA(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifies(t, ca, "api.example.com")
+}
+
+// The CA is only created when both files are missing, so a creation that fails must leave no file: one file
+// alone would stop every later start.
+func TestFailedCACreationLeavesNoFile(t *testing.T) {
+	dir := t.TempDir()
+	files := TLS{CACert: filepath.Join(dir, "none", "ca.crt"), CAKey: filepath.Join(dir, "ca.key")}
+	if _, err := loadCA(files); err == nil || !strings.Contains(err.Error(), "tls.caCert can't be created") {
+		t.Fatalf("error = %v, want the certificate file refused", err)
+	}
+	if _, err := os.Stat(files.CAKey); err == nil {
+		t.Error("the key file is left, with no certificate")
+	}
+}
+
 func TestLeafCertificates(t *testing.T) {
 	ca := testCA(t)
 	first, err := ca.leaf("api.example.com")
@@ -202,6 +227,9 @@ func TestCAThatCanNotBeUsed(t *testing.T) {
 		"a CA that may not sign certificates": {func(t *testing.T, files TLS) {
 			writeCA(t, files, signer, keyPEM, func(c *x509.Certificate) { c.KeyUsage = x509.KeyUsageCRLSign })
 		}, "tls.caCert is not a CA certificate"},
+		"a CA for client certificates only": {func(t *testing.T, files TLS) {
+			writeCA(t, files, signer, keyPEM, func(c *x509.Certificate) { c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth} })
+		}, "tls.caCert is a CA that may not sign certificates for servers"},
 		"an expired CA": {func(t *testing.T, files TLS) {
 			writeCA(t, files, signer, keyPEM, func(c *x509.Certificate) { c.NotAfter = time.Now().Add(-time.Minute) })
 		}, "tls.caCert is expired or not valid yet"},
