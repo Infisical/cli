@@ -253,7 +253,7 @@ func TestBundleContents(t *testing.T) {
 		_ = rc.Close()
 		contents[f.Name] = string(data)
 	}
-	for _, name := range []string{"doctor.json", "doctor.txt", "host.json", "status.json", "logs.jsonl"} {
+	for _, name := range []string{"doctor.json", "host.json", "status.json", "logs.jsonl"} {
 		if _, ok := contents[name]; !ok {
 			t.Errorf("bundle is missing %s", name)
 		}

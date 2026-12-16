@@ -37,7 +37,6 @@ func WriteBundle(w io.Writer, in BundleInput) (BundleSummary, error) {
 		doctor.Checks[i] = c
 	}
 	files = append(files, jsonFile("doctor.json", doctor))
-	files = append(files, bundleFile{name: "doctor.txt", content: []byte(RenderDoctor(doctor))})
 	files = append(files, jsonFile("host.json", CurrentHost()))
 
 	if in.Running != nil {
