@@ -63,6 +63,11 @@ func snowflakeStub(t *testing.T, describeFails bool, describes *int) *httptest.S
 
 func runMaskedQuery(t *testing.T, config func(*SnowflakeProxyConfig), describeFails bool) (map[string]any, int) {
 	t.Helper()
+	return runMaskedStatement(t, "SELECT * FROM users", config, describeFails)
+}
+
+func runMaskedStatement(t *testing.T, statement string, config func(*SnowflakeProxyConfig), describeFails bool) (map[string]any, int) {
+	t.Helper()
 	var describes int
 	server := snowflakeStub(t, describeFails, &describes)
 
@@ -74,10 +79,10 @@ func runMaskedQuery(t *testing.T, config func(*SnowflakeProxyConfig), describeFa
 	proxy.upstream.requestID = "user-request"
 
 	handler := proxy.handleQuery(zeroLogger{})
-	body := postJSON(t, handler, proxy.token, "SELECT * FROM users", false)
+	body := postJSON(t, handler, proxy.token, statement, false)
 	require.True(t, body["success"].(bool), body)
 	// A second statement reuses the cached describe.
-	postJSON(t, handler, proxy.token, "SELECT * FROM users", false)
+	postJSON(t, handler, proxy.token, statement, false)
 	return body["data"].(map[string]any), describes
 }
 
@@ -102,10 +107,18 @@ func TestColumnMaskingCatchesARenamedColumn(t *testing.T) {
 	}, false)
 
 	rows := rowSet(data)
-	require.Equal(t, []any{"1", "[MASKED]", "[MASKED]", "123-45-6789", "ana@acme.com"}, rows[0])
+	// SHOUT has no source table, and the statement names users.
+	require.Equal(t, []any{"1", "[MASKED]", "[MASKED]", "[MASKED]", "ana@acme.com"}, rows[0])
 	// A null stays null rather than becoming a placeholder.
 	require.Nil(t, rows[1][1])
 	require.Equal(t, 1, describes)
+}
+
+func TestColumnMaskingShowsAComputedValueFromAStatementThatNamesNoListedTable(t *testing.T) {
+	data, _ := runMaskedStatement(t, "SELECT * FROM orders", func(c *SnowflakeProxyConfig) {
+		c.ColumnRules = columnRules(t, masking.ColumnModeMaskListed, "app.public.users.ssn")
+	}, false)
+	require.Equal(t, "123-45-6789", rowSet(data)[0][3])
 }
 
 func TestShowOnlyMasksAnExpression(t *testing.T) {
@@ -124,7 +137,7 @@ func TestFailedDescribeMasksTheTable(t *testing.T) {
 
 	rows := rowSet(data)
 	// The numeric id can't hold a placeholder, so it comes back null.
-	require.Equal(t, []any{nil, "[MASKED]", "[MASKED]", "123-45-6789", "[MASKED]"}, rows[0])
+	require.Equal(t, []any{nil, "[MASKED]", "[MASKED]", "[MASKED]", "[MASKED]"}, rows[0])
 	// Each statement tries the metadata session, then the user's. A failure isn't cached, so the next
 	// statement asks again.
 	require.Equal(t, 4, describes)

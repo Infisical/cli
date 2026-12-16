@@ -36,7 +36,8 @@ type pgColumnFormat struct {
 	nulled bool
 }
 
-// The server answers Describes and Closes in request order, so a queue of these says whose answer each one is.
+// The server answers Parses, Binds, Describes and Closes in request order, so a queue of these says whose answer each
+// one is.
 type describeSource int
 
 const (
@@ -45,16 +46,22 @@ const (
 	closePortal
 	closeStatement
 	syncPoint
+	parseStatement
+	bindPortal
 )
 
 type describeEntry struct {
 	source describeSource
 	// For describeForMasking, the portal the following Execute reads and whether it was bound since its last
-	// Execute, which makes it a new query rather than a resumed one. For closePortal, the portal closed.
+	// Execute, which makes it a new query rather than a resumed one. For closePortal and bindPortal, the portal.
 	portal string
 	fresh  bool
 	// For syncPoint, whether a Sync set it rather than a simple query or function call.
 	fromSync bool
+	// For parseStatement, bindPortal and closeStatement, the prepared statement.
+	statement string
+	// For parseStatement and a simple query's syncPoint, what its SQL reads.
+	reads *pgReads
 }
 
 // A portal read in batches keeps its count across Syncs inside a transaction, so a client can't reset it by
@@ -84,15 +91,27 @@ func (p *PostgresProxy) maskString(s string) string {
 
 // Each Execute gets a portal Describe sent ahead of it, so its rows always follow a RowDescription.
 func (p *PostgresProxy) trackDescribe(msg pgproto3.FrontendMessage) *pgproto3.Describe {
+	// Read before taking the lock, which the reply side waits on.
+	reads := p.readsOfMessage(msg)
+
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 
 	switch m := msg.(type) {
+	case *pgproto3.Parse:
+		if reads != nil {
+			p.describes = append(p.describes, describeEntry{source: parseStatement, statement: m.Name, reads: reads})
+		}
 	case *pgproto3.Bind:
 		if p.boundPortals == nil {
 			p.boundPortals = map[string]bool{}
 		}
 		p.boundPortals[m.DestinationPortal] = true
+		if p.readsStatements() {
+			p.describes = append(p.describes, describeEntry{
+				source: bindPortal, portal: m.DestinationPortal, statement: m.PreparedStatement,
+			})
+		}
 	case *pgproto3.Describe:
 		p.describes = append(p.describes, describeEntry{source: describeForClient})
 	case *pgproto3.Close:
@@ -100,7 +119,7 @@ func (p *PostgresProxy) trackDescribe(msg pgproto3.FrontendMessage) *pgproto3.De
 			delete(p.boundPortals, m.Name)
 			p.describes = append(p.describes, describeEntry{source: closePortal, portal: m.Name})
 		} else {
-			p.describes = append(p.describes, describeEntry{source: closeStatement})
+			p.describes = append(p.describes, describeEntry{source: closeStatement, statement: m.Name})
 		}
 	case *pgproto3.Execute:
 		fresh := p.boundPortals[m.Portal]
@@ -112,7 +131,9 @@ func (p *PostgresProxy) trackDescribe(msg pgproto3.FrontendMessage) *pgproto3.De
 		if !p.copyIn {
 			p.describes = append(p.describes, describeEntry{source: syncPoint, fromSync: true})
 		}
-	case *pgproto3.Query, *pgproto3.FunctionCall:
+	case *pgproto3.Query:
+		p.describes = append(p.describes, describeEntry{source: syncPoint, reads: reads})
+	case *pgproto3.FunctionCall:
 		p.describes = append(p.describes, describeEntry{source: syncPoint})
 	case *pgproto3.CopyDone, *pgproto3.CopyFail:
 		p.copyIn = false
@@ -257,21 +278,29 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		p.discarding = false
 		p.resetRowCount()
 		p.countedPortal = nil
+		// A simple query's cursors are declared before the end of its transaction drops them.
+		if sync, ok := p.popThroughSync(); ok {
+			p.declare(sync.reads)
+		}
 		// Portals end with their transaction.
 		if ready.TxStatus == 'I' {
 			clear(p.portalRows)
 			p.forgetBoundPortals()
+			p.forgetPortals()
 		}
 		p.forgetCatalog()
-		p.popThroughSync()
 		return msg
 	}
+	// The queue keeps step while a blocked COPY's output is dropped, since the server goes on with the batch.
+	entry, answered := p.popAnswered(msg)
+	p.followStatements(entry, answered)
 	if p.discarding {
 		return nil
 	}
 
 	switch m := msg.(type) {
 	case *pgproto3.RowDescription:
+		untraced := p.untracedMasked(entry, answered)
 		p.rowColumns = p.rowColumns[:0]
 		for i, field := range m.Fields {
 			// Dynamic SQL behind a cursor can name a column after a value.
@@ -280,19 +309,17 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 				name:     string(m.Fields[i].Name),
 				typeOID:  field.DataTypeOID,
 				binary:   field.Format == pgtype.BinaryFormatCode,
-				masked:   p.columnMasked(field),
+				masked:   p.columnMasked(field, untraced),
 				computed: field.TableOID == 0,
 			})
 		}
 		p.catalogResult = p.config.ColumnRules.ShowOnly() && p.readsOnlyCatalogs(m.Fields)
-		entry, ok := p.popDescribe()
-		p.startRowCount(entry, ok)
-		return answerFor(entry, ok, msg)
+		p.startRowCount(entry, answered)
+		return answerFor(entry, answered, msg)
 	case *pgproto3.NoData:
 		p.rowColumns = p.rowColumns[:0]
-		entry, ok := p.popDescribe()
-		p.startRowCount(entry, ok)
-		return answerFor(entry, ok, msg)
+		p.startRowCount(entry, answered)
+		return answerFor(entry, answered, msg)
 	case *pgproto3.DataRow:
 		if p.config.MaxRows > 0 {
 			p.rowsSeen++
@@ -363,7 +390,7 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		p.endRowCount()
 	case *pgproto3.CloseComplete:
 		// A client can keep a transaction open for as long as it likes, so a closed portal's count goes now.
-		if entry, ok := p.popDescribe(); ok && entry.source == closePortal {
+		if answered && entry.source == closePortal {
 			delete(p.portalRows, entry.portal)
 		}
 	case *pgproto3.CopyInResponse:
@@ -385,15 +412,15 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 			Message:  "Replication is blocked because this account masks or limits query output",
 		}
 	case *pgproto3.FunctionCallResponse:
-		// A fastpath call, such as a large object read, has no source column.
-		if p.config.ColumnRules.ShowOnly() {
+		// A fastpath call, such as a large object read, has no source column, and no statement says what it read.
+		if p.config.ColumnRules != nil {
 			m.Result = nil
 		} else if masked := p.maskBytes(m.Result); !bytes.Equal(masked, m.Result) {
 			m.Result = nil
 		}
 	case *pgproto3.NotificationResponse:
-		// A payload has no source column, even when a trigger sends a whole row in it.
-		if p.config.ColumnRules.ShowOnly() && m.Payload != "" {
+		// A payload has no source column, and any statement can send one, as SELECT pg_notify('c', ssn) FROM users does.
+		if p.config.ColumnRules != nil && m.Payload != "" {
 			m.Payload = masking.Placeholder
 		}
 		p.maskStrings(&m.Channel, &m.Payload)
@@ -649,18 +676,34 @@ func (p *PostgresProxy) maskStrings(fields ...*string) {
 	}
 }
 
-// Outside an extended batch a RowDescription answers a simple query, so there is no entry and it goes to
-// the client.
-func (p *PostgresProxy) popDescribe() (describeEntry, bool) {
+// popAnswered takes the queue entry a server message answers. Outside an extended batch a RowDescription answers a
+// simple query, so it takes nothing and returns the query's sync point, and the message goes to the client.
+func (p *PostgresProxy) popAnswered(msg pgproto3.BackendMessage) (describeEntry, bool) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 
-	if len(p.describes) == 0 || p.describes[0].source == syncPoint {
+	if len(p.describes) == 0 {
 		return describeEntry{}, false
 	}
-	entry := p.describes[0]
+	head := p.describes[0]
+	switch msg.(type) {
+	case *pgproto3.RowDescription, *pgproto3.NoData, *pgproto3.CloseComplete:
+		if head.source == syncPoint {
+			return head, false
+		}
+	case *pgproto3.ParseComplete:
+		if head.source != parseStatement {
+			return describeEntry{}, false
+		}
+	case *pgproto3.BindComplete:
+		if head.source != bindPortal {
+			return describeEntry{}, false
+		}
+	default:
+		return describeEntry{}, false
+	}
 	p.describes = p.describes[1:]
-	return entry, true
+	return head, true
 }
 
 func answerFor(entry describeEntry, ok bool, msg pgproto3.BackendMessage) pgproto3.BackendMessage {
@@ -670,16 +713,18 @@ func answerFor(entry describeEntry, ok bool, msg pgproto3.BackendMessage) pgprot
 	return msg
 }
 
-// After an error the server skips the rest of the batch, so its pending answers never arrive.
-func (p *PostgresProxy) popThroughSync() {
+// After an error the server skips the rest of the batch, so its pending answers never arrive. It returns the sync
+// point the ReadyForQuery answers.
+func (p *PostgresProxy) popThroughSync() (describeEntry, bool) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 
 	for len(p.describes) > 0 {
-		source := p.describes[0].source
+		entry := p.describes[0]
 		p.describes = p.describes[1:]
-		if source == syncPoint {
-			return
+		if entry.source == syncPoint {
+			return entry, true
 		}
 	}
+	return describeEntry{}, false
 }

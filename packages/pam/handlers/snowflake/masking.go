@@ -16,7 +16,7 @@ func (p *SnowflakeProxy) masksOutput() bool {
 	return p.config.OutputMasker != nil || p.config.ColumnRules != nil
 }
 
-func (p *SnowflakeProxy) filterResult(ctx context.Context, result *queryResult) {
+func (p *SnowflakeProxy) filterResult(ctx context.Context, statement string, result *queryResult) {
 	if !p.masksOutput() {
 		return
 	}
@@ -25,8 +25,9 @@ func (p *SnowflakeProxy) filterResult(ctx context.Context, result *queryResult) 
 	if p.config.ColumnRules != nil {
 		// Failures aren't cached across statements, but one statement asks about a table only once.
 		failed := make(map[string]bool)
+		untraced := p.untracedMasked(statement)
 		for i, col := range result.columns {
-			hidden[i] = p.hidesColumn(ctx, col, failed)
+			hidden[i] = p.hidesColumn(ctx, col, failed, untraced)
 		}
 	}
 
@@ -74,11 +75,12 @@ func (p *SnowflakeProxy) filterResult(ctx context.Context, result *queryResult) 
 }
 
 // Snowflake reports the table a column came from but not the column, so a renamed column is told apart
-// from a real one by checking the name against the table's own columns.
-func (p *SnowflakeProxy) hidesColumn(ctx context.Context, col column, failed map[string]bool) bool {
+// from a real one by checking the name against the table's own columns. untraced says whether a value without a
+// source table is masked.
+func (p *SnowflakeProxy) hidesColumn(ctx context.Context, col column, failed map[string]bool, untraced func() bool) bool {
 	rules := p.config.ColumnRules
 	if col.Table == "" || col.Database == "" || col.Schema == "" {
-		return rules.Hides(nil)
+		return untraced()
 	}
 
 	relation := []string{col.Database, col.Schema, col.Table}

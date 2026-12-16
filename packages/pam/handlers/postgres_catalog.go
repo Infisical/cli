@@ -28,24 +28,32 @@ type pgTable struct {
 	wholeRow *bool
 }
 
+type pgRelation struct {
+	oid    uint32
+	schema string
+	name   string
+}
+
 // pgCatalog resolves a table OID from a RowDescription. A nil table with no error means no such table is
 // visible, for example one created in the client's uncommitted transaction.
 type pgCatalog interface {
 	lookupTable(oid uint32) (*pgTable, error)
+	// relationsNamed finds the relations a statement can read by any of names, in every schema.
+	relationsNamed(names []string) ([]pgRelation, error)
 	// forget drops what it learned at the end of a statement, since a rename keeps a column's OID and attnum.
 	forget()
 	close()
 }
 
 // Column provenance survives aliases (SELECT ssn AS x still reports the users.ssn OID), which is why
-// rules match it rather than the column name.
-func (p *PostgresProxy) columnMasked(field pgproto3.FieldDescription) bool {
+// rules match it rather than the column name. untraced says whether a value without a source column is masked.
+func (p *PostgresProxy) columnMasked(field pgproto3.FieldDescription, untraced func() bool) bool {
 	rules := p.config.ColumnRules
 	if rules == nil {
 		return false
 	}
 	if field.TableOID == 0 {
-		return rules.Hides(nil)
+		return untraced()
 	}
 
 	// The protocol sends attnum unsigned, but system columns such as ctid have negative ones.
@@ -55,7 +63,7 @@ func (p *PostgresProxy) columnMasked(field pgproto3.FieldDescription) bool {
 		return true
 	}
 	if table == nil {
-		return rules.Hides(nil)
+		return untraced()
 	}
 	if attnum == 0 {
 		return wholeRowMasked(rules, table)
@@ -185,6 +193,7 @@ func (p *PostgresProxy) resolveTable(oid uint32) (*pgTable, error) {
 
 func (p *PostgresProxy) forgetCatalog() {
 	p.catalog.forget()
+	clear(p.statementReads.decided)
 }
 
 func (p *PostgresProxy) closeCatalog() {
@@ -243,18 +252,9 @@ func (c *pgSideCatalog) readTable(oid uint32) (*pgTable, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), pgCatalogTimeout)
 	defer cancel()
 
-	if c.conn == nil {
-		conn, err := c.connect(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("catalog connection: %w", err)
-		}
-		c.conn = conn
-	}
-
-	rows, err := c.conn.Query(ctx, pgTableColumnsQuery, oid)
+	rows, err := c.query(ctx, pgTableColumnsQuery, oid)
 	if err != nil {
-		c.dropConn()
-		return nil, fmt.Errorf("catalog query: %w", err)
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -279,6 +279,77 @@ func (c *pgSideCatalog) readTable(oid uint32) (*pgTable, error) {
 		return nil, fmt.Errorf("catalog rows: %w", err)
 	}
 	return table, nil
+}
+
+// Casting to name cuts each to the length the server cuts a name in a statement to.
+const pgRelationsNamedQuery = `SELECT c.oid, n.nspname, c.relname
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relname = ANY ($1::pg_catalog.name[]) AND c.relkind IN ('r', 'p', 'v', 'm', 'f')`
+
+func (c *pgSideCatalog) relationsNamed(names []string) ([]pgRelation, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.closed {
+		return nil, errCatalogClosed
+	}
+	if c.err != nil {
+		return nil, c.err
+	}
+	relations, err := c.readRelations(names)
+	if err != nil {
+		log.Warn().Err(err).Str("sessionID", c.proxy.config.SessionID).
+			Msg("Could not look up the tables a statement names, masking its computed columns")
+		c.err = err
+		return nil, err
+	}
+	return relations, nil
+}
+
+func (c *pgSideCatalog) readRelations(names []string) ([]pgRelation, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), pgCatalogTimeout)
+	defer cancel()
+
+	rows, err := c.query(ctx, pgRelationsNamedQuery, names)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var relations []pgRelation
+	for rows.Next() {
+		var relation pgRelation
+		if err := rows.Scan(&relation.oid, &relation.schema, &relation.name); err != nil {
+			return nil, fmt.Errorf("catalog row: %w", err)
+		}
+		if !utf8.ValidString(relation.schema) || !utf8.ValidString(relation.name) {
+			return nil, fmt.Errorf("catalog row: relation %d has a name that isn't UTF-8", relation.oid)
+		}
+		relations = append(relations, relation)
+	}
+	if err := rows.Err(); err != nil {
+		c.dropConn()
+		return nil, fmt.Errorf("catalog rows: %w", err)
+	}
+	return relations, nil
+}
+
+// query runs a catalog query, connecting first if there's no connection.
+func (c *pgSideCatalog) query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if c.conn == nil {
+		conn, err := c.connect(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("catalog connection: %w", err)
+		}
+		c.conn = conn
+	}
+	rows, err := c.conn.Query(ctx, sql, args...)
+	if err != nil {
+		c.dropConn()
+		return nil, fmt.Errorf("catalog query: %w", err)
+	}
+	return rows, nil
 }
 
 func (c *pgSideCatalog) connect(ctx context.Context) (*pgx.Conn, error) {

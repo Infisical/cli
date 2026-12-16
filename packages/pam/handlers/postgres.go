@@ -62,6 +62,7 @@ type PostgresProxy struct {
 	capNoticeSent  bool
 	pendingNotices []pgproto3.BackendMessage
 	catalog        pgCatalog
+	statementReads pgStatementReads
 	sent           pgSentText
 	startupWords   masking.KnownWords
 	// started is set by the first ReadyForQuery, before which the server has run no statement.

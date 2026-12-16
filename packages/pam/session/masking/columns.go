@@ -73,6 +73,41 @@ func (c *ColumnRules) TargetsRelation(relation []string) bool {
 	return false
 }
 
+// RelationMatch says whether a name that a statement uses can be a relation with a listed column.
+type RelationMatch int
+
+const (
+	RelationUnlisted RelationMatch = iota
+	// RelationListed means a rule names the relation's table.
+	RelationListed
+	// RelationMaybeListed means only a rule with a * in its table name covers the relation, so the relation has a
+	// listed column only if one of its columns matches that rule.
+	RelationMaybeListed
+)
+
+// MatchRelation checks a relation name that a statement uses, such as [users] or [public users], against the rules,
+// whose relation is their first relationSegments segments. The name's parts line up with the end of the relation,
+// and a part the name leaves out matches anything.
+func (c *ColumnRules) MatchRelation(name []string, relationSegments int) RelationMatch {
+	if c == nil || len(name) == 0 {
+		return RelationUnlisted
+	}
+	if len(name) > relationSegments {
+		name = name[len(name)-relationSegments:]
+	}
+	match := RelationUnlisted
+	for _, rule := range c.rules {
+		if len(rule) != relationSegments+1 || !segmentsMatch(rule[relationSegments-len(name):relationSegments], name) {
+			continue
+		}
+		if !strings.Contains(rule[relationSegments-1], "*") {
+			return RelationListed
+		}
+		match = RelationMaybeListed
+	}
+	return match
+}
+
 func (c *ColumnRules) matches(source []string) bool {
 	for _, rule := range c.rules {
 		if len(rule) == len(source) && segmentsMatch(rule, source) {

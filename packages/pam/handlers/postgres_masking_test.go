@@ -317,6 +317,8 @@ type stubCatalog struct {
 	tables  map[uint32]*pgTable
 	err     error
 	forgets int
+	// lookups counts relationsNamed calls.
+	lookups int
 }
 
 func (c *stubCatalog) lookupTable(oid uint32) (*pgTable, error) {
@@ -324,6 +326,20 @@ func (c *stubCatalog) lookupTable(oid uint32) (*pgTable, error) {
 		return nil, c.err
 	}
 	return c.tables[oid], nil
+}
+
+func (c *stubCatalog) relationsNamed(names []string) ([]pgRelation, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	c.lookups++
+	var relations []pgRelation
+	for oid, table := range c.tables {
+		if slices.Contains(names, table.name) {
+			relations = append(relations, pgRelation{oid: oid, schema: table.schema, name: table.name})
+		}
+	}
+	return relations, nil
 }
 
 func (c *stubCatalog) forget() { c.forgets++ }
@@ -677,13 +693,19 @@ func TestSyncSentDuringCopyInKeepsDescribesInStep(t *testing.T) {
 	assertTypes(t, forwarded, "BindComplete", "DataRow", "NoticeResponse", "CommandComplete", "ReadyForQuery")
 }
 
-func TestShowOnlyMasksNotificationPayloads(t *testing.T) {
-	p := newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.email")
-	_, forwarded := relay(p, nil, []pgproto3.BackendMessage{
-		&pgproto3.NotificationResponse{Channel: "rows", Payload: `{"ssn":"123-45-6789"}`},
-	})
-	if payload := forwarded[0].(*pgproto3.NotificationResponse).Payload; payload != masking.Placeholder {
-		t.Fatalf("payload came through as %s", payload)
+func TestColumnMaskingMasksNotificationPayloadsAndFastpathResults(t *testing.T) {
+	for _, mode := range []string{masking.ColumnModeShowOnlyListed, masking.ColumnModeMaskListed} {
+		p := newColumnProxy(t, mode, 0, "public.users.email")
+		_, forwarded := relay(p, nil, []pgproto3.BackendMessage{
+			&pgproto3.NotificationResponse{Channel: "rows", Payload: `{"ssn":"123-45-6789"}`},
+			&pgproto3.FunctionCallResponse{Result: []byte("123-45-6789")},
+		})
+		if payload := forwarded[0].(*pgproto3.NotificationResponse).Payload; payload != masking.Placeholder {
+			t.Errorf("%s mode: payload came through as %s", mode, payload)
+		}
+		if result := forwarded[1].(*pgproto3.FunctionCallResponse).Result; result != nil {
+			t.Errorf("%s mode: fastpath result came through as %s", mode, result)
+		}
 	}
 }
 
@@ -722,16 +744,16 @@ func TestColumnMaskingCoversWholeRowReferences(t *testing.T) {
 	const usersRowOID = 16402
 	wholeRow := sourcedField("u", usersOID, 0, usersRowOID)
 
-	if !newColumnProxy(t, masking.ColumnModeMaskListed, 0, "public.users.ssn").columnMasked(wholeRow) {
+	if !newColumnProxy(t, masking.ColumnModeMaskListed, 0, "public.users.ssn").columnMasked(wholeRow, nil) {
 		t.Fatal("a whole row was shown with a masked column in it")
 	}
-	if newColumnProxy(t, masking.ColumnModeMaskListed, 0, "public.orders.total").columnMasked(wholeRow) {
+	if newColumnProxy(t, masking.ColumnModeMaskListed, 0, "public.orders.total").columnMasked(wholeRow, nil) {
 		t.Fatal("a whole row with no masked column in it was masked")
 	}
-	if !newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id").columnMasked(wholeRow) {
+	if !newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.id").columnMasked(wholeRow, nil) {
 		t.Fatal("a whole row was shown with unlisted columns in it")
 	}
-	if newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.*").columnMasked(wholeRow) {
+	if newColumnProxy(t, masking.ColumnModeShowOnlyListed, 0, "public.users.*").columnMasked(wholeRow, nil) {
 		t.Fatal("a whole row of listed columns was masked")
 	}
 }
@@ -739,14 +761,14 @@ func TestColumnMaskingCoversWholeRowReferences(t *testing.T) {
 func TestColumnMaskingChecksAWholeRowOnceForARepeatedReference(t *testing.T) {
 	p := newColumnProxy(t, masking.ColumnModeMaskListed, 0, "public.users.ssn")
 	wholeRow := sourcedField("u", usersOID, 0, 16402)
-	if !p.columnMasked(wholeRow) {
+	if !p.columnMasked(wholeRow, nil) {
 		t.Fatal("a whole row was shown with a masked column in it")
 	}
 
 	// Checking the columns again would now find nothing to mask.
 	table, _ := p.resolveTable(usersOID)
 	delete(table.columns, 2)
-	if !p.columnMasked(wholeRow) {
+	if !p.columnMasked(wholeRow, nil) {
 		t.Fatal("a repeated whole-row reference checked every column again")
 	}
 }
@@ -761,11 +783,11 @@ func TestColumnMaskingShowOnlyMasksCatalogsThatHoldDataOrPasswords(t *testing.T)
 	}
 	for oid, table := range sensitive {
 		catalog.tables[oid] = table
-		if !p.columnMasked(sourcedField("c", oid, 1, pgtype.TextOID)) {
+		if !p.columnMasked(sourcedField("c", oid, 1, pgtype.TextOID), nil) {
 			t.Errorf("%s.%s was shown with no columns listed", table.schema, table.name)
 		}
 	}
-	if p.columnMasked(sourcedField("relname", pgClassOID, 1, pgtype.NameOID)) {
+	if p.columnMasked(sourcedField("relname", pgClassOID, 1, pgtype.NameOID), nil) {
 		t.Error("pg_class was masked, which client tools read to list tables")
 	}
 }
@@ -779,17 +801,17 @@ func TestColumnMaskingShowOnlyMasksForeignDataWrapperOptions(t *testing.T) {
 	catalog.tables[serverOptionsOID] = &pgTable{schema: "information_schema", name: "foreign_server_options",
 		columns: map[int16]string{1: "option_name", 2: "option_value"}}
 
-	if !p.columnMasked(sourcedField("srvoptions", foreignServerOID, 2, pgtype.TextArrayOID)) {
+	if !p.columnMasked(sourcedField("srvoptions", foreignServerOID, 2, pgtype.TextArrayOID), nil) {
 		t.Error("pg_foreign_server.srvoptions was shown with no columns listed")
 	}
-	if !p.columnMasked(sourcedField("option_value", serverOptionsOID, 2, pgtype.TextOID)) {
+	if !p.columnMasked(sourcedField("option_value", serverOptionsOID, 2, pgtype.TextOID), nil) {
 		t.Error("information_schema.foreign_server_options.option_value was shown with no columns listed")
 	}
-	if !p.columnMasked(sourcedField("s", foreignServerOID, 0, 12012)) {
+	if !p.columnMasked(sourcedField("s", foreignServerOID, 0, 12012), nil) {
 		t.Error("a whole pg_foreign_server row was shown with the server's options in it")
 	}
-	if p.columnMasked(sourcedField("srvname", foreignServerOID, 1, pgtype.NameOID)) ||
-		p.columnMasked(sourcedField("option_name", serverOptionsOID, 1, pgtype.NameOID)) {
+	if p.columnMasked(sourcedField("srvname", foreignServerOID, 1, pgtype.NameOID), nil) ||
+		p.columnMasked(sourcedField("option_name", serverOptionsOID, 1, pgtype.NameOID), nil) {
 		t.Error("a foreign server's name was masked, which client tools read to list servers")
 	}
 }
@@ -803,14 +825,14 @@ func TestColumnMaskingShowOnlyMasksStoredSettingsAndFunctionBodies(t *testing.T)
 	catalog.tables[procOID] = &pgTable{schema: "pg_catalog", name: "pg_proc",
 		columns: map[int16]string{1: "proname", 2: "prosrc"}}
 
-	if !p.columnMasked(sourcedField("rolconfig", rolesOID, 2, pgtype.TextArrayOID)) {
+	if !p.columnMasked(sourcedField("rolconfig", rolesOID, 2, pgtype.TextArrayOID), nil) {
 		t.Error("pg_roles.rolconfig was shown with no columns listed")
 	}
-	if !p.columnMasked(sourcedField("prosrc", procOID, 2, pgtype.TextOID)) {
+	if !p.columnMasked(sourcedField("prosrc", procOID, 2, pgtype.TextOID), nil) {
 		t.Error("pg_proc.prosrc was shown with no columns listed")
 	}
-	if p.columnMasked(sourcedField("rolname", rolesOID, 1, pgtype.NameOID)) ||
-		p.columnMasked(sourcedField("proname", procOID, 1, pgtype.NameOID)) {
+	if p.columnMasked(sourcedField("rolname", rolesOID, 1, pgtype.NameOID), nil) ||
+		p.columnMasked(sourcedField("proname", procOID, 1, pgtype.NameOID), nil) {
 		t.Error("a role or function name was masked, which client tools read to list them")
 	}
 }

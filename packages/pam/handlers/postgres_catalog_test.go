@@ -191,7 +191,7 @@ func TestCatalogReadsNamesAsUTF8AndMasksOnesThatArent(t *testing.T) {
 	p := NewPostgresProxy(PostgresProxyConfig{TargetAddr: addr, ColumnRules: rules})
 	defer p.closeCatalog()
 
-	if !p.columnMasked(sourcedField("n", usersOID, 1, pgtype.TextOID)) {
+	if !p.columnMasked(sourcedField("n", usersOID, 1, pgtype.TextOID), nil) {
 		t.Fatal("a column whose name came back in another encoding was shown")
 	}
 	if encoding := server.startupParam("client_encoding"); encoding != "UTF8" {
@@ -226,7 +226,7 @@ func TestCatalogLogsAFailedLookupOncePerStatement(t *testing.T) {
 	p := NewPostgresProxy(PostgresProxyConfig{TargetAddr: addr, ColumnRules: rules})
 
 	for attnum := uint16(1); attnum <= 3; attnum++ {
-		if !p.columnMasked(sourcedField("c", usersOID, attnum, pgtype.TextOID)) {
+		if !p.columnMasked(sourcedField("c", usersOID, attnum, pgtype.TextOID), nil) {
 			t.Fatal("a column was shown without its source table")
 		}
 	}
