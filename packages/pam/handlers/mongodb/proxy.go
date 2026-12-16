@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Infisical/infisical-merge/packages/pam/session"
+	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
 	"github.com/rs/zerolog/log"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/description"
@@ -24,12 +25,17 @@ type MongoDBProxyConfig struct {
 	EnableTLS      bool
 	TLSConfig      *tls.Config
 	SessionID      string
+
+	OutputMasker masking.Masker
+	ColumnRules  *masking.ColumnRules
+	MaxRows      int
 }
 
 type MongoDBProxy struct {
-	config   MongoDBProxyConfig
-	top      *topology.Topology
-	selector description.ServerSelector
+	config     MongoDBProxyConfig
+	top        *topology.Topology
+	selector   description.ServerSelector
+	cursorRows *cursorCounts
 }
 
 // primarySelector selects writable (primary) servers for proxying.
@@ -171,9 +177,10 @@ func NewMongoDBProxy(ctx context.Context, config MongoDBProxyConfig) (*MongoDBPr
 		Msg("MongoDB topology connected for PAM session")
 
 	return &MongoDBProxy{
-		config:   config,
-		top:      top,
-		selector: selector,
+		config:     config,
+		top:        top,
+		selector:   selector,
+		cursorRows: newCursorCounts(),
 	}, nil
 }
 
@@ -212,7 +219,7 @@ func (p *MongoDBProxy) HandleConnection(ctx context.Context, clientConn net.Conn
 		conn.Close()
 	}()
 
-	b := newBridge(conn, clientConn, sessionLogger, p.config.InjectDatabase)
+	b := newBridge(conn, clientConn, sessionLogger, p.config.InjectDatabase, newResponseFilter(p.config, p.cursorRows))
 	return b.run(ctx)
 }
 
