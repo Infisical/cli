@@ -637,7 +637,14 @@ func link(all []Resource) []Resource {
 		}
 		for _, o := range r.Owners {
 			if name, ok := strings.CutPrefix(o, "ClusterExternalSecret/"); ok && ces[name] {
-				r.Parents = []string{"ClusterExternalSecret." + GroupESO + "//" + name}
+				// The ClusterExternalSecret replaces the store as parent; template inputs stay.
+				parents := []string{"ClusterExternalSecret." + GroupESO + "//" + name}
+				for _, p := range r.Parents {
+					if strings.HasPrefix(p, "Secret/") || strings.HasPrefix(p, "ConfigMap/") {
+						parents = append(parents, p)
+					}
+				}
+				r.Parents = parents
 			}
 		}
 		out = append(out, r)

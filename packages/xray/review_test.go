@@ -164,3 +164,31 @@ func TestLayoutOfManySharedPaths(t *testing.T) {
 		t.Fatal("layout didn't finish")
 	}
 }
+
+// An ExternalSecret created by a ClusterExternalSecret hangs off it, and keeps its template inputs.
+func TestClusterExternalSecretKeepsTemplateInputs(t *testing.T) {
+	store := map[string]any{"kind": "ClusterSecretStore", "name": "infisical"}
+	f := &Fake{Lists: map[string][]map[string]any{
+		"ClusterSecretStore.external-secrets.io": {{"metadata": map[string]any{"name": "infisical"},
+			"spec": map[string]any{"provider": map[string]any{"infisical": map[string]any{"secretsScope": map[string]any{"projectSlug": "api", "environmentSlug": "prod"}}}}}},
+		"ClusterExternalSecret.external-secrets.io": {{"metadata": map[string]any{"name": "shared"},
+			"spec": map[string]any{"externalSecretSpec": map[string]any{"secretStoreRef": store}}}},
+		"ExternalSecret.external-secrets.io": {{"metadata": map[string]any{"namespace": "api", "name": "shared",
+			"ownerReferences": []any{map[string]any{"kind": "ClusterExternalSecret", "name": "shared"}}},
+			"spec": map[string]any{"secretStoreRef": store,
+				"data": []any{map[string]any{"secretKey": "url", "remoteRef": map[string]any{"key": "DATABASE_URL"}}},
+				"target": map[string]any{"name": "shared", "template": map[string]any{"templateFrom": []any{
+					map[string]any{"configMap": map[string]any{"name": "app-settings"}}}}}}}},
+	}}
+	res, err := Fetch(t.Context(), f, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := Build(res.Resources, Inputs{Namespace: "api", Now: time.Now()})
+	es := "ExternalSecret.external-secrets.io/api/shared"
+	for _, parent := range []string{"ClusterExternalSecret.external-secrets.io//shared", "ConfigMap/api/app-settings"} {
+		if !contains(g.children[parent], es) {
+			t.Errorf("no edge %s -> %s (parents %v)", parent, es, g.parents[es])
+		}
+	}
+}
