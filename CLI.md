@@ -16,7 +16,7 @@ infisical secrets-manager secrets get API_KEY --env prod
 - **Action**: `get`, `create`, `update`, or `delete`.
   - `get` without a name lists; `get <name>` shows one. Don't add a separate `list`.
   - `create` fails if the item exists, and `update` fails if it doesn't. Don't add upserts like `set`.
-- **Workflow commands** act on a whole environment rather than one resource: `run` sits directly under the product, and `export` under the resource it writes out (`secrets-manager secrets export`). Agent Vault also has `agent-vault proxy`, which runs the proxy, `agent-vault mcp-gateway`, which runs an MCP gateway for AI apps, and `agent-vault connect`, which opens local ports to a session's database and SSH services. PAM has `pam access`, which opens a session on an account, and `pam verify-device`, which finishes a device check started in the browser.
+- **Workflow commands** act on a whole environment rather than one resource: `run` sits directly under the product, and `export` under the resource it writes out (`secrets-manager secrets export`). Agent Vault also has `agent-vault proxy`, which runs the proxy, `agent-vault mcp-gateway`, which runs an MCP gateway for AI apps, and `agent-vault connect`, which opens local ports to a session's database and SSH services. PAM has `pam access`, which opens a session on an account, and `pam verify-device`, which finishes a device check started in the browser. Kubernetes has `kubernetes xray`, which maps how Infisical secrets and certificates flow through a namespace and reports what's wrong with them.
 - **Lifecycle actions** are for long-running things such as agents and services: `start`, `stop`, `install`, `uninstall`.
 - **Other resource actions** cover what CRUD can't say: `revoke` ends something that keeps existing (`agent-vault sessions revoke`, `cert-manager certificates revoke`), `push` uploads a local copy (`agent-vault skills push`), `pull` downloads one to edit and push back (`agent-vault skills pull`), `issue` asks an authority to create something under its rules (`cert-manager certificates issue`), and `renew` replaces something that expires with a fresh copy (`cert-manager certificates renew`).
 
@@ -71,7 +71,7 @@ With `-o json`, the same error is JSON on stderr:
 | Code | When |
 | --- | --- |
 | `auth_required` | No session, or the token is invalid or expired (401, or 403 `TokenError`) |
-| `permission_denied` | The role doesn't allow the action (403) |
+| `permission_denied` | The role doesn't allow the action (403). For `kubernetes xray`, Kubernetes RBAC doesn't allow listing the Infisical resources |
 | `project_not_linked` | No `--projectId`, no `INFISICAL_PROJECT_ID`, and no `.infisical.yaml` |
 | `project_config_invalid` | The directory's `.infisical.yaml` (or a legacy `.infisical.json`) exists but can't be read. Suggests `infisical init` |
 | `project_not_found` | The project doesn't exist, or the caller isn't a member of it (404, or 403 `ProjectMembershipNotFound`). For Agent Vault, also a project that isn't an Agent Vault one |
@@ -132,6 +132,9 @@ With `-o json`, the same error is JSON on stderr:
 | `certificate_unavailable` | `cert-manager certificates requests get` (or a wait in `issue` or `renew`) finds the request issued, but its certificate was deleted. Nothing is written |
 | `certificate_not_written` | `cert-manager certificates issue`, `renew`, `get` or `requests get` got the certificate from Infisical but couldn't write an output file, such as a directory it can't write to or a link that stopped resolving while a request waited for approval. Files already written are removed or put back, and the message names any that couldn't be, and any temporary file it couldn't remove. Suggests the command that downloads it again, with the same file flags (a path that can't be shown safely, such as an absolute Windows path, becomes a placeholder) |
 | `confirmation_required` | A destructive command ran without a terminal and without `--yes` |
+| `kubeconfig_invalid` | `kubernetes xray` can't load the kubeconfig (`--kubeconfig`, `KUBECONFIG`, `~/.kube/config`), or `--kube-context` names a context it doesn't have. Nothing is read |
+| `kubernetes_api_error` | `kubernetes xray` can't read the Infisical resources from the Kubernetes API server: it can't be reached, rejected the kubeconfig's credentials, or failed. A 403 is `permission_denied` instead |
+| `kubernetes_crds_not_installed` | `kubernetes xray` on a cluster that has none of the CRDs of the Infisical Kubernetes operator, External Secrets Operator or cert-manager |
 | `confirmation_declined` | The value typed at the prompt (a slug, or a certificate's common name or ID) didn't match, the prompt was cancelled, or a delete's environment, path or project changed while the prompt was open |
 
 ## Destructive commands

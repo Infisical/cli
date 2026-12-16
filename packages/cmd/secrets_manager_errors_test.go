@@ -62,7 +62,7 @@ func everyConstructedError() []*util.CLIError {
 		errNothingToUpdate([]string{"name", "slug"}),
 		errConfirmationRequired(action, "infisical secrets-manager environments delete qa --yes"),
 		errConfirmationDeclined(action),
-	}, append(append(agentVaultConstructedErrors(), pamConstructedErrors()...), certManagerConstructedErrors()...)...)
+	}, append(append(append(agentVaultConstructedErrors(), pamConstructedErrors()...), certManagerConstructedErrors()...), kubernetesConstructedErrors()...)...)
 }
 
 func TestErrorCodesAreStableSnakeCaseAndUnique(t *testing.T) {

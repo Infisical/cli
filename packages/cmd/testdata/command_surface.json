@@ -455,6 +455,14 @@
   "infisical init": {
     "project-id": "|string|"
   },
+  "infisical k8s": {},
+  "infisical k8s xray": {
+    "fail-on": "|string|",
+    "kube-context": "|string|",
+    "kubeconfig": "|string|",
+    "output": "o|string|",
+    "secret-metadata": "|bool|false"
+  },
   "infisical kmip": {},
   "infisical kmip start": {
     "certificate-ttl": "|string|",
@@ -483,6 +491,14 @@
     "token": "|string|"
   },
   "infisical kmip systemd uninstall": {},
+  "infisical kubernetes": {},
+  "infisical kubernetes xray": {
+    "fail-on": "|string|",
+    "kube-context": "|string|",
+    "kubeconfig": "|string|",
+    "output": "o|string|",
+    "secret-metadata": "|bool|false"
+  },
   "infisical login": {
     "clear-domains": "|bool|false",
     "client-id": "|string|",
