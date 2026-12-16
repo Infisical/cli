@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -247,6 +248,60 @@ func TestColumnMaskingFollowsExecuteAndFetchToTheirStatements(t *testing.T) {
 	command(p, "DECLARE held CURSOR FOR SELECT upper(note) FROM orders", 'I', true)
 	if computedShown(t, p, "FETCH ALL FROM held", 'I') {
 		t.Error("a cursor held past its transaction was replaced by a refused one")
+	}
+}
+
+func TestColumnMaskingForgetsStatementsAndCursorsTheClientDrops(t *testing.T) {
+	p := newReadsProxy(t, "public.users.ssn")
+	command(p, "PREPARE s AS SELECT upper(ssn) FROM users", 'I', false)
+	command(p, "DEALLOCATE s", 'I', false)
+	command(p, "PREPARE s AS SELECT upper(note) FROM orders", 'I', false)
+	if !computedShown(t, p, "EXECUTE s", 'I') {
+		t.Error("a statement prepared again after DEALLOCATE kept what the old one read")
+	}
+
+	command(p, "DECLARE c CURSOR WITH HOLD FOR SELECT upper(ssn) FROM users", 'I', false)
+	command(p, "CLOSE c; DECLARE c CURSOR WITH HOLD FOR SELECT upper(note) FROM orders", 'I', false)
+	if !computedShown(t, p, "FETCH ALL FROM c", 'I') {
+		t.Error("a cursor declared again after CLOSE kept what the old one read")
+	}
+
+	known := &p.statementReads
+	command(p, "DISCARD ALL", 'I', false)
+	for i := range 100 {
+		command(p, fmt.Sprintf("PREPARE s%d AS SELECT upper(note) FROM orders", i), 'I', false)
+		command(p, fmt.Sprintf("DEALLOCATE PREPARE s%d", i), 'I', false)
+		command(p, fmt.Sprintf(`DECLARE "c%d" CURSOR WITH HOLD FOR SELECT 1`, i), 'I', false)
+		command(p, fmt.Sprintf(`CLOSE "c%d"`, i), 'I', false)
+	}
+	if len(known.statements) != 0 || len(known.portals) != 0 || len(known.held) != 0 || known.names != 0 {
+		t.Fatalf("kept %d statements, %d cursors and %d names that were dropped",
+			len(known.statements), len(known.portals), known.names)
+	}
+}
+
+func TestColumnMaskingBoundsTheStatementsASessionKeeps(t *testing.T) {
+	p := newReadsProxy(t, "public.users.ssn")
+	for i := range pgTrackedEntries {
+		p.statementReads.put(false, fmt.Sprint(i), &pgReads{})
+	}
+	command(p, "PREPARE s AS SELECT upper(note) FROM orders", 'I', false)
+	if computedShown(t, p, "EXECUTE s", 'I') {
+		t.Error("a statement past the bound on statements was followed")
+	}
+
+	p = newReadsProxy(t, "public.users.ssn")
+	command(p, "PREPARE s AS SELECT upper(note) FROM orders", 'I', false)
+	command(p, strings.Repeat("PREPARE p AS SELECT 1; DEALLOCATE p; ", pgChangesFollowed), 'I', false)
+	if computedShown(t, p, "EXECUTE s", 'I') {
+		t.Error("SQL making and dropping too many statements left the others followed")
+	}
+
+	p = newReadsProxy(t, "public.users.ssn")
+	p.statementReads.names = pgTrackedNames
+	command(p, "PREPARE s AS SELECT upper(note) FROM orders", 'I', false)
+	if computedShown(t, p, "EXECUTE s", 'I') {
+		t.Error("a statement past the bound on names was followed")
 	}
 }
 

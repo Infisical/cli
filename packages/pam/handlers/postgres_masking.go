@@ -278,9 +278,9 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		p.discarding = false
 		p.resetRowCount()
 		p.countedPortal = nil
-		// A simple query's cursors are declared before the end of its transaction drops them.
+		// A simple query's statements and cursors change before the end of its transaction drops the cursors.
 		if sync, ok := p.popThroughSync(); ok {
-			p.declare(sync.reads)
+			p.applyChanges(sync.reads)
 		}
 		// Portals end with their transaction.
 		if ready.TxStatus == 'I' {

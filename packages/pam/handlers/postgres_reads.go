@@ -50,12 +50,27 @@ const (
 	pgNamesLookedUp = 10000
 	// How many prepared statements and cursors a result is followed through.
 	pgRunsFollowed = 16
+	// SQL that makes and drops more statements and cursors than this counts as dropping them all.
+	pgChangesFollowed = 64
+	// A session can make statements and cursors as fast as it sends SQL, so the gateway keeps at most pgTrackedEntries,
+	// holding at most pgTrackedNames names between them, and treats any past that as unknown, which masks its values.
+	pgTrackedEntries = 4096
+	pgTrackedNames   = 200000
 )
 
 // pgRun is a prepared statement that EXECUTE runs or a cursor that FETCH reads.
 type pgRun struct {
 	name   string
 	portal bool
+}
+
+// pgChange is a prepared statement or cursor that SQL makes or drops when it runs.
+type pgChange struct {
+	pgRun
+	// drop is set for DEALLOCATE and CLOSE, and all for one that drops every statement or every cursor.
+	drop, all bool
+	// held is set for a cursor declared WITH HOLD, which outlives its transaction.
+	held bool
 }
 
 // pgReads is what some SQL can read. Prepared statements and portals share one, so it doesn't change once made.
@@ -65,10 +80,9 @@ type pgReads struct {
 	// dynamic is set when the SQL can read a table without naming it.
 	dynamic bool
 	runs    []pgRun
-	// declared holds the prepared statements PREPARE makes and the cursors DECLARE makes when the SQL runs, and held
-	// the cursors among them declared WITH HOLD, which outlive their transaction.
-	declared []pgRun
-	held     []string
+	// changes holds the statements and cursors the SQL makes and drops, in order, since one dropped and made again
+	// reads only what the new SQL reads.
+	changes []pgChange
 }
 
 // pgUnknownReads stands for SQL the gateway never saw.
@@ -100,17 +114,22 @@ func (r *pgReads) add(statement masking.SQLStatement) {
 		last := statement[len(statement)-1]
 		r.addRun(pgRun{name: last.Text, portal: true}, last.Kind == masking.SQLName)
 	case "prepare":
-		if name, ok := statement.NameAfterKeyword(); ok && !slices.Contains(r.declared, pgRun{name: name.Text}) {
-			r.declared = append(r.declared, pgRun{name: name.Text})
+		if name, ok := statement.NameAfterKeyword(); ok {
+			r.addChange(pgChange{pgRun: pgRun{name: name.Text}})
 		}
 	case "declare":
 		if name, ok := statement.NameAfterKeyword(); ok {
-			if cursor := (pgRun{name: name.Text, portal: true}); !slices.Contains(r.declared, cursor) {
-				r.declared = append(r.declared, cursor)
-			}
-			if declaresHeldCursor(statement) && !slices.Contains(r.held, name.Text) {
-				r.held = append(r.held, name.Text)
-			}
+			r.addChange(pgChange{pgRun: pgRun{name: name.Text, portal: true}, held: declaresHeldCursor(statement)})
+		}
+	case "deallocate":
+		r.addDrops(statement, false)
+	case "close":
+		r.addDrops(statement, true)
+	case "discard":
+		// DISCARD ALL also deallocates every statement and closes every cursor.
+		if name, ok := statement.NameAfterKeyword(); ok && !name.Quoted && name.Text == "all" {
+			r.addChange(pgChange{drop: true, all: true})
+			r.addChange(pgChange{pgRun: pgRun{portal: true}, drop: true, all: true})
 		}
 	}
 
@@ -119,15 +138,22 @@ func (r *pgReads) add(statement masking.SQLStatement) {
 			if part.Kind == masking.SQLUnreadable {
 				r.dynamic = true
 			}
-			r.names[part.Text] = true
+			r.addName(part.Text)
 			// A database in a single-byte encoding also folds the letters of an unquoted name outside ASCII.
 			if !part.Quoted {
-				r.names[strings.ToLower(part.Text)] = true
+				r.addName(strings.ToLower(part.Text))
 			}
 		}
 		if reference.Call && pgDynamicReadFunctions[reference.Parts[len(reference.Parts)-1].Text] {
 			r.dynamic = true
 		}
+	}
+}
+
+// addName keeps its own copy of name, so a statement the session keeps doesn't hold on to all of the SQL it came from.
+func (r *pgReads) addName(name string) {
+	if !r.names[name] {
+		r.names[strings.Clone(name)] = true
 	}
 }
 
@@ -137,7 +163,27 @@ func (r *pgReads) addRun(run pgRun, ok bool) {
 		return
 	}
 	if !slices.Contains(r.runs, run) {
+		run.name = strings.Clone(run.name)
 		r.runs = append(r.runs, run)
+	}
+}
+
+func (r *pgReads) addChange(change pgChange) {
+	change.name = strings.Clone(change.name)
+	r.changes = append(r.changes, change)
+}
+
+// addDrops records DEALLOCATE [PREPARE] { name | ALL } and CLOSE { name | ALL }. It drops every name the statement
+// holds, since dropping one that's still there only leaves it unknown, which masks its computed values.
+func (r *pgReads) addDrops(statement masking.SQLStatement, portal bool) {
+	for _, token := range statement[1:] {
+		if token.Kind == masking.SQLUnreadable || (token.Kind == masking.SQLName && !token.Quoted && token.Text == "all") {
+			r.addChange(pgChange{pgRun: pgRun{portal: portal}, drop: true, all: true})
+			return
+		}
+		if token.Kind == masking.SQLName {
+			r.addChange(pgChange{pgRun: pgRun{name: token.Text, portal: portal}, drop: true})
+		}
 	}
 }
 
@@ -149,6 +195,14 @@ func (r *pgReads) bound() {
 	if r.dynamic {
 		r.names, r.runs = nil, nil
 	}
+	if len(r.changes) > pgChangesFollowed {
+		r.changes = []pgChange{{drop: true, all: true}, {pgRun: pgRun{portal: true}, drop: true, all: true}}
+	}
+}
+
+// declares reports whether the SQL makes run.
+func (r *pgReads) declares(run pgRun) bool {
+	return slices.ContainsFunc(r.changes, func(change pgChange) bool { return !change.drop && change.pgRun == run })
 }
 
 func declaresHeldCursor(statement masking.SQLStatement) bool {
@@ -166,8 +220,8 @@ func declaresHeldCursor(statement masking.SQLStatement) bool {
 	return false
 }
 
-// union reads both, standing for a statement or cursor that either SQL can have made. Neither one's declarations carry
-// over, since running the statement doesn't run the SQL that declared it.
+// union reads both, standing for a statement or cursor that either SQL can have made. Neither one's changes carry over,
+// since running the statement doesn't run the SQL that made it.
 func (r *pgReads) union(other *pgReads) *pgReads {
 	merged := &pgReads{names: map[string]bool{}, dynamic: other.dynamic}
 	if r != nil {
@@ -189,8 +243,56 @@ type pgStatementReads struct {
 	statements map[string]*pgReads
 	portals    map[string]*pgReads
 	held       map[string]bool
+	// names counts the names the entries hold, once for each entry that holds them.
+	names int
 	// decided keeps each answer for SQL that runs nothing else until the statement ends, as the catalog keeps tables.
 	decided map[*pgReads]bool
+}
+
+func (k *pgStatementReads) entries(portal bool) map[string]*pgReads {
+	if portal {
+		return k.portals
+	}
+	return k.statements
+}
+
+// put records what a statement or portal reads, and reports whether it did. Past pgTrackedEntries a new one stays
+// unknown, and past pgTrackedNames one that's new or replaced becomes unknown.
+func (k *pgStatementReads) put(portal bool, name string, reads *pgReads) bool {
+	if k.statements == nil {
+		k.statements, k.portals, k.held = map[string]*pgReads{}, map[string]*pgReads{}, map[string]bool{}
+	}
+	entries := k.entries(portal)
+	old, exists := entries[name]
+	if !exists && len(k.statements)+len(k.portals) >= pgTrackedEntries {
+		return false
+	}
+	if exists {
+		k.names -= len(old.names)
+	}
+	if k.names+len(reads.names) > pgTrackedNames {
+		reads = pgUnknownReads
+	}
+	k.names += len(reads.names)
+	entries[name] = reads
+	return true
+}
+
+func (k *pgStatementReads) drop(portal bool, name string) {
+	entries := k.entries(portal)
+	if old, ok := entries[name]; ok {
+		k.names -= len(old.names)
+		delete(entries, name)
+	}
+	if portal {
+		delete(k.held, name)
+	}
+}
+
+func (k *pgStatementReads) dropAll(portal bool) {
+	for name := range k.entries(portal) {
+		k.drop(portal, name)
+	}
 }
 
 // readsStatements reports whether results are checked against the SQL behind them, which only mask-listed needs, since
@@ -221,51 +323,42 @@ func (p *PostgresProxy) followStatements(entry describeEntry, answered bool) {
 	known := &p.statementReads
 	switch entry.source {
 	case parseStatement:
-		known.statements = setReads(known.statements, entry.statement, entry.reads)
+		known.put(false, entry.statement, entry.reads)
 	case bindPortal:
 		reads, ok := known.statements[entry.statement]
 		if !ok {
 			reads = pgUnknownReads
 		}
-		known.portals = setReads(known.portals, entry.portal, reads)
+		known.put(true, entry.portal, reads)
 	case closePortal:
-		delete(known.portals, entry.portal)
-		delete(known.held, entry.portal)
+		known.drop(true, entry.portal)
 	case closeStatement:
-		delete(known.statements, entry.statement)
+		known.drop(false, entry.statement)
 	case describeForMasking:
-		// The portal runs next, and its SQL can prepare a statement or declare a cursor.
-		p.declare(known.portals[entry.portal])
+		// The portal runs next, and its SQL can make or drop a statement or cursor.
+		p.applyChanges(known.portals[entry.portal])
 	}
 }
 
-func setReads(known map[string]*pgReads, name string, reads *pgReads) map[string]*pgReads {
-	if known == nil {
-		known = map[string]*pgReads{}
-	}
-	known[name] = reads
-	return known
-}
-
-// declare records the statements and cursors SQL makes as it runs. One can already exist, in which case the server
-// refuses the new one, so each stands for what either SQL reads.
-func (p *PostgresProxy) declare(reads *pgReads) {
+// applyChanges records the statements and cursors SQL makes and drops as it runs. A name it makes can already be taken,
+// in which case the server refuses the new one, so the name stands for what either SQL reads.
+func (p *PostgresProxy) applyChanges(reads *pgReads) {
 	if reads == nil {
 		return
 	}
 	known := &p.statementReads
-	for _, declared := range reads.declared {
-		if declared.portal {
-			known.portals = setReads(known.portals, declared.name, known.portals[declared.name].union(reads))
-		} else {
-			known.statements = setReads(known.statements, declared.name, known.statements[declared.name].union(reads))
+	for _, change := range reads.changes {
+		switch {
+		case change.all:
+			known.dropAll(change.portal)
+		case change.drop:
+			known.drop(change.portal, change.name)
+		default:
+			old := known.entries(change.portal)[change.name]
+			if known.put(change.portal, change.name, old.union(reads)) && change.held {
+				known.held[change.name] = true
+			}
 		}
-	}
-	for _, cursor := range reads.held {
-		if known.held == nil {
-			known.held = map[string]bool{}
-		}
-		known.held[cursor] = true
 	}
 }
 
@@ -274,7 +367,7 @@ func (p *PostgresProxy) forgetPortals() {
 	known := &p.statementReads
 	for name := range known.portals {
 		if !known.held[name] {
-			delete(known.portals, name)
+			known.drop(true, name)
 		}
 	}
 }
@@ -350,7 +443,7 @@ func (p *PostgresProxy) namesRun(reads *pgReads) (map[string]bool, bool) {
 		}
 		if !ok {
 			// SQL can declare a cursor and fetch from it, whose names it holds already.
-			if slices.Contains(reads.declared, run) {
+			if reads.declares(run) {
 				continue
 			}
 			return nil, false
