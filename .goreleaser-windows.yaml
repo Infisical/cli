@@ -53,3 +53,22 @@ docker_manifests:
     image_templates:
       - "infisical/cli:latest-windows-server-2022-amd64"
       - "infisical/cli:latest-windows-server-2019-amd64"
+
+signs:
+  - cmd: cosign
+    artifacts: checksum
+    output: true
+    args:
+      - "sign-blob"
+      - "--yes"
+      - "--bundle=${signature}"
+      - "${artifact}"
+
+docker_signs:
+  - cmd: cosign
+    artifacts: manifests
+    output: true
+    args:
+      - "sign"
+      - "--yes"
+      - "${artifact}@${digest}"
