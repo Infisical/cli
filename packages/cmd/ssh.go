@@ -62,16 +62,33 @@ var sshAddHostCmd = &cobra.Command{
 	Run:   sshAddHost,
 }
 
+// The go-sdk has no constant for ED25519 yet (Infisical/go-sdk#77), but it sends the algorithm it is
+// given as is, and Infisical issues ED25519 credentials.
+const sshKeyAlgorithmED25519 infisicalSdkUtil.CertKeyAlgorithm = "ED25519"
+
 var algoToFileName = map[infisicalSdkUtil.CertKeyAlgorithm]string{
 	infisicalSdkUtil.RSA2048:   "id_rsa_2048",
 	infisicalSdkUtil.RSA4096:   "id_rsa_4096",
 	infisicalSdkUtil.ECDSAP256: "id_ecdsa_p256",
 	infisicalSdkUtil.ECDSAP384: "id_ecdsa_p384",
+	sshKeyAlgorithmED25519:     "id_ed25519",
+}
+
+var sshKeyAlgorithms = []infisicalSdkUtil.CertKeyAlgorithm{
+	infisicalSdkUtil.RSA2048, infisicalSdkUtil.RSA4096, infisicalSdkUtil.ECDSAP256, infisicalSdkUtil.ECDSAP384, sshKeyAlgorithmED25519,
 }
 
 func isValidKeyAlgorithm(algo infisicalSdkUtil.CertKeyAlgorithm) bool {
 	_, exists := algoToFileName[algo]
 	return exists
+}
+
+func sshKeyAlgorithmList() string {
+	names := make([]string, len(sshKeyAlgorithms))
+	for i, algo := range sshKeyAlgorithms {
+		names[i] = string(algo)
+	}
+	return strings.Join(names, ", ")
 }
 
 func isValidCertType(certType infisicalSdkUtil.SshCertType) bool {
@@ -220,7 +237,7 @@ func issueCredentials(cmd *cobra.Command, args []string) {
 
 	if !isValidKeyAlgorithm(infisicalSdkUtil.CertKeyAlgorithm(keyAlgorithm)) {
 		util.HandleError(fmt.Errorf("invalid keyAlgorithm: %s", keyAlgorithm),
-			"Valid values: RSA_2048, RSA_4096, EC_prime256v1, EC_secp384r1")
+			"Valid values: "+sshKeyAlgorithmList())
 	}
 
 	certType, err := cmd.Flags().GetString("certType")
@@ -1111,7 +1128,7 @@ func init() {
 	sshIssueCredentialsCmd.Flags().String("token", "", "Issue SSH credentials using machine identity access token")
 	sshIssueCredentialsCmd.Flags().String("certificateTemplateId", "", "The ID of the SSH certificate template to issue SSH credentials for")
 	sshIssueCredentialsCmd.Flags().String("principals", "", "The principals to issue SSH credentials for")
-	sshIssueCredentialsCmd.Flags().String("keyAlgorithm", string(infisicalSdkUtil.RSA2048), "The key algorithm to issue SSH credentials for")
+	sshIssueCredentialsCmd.Flags().String("keyAlgorithm", string(infisicalSdkUtil.RSA2048), "The key algorithm to issue SSH credentials for: "+sshKeyAlgorithmList())
 	sshIssueCredentialsCmd.Flags().String("certType", string(infisicalSdkUtil.UserCert), "The cert type to issue SSH credentials for")
 	sshIssueCredentialsCmd.Flags().String("ttl", "", "The ttl to issue SSH credentials for")
 	sshIssueCredentialsCmd.Flags().String("keyId", "", "The keyId to issue SSH credentials for")
