@@ -60,12 +60,30 @@ var listen = net.Listen
 // memory budget; past it, new connections wait, which only slows the workload that caused it.
 const maxConnections = 2048
 
+// StartError names the step of the start that failed. Each step has another way to repair it, and the
+// command tells the user which one.
+type StartError struct {
+	Step string
+	Err  error
+}
+
+const (
+	StepCA      = "ca"
+	StepToken   = "token"
+	StepLogin   = "login"
+	StepSecrets = "secrets"
+	StepListen  = "listen"
+)
+
+func (e *StartError) Error() string { return e.Err.Error() }
+func (e *StartError) Unwrap() error { return e.Err }
+
 func start(ctx context.Context, cfg *Config, addrs Addresses, dial DialFunc, upstreamTLS *tls.Config, logWriter io.Writer) (func() error, error) {
 	var ca *certAuthority
 	if cfg.intercepts() {
 		var err error
 		if ca, err = loadCA(cfg.TLS); err != nil {
-			return nil, err
+			return nil, &StartError{StepCA, err}
 		}
 	}
 	// Without a secrets block Airlock never logs in and holds no secret.
@@ -79,19 +97,19 @@ func start(ctx context.Context, cfg *Config, addrs Addresses, dial DialFunc, ups
 		if token == "" {
 			oidc := cfg.Secrets.Infisical.Auth.OIDC
 			if oidc == nil {
-				return nil, errors.New("INFISICAL_TOKEN is not set, and the config has no secrets.infisical.auth block to log in with")
+				return nil, &StartError{StepToken, errors.New("INFISICAL_TOKEN is not set, and the config has no secrets.infisical.auth block to log in with")}
 			}
 			// Not the variable's name: it is config content.
 			jwt := os.Getenv(oidc.JWT.Env)
 			if jwt == "" {
-				return nil, errors.New("the environment variable that secrets.infisical.auth.oidc.jwt.env names is empty or not set")
+				return nil, &StartError{StepToken, errors.New("the environment variable that secrets.infisical.auth.oidc.jwt.env names is empty or not set")}
 			}
 			if token, err = login(ctx, cfg, jwt); err != nil {
-				return nil, err
+				return nil, &StartError{StepLogin, err}
 			}
 		}
 		if secrets, err = fetchSecrets(token, cfg); err != nil {
-			return nil, err
+			return nil, &StartError{StepSecrets, err}
 		}
 	}
 	server, err := NewServer(cfg, secrets, ca, dial, upstreamTLS, logWriter)
@@ -111,7 +129,7 @@ func start(ctx context.Context, cfg *Config, addrs Addresses, dial DialFunc, ups
 		l, err := listen("tcp4", address)
 		if err != nil {
 			closeAll()
-			return nil, err
+			return nil, &StartError{StepListen, err}
 		}
 		open = append(open, l)
 		return netutil.LimitListener(l, maxConnections), nil
@@ -123,7 +141,7 @@ func start(ctx context.Context, cfg *Config, addrs Addresses, dial DialFunc, ups
 	dnsPackets, err := net.ListenPacket("udp4", addrs.DNS)
 	if err != nil {
 		closeAll()
-		return nil, err
+		return nil, &StartError{StepListen, err}
 	}
 	open = append(open, dnsPackets)
 	httpListener, err := listenTCP(addrs.HTTP)

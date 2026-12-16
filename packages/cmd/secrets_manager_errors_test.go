@@ -63,6 +63,7 @@ func everyConstructedError() []*util.CLIError {
 		errAirlockConfigInvalid(errors.New("version must be 1")),
 		errAirlockAnotherServer(),
 		errAirlockStartFailed(errors.New("the OIDC login to Infisical failed")),
+		errAirlockStopped(errors.New("accept tcp4 127.0.0.1:443: use of closed file")),
 		errConfirmationRequired(action, "infisical secrets-manager environments delete qa --yes"),
 		errConfirmationDeclined(action),
 	}, append(append(agentVaultConstructedErrors(), pamConstructedErrors()...), certManagerConstructedErrors()...)...)

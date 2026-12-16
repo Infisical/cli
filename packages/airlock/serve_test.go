@@ -222,7 +222,8 @@ func TestStartWithAnAccessToken(t *testing.T) {
 	withoutAuth := func(yaml string) string {
 		return yaml[:strings.Index(yaml, "    auth:\n")] + yaml[strings.Index(yaml, "  mappings:\n"):]
 	}
-	if s := startAirlock(t, withoutAuth); s.err == nil || !strings.Contains(s.err.Error(), "INFISICAL_TOKEN is not set") || s.listens() {
+	s := startAirlock(t, withoutAuth)
+	if failed := new(StartError); !errors.As(s.err, &failed) || failed.Step != StepToken || !strings.Contains(s.err.Error(), "INFISICAL_TOKEN is not set") || s.listens() {
 		t.Fatalf("with no token and no auth block: error = %v", s.err)
 	}
 	t.Setenv("INFISICAL_TOKEN", "start-access-token")
@@ -358,21 +359,23 @@ func TestStartWithTheAllowlistOnly(t *testing.T) {
 	}
 }
 
-// A start that fails must leave no open port: an open port tells a caller that Airlock is ready.
+// A start that fails must leave no open port: an open port tells a caller that Airlock is ready. The error
+// names the step that failed, because the command gives each step its own repair advice.
 func TestStartStopsOnAnError(t *testing.T) {
 	cases := map[string]struct {
 		jwt     string
 		edit    func(yaml string) string
 		prepare func(t *testing.T, s *started)
 		want    string
+		step    string
 		logins  int32
 	}{
-		"the token variable is not set": {"", nil, nil, "secrets.infisical.auth.oidc.jwt.env", 0},
-		"Infisical refuses the token":   {"another-jwt", nil, nil, "the OIDC login to Infisical failed", 0},
+		"the token variable is not set": {"", nil, nil, "secrets.infisical.auth.oidc.jwt.env", StepToken, 0},
+		"Infisical refuses the token":   {"another-jwt", nil, nil, "the OIDC login to Infisical failed", StepLogin, 0},
 		"a secret does not exist": {"start-jwt", func(yaml string) string { return strings.Replace(yaml, "/ci/KEY", "/ci/NONE", 1) }, nil,
-			"can't read the secret that secrets.mappings[0].source (line 21) names: Infisical answered with status 404", 1},
+			"can't read the secret that secrets.mappings[0].source (line 21) names: Infisical answered with status 404", StepSecrets, 1},
 		// Before the login: an Airlock that can't decrypt must not log in first.
-		"the CA can't be used": {"start-jwt", func(yaml string) string { return strings.Replace(yaml, "ca.key", "none/ca.key", 1) }, nil, "tls.caKey can't be created", 0},
+		"the CA can't be used": {"start-jwt", func(yaml string) string { return strings.Replace(yaml, "ca.key", "none/ca.key", 1) }, nil, "tls.caKey can't be created", StepCA, 0},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -380,6 +383,9 @@ func TestStartStopsOnAnError(t *testing.T) {
 			s := startAirlock(t, tc.edit)
 			if s.err == nil || !strings.Contains(s.err.Error(), tc.want) {
 				t.Fatalf("error = %v, want it to mention %q", s.err, tc.want)
+			}
+			if failed := new(StartError); !errors.As(s.err, &failed) || failed.Step != tc.step {
+				t.Errorf("the failed step is %+v, want %q", failed, tc.step)
 			}
 			for _, content := range []string{startJWTVariable, "another-jwt", "/ci/NONE", filepath.Dir(s.files.CACert)} {
 				if strings.Contains(s.err.Error(), content) {
@@ -425,8 +431,9 @@ func TestPort443OpensLast(t *testing.T) {
 	}
 	defer taken.Close()
 	addrs := Addresses{DNS: free(), HTTP: free(), HTTPS: taken.Addr().String()}
-	if _, err := start(context.Background(), cfg, addrs, nil, nil, io.Discard); err == nil {
-		t.Fatal("Airlock started on a port that another program holds")
+	_, err = start(context.Background(), cfg, addrs, nil, nil, io.Discard)
+	if failed := new(StartError); !errors.As(err, &failed) || failed.Step != StepListen {
+		t.Fatalf("on a port that another program holds: error = %v, want the listen step", err)
 	}
 	if len(order) != 3 || order[2] != addrs.HTTPS {
 		t.Errorf("the ports opened in the order %v, want port 443 (%s) last", order, addrs.HTTPS)

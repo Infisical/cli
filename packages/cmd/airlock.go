@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -25,14 +24,35 @@ func errAirlockConfigInvalid(cause error) *util.CLIError {
 		Message: fmt.Sprintf("The config from --config can't be used: %s. Fix the config, then start Airlock again.", strings.TrimSuffix(cause.Error(), "."))}
 }
 
+// No command repairs a failed start, so the message says what does. Each step of the start has its own repair.
 func errAirlockStartFailed(cause error) *util.CLIError {
-	message := fmt.Sprintf("Airlock didn't start: %s.", strings.TrimSuffix(cause.Error(), "."))
-	// Only for a port: a CA file that can't be read is a permission error too.
-	var network *net.OpError
-	if errors.As(cause, &network) && network.Op == "listen" && errors.Is(cause, os.ErrPermission) {
-		message += " Ports 53, 80 and 443 need root, or the CAP_NET_BIND_SERVICE capability on Linux."
+	repair := "Fix what the message names, then start Airlock again."
+	var failed *airlock.StartError
+	if errors.As(cause, &failed) {
+		switch failed.Step {
+		case airlock.StepCA:
+			repair = "Point tls.caCert and tls.caKey at a valid CA that Airlock can read, or at two paths with no files, where Airlock creates a new CA. Then start Airlock again."
+		case airlock.StepToken:
+			repair = "Set INFISICAL_TOKEN to an access token, or set the variable that secrets.infisical.auth.oidc.jwt.env names to an OIDC token (sudo drops a variable unless --preserve-env names it). Then start Airlock again."
+		case airlock.StepLogin:
+			repair = "Check secrets.infisical.domain and secrets.infisical.auth.oidc.identityId, and that the identity accepts the token. If this machine uses Airlock as its resolver, also set dns.upstream. Then start Airlock again."
+		case airlock.StepSecrets:
+			repair = "Check that the secret exists at that path in secrets.infisical.projectId and secrets.infisical.environment, that it has a value, and that the identity can read it. Then start Airlock again."
+		case airlock.StepListen:
+			repair = "Check that the address is on this machine and that no other program holds it, or change dns.proxyIp or dns.listen. Then start Airlock again."
+			// Only for a port: a CA file that can't be read is a permission error too.
+			if errors.Is(cause, os.ErrPermission) {
+				repair = "Ports 53, 80 and 443 need root, or the CAP_NET_BIND_SERVICE capability on Linux. Start Airlock again with one of them."
+			}
+		}
 	}
-	return &util.CLIError{Code: errCodeAirlockStartFailed, Cause: cause, Message: message}
+	return &util.CLIError{Code: errCodeAirlockStartFailed, Cause: cause,
+		Message: fmt.Sprintf("Airlock didn't start: %s. %s", strings.TrimSuffix(cause.Error(), "."), repair)}
+}
+
+func errAirlockStopped(cause error) *util.CLIError {
+	return &util.CLIError{Code: errCodeAirlockStartFailed, Cause: cause,
+		Message: fmt.Sprintf("Airlock stopped: %s. Start Airlock again.", strings.TrimSuffix(cause.Error(), "."))}
 }
 
 func errAirlockAnotherServer() *util.CLIError {
@@ -187,8 +207,7 @@ func runAirlockStart(cmd *cobra.Command, args []string) {
 		fmt.Fprintln(stderr, "Warn mode is on: requests to hosts that the allowlist does not name are logged and let through.")
 	}
 	if err := wait(); err != nil {
-		exitWithError(cmd, &util.CLIError{Code: errCodeAirlockStartFailed, Cause: err,
-			Message: fmt.Sprintf("Airlock stopped: %s.", strings.TrimSuffix(err.Error(), "."))})
+		exitWithError(cmd, errAirlockStopped(err))
 	}
 }
 

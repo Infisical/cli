@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/Infisical/infisical-merge/packages/airlock"
 	"github.com/spf13/cobra"
 )
 
@@ -28,15 +30,36 @@ func TestAirlockDoesNotReadTheProjectFile(t *testing.T) {
 	}
 }
 
-// The hint about ports is for a port that can't be opened. A CA file that can't be read is a permission error
+// No command repairs a failed start, so each message must say what does (CLI.md). Each step of the start has
+// its own repair. The hint about ports is only for a port: a CA file that can't be read is a permission error
 // too, and that hint would send the user the wrong way.
-func TestAirlockPortHintIsOnlyForPorts(t *testing.T) {
-	port := &net.OpError{Op: "listen", Net: "tcp4", Err: os.NewSyscallError("bind", syscall.EACCES)}
-	if message := errAirlockStartFailed(port).Message; !strings.Contains(message, "Ports 53, 80 and 443 need root") {
-		t.Errorf("a port that can't be opened: %q, want the hint", message)
+func TestAirlockStartErrorsSayWhatToDo(t *testing.T) {
+	step := func(name string, err error) error { return &airlock.StartError{Step: name, Err: err} }
+	port := func(errno syscall.Errno) error {
+		return &net.OpError{Op: "listen", Net: "tcp4", Err: os.NewSyscallError("bind", errno)}
 	}
-	file := fmt.Errorf("tls.caKey can't be read (%w)", syscall.EACCES)
-	if message := errAirlockStartFailed(file).Message; strings.Contains(message, "Ports") {
-		t.Errorf("a file that can't be read: %q, want no hint about ports", message)
+	cases := map[string]struct {
+		cause error
+		want  string
+	}{
+		"a port without the right":     {step(airlock.StepListen, port(syscall.EACCES)), "Ports 53, 80 and 443 need root"},
+		"a port that is in use":        {step(airlock.StepListen, port(syscall.EADDRINUSE)), "no other program holds it"},
+		"a CA file that can't be read": {step(airlock.StepCA, fmt.Errorf("tls.caKey can't be read (%w)", syscall.EACCES)), "at two paths with no files"},
+		"no token":                     {step(airlock.StepToken, errors.New("the variable is not set")), "Set INFISICAL_TOKEN to an access token"},
+		"a login that failed":          {step(airlock.StepLogin, errors.New("the OIDC login to Infisical failed")), "set dns.upstream"},
+		"a secret that can't be read":  {step(airlock.StepSecrets, errors.New("can't read the secret")), "the identity can read it"},
+		"another error":                {errors.New("can't read this machine's network addresses"), "Fix what the message names"},
+	}
+	for name, tc := range cases {
+		message := errAirlockStartFailed(tc.cause).Message
+		if !strings.Contains(message, tc.want) || !strings.Contains(strings.ToLower(message), "start airlock again") || !strings.HasSuffix(message, ".") {
+			t.Errorf("%s: %q, want it to say %q and to start Airlock again", name, message, tc.want)
+		}
+		if name != "a port without the right" && strings.Contains(message, "Ports 53") {
+			t.Errorf("%s: %q has the hint about ports", name, message)
+		}
+	}
+	if message := errAirlockStopped(errors.New("accept failed")).Message; !strings.Contains(message, "Start Airlock again") {
+		t.Errorf("a stopped Airlock: %q, want what to do next", message)
 	}
 }
