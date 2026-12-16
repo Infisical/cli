@@ -24,11 +24,12 @@ var selectTerminalWidth = func() (int, bool) {
 }
 
 // Widths of the fixed parts promptui draws around the text: "? " and ": " around the label,
-// the page marker and pointer before an item, the check mark before the chosen item, and the
-// default help line.
+// the page marker it always puts before an item, the pointer or its indent after that marker,
+// the check mark before the chosen item, and the default help line.
 const (
 	selectLabelChrome    = 4
-	selectItemChrome     = 4
+	selectPageMarker     = 2
+	selectPointer        = 2
 	selectSelectedChrome = 2
 	selectHelpWidth      = 40
 )
@@ -40,6 +41,8 @@ func runSelect(prompt promptui.Select) (int, string, error) {
 	return prompt.Run()
 }
 
+// On a terminal too narrow for the decorations, they are dropped rather than the text, so every
+// row still fits. The active item stays underlined when its pointer goes.
 func fitSelectToWidth(prompt *promptui.Select, width int) {
 	if prompt.Templates != nil {
 		return
@@ -47,15 +50,36 @@ func fitSelectToWidth(prompt *promptui.Select, width int) {
 	// Some terminals wrap as soon as the last column is written, so it stays empty.
 	usable := width - 1
 
+	labelTemplate := fmt.Sprintf("%s {{ . }}: ", promptui.IconInitial)
+	labelBudget := usable - selectLabelChrome
+	if labelBudget < 1 {
+		labelTemplate = "{{ . }}"
+		labelBudget = usable
+	}
 	label := fmt.Sprint(prompt.Label)
-	if runewidth.StringWidth(label)+selectLabelChrome > usable {
+	if runewidth.StringWidth(label) > labelBudget {
 		// The full question is printed once, where it may wrap safely: it is never repainted.
 		fmt.Fprintf(selectOutput(prompt), "%s %s\n", promptui.IconInitial, label)
-		prompt.Label = truncateToWidth(label, usable-selectLabelChrome)
+		prompt.Label = truncateToWidth(label, labelBudget)
 	}
 
 	if selectHelpWidth > usable {
 		prompt.HideHelp = true
+	}
+
+	active := fmt.Sprintf("%s {{ fitItem . | underline }}", promptui.IconSelect)
+	inactive := "  {{ fitItem . }}"
+	itemBudget := usable - selectPageMarker - selectPointer
+	if itemBudget < 1 {
+		active = "{{ fitItem . | underline }}"
+		inactive = "{{ fitItem . }}"
+		itemBudget = usable - selectPageMarker
+	}
+	selected := fmt.Sprintf(`{{ "%s" | green }} {{ fitSelected . | faint }}`, promptui.IconGood)
+	selectedBudget := usable - selectSelectedChrome
+	if selectedBudget < 1 {
+		selected = "{{ fitSelected . | faint }}"
+		selectedBudget = usable
 	}
 
 	funcs := template.FuncMap{}
@@ -63,17 +87,18 @@ func fitSelectToWidth(prompt *promptui.Select, width int) {
 		funcs[name] = fn
 	}
 	funcs["fitItem"] = func(item interface{}) string {
-		return truncateToWidth(fmt.Sprint(item), usable-selectItemChrome)
+		return truncateToWidth(fmt.Sprint(item), itemBudget)
 	}
 	funcs["fitSelected"] = func(item interface{}) string {
-		return truncateToWidth(fmt.Sprint(item), usable-selectSelectedChrome)
+		return truncateToWidth(fmt.Sprint(item), selectedBudget)
 	}
 
 	prompt.Templates = &promptui.SelectTemplates{
 		FuncMap:  funcs,
-		Active:   fmt.Sprintf("%s {{ fitItem . | underline }}", promptui.IconSelect),
-		Inactive: "  {{ fitItem . }}",
-		Selected: fmt.Sprintf(`{{ "%s" | green }} {{ fitSelected . | faint }}`, promptui.IconGood),
+		Label:    labelTemplate,
+		Active:   active,
+		Inactive: inactive,
+		Selected: selected,
 	}
 }
 

@@ -234,6 +234,39 @@ func TestRunSelectKeepsLongItemsOnOneRow(t *testing.T) {
 	}
 }
 
+func TestRunSelectStaysInPlaceOnTerminalsTooNarrowForTheDecorations(t *testing.T) {
+	items := []string{"backend", "frontend", "payments"}
+	for _, width := range []int{4, 5, 6, 7} {
+		t.Run(strconv.Itoa(width), func(t *testing.T) {
+			index, value, final, open := runSelectOnScreen(t, width, "Pick a project", items, keyDown, keyDown, keyUp(), keyDown, keyEnter)
+
+			if index != 2 || value != "payments" {
+				t.Fatalf("selected %d %q, want 2 \"payments\"", index, value)
+			}
+			// Only the question printed once above the picker may wrap; the repainted rows below it don't.
+			question := newScreen(width)
+			question.feed("? Pick a project\n")
+			// Every label and item here is longer than the room, so each row should use all of it:
+			// every column but the last.
+			for i, line := range open.lines()[len(question.lines()):] {
+				got := runewidth.StringWidth(line)
+				if i == 0 && strings.HasSuffix(line, ":") {
+					got++ // the label's trailing space, which lines() trims
+				}
+				if got != width-1 {
+					t.Fatalf("row %q is %d columns, want %d on the %d-column terminal:\n%s", line, got, width-1, width, strings.Join(open.lines(), "\n"))
+				}
+			}
+			if final.wraps != question.wraps {
+				t.Fatalf("%d rows wrapped, want only the %d of the question:\n%s", final.wraps, question.wraps, strings.Join(final.lines(), "\n"))
+			}
+			if got := len(open.lines()) - len(question.lines()); got != 1+len(items) {
+				t.Fatalf("open picker has %d rows below the question, want the label and %d items:\n%s", got, len(items), strings.Join(open.lines(), "\n"))
+			}
+		})
+	}
+}
+
 func keyUp() string { return "\x1b[A" }
 
 func TestRunSelectLeavesAFittingPickerAlone(t *testing.T) {
@@ -278,9 +311,19 @@ func TestFitSelectToWidth(t *testing.T) {
 		t.Fatal("help kept although it would wrap")
 	}
 
-	prompt, printed = render(3, "a question")
-	if label := prompt.Label.(string); runewidth.StringWidth(label) != 1 || printed == "" {
-		t.Fatalf("a tiny terminal should still get a one-column label and the full question, got %q, printed %q", label, printed)
+	// Too narrow for "? " and ": ": the label drops them and keeps the columns for its text.
+	prompt, printed = render(4, "a question")
+	if label := prompt.Label.(string); runewidth.StringWidth(label) != 3 || prompt.Templates.Label != "{{ . }}" || printed == "" {
+		t.Fatalf("a tiny terminal should get a bare three-column label and the full question, got %q (template %q), printed %q", label, prompt.Templates.Label, printed)
+	}
+
+	prompt, _ = render(4, "q")
+	if strings.Contains(prompt.Templates.Active, "▸") || !strings.Contains(prompt.Templates.Selected, "✔") {
+		t.Fatalf("at 4 columns the pointer should go and the check mark stay: active %q, selected %q", prompt.Templates.Active, prompt.Templates.Selected)
+	}
+	prompt, _ = render(3, "q")
+	if strings.Contains(prompt.Templates.Selected, "✔") {
+		t.Fatalf("at 3 columns the check mark should go: %q", prompt.Templates.Selected)
 	}
 
 	wide := "日本語のプロジェクト名"
@@ -331,47 +374,92 @@ func TestEverySelectPromptRunsThroughRunSelect(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ast.Inspect(parsed, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok || sel.Sel.Name != "Run" {
-				return true
-			}
-			if isPromptuiSelect(sel.X) {
-				t.Errorf("%s: call runSelect(...) instead of Select.Run()", fset.Position(call.Pos()))
-			}
-			return true
-		})
+		for _, pos := range directSelectRuns(parsed) {
+			t.Errorf("%s: call runSelect(...) instead of Select.Run()", fset.Position(pos))
+		}
 	}
 }
 
+func TestDirectSelectRunsFindsEveryDeclarationForm(t *testing.T) {
+	cases := map[string]int{
+		`p := promptui.Select{}; p.Run()`:                      1,
+		`var p = promptui.Select{}; p.Run()`:                   1,
+		`var p promptui.Select; p.Run()`:                       1,
+		`var p, q = 1, promptui.Select{}; q.Run()`:             1,
+		`p := &promptui.Select{}; p.Run()`:                     1,
+		`var p *promptui.Select = &promptui.Select{}; p.Run()`: 1,
+		`promptui.Select{}.Run()`:                              1,
+		`(&promptui.Select{}).Run()`:                           1,
+		`p := promptui.Select{}; runSelect(p)`:                 0,
+		`p := promptui.Prompt{}; p.Run()`:                      0,
+		`var p = promptui.Prompt{}; p.Run()`:                   0,
+		`cmd := exec.Command("x"); cmd.Run()`:                  0,
+	}
+	for body, want := range cases {
+		src := "package cmd\nfunc f() {\n" + strings.ReplaceAll(body, "; ", "\n") + "\n}\n"
+		parsed, err := parser.ParseFile(token.NewFileSet(), "x.go", src, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", body, err)
+		}
+		if got := len(directSelectRuns(parsed)); got != want {
+			t.Errorf("%s: found %d direct Select.Run() calls, want %d", body, got, want)
+		}
+	}
+}
+
+func directSelectRuns(file *ast.File) []token.Pos {
+	var found []token.Pos
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if ok && sel.Sel.Name == "Run" && isPromptuiSelect(sel.X) {
+			found = append(found, call.Pos())
+		}
+		return true
+	})
+	return found
+}
+
 func isPromptuiSelect(expr ast.Expr) bool {
-	if lit, ok := expr.(*ast.CompositeLit); ok {
-		return isPromptuiSelectType(lit.Type)
-	}
-	ident, ok := expr.(*ast.Ident)
-	if !ok || ident.Obj == nil {
-		return false
-	}
-	switch decl := ident.Obj.Decl.(type) {
-	case *ast.AssignStmt:
-		for i, lhs := range decl.Lhs {
-			if l, ok := lhs.(*ast.Ident); ok && l.Name == ident.Name && i < len(decl.Rhs) {
-				if lit, ok := decl.Rhs[i].(*ast.CompositeLit); ok {
-					return isPromptuiSelectType(lit.Type)
+	switch e := expr.(type) {
+	case *ast.ParenExpr:
+		return isPromptuiSelect(e.X)
+	case *ast.UnaryExpr:
+		return e.Op == token.AND && isPromptuiSelect(e.X)
+	case *ast.CompositeLit:
+		return isPromptuiSelectType(e.Type)
+	case *ast.Ident:
+		if e.Obj == nil {
+			return false
+		}
+		switch decl := e.Obj.Decl.(type) {
+		case *ast.AssignStmt:
+			for i, lhs := range decl.Lhs {
+				if l, ok := lhs.(*ast.Ident); ok && l.Name == e.Name && i < len(decl.Rhs) {
+					return isPromptuiSelect(decl.Rhs[i])
+				}
+			}
+		case *ast.ValueSpec:
+			if decl.Type != nil {
+				return isPromptuiSelectType(decl.Type)
+			}
+			for i, name := range decl.Names {
+				if name.Name == e.Name && i < len(decl.Values) {
+					return isPromptuiSelect(decl.Values[i])
 				}
 			}
 		}
-	case *ast.ValueSpec:
-		return isPromptuiSelectType(decl.Type)
 	}
 	return false
 }
 
 func isPromptuiSelectType(expr ast.Expr) bool {
+	if star, ok := expr.(*ast.StarExpr); ok {
+		expr = star.X
+	}
 	sel, ok := expr.(*ast.SelectorExpr)
 	if !ok {
 		return false
