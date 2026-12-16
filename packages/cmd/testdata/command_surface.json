@@ -941,6 +941,7 @@
   "infisical secrets-manager folders": {},
   "infisical secrets-manager folders create": {
     "description": "|string|",
+    "dry-run": "|bool|false",
     "env": "|string|dev",
     "output": "o|string|",
     "path": "|string|/",
@@ -948,6 +949,7 @@
     "token": "|string|"
   },
   "infisical secrets-manager folders delete": {
+    "dry-run": "|bool|false",
     "env": "|string|dev",
     "output": "o|string|",
     "path": "|string|/",
@@ -964,6 +966,7 @@
   },
   "infisical secrets-manager folders update": {
     "description": "|string|",
+    "dry-run": "|bool|false",
     "env": "|string|dev",
     "name": "|string|",
     "output": "o|string|",
@@ -1286,6 +1289,7 @@
   "infisical sm folders": {},
   "infisical sm folders create": {
     "description": "|string|",
+    "dry-run": "|bool|false",
     "env": "|string|dev",
     "output": "o|string|",
     "path": "|string|/",
@@ -1293,6 +1297,7 @@
     "token": "|string|"
   },
   "infisical sm folders delete": {
+    "dry-run": "|bool|false",
     "env": "|string|dev",
     "output": "o|string|",
     "path": "|string|/",
@@ -1309,6 +1314,7 @@
   },
   "infisical sm folders update": {
     "description": "|string|",
+    "dry-run": "|bool|false",
     "env": "|string|dev",
     "name": "|string|",
     "output": "o|string|",
