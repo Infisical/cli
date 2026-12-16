@@ -174,7 +174,7 @@ func TestASignInToSetUpIsRefusedWithTheSetupHint(t *testing.T) {
 		wants string
 	}{
 		{"not connected", func(s *resolvedService) { s.credentialNotConnected = true }, "its sign-in isn't connected in Infisical Agent Vault"},
-		{"removed", func(s *resolvedService) { s.credentialRemoved = true }, "its sign-in was removed in Infisical Agent Vault"},
+		{"removed", func(s *resolvedService) { s.credentialRemoved = true }, "start a new session"},
 		{"personal values missing", func(s *resolvedService) {}, "needs your own credential or sign-in"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

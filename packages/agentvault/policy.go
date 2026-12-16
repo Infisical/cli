@@ -34,7 +34,7 @@ func errPersonalValuesMissing(svc *resolvedService) error {
 }
 
 func errCredentialRemoved(svc *resolvedService) error {
-	return &credentialSetupError{fmt.Sprintf("service %q can't be used: its sign-in was removed in Infisical Agent Vault, so the request was not sent. An admin has to give the service a new sign-in.", svc.name)}
+	return &credentialSetupError{fmt.Sprintf("service %q can't be used: the OAuth variable it signs in with was deleted in Infisical Agent Vault, so the request was not sent. This session can't use it again; start a new session.", svc.name)}
 }
 
 func errCredentialNotConnected(svc *resolvedService) error {

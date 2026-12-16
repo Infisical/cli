@@ -378,7 +378,7 @@ func TestARemovedSignInIsRefusedBeforeMissingPersonalValues(t *testing.T) {
 	if !errors.Is(err, errPolicyBlocked) {
 		t.Fatalf("a service whose sign-in was removed should be blocked, got %v", err)
 	}
-	want := `service "github" can't be used: its sign-in was removed in Infisical Agent Vault, so the request was not sent. An admin has to give the service a new sign-in.`
+	want := `service "github" can't be used: the OAuth variable it signs in with was deleted in Infisical Agent Vault, so the request was not sent. This session can't use it again; start a new session.`
 	if err.Error() != want {
 		t.Fatalf("refusal = %q, want %q", err.Error(), want)
 	}
