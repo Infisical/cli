@@ -1232,12 +1232,9 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 			req.Header.Del("Accept-Encoding")
 		}
 		if matched.masking != nil {
-			// Go then asks for gzip itself and hands back the body decompressed, so it can be masked.
+			// Go then asks for gzip itself, unless the agent asked for a range, and hands back the body decompressed,
+			// so it can be masked.
 			req.Header.Del("Accept-Encoding")
-			// A byte range holds part of a value, which no rule matches, so ranges would let the agent read a masked
-			// value a few bytes at a time.
-			req.Header.Del("Range")
-			req.Header.Del("If-Range")
 		}
 	}
 
@@ -1303,7 +1300,7 @@ func (ps *proxyServer) forward(req *http.Request, t tunnel) (*http.Response, *re
 		applied, err := matched.masking.mask(resp, maskedRequests)
 		if err != nil {
 			_ = resp.Body.Close()
-			outcome.withheld = true
+			outcome.withheld = errors.Is(err, errResponseUnmaskable)
 			return nil, matched, outcome, fmt.Errorf("service %q masks its responses: %w", matched.name, err)
 		}
 		outcome.masked = applied

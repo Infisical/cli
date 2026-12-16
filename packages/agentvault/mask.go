@@ -44,9 +44,11 @@ const (
 	maxMaskedJSONDepth = 512
 	// How deep JSON held in a string value is opened, as an MCP tool result holds its output.
 	maxNestedJSONStrings = 4
-	// Every match in a text is held before any is replaced, at a few dozen bytes each, so a pattern such as [0-9]
-	// would otherwise hold over a gigabyte for one maximum-size body.
-	maxMatchesPerText = 1 << 18
+	// Every match in a text is held before any is replaced, so a pattern such as [0-9] can hold many times a body's
+	// size. Matches are charged to maskBodyBudget at this much each while their text is masked.
+	maskMatchBytes = 64
+	// Found before any is charged, so a text with few matches, as most are, never waits on the budget.
+	uncountedMatchesPerSearch = 1024
 
 	// What every masked response held at once may add up to, so parallel large responses wait their turn rather than
 	// run the proxy out of memory: masking a body takes several times its size.
@@ -233,8 +235,18 @@ func (m *responseMasker) mask(resp *http.Response, requests []jsonrpcMessage) (a
 	if resp.Body == nil || resp.Body == http.NoBody {
 		return false, nil
 	}
-	// The proxy drops the agent's Range, so a partial response is one the server sent unasked, and part of a value
-	// matches no rule.
+	// Only text types are masked, and the label decides: anything else, such as a spreadsheet or S3's
+	// binary/octet-stream, passes through as sent, ranged or compressed, since running a file's bytes through the
+	// patterns corrupts it. A Content-Type that doesn't parse is masked like one that's missing.
+	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if !strings.Contains(mediaType, "/") {
+		mediaType = ""
+	}
+	if mediaType != "" && mediaType != "text/event-stream" && !isTextMediaType(mediaType) {
+		return false, nil
+	}
+	// A range holds part of a value, which no rule matches, so ranges would let the agent read a masked value a few
+	// bytes at a time.
 	if resp.StatusCode == http.StatusPartialContent {
 		return false, fmt.Errorf("the response holds only part of the content, %w", errResponseUnmaskable)
 	}
@@ -243,21 +255,11 @@ func (m *responseMasker) mask(resp *http.Response, requests []jsonrpcMessage) (a
 	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
 		return false, fmt.Errorf("the response is compressed in a format the proxy can't decode, %w", errResponseUnmaskable)
 	}
-	// Only text types are masked, and the label decides: anything else, such as a spreadsheet or S3's
-	// binary/octet-stream, passes through, since running a file's bytes through the patterns corrupts it. A
-	// Content-Type that doesn't parse is masked like one that's missing.
-	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if !strings.Contains(mediaType, "/") {
-		mediaType = ""
-	}
-	switch {
-	case mediaType == "text/event-stream":
+	if mediaType == "text/event-stream" {
 		resp.Body = &sseMasker{upstream: resp.Body, src: bufio.NewReader(resp.Body), masker: m, pending: requests}
 		resp.Header.Del("Content-Length")
 		resp.ContentLength = -1
 		return true, nil
-	case mediaType != "" && !isTextMediaType(mediaType):
-		return false, nil
 	}
 
 	body, held, err := readMaskedBody(resp.Request, resp.Body, resp.ContentLength)
@@ -365,21 +367,21 @@ func (b *budgetedBody) Close() error {
 	return nil
 }
 
-// Types that are text, and so are masked.
+// Types that are text, and so are masked. Any type naming JSON counts, such as AWS's application/x-amz-json-1.1, since
+// maskDocument masks a body that isn't JSON as text anyway.
 func isTextMediaType(mediaType string) bool {
-	if strings.HasPrefix(mediaType, "text/") {
+	if strings.HasPrefix(mediaType, "text/") || strings.Contains(mediaType, "json") {
 		return true
 	}
-	for _, suffix := range []string{"+json", "+xml", "+yaml"} {
+	for _, suffix := range []string{"+xml", "+yaml"} {
 		if strings.HasSuffix(mediaType, suffix) {
 			return true
 		}
 	}
 	switch mediaType {
-	case "application/json", "application/xml", "application/x-ndjson", "application/ndjson", "application/jsonl",
-		"application/x-jsonlines", "application/json-seq", "application/yaml", "application/x-yaml",
-		"application/javascript", "application/x-javascript", "application/ecmascript",
-		"application/x-www-form-urlencoded", "application/graphql", "application/sql", "application/toml":
+	case "application/xml", "application/yaml", "application/x-yaml", "application/javascript",
+		"application/x-javascript", "application/ecmascript", "application/x-www-form-urlencoded",
+		"application/graphql", "application/sql", "application/toml", "application/jwt", "application/csv":
 		return true
 	}
 	return false
@@ -420,12 +422,14 @@ func (m *responseMasker) maskRuledKeyValues(text []byte) ([]byte, bool, error) {
 	if m.ruledKey == nil {
 		return text, false, nil
 	}
+	var budget matchBudget
+	defer budget.release()
+	keys, err := budget.find(m.ruledKey, text)
+	if err != nil {
+		return nil, false, err
+	}
 	var out []byte
 	last := 0
-	keys := m.ruledKey.FindAllIndex(text, maxMatchesPerText+1)
-	if len(keys) > maxMatchesPerText {
-		return nil, false, errTooManyMatches
-	}
 	for _, loc := range keys {
 		// A key inside a value already masked.
 		if loc[0] < last {
@@ -478,14 +482,14 @@ func ruledValueEnd(text []byte, start int) (int, error) {
 // replacement can't split a value a later pattern would have matched. Zero-length matches are skipped, since
 // replacing one would insert the marker rather than hide anything.
 func (m *responseMasker) maskText(text []byte) ([]byte, bool, error) {
+	var budget matchBudget
+	defer budget.release()
 	var matches [][]int
-	remaining := maxMatchesPerText
 	for _, matcher := range m.matchers {
-		found := matcher.FindAllIndex(text, remaining+1)
-		if len(found) > remaining {
-			return nil, false, errTooManyMatches
+		found, err := budget.find(matcher, text)
+		if err != nil {
+			return nil, false, err
 		}
-		remaining -= len(found)
 		for _, loc := range found {
 			if loc[0] != loc[1] {
 				matches = append(matches, loc)
@@ -510,7 +514,56 @@ func (m *responseMasker) maskText(text []byte) ([]byte, bool, error) {
 	return append(out, text[last:]...), true, nil
 }
 
-var errTooManyMatches = fmt.Errorf("it holds more than %d values to mask in one piece of text, %w", maxMatchesPerText, errResponseUnmaskable)
+var errTooManyMatches = fmt.Errorf("it holds more values to mask than the proxy has room for, %w", errResponseUnmaskable)
+
+// The matches one text holds while it is masked, and what they hold of maskBodyBudget.
+type matchBudget struct {
+	found int
+	held  int64
+}
+
+// A matcher's matches in text. A search past the first is charged before it runs, for as many as it may find, so what
+// isn't charged is bounded by uncountedMatchesPerSearch. A text needing more than the whole budget is refused at once,
+// and one whose share isn't free within maskBodyBudgetWait is refused then.
+func (b *matchBudget) find(matcher maskMatcher, text []byte) ([][]int, error) {
+	limit := uncountedMatchesPerSearch
+	found := matcher.FindAllIndex(text, limit+1)
+	for len(found) > limit {
+		limit *= 2
+		if err := b.cover(b.found + limit + 1); err != nil {
+			return nil, err
+		}
+		found = matcher.FindAllIndex(text, limit+1)
+	}
+	b.found += len(found)
+	if err := b.cover(b.found); err != nil {
+		return nil, err
+	}
+	return found, nil
+}
+
+func (b *matchBudget) cover(matches int) error {
+	need := int64(matches) * maskMatchBytes
+	if need <= b.held {
+		return nil
+	}
+	if need > maskBodyBudgetBytes {
+		return errTooManyMatches
+	}
+	// Masking has no request context, so the wait is bounded by time alone.
+	wait, cancel := context.WithTimeout(context.Background(), maskBodyBudgetWait)
+	defer cancel()
+	if err := maskBodyBudget.Acquire(wait, need-b.held); err != nil {
+		return errTooManyMatches
+	}
+	b.held = need
+	return nil
+}
+
+func (b *matchBudget) release() {
+	maskBodyBudget.Release(b.held)
+	b.held = 0
+}
 
 func (m *responseMasker) matchesAny(text string) bool {
 	for _, matcher := range m.matchers {

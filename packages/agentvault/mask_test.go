@@ -175,7 +175,10 @@ func TestMaskingPassesBinaryThrough(t *testing.T) {
 			t.Fatalf("%s: got %q, %v, want it unchanged", contentType, got, err)
 		}
 	}
-	for _, contentType := range []string{"", "nonsense", "application/json", "text/csv", "application/vnd.api+json"} {
+	for _, contentType := range []string{
+		"", "nonsense", "application/json", "text/csv", "application/csv", "application/vnd.api+json",
+		"application/x-amz-json-1.1", "application/json-patch+json",
+	} {
 		got, err := maskedBody(t, m, contentType, `{"n":123}`)
 		if err != nil || got != `{"n":"[MASKED]"}` {
 			t.Fatalf("%q holding JSON: got %q, %v, want it masked", contentType, got, err)
@@ -211,6 +214,20 @@ func TestMaskingRefusesAPartialResponse(t *testing.T) {
 	}
 	if _, err := m.mask(resp, nil); !errors.Is(err, errResponseUnmaskable) {
 		t.Fatalf("got %v, want errResponseUnmaskable", err)
+	}
+}
+
+// A file passes through as sent, so ranged and compressed downloads keep working.
+func TestMaskingPassesARangedOrCompressedBinaryThrough(t *testing.T) {
+	m := testMasker(t, []string{`\d+`}, nil)
+	for _, resp := range []*http.Response{
+		{StatusCode: http.StatusPartialContent, Header: http.Header{"Content-Type": {"image/png"}}},
+		{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/zip"}, "Content-Encoding": {"zstd"}}},
+	} {
+		resp.Body = io.NopCloser(strings.NewReader("123"))
+		if applied, err := m.mask(resp, nil); applied || err != nil {
+			t.Fatalf("%v: got %v, %v, want it passed through", resp.Header, applied, err)
+		}
 	}
 }
 
@@ -518,7 +535,8 @@ func TestAServiceWhoseMaskingCannotBeAppliedIsRefused(t *testing.T) {
 }
 
 // Through the proxy, against an upstream that gzips what it sends when asked: the proxy has Go decode it and the
-// agent gets it masked, whatever encodings it said it accepts. The agent's Range is dropped, so it gets the whole body.
+// agent gets it masked, whatever encodings it said it accepts. A range of text is refused, since part of a value matches
+// no rule.
 func TestMaskingThroughTheTunnel(t *testing.T) {
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -545,18 +563,26 @@ func TestMaskingThroughTheTunnel(t *testing.T) {
 	svc.masking = testMasker(t, []string{testIPv4Pattern}, []string{"serialnumber"})
 	_, client := newTLSProxy(t, upstream, fixedResolver{services: []*resolvedService{svc}})
 
-	req, _ := http.NewRequest(http.MethodGet, "https://"+host+"/devices/1", nil)
-	req.Header.Set("Accept-Encoding", "br, gzip")
-	req.Header.Set("Range", "bytes=0-7")
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
+	get := func(rangeHeader string) (int, string) {
+		req, _ := http.NewRequest(http.MethodGet, "https://"+host+"/devices/1", nil)
+		req.Header.Set("Accept-Encoding", "br, gzip")
+		if rangeHeader != "" {
+			req.Header.Set("Range", rangeHeader)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
 	want := `{"hostname":"edge","ip":"[MASKED]","serialNumber":"[MASKED]"}`
-	if resp.StatusCode != http.StatusOK || string(body) != want {
-		t.Fatalf("got %d %s, want 200 %s", resp.StatusCode, body, want)
+	if status, body := get(""); status != http.StatusOK || body != want {
+		t.Fatalf("got %d %s, want 200 %s", status, body, want)
+	}
+	if status, body := get("bytes=0-7"); status != http.StatusBadGateway || strings.Contains(body, `{"hostna`) {
+		t.Fatalf("a range of text: got %d %s, want a 502", status, body)
 	}
 }
 
@@ -875,12 +901,46 @@ func TestMaskingRefusesATextWithTooManyMatches(t *testing.T) {
 	if got, err := maskedBody(t, m, "text/plain", "1 2 3"); err != nil || got != "[MASKED] [MASKED] [MASKED]" {
 		t.Fatalf("got %q, %v", got, err)
 	}
-	if _, err := maskedBody(t, m, "text/plain", strings.Repeat("1 ", maxMatchesPerText+1)); !errors.Is(err, errResponseUnmaskable) {
-		t.Fatalf("a text with more matches than the cap: %v, want it withheld", err)
+	// A large plain-text export fits while there is room.
+	if got, err := maskedBody(t, m, "text/plain", strings.Repeat("1 ", 300_000)); err != nil || got != strings.Repeat("[MASKED] ", 300_000) {
+		t.Fatalf("300,000 matches: %v", err)
+	}
+	if maskBodyBudget.TryAcquire(maskBodyBudgetBytes) {
+		maskBodyBudget.Release(maskBodyBudgetBytes)
+	} else {
+		t.Fatal("masking a text kept part of the budget")
+	}
+	tooMany := maskBodyBudgetBytes/maskMatchBytes + 1
+	if _, err := maskedBody(t, m, "text/plain", strings.Repeat("1 ", tooMany)); !errors.Is(err, errResponseUnmaskable) {
+		t.Fatalf("a text with more matches than the budget holds: %v, want it withheld", err)
 	}
 	keyed := testMasker(t, nil, []string{"email"})
-	if _, err := maskedBody(t, keyed, "text/plain", strings.Repeat(`"email":1 `, maxMatchesPerText+1)); !errors.Is(err, errResponseUnmaskable) {
-		t.Fatalf("a text with more masked keys than the cap: %v, want it withheld", err)
+	if _, err := maskedBody(t, keyed, "text/plain", strings.Repeat(`"email":1 `, tooMany)); !errors.Is(err, errResponseUnmaskable) {
+		t.Fatalf("a text with more masked keys than the budget holds: %v, want it withheld", err)
+	}
+}
+
+// The response was never whole, so the session log mustn't say it was withheld for its masking.
+func TestAResponseCutOffWhileMaskedIsNotWithheld(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Content-Length", "100")
+		_, _ = w.Write([]byte("10.0.0.1"))
+	}))
+	t.Cleanup(upstream.Close)
+	upstreamURL, _ := url.Parse(upstream.URL)
+	host := "127.0.0.1:" + upstreamURL.Port()
+
+	svc := policyService(host, nil, nil, nil, nil)
+	svc.masking = testMasker(t, []string{testIPv4Pattern}, nil)
+	ps, client := newTLSProxy(t, upstream, grantingResolver{services: []*resolvedService{svc}})
+	ps.sessionLogs = newSessionLogRecorder("proxy-1", &fakeShipper{})
+
+	if status, body := do(t, client, http.MethodGet, "https://"+host+"/", ""); status != http.StatusBadGateway || strings.Contains(body, "10.0.0.1") {
+		t.Fatalf("got %d %s, want a 502 without the address", status, body)
+	}
+	if rec := drainOneRecord(t, ps.sessionLogs); rec.Withheld {
+		t.Fatalf("record = %s", recordJSON(t, rec))
 	}
 }
 
