@@ -62,7 +62,7 @@ var sshAddHostCmd = &cobra.Command{
 	Run:   sshAddHost,
 }
 
-// The go-sdk has no constant for ED25519 yet (Infisical/go-sdk#77), but it sends the algorithm it is
+// The go-sdk has no constant for ED25519 yet, but it sends the algorithm it is
 // given as is, and Infisical issues ED25519 credentials.
 const sshKeyAlgorithmED25519 infisicalSdkUtil.CertKeyAlgorithm = "ED25519"
 
