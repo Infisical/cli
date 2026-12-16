@@ -19,6 +19,7 @@ const dryRunNotice = "Dry run: nothing was "
 // fakeDryRunAPI is a project with a shared secret EXISTING=old and a personal secret MINE=p, and no
 // tags. It records every request.
 type fakeDryRunAPI struct {
+	extraShared string
 	mu          sync.Mutex
 	requests    []string
 	secretReads []string
@@ -32,13 +33,19 @@ func (f *fakeDryRunAPI) serve(t *testing.T) {
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.URL.Path == "/v2/service-token":
+			_, _ = w.Write([]byte(`{"_id":"st","workspace":"` + tokenProjectID + `","scopes":[{"environment":"dev","secretPath":"/"}]}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/v4/secrets":
 			f.mu.Lock()
 			f.secretReads = append(f.secretReads, r.URL.RawQuery)
 			f.mu.Unlock()
+			extra := ""
+			if f.extraShared != "" {
+				extra = `,{"_id":"s3","id":"s3","secretKey":"` + f.extraShared + `","secretValue":"x","type":"shared"}`
+			}
 			_, _ = w.Write([]byte(`{"secrets":[` +
 				`{"_id":"s1","id":"s1","secretKey":"EXISTING","secretValue":"old","type":"shared"},` +
-				`{"_id":"s2","id":"s2","secretKey":"MINE","secretValue":"p","type":"personal"}],"imports":[]}`))
+				`{"_id":"s2","id":"s2","secretKey":"MINE","secretValue":"p","type":"personal"}` + extra + `],"imports":[]}`))
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/tags/slug/"):
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = w.Write([]byte(`{"error":"NotFound","message":"tag not found","reqId":"req-test"}`))
@@ -222,7 +229,7 @@ func TestSecretDeleteDryRunTextOutput(t *testing.T) {
 	fake.serve(t)
 	stderr, stdout, exited := runUnderSecretsManager(t, buildConfirmedSecretsCmd,
 		"secrets", "delete", "EXISTING", "--type", "shared", "--dry-run", "--projectId", tokenProjectID)
-	if exited || stdout != "" || !strings.Contains(stderr, "[EXISTING] would be deleted") || strings.Contains(stderr, "have been deleted") {
+	if exited || stdout != "" || !strings.Contains(stderr, `Secret(s) "EXISTING" would be deleted`) || strings.Contains(stderr, "have been deleted") {
 		t.Errorf("exited=%v stdout=%q stderr=%q", exited, stdout, stderr)
 	}
 }
@@ -272,5 +279,69 @@ func TestSecretDeleteWithoutDryRunIsUnchanged(t *testing.T) {
 		"secrets", "delete", "EXISTING", "--type", "shared", "--projectId", tokenProjectID)
 	if exited || strings.Join(fake.writes(), ",") != "DELETE /v3/secrets/raw/EXISTING" || strings.Contains(stderr, dryRunNotice) {
 		t.Errorf("legacy: exited=%v writes=%v stderr=%s", exited, fake.writes(), stderr)
+	}
+}
+
+// A secret's name can be a credential pasted in the wrong place. The preview names what it would delete
+// the way errors do, so such a name never reaches a terminal log.
+func TestSecretDeleteDryRunHidesCredentialShapedNames(t *testing.T) {
+	pasted := "ghp_" + strings.Repeat("a1B2c3D4e5", 4)[:36]
+	fake := &fakeDryRunAPI{extraShared: pasted}
+	fake.serve(t)
+	stderr, stdout, exited := runUnderSecretsManager(t, buildConfirmedSecretsCmd,
+		"secrets", "delete", pasted, "EXISTING", "--type", "shared", "--dry-run", "--projectId", tokenProjectID)
+	if exited || strings.Contains(stdout+stderr, pasted) || !strings.Contains(stderr, `<name>, "EXISTING" would be deleted`) {
+		t.Errorf("exited=%v stdout=%q stderr=%q", exited, stdout, stderr)
+	}
+}
+
+// A service token that may delete but not read values must still be able to preview the delete.
+func TestSecretDeleteDryRunWithAServiceTokenReadsNamesOnly(t *testing.T) {
+	fake := &fakeDryRunAPI{}
+	fake.serve(t)
+	setup := func() { t.Setenv("INFISICAL_TOKEN", "st.id.secret.key") }
+	stderr, _, exited := runUnderSecretsManagerAfter(t, setup, buildConfirmedSecretsCmd,
+		"secrets", "delete", "EXISTING", "--type", "shared", "--dry-run", "--projectId", tokenProjectID, "-o", "json")
+	if exited || len(fake.secretReads) == 0 || len(fake.writes()) != 0 {
+		t.Fatalf("exited=%v reads=%v writes=%v stderr=%s", exited, fake.secretReads, fake.writes(), stderr)
+	}
+	for _, query := range fake.secretReads {
+		if !strings.Contains(query, "viewSecretValue=false") {
+			t.Errorf("the service token read secret values: %s", query)
+		}
+	}
+}
+
+// The suggested command must run: secrets get has no --type, even when the delete was for a personal
+// secret.
+func TestSecretDeleteDryRunSuggestsARunnableCommand(t *testing.T) {
+	for _, secretType := range []string{"personal", "shared"} {
+		fake := &fakeDryRunAPI{}
+		fake.serve(t)
+		stderr, _, exited := runUnderSecretsManager(t, buildConfirmedSecretsCmd,
+			"secrets", "delete", "GONE", "--type", secretType, "--path", "/app", "--dry-run", "--projectId", tokenProjectID, "-o", "json")
+		var failure struct {
+			Error struct {
+				Next []string `json:"next"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(stderr), &failure); err != nil || !exited || len(failure.Error.Next) != 1 {
+			t.Fatalf("%s: exited=%v stderr=%s", secretType, exited, stderr)
+		}
+		suggested := strings.Fields(failure.Error.Next[0])
+		want := "infisical " + secretsManagerCommandName + " secrets get"
+		if strings.Join(suggested[:4], " ") != want {
+			t.Fatalf("%s: suggested %q", secretType, failure.Error.Next[0])
+		}
+		get, rest, err := buildConfirmedSecretsCmd().Find(suggested[3:])
+		if err != nil || get.Name() != "get" {
+			t.Fatalf("%s: %q doesn't name secrets get: %v", secretType, failure.Error.Next[0], err)
+		}
+		if err := get.ParseFlags(rest); err != nil {
+			t.Errorf("%s: %q doesn't parse: %v", secretType, failure.Error.Next[0], err)
+		}
+		if !strings.Contains(failure.Error.Next[0], "--path /app") || !strings.Contains(failure.Error.Next[0], "--projectId "+tokenProjectID) {
+			t.Errorf("%s: the suggestion lost the scope: %q", secretType, failure.Error.Next[0])
+		}
 	}
 }

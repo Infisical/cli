@@ -49,7 +49,7 @@ func GetServiceTokenProjectID(fullServiceToken string) (string, error) {
 	return details.Workspace, err
 }
 
-func GetPlainTextSecretsViaServiceToken(fullServiceToken string, environment string, secretPath string, includeImports bool, recursive bool, tagSlugs string, expandSecretReferences bool, includePersonalOverrides bool) ([]models.SingleEnvironmentVariable, error) {
+func GetPlainTextSecretsViaServiceToken(fullServiceToken string, environment string, secretPath string, includeImports bool, recursive bool, tagSlugs string, expandSecretReferences bool, includePersonalOverrides bool, viewSecretValue *bool) ([]models.SingleEnvironmentVariable, error) {
 	httpClient, serviceTokenDetails, err := serviceTokenClient(fullServiceToken)
 	if err != nil {
 		return nil, err
@@ -73,6 +73,7 @@ func GetPlainTextSecretsViaServiceToken(fullServiceToken string, environment str
 		TagSlugs:                 tagSlugs,
 		ExpandSecretReferences:   expandSecretReferences,
 		IncludePersonalOverrides: includePersonalOverrides,
+		ViewSecretValue:          viewSecretValue,
 	})
 
 	if err != nil {
@@ -410,7 +411,7 @@ func GetAllEnvironmentVariables(params models.GetAllSecretsParameters, projectCo
 	} else {
 		if params.InfisicalToken != "" {
 			log.Debug().Msg("Trying to fetch secrets using service token")
-			secretsToReturn, errorToReturn = GetPlainTextSecretsViaServiceToken(params.InfisicalToken, params.Environment, params.SecretsPath, params.IncludeImport, params.Recursive, params.TagSlugs, params.ExpandSecretReferences, params.IncludePersonalOverrides)
+			secretsToReturn, errorToReturn = GetPlainTextSecretsViaServiceToken(params.InfisicalToken, params.Environment, params.SecretsPath, params.IncludeImport, params.Recursive, params.TagSlugs, params.ExpandSecretReferences, params.IncludePersonalOverrides, params.ViewSecretValue)
 		} else if params.UniversalAuthAccessToken != "" {
 
 			if params.WorkspaceId == "" {

@@ -517,7 +517,7 @@ func runSecretsDelete(cmd *cobra.Command, args []string) {
 		}
 		util.PrintStdout(output)
 	} else if dryRun {
-		util.PrintfStderr("secret name(s) [%v] would be deleted from your project \n", strings.Join(args, ", "))
+		util.PrintfStderr("Secret(s) %s would be deleted from your project.\n", listOf(args))
 	} else {
 		util.PrintfStderr("secret name(s) [%v] have been deleted from your project \n", strings.Join(args, ", "))
 	}
