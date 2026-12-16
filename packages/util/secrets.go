@@ -794,7 +794,9 @@ func CollectSecretArgs(mode SecretWriteMode, secretArgs []string, file string) (
 	return secretArgs, nil
 }
 
-func WriteRawSecrets(mode SecretWriteMode, secretArgs []string, secretType string, environmentName string, secretsPath string, projectId string, tokenDetails *models.TokenDetails, tagSlugs []string) ([]models.SecretSetOperation, error) {
+// WriteRawSecrets writes secretArgs and returns what it did to each. With dryRun it sends only reads:
+// it returns the same operations without creating a secret, changing one, or creating a tag.
+func WriteRawSecrets(mode SecretWriteMode, secretArgs []string, secretType string, environmentName string, secretsPath string, projectId string, tokenDetails *models.TokenDetails, tagSlugs []string, dryRun bool) ([]models.SecretSetOperation, error) {
 	if tokenDetails == nil {
 		return nil, fmt.Errorf("unable to process set secret operations, token details are missing")
 	}
@@ -868,6 +870,14 @@ func WriteRawSecrets(mode SecretWriteMode, secretArgs []string, secretType strin
 			continue
 		}
 		uniqueSlugs[slug] = struct{}{}
+		if dryRun {
+			tagID, err := lookUpTagID(httpClient, projectId, slug)
+			if err != nil {
+				return nil, err
+			}
+			cliProvidedTagIds = append(cliProvidedTagIds, tagID)
+			continue
+		}
 		tag, err := GetOrCreateTag(httpClient, projectId, slug)
 		if err != nil {
 			return nil, err
@@ -956,6 +966,10 @@ func WriteRawSecrets(mode SecretWriteMode, secretArgs []string, secretType strin
 		}
 	}
 
+	if dryRun {
+		return secretOperations, nil
+	}
+
 	for _, secret := range secretsToCreate {
 		createSecretRequest := api.CreateRawSecretV3Request{
 			SecretName:  secret.SecretKey,
@@ -992,6 +1006,20 @@ func WriteRawSecrets(mode SecretWriteMode, secretArgs []string, secretType strin
 
 	return secretOperations, nil
 
+}
+
+// lookUpTagID is GetOrCreateTag for a dry run, which must not create the tag. A tag that doesn't exist
+// yet gets an ID no secret can have, so a secret given it still reports its tags as modified.
+func lookUpTagID(client *resty.Client, projectId string, slug string) (string, error) {
+	tag, err := api.GetTagBySlug(client, projectId, slug)
+	if err == nil {
+		return tag.ID, nil
+	}
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
+		return "new-tag:" + slug, nil
+	}
+	return "", fmt.Errorf("unable to resolve tag slug %q [err=%w]", slug, err)
 }
 
 func GetOrCreateTag(client *resty.Client, projectId string, slug string) (api.SecretTag, error) {

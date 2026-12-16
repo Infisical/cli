@@ -1059,6 +1059,7 @@
     "token": "|string|"
   },
   "infisical secrets-manager secrets create": {
+    "dry-run": "|bool|false",
     "env": "|string|dev",
     "file": "|string|",
     "output": "o|string|",
@@ -1071,6 +1072,7 @@
     "type": "|string|shared"
   },
   "infisical secrets-manager secrets delete": {
+    "dry-run": "|bool|false",
     "env": "|string|dev",
     "output": "o|string|",
     "path": "|string|/",
@@ -1158,6 +1160,7 @@
     "type": "|string|shared"
   },
   "infisical secrets-manager secrets update": {
+    "dry-run": "|bool|false",
     "env": "|string|dev",
     "file": "|string|",
     "output": "o|string|",
@@ -1401,6 +1404,7 @@
     "token": "|string|"
   },
   "infisical sm secrets create": {
+    "dry-run": "|bool|false",
     "env": "|string|dev",
     "file": "|string|",
     "output": "o|string|",
@@ -1413,6 +1417,7 @@
     "type": "|string|shared"
   },
   "infisical sm secrets delete": {
+    "dry-run": "|bool|false",
     "env": "|string|dev",
     "output": "o|string|",
     "path": "|string|/",
@@ -1500,6 +1505,7 @@
     "type": "|string|shared"
   },
   "infisical sm secrets update": {
+    "dry-run": "|bool|false",
     "env": "|string|dev",
     "file": "|string|",
     "output": "o|string|",
