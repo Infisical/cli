@@ -51,6 +51,20 @@ func command(p *PostgresProxy, sql string, status byte, fails bool) {
 		[]pgproto3.BackendMessage{answer, &pgproto3.ReadyForQuery{TxStatus: status}})
 }
 
+// extendedCommand runs sql through the extended protocol as a statement that returns no rows, or fails.
+func extendedCommand(p *PostgresProxy, sql string, fails bool) {
+	var answer pgproto3.BackendMessage = &pgproto3.CommandComplete{}
+	if fails {
+		answer = &pgproto3.ErrorResponse{Severity: "ERROR", Code: "57014"}
+	}
+	relay(p,
+		[]pgproto3.FrontendMessage{&pgproto3.Parse{Query: sql}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{}},
+		[]pgproto3.BackendMessage{
+			&pgproto3.ParseComplete{}, &pgproto3.BindComplete{}, &pgproto3.NoData{}, answer,
+			&pgproto3.ReadyForQuery{TxStatus: 'I'},
+		})
+}
+
 func firstValue(t *testing.T, forwarded []pgproto3.BackendMessage) string {
 	t.Helper()
 	for _, msg := range forwarded {
@@ -280,6 +294,44 @@ func TestColumnMaskingForgetsStatementsAndCursorsTheClientDrops(t *testing.T) {
 	}
 }
 
+func TestColumnMaskingFollowsStatementsThroughSQLThatFails(t *testing.T) {
+	p := newReadsProxy(t, "public.users.ssn")
+	command(p, "PREPARE s AS SELECT upper(ssn) FROM users", 'I', false)
+	command(p, "SELECT 1/0; DEALLOCATE s; PREPARE s AS SELECT upper(note) FROM orders", 'I', true)
+	if computedShown(t, p, "EXECUTE s", 'I') {
+		t.Error("SQL that failed before replacing a statement replaced it")
+	}
+	command(p, "DEALLOCATE s; PREPARE s AS SELECT upper(note) FROM orders", 'I', false)
+	if !computedShown(t, p, "EXECUTE s", 'I') {
+		t.Error("a statement prepared again after the failure was masked")
+	}
+
+	p = newReadsProxy(t, "public.users.ssn")
+	command(p, "SELECT 1/0; PREPARE s AS SELECT upper(note) FROM orders", 'I', true)
+	command(p, "PREPARE s AS SELECT upper(note) FROM orders", 'I', false)
+	if !computedShown(t, p, "EXECUTE s", 'I') {
+		t.Error("a statement first prepared after SQL that failed to prepare it was masked")
+	}
+
+	for _, more := range []string{"", strings.Repeat("PREPARE p AS SELECT 1; DEALLOCATE p; ", pgChangesFollowed)} {
+		p = newReadsProxy(t, "public.users.ssn")
+		command(p, "PREPARE s AS SELECT upper(note) FROM orders", 'I', false)
+		command(p, "DEALLOCATE s; PREPARE s AS SELECT upper(ssn) FROM users; "+more+"SELECT 1/0", 'I', true)
+		if computedShown(t, p, "EXECUTE s", 'I') {
+			t.Errorf("SQL that failed after replacing a statement and %d more changes left the old one followed",
+				strings.Count(more, ";"))
+		}
+	}
+
+	p = newReadsProxy(t, "public.users.ssn")
+	command(p, "PREPARE s AS SELECT upper(ssn) FROM users", 'I', false)
+	extendedCommand(p, "DEALLOCATE s", true)
+	extendedCommand(p, "PREPARE s AS SELECT upper(note) FROM orders", true)
+	if computedShown(t, p, "EXECUTE s", 'I') {
+		t.Error("a portal that failed changed the statement it named")
+	}
+}
+
 func TestColumnMaskingBoundsTheStatementsASessionKeeps(t *testing.T) {
 	p := newReadsProxy(t, "public.users.ssn")
 	for i := range pgTrackedEntries {
@@ -306,21 +358,25 @@ func TestColumnMaskingBoundsTheStatementsASessionKeeps(t *testing.T) {
 }
 
 func TestColumnMaskingFollowsACursorDeclaredThroughAPreparedStatement(t *testing.T) {
-	p := newReadsProxy(t, "public.users.ssn")
-	_, forwarded := relay(p,
-		[]pgproto3.FrontendMessage{
-			&pgproto3.Parse{Query: "DECLARE c CURSOR WITH HOLD FOR SELECT upper(ssn) FROM users"}, &pgproto3.Bind{},
-			&pgproto3.Execute{},
-			&pgproto3.Parse{Query: "FETCH ALL FROM c"}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{},
-		},
-		[]pgproto3.BackendMessage{
-			&pgproto3.ParseComplete{}, &pgproto3.BindComplete{}, &pgproto3.NoData{},
-			&pgproto3.CommandComplete{CommandTag: []byte("DECLARE CURSOR")},
-			&pgproto3.ParseComplete{}, &pgproto3.BindComplete{}, computedResult(), dataRow([]byte(ssnValue)),
-			&pgproto3.CommandComplete{CommandTag: []byte("FETCH 1")}, &pgproto3.ReadyForQuery{TxStatus: 'I'},
-		})
-	if firstValue(t, forwarded) == ssnValue {
-		t.Fatal("a cursor declared through a prepared statement was shown")
+	for sql, listed := range map[string]bool{
+		"DECLARE c CURSOR WITH HOLD FOR SELECT upper(ssn) FROM users":   true,
+		"DECLARE c CURSOR WITH HOLD FOR SELECT upper(note) FROM orders": false,
+	} {
+		p := newReadsProxy(t, "public.users.ssn")
+		_, forwarded := relay(p,
+			[]pgproto3.FrontendMessage{
+				&pgproto3.Parse{Query: sql}, &pgproto3.Bind{}, &pgproto3.Execute{},
+				&pgproto3.Parse{Query: "FETCH ALL FROM c"}, &pgproto3.Bind{}, &pgproto3.Execute{}, &pgproto3.Sync{},
+			},
+			[]pgproto3.BackendMessage{
+				&pgproto3.ParseComplete{}, &pgproto3.BindComplete{}, &pgproto3.NoData{},
+				&pgproto3.CommandComplete{CommandTag: []byte("DECLARE CURSOR")},
+				&pgproto3.ParseComplete{}, &pgproto3.BindComplete{}, computedResult(), dataRow([]byte(ssnValue)),
+				&pgproto3.CommandComplete{CommandTag: []byte("FETCH 1")}, &pgproto3.ReadyForQuery{TxStatus: 'I'},
+			})
+		if shown := firstValue(t, forwarded) == ssnValue; shown == listed {
+			t.Errorf("%s: computed value shown %t", sql, shown)
+		}
 	}
 }
 

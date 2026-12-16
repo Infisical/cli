@@ -247,6 +247,10 @@ type pgStatementReads struct {
 	names int
 	// decided keeps each answer for SQL that runs nothing else until the statement ends, as the catalog keeps tables.
 	decided map[*pgReads]bool
+	// running is the SQL of the portal an Execute runs, whose changes count once it completes.
+	running *pgReads
+	// failed is set by an error before ReadyForQuery, which can stop a simple query part way through its SQL.
+	failed bool
 }
 
 func (k *pgStatementReads) entries(portal bool) map[string]*pgReads {
@@ -289,6 +293,14 @@ func (k *pgStatementReads) drop(portal bool, name string) {
 	}
 }
 
+// forget makes a statement or cursor the gateway follows stand for SQL it never saw. One it doesn't follow already counts
+// as unknown, and an entry for it would stay unknown after SQL that runs makes the name again.
+func (k *pgStatementReads) forget(portal bool, name string) {
+	if _, ok := k.entries(portal)[name]; ok {
+		k.put(portal, name, pgUnknownReads)
+	}
+}
+
 func (k *pgStatementReads) dropAll(portal bool) {
 	for name := range k.entries(portal) {
 		k.drop(portal, name)
@@ -316,11 +328,22 @@ func (p *PostgresProxy) readsOfMessage(msg pgproto3.FrontendMessage) *pgReads {
 }
 
 // followStatements applies what a server message confirms about the client's prepared statements and portals.
-func (p *PostgresProxy) followStatements(entry describeEntry, answered bool) {
-	if !answered || !p.readsStatements() {
+func (p *PostgresProxy) followStatements(msg pgproto3.BackendMessage, entry describeEntry, answered bool) {
+	if !p.readsStatements() {
 		return
 	}
 	known := &p.statementReads
+	switch msg.(type) {
+	case *pgproto3.CommandComplete:
+		p.applyChanges(known.running, true)
+		known.running = nil
+	case *pgproto3.ErrorResponse:
+		// A portal runs one statement, which changes nothing when it fails, but a simple query can fail part way.
+		known.running, known.failed = nil, true
+	}
+	if !answered {
+		return
+	}
 	switch entry.source {
 	case parseStatement:
 		known.put(false, entry.statement, entry.reads)
@@ -335,20 +358,26 @@ func (p *PostgresProxy) followStatements(entry describeEntry, answered bool) {
 	case closeStatement:
 		known.drop(false, entry.statement)
 	case describeForMasking:
-		// The portal runs next, and its SQL can make or drop a statement or cursor.
-		p.applyChanges(known.portals[entry.portal])
+		known.running = known.portals[entry.portal]
 	}
 }
 
-// applyChanges records the statements and cursors SQL makes and drops as it runs. A name it makes can already be taken,
-// in which case the server refuses the new one, so the name stands for what either SQL reads.
-func (p *PostgresProxy) applyChanges(reads *pgReads) {
+// applyChanges records the statements and cursors SQL made and dropped. SQL that failed can have run only in part, so
+// each name it touches becomes unknown. A name it made stands for what it read before as well, since the gateway reads
+// SQL both ways and the server only one.
+func (p *PostgresProxy) applyChanges(reads *pgReads, ran bool) {
 	if reads == nil {
 		return
 	}
 	known := &p.statementReads
 	for _, change := range reads.changes {
 		switch {
+		case !ran && change.all:
+			for name := range known.entries(change.portal) {
+				known.forget(change.portal, name)
+			}
+		case !ran:
+			known.forget(change.portal, change.name)
 		case change.all:
 			known.dropAll(change.portal)
 		case change.drop:

@@ -280,8 +280,9 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 		p.countedPortal = nil
 		// A simple query's statements and cursors change before the end of its transaction drops the cursors.
 		if sync, ok := p.popThroughSync(); ok {
-			p.applyChanges(sync.reads)
+			p.applyChanges(sync.reads, !p.statementReads.failed)
 		}
+		p.statementReads.running, p.statementReads.failed = nil, false
 		// Portals end with their transaction.
 		if ready.TxStatus == 'I' {
 			clear(p.portalRows)
@@ -293,7 +294,7 @@ func (p *PostgresProxy) maskServerMessage(msg pgproto3.BackendMessage) pgproto3.
 	}
 	// The queue keeps step while a blocked COPY's output is dropped, since the server goes on with the batch.
 	entry, answered := p.popAnswered(msg)
-	p.followStatements(entry, answered)
+	p.followStatements(msg, entry, answered)
 	if p.discarding {
 		return nil
 	}
