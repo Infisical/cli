@@ -223,6 +223,9 @@ func checkRunning(in DoctorInput) Check {
 	}
 	c.Result = CheckPass
 	c.Detail = fmt.Sprintf("%s (%s, %s/%s, %s) up %s", running.Gateway.Name, running.Gateway.CLIVersion, running.Status.OS, running.Status.Arch, running.Status.DeployMode, (time.Duration(running.Status.UptimeSeconds) * time.Second).String())
+	if r := running.Resources; r != nil {
+		c.Detail += fmt.Sprintf(", using %d MB of memory, with %s and %s", r.MemoryBytes/(1024*1024), countOf(int(r.RelayConnections+r.DirectConnections), "open connection"), countOf(r.PAMSessions, "PAM session"))
+	}
 	return c
 }
 
@@ -569,4 +572,11 @@ func displayName(name string) string {
 		}
 	}
 	return fmt.Sprintf("%q", name)
+}
+
+func countOf(n int, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return fmt.Sprintf("%d %ss", n, noun)
 }

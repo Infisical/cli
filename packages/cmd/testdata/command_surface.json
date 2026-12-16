@@ -395,6 +395,7 @@
     "bind": "|string|",
     "client-id": "|string|",
     "client-secret": "|string|",
+    "diagnostics-log-max-size": "|int|25",
     "domain": "|string|",
     "enroll-method": "|string|",
     "gateway-id": "|string|",

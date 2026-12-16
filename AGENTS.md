@@ -17,7 +17,7 @@ This file provides guidance to coding agents working in this repository.
 - **`packages/visualize/`**: table output.
 - **`packages/models/`**: config file and CLI models.
 - Product packages: `agent`, `agentproxy`, `agentvault`, `gateway-v2`, `relay`, `pam`, `kmip`, `sandbox`, `telemetry`.
-- **`packages/gateway-v2/diagnostics/`**: the running gateway's local status socket, the `gateway doctor` checks, log scrubbing and the `gateway diagnostics` bundle. Everything it serves or writes ends up in support tickets, so scrub any new field or log line before it reaches the socket or the zip.
+- **`packages/gateway-v2/diagnostics/`**: the running gateway's local status socket, its rotated log file, the `gateway doctor` checks, log scrubbing and the `gateway diagnostics` bundle. Everything it serves or writes ends up in support tickets, so scrub any new field or log line before it reaches the socket, the log file or the zip.
 
 ## Cross-cutting patterns
 

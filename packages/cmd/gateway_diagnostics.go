@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Infisical/infisical-merge/packages/config"
 	gatewayv2 "github.com/Infisical/infisical-merge/packages/gateway-v2"
@@ -58,10 +59,9 @@ when the gateway cannot reach Infisical. It exits with status 1 when a check fai
 var gatewayDiagnosticsCmd = &cobra.Command{
 	Use:   "diagnostics [name]",
 	Short: "Write a diagnostics bundle to attach to a support ticket",
-	Long: `Write a zip with the results of infisical gateway doctor, the running gateway's recent logs and its view of each
-connection, host details and this command's environment variables that a gateway reads. Tokens, keys, passwords,
-credentials and the queries and commands run against targets are removed, and MANIFEST.txt in the zip describes each
-file. Nothing is uploaded.
+	Long: `Write a zip with the results of infisical gateway doctor, the gateway's recent logs, the running gateway's view of
+each connection and host details. Tokens, keys, passwords, credentials and the queries and commands run against targets
+are removed. Nothing is uploaded.
 
 Run it on the gateway's host, or inside its container.`,
 	Example: `infisical gateway diagnostics
@@ -87,16 +87,8 @@ Run it on the gateway's host, or inside its container.`,
 			path = diagnostics.DefaultBundleName(gatewayName)
 		}
 
-		var logs []byte
-		if running != nil {
-			socketPath, _ := diagnostics.FindSocket(running.Gateway.Name)
-			if socketPath != "" {
-				logs, err = diagnostics.NewSocketClient(socketPath).Logs()
-				if err != nil {
-					util.PrintWarningWithWriter(fmt.Sprintf("Unable to read the gateway's logs: %v. The bundle has no logs.", err), cmd.ErrOrStderr())
-				}
-			}
-		}
+		logs, logSource, noLogsReason := collectGatewayLogs(gatewayName, running)
+		logs, omittedLogLines := diagnostics.RecentLogLines(logs, time.Now().Add(-diagnostics.BundleLogWindow), diagnostics.BundleLogMaxBytes)
 
 		file, err := diagnostics.CreateBundleFile(path)
 		if err != nil && !pathGiven {
@@ -111,11 +103,10 @@ Run it on the gateway's host, or inside its container.`,
 		}
 
 		summary, writeErr := diagnostics.WriteBundle(file, diagnostics.BundleInput{
-			Doctor:     report,
-			Running:    running,
-			RunningErr: runningErr,
-			Logs:       logs,
-			Environ:    os.Environ(),
+			Doctor:    report,
+			Running:   running,
+			Logs:      logs,
+			LogSource: logSource,
 		})
 		if writeErr == nil {
 			diagnostics.ChownToSudoUser(file)
@@ -133,17 +124,60 @@ Run it on the gateway's host, or inside its container.`,
 		out := cmd.ErrOrStderr()
 		fmt.Fprintf(out, "Wrote %s\n", absolute)
 		fmt.Fprintf(out, "  Files: %s\n", strings.Join(summary.Files, ", "))
-		if running != nil {
-			fmt.Fprintf(out, "  Logs: %d lines", summary.LogLines)
+		if running == nil {
+			fmt.Fprintf(out, "  No running gateway found (%s), so the bundle has no live status.\n", runningErr)
+		}
+		if logSource != "" {
+			fmt.Fprintf(out, "  Logs: %d lines from %s", summary.LogLines, logSource)
+			if omittedLogLines > 0 {
+				fmt.Fprintf(out, " (%d older lines left out)", omittedLogLines)
+			}
 			if summary.DroppedLogLines > 0 {
 				fmt.Fprintf(out, " (%d dropped because they were not JSON)", summary.DroppedLogLines)
 			}
 			fmt.Fprintln(out)
 		} else {
-			fmt.Fprintf(out, "  No running gateway found (%s), so the bundle has no logs or live status.\n", runningErr)
+			fmt.Fprintf(out, "  No logs: %s.\n", noLogsReason)
 		}
-		fmt.Fprintln(out, "Review MANIFEST.txt in the zip, then attach the file to your support ticket. Nothing was uploaded.")
+		fmt.Fprintln(out, "Attach this file to your Infisical support ticket.")
 	},
+}
+
+// The log file comes first: it also holds the lines from before a restart and those of a gateway that has stopped.
+func collectGatewayLogs(gatewayName string, running *diagnostics.StatusResponse) ([]byte, string, string) {
+	files, findErr := diagnostics.FindLogFiles(gatewayName)
+	reason := ""
+	if findErr == nil {
+		logs, err := diagnostics.ReadLogFiles(files)
+		if err == nil {
+			return logs, strings.Join(files, " and "), ""
+		}
+		reason = fmt.Sprintf("unable to read %s: %v", strings.Join(files, " and "), err)
+	}
+
+	var multiple *diagnostics.MultipleLogFilesError
+	switch {
+	case reason != "":
+	case errors.As(findErr, &multiple):
+		reason = fmt.Sprintf("%s; name the gateway to include its logs", findErr)
+	case errors.Is(findErr, diagnostics.ErrNoLogFile):
+		reason = fmt.Sprintf("no gateway log file in %s", diagnostics.SearchedLogDirs())
+	default:
+		reason = findErr.Error()
+	}
+
+	if running == nil {
+		return nil, "", reason
+	}
+	socketPath, _ := diagnostics.FindSocket(running.Gateway.Name)
+	if socketPath == "" {
+		return nil, "", reason
+	}
+	logs, err := diagnostics.NewSocketClient(socketPath).Logs()
+	if err != nil {
+		return nil, "", fmt.Sprintf("%s, and the running gateway did not send its logs: %v", reason, err)
+	}
+	return logs, "the running gateway (since it started)", ""
 }
 
 func runGatewayDoctor(cmd *cobra.Command, args []string) (diagnostics.DoctorReport, *diagnostics.StatusResponse, string, error) {

@@ -50,6 +50,16 @@ type StatusResponse struct {
 	Status  Status      `json:"status"`
 	// Kept out of Status, which the heartbeat sends and older Infisical releases read strictly.
 	HeartbeatAcceptedAt *time.Time `json:"heartbeatAcceptedAt,omitempty"`
+	Resources           *Resources `json:"resources,omitempty"`
+}
+
+type Resources struct {
+	MemoryBytes       uint64 `json:"memoryBytes"`
+	HeapBytes         uint64 `json:"heapBytes"`
+	Goroutines        int    `json:"goroutines"`
+	RelayConnections  int64  `json:"relayConnections"`
+	DirectConnections int64  `json:"directConnections"`
+	PAMSessions       int    `json:"pamSessions"`
 }
 
 const rootSocketDir = "/var/run/infisical"

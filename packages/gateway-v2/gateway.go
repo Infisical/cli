@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1779,5 +1780,18 @@ func (g *Gateway) DiagnosticsStatus() diagnostics.StatusResponse {
 			}
 		}
 	}
-	return diagnostics.StatusResponse{Gateway: info, Status: g.diagnostics.Snapshot(), HeartbeatAcceptedAt: g.diagnostics.HeartbeatAcceptedAt()}
+	var memory runtime.MemStats
+	runtime.ReadMemStats(&memory)
+	g.pamSessionsMu.Lock()
+	pamSessions := len(g.pamSessions)
+	g.pamSessionsMu.Unlock()
+	resources := &diagnostics.Resources{
+		MemoryBytes:       memory.Sys,
+		HeapBytes:         memory.HeapAlloc,
+		Goroutines:        runtime.NumGoroutine(),
+		RelayConnections:  g.activeChannels.Load(),
+		DirectConnections: g.directActiveChannels.Load(),
+		PAMSessions:       pamSessions,
+	}
+	return diagnostics.StatusResponse{Gateway: info, Status: g.diagnostics.Snapshot(), HeartbeatAcceptedAt: g.diagnostics.HeartbeatAcceptedAt(), Resources: resources}
 }

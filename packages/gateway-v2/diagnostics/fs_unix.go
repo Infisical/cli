@@ -69,6 +69,26 @@ func isTrustedSocket(path string) bool {
 	return ok && trusted[owner]
 }
 
+func isTrustedLogFile(path string) bool {
+	trusted := map[int]bool{os.Geteuid(): true, 0: true}
+	if uid, ok := sudoUID(); ok {
+		trusted[uid] = true
+	}
+	dirInfo, err := os.Lstat(filepath.Dir(path))
+	if err != nil || !dirInfo.IsDir() || dirInfo.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	if owner, ok := ownerOf(dirInfo); !ok || !trusted[owner] {
+		return false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	owner, ok := ownerOf(info)
+	return ok && trusted[owner]
+}
+
 // Chowns the open file rather than its path, so no symlink or privileged location can be handed to the caller.
 func ChownToSudoUser(file *os.File) {
 	uid, ok := sudoUID()

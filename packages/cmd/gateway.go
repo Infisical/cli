@@ -23,6 +23,7 @@ import (
 	infisicalSdk "github.com/infisical/go-sdk"
 	"github.com/pkg/errors"
 	"github.com/posthog/posthog-go"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 )
@@ -121,6 +122,18 @@ var gatewayStartCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		logBuffer := diagnostics.NewLogBuffer(diagnostics.DefaultLogBufferLines)
 		teeLogs(logBuffer)
+		util.BeforeErrorExit = func(err error, messages []string) {
+			exitLogger := zerolog.New(logBuffer)
+			event := exitLogger.Error().Timestamp()
+			if err != nil {
+				event = event.Err(err)
+			}
+			message := strings.Join(messages, "; ")
+			if message == "" {
+				message = "The gateway exited with an error"
+			}
+			event.Msg(message)
+		}
 
 		enrollMethod, _ := cmd.Flags().GetString("enroll-method")
 		// Fall back to env var for systemd-managed runs where flags aren't set.
@@ -148,6 +161,13 @@ var gatewayStartCmd = &cobra.Command{
 		}
 		if gatewayName == "" {
 			util.HandleError(errors.New("gateway name is required (provide as positional argument)"))
+		}
+
+		logFileMaxSize, _ := cmd.Flags().GetInt("diagnostics-log-max-size")
+		if logFilePath, err := logBuffer.PersistTo(gatewayName, logFileMaxSize); err != nil {
+			log.Warn().Err(err).Msg("Unable to keep a log file for infisical gateway diagnostics; it will only see this gateway's logs while it runs")
+		} else if logFilePath != "" {
+			log.Debug().Msgf("Keeping recent logs for infisical gateway diagnostics in %s", logFilePath)
 		}
 
 		if flagDomain, _ := cmd.Flags().GetString("domain"); flagDomain != "" {
@@ -765,6 +785,7 @@ func init() {
 	gatewayStartCmd.Flags().String("pam-session-recording-path", "", "directory path for PAM session recordings (defaults to /var/lib/infisical/session_recordings)")
 	gatewayStartCmd.Flags().String("pkcs11-module", "", "absolute path to a PKCS#11 driver (e.g. /opt/fortanix/pkcs11/fortanix_pkcs11.so). When set, the gateway loads the driver and serves HSM operations through it.")
 	gatewayStartCmd.Flags().String("listen-address", "", "stable host:port advertised for direct gateway connections")
+	gatewayStartCmd.Flags().Int("diagnostics-log-max-size", diagnostics.DefaultLogFileMaxSizeMB, "size in MB at which the log file read by infisical gateway diagnostics rotates; one rotated file is kept, and 0 turns the file off")
 	gatewayStartCmd.Flags().String("bind", "", "local host:port to bind for a direct gateway (defaults to all interfaces on the configured direct port)")
 
 	// Systemd install command flags

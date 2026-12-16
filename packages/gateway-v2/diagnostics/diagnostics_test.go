@@ -107,45 +107,6 @@ func TestScrubLogLine(t *testing.T) {
 	}
 }
 
-func TestRedactEnv(t *testing.T) {
-	got := RedactEnv([]string{
-		"INFISICAL_GATEWAY_NAME=gw-1",
-		"INFISICAL_TOKEN=gwe" + "_" + fakePassword,
-		"INFISICAL_CUSTOM_HEADERS=X-Auth=abc",
-		"INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET=" + fakePassword,
-		"INFISICAL_VAULT_FILE_PASSPHRASE=" + fakePassword,
-		"INFISICAL_AUTH_METHOD=universal-auth",
-		"INFISICAL_AGENT_CONFIG_BASE64=c2VjcmV0",
-		"HTTPS_PROXY=http://user:" + fakePassword + "@proxy.corp:3128",
-		"HTTP_PROXY=alice:" + fakePassword + "@proxy.corp:3128",
-		"NO_PROXY=localhost,.internal",
-		"LOG_LEVEL=debug",
-		"AWS_SECRET_ACCESS_KEY=" + fakePassword,
-		"HOME=/root",
-	})
-	want := map[string]string{
-		"INFISICAL_GATEWAY_NAME":                 "gw-1",
-		"INFISICAL_TOKEN":                        "[REDACTED]",
-		"INFISICAL_CUSTOM_HEADERS":               "[REDACTED]",
-		"INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET": "[REDACTED]",
-		"INFISICAL_VAULT_FILE_PASSPHRASE":        "[REDACTED]",
-		"INFISICAL_AUTH_METHOD":                  "universal-auth",
-		"INFISICAL_AGENT_CONFIG_BASE64":          "[REDACTED]",
-		"HTTPS_PROXY":                            "http://REDACTED@proxy.corp:3128",
-		"HTTP_PROXY":                             "REDACTED@proxy.corp:3128",
-		"NO_PROXY":                               "localhost,.internal",
-		"LOG_LEVEL":                              "debug",
-	}
-	if len(got) != len(want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	for k, v := range want {
-		if got[k] != v {
-			t.Errorf("%s = %q, want %q", k, got[k], v)
-		}
-	}
-}
-
 func TestLogBufferKeepsMostRecentInOrder(t *testing.T) {
 	b := NewLogBuffer(3)
 	for i := 1; i <= 5; i++ {
@@ -269,10 +230,10 @@ func TestBundleContents(t *testing.T) {
 
 	var buf bytes.Buffer
 	summary, err := WriteBundle(&buf, BundleInput{
-		Doctor:  DoctorReport{Checks: []Check{{ID: "x", Name: "X", Result: CheckPass}}},
-		Running: running,
-		Logs:    []byte(logs),
-		Environ: []string{"INFISICAL_TOKEN=gwe" + "_" + fakePassword, "LOG_LEVEL=info"},
+		Doctor:    DoctorReport{Checks: []Check{{ID: "x", Name: "X", Result: CheckPass}}},
+		Running:   running,
+		Logs:      []byte(logs),
+		LogSource: "the running gateway",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -292,7 +253,7 @@ func TestBundleContents(t *testing.T) {
 		_ = rc.Close()
 		contents[f.Name] = string(data)
 	}
-	for _, name := range []string{"MANIFEST.txt", "doctor.json", "doctor.txt", "host.json", "env.json", "status.json", "logs.jsonl"} {
+	for _, name := range []string{"doctor.json", "doctor.txt", "host.json", "status.json", "logs.jsonl"} {
 		if _, ok := contents[name]; !ok {
 			t.Errorf("bundle is missing %s", name)
 		}

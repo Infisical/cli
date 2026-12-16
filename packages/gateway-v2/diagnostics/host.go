@@ -18,6 +18,7 @@ const (
 
 type HostInfo struct {
 	OS         string     `json:"os"`
+	OSVersion  string     `json:"osVersion,omitempty"`
 	Arch       string     `json:"arch"`
 	Hostname   string     `json:"hostname"`
 	CPUs       int        `json:"cpus"`
@@ -47,6 +48,7 @@ func CurrentHost() HostInfo {
 	hostname, _ := os.Hostname()
 	return HostInfo{
 		OS:         runtime.GOOS,
+		OSVersion:  osVersion(),
 		Arch:       runtime.GOARCH,
 		Hostname:   hostname,
 		CPUs:       runtime.NumCPU(),

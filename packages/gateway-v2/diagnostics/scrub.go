@@ -114,59 +114,6 @@ func ScrubLogLine(line []byte) ([]byte, bool) {
 	return out, true
 }
 
-var (
-	secretNameWords = []string{"TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIAL", "PRIVATE", "COOKIE", "JWT"}
-	// An encoded value (such as INFISICAL_AGENT_CONFIG_BASE64) hides whatever it holds from Scrub.
-	secretNameParts = map[string]bool{"KEY": true, "PIN": true, "PASS": true, "PWD": true, "HEADERS": true, "BASE64": true}
-)
-
-var proxyEnvNames = map[string]bool{
-	"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true, "ALL_PROXY": true,
-	"http_proxy": true, "https_proxy": true, "no_proxy": true, "all_proxy": true,
-}
-
-func isSecretName(name string) bool {
-	upper := strings.ToUpper(name)
-	for _, word := range secretNameWords {
-		if strings.Contains(upper, word) {
-			return true
-		}
-	}
-	for _, part := range strings.Split(upper, "_") {
-		if secretNameParts[part] {
-			return true
-		}
-	}
-	return false
-}
-
-func isIncludedEnvName(name string) bool {
-	return proxyEnvNames[name] ||
-		strings.HasPrefix(name, "INFISICAL_") ||
-		strings.HasPrefix(name, "LOG_") ||
-		name == "NO_COLOR" ||
-		name == "KUBERNETES_SERVICE_HOST"
-}
-
-func RedactEnv(environ []string) map[string]string {
-	out := map[string]string{}
-	for _, entry := range environ {
-		name, value, found := strings.Cut(entry, "=")
-		if !found || !isIncludedEnvName(name) {
-			continue
-		}
-		switch {
-		case isSecretName(name):
-			out[name] = redacted
-		case proxyEnvNames[name]:
-			out[name] = RedactProxyURL(value)
-		default:
-			out[name] = Scrub(value)
-		}
-	}
-	return out
-}
-
 func RedactProxyURL(value string) string {
 	if value == "" {
 		return value

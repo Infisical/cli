@@ -3,6 +3,7 @@ package diagnostics
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"sync"
 )
 
@@ -17,6 +18,7 @@ type LogBuffer struct {
 	lines [][]byte
 	next  int
 	full  bool
+	file  io.Writer
 }
 
 func NewLogBuffer(capacity int) *LogBuffer {
@@ -40,7 +42,12 @@ func (b *LogBuffer) Write(p []byte) (int, error) {
 	if b.next == 0 {
 		b.full = true
 	}
+	file := b.file
 	b.mu.Unlock()
+
+	if file != nil {
+		writeScrubbedLine(file, copied)
+	}
 
 	return len(p), nil
 }
@@ -48,7 +55,10 @@ func (b *LogBuffer) Write(p []byte) (int, error) {
 func (b *LogBuffer) Lines() [][]byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.linesLocked()
+}
 
+func (b *LogBuffer) linesLocked() [][]byte {
 	if !b.full {
 		out := make([][]byte, b.next)
 		copy(out, b.lines[:b.next])
