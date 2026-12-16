@@ -64,12 +64,7 @@ const (
 
 const heartbeatInterval = 3 * time.Minute
 
-// A transport connecting sends the heartbeat early so Infisical shows the new state, at most this often.
-const heartbeatKickMinInterval = 30 * time.Second
-
 const clockSkewMaxRoundTrip = 2 * time.Second
-
-const bindFailureReportTimeout = 10 * time.Second
 
 var errRelayConnectionClosed = errors.New("the relay closed the connection")
 
@@ -181,10 +176,7 @@ type Gateway struct {
 	pkcs11Module     Pkcs11Module
 	pkcs11BodyBudget *semaphore.Weighted
 
-	diagnostics   *diagnostics.Tracker
-	heartbeatKick chan struct{}
-	// Only touched by the relay loop goroutine.
-	lastStatusReport time.Time
+	diagnostics *diagnostics.Tracker
 
 	activeChannels       atomic.Int64
 	directActiveChannels atomic.Int64
@@ -227,18 +219,8 @@ func NewGateway(config *GatewayConfig) (*Gateway, error) {
 		return nil, fmt.Errorf("failed to load PKCS#11 module: %w", err)
 	}
 
-	tracker := diagnostics.NewTracker()
-	heartbeatKick := make(chan struct{}, 1)
-	tracker.OnConnect(func() {
-		select {
-		case heartbeatKick <- struct{}{}:
-		default:
-		}
-	})
-
 	return &Gateway{
-		diagnostics:           tracker,
-		heartbeatKick:         heartbeatKick,
+		diagnostics:           diagnostics.NewTracker(),
 		httpClient:            httpClient,
 		config:                config,
 		relayName:             config.RelayName,
@@ -555,7 +537,7 @@ func (g *Gateway) sendHeartbeat(errCh chan error) error {
 	capabilities[CapabilityAdcsKerberos] = true
 	// Says this version serves the RPC, not that the gateway runs in a cluster.
 	capabilities[CapabilityKubernetesCertificateScan] = true
-	req := api.GatewayHeartbeatRequest{Capabilities: capabilities, Status: g.diagnostics.Snapshot()}
+	req := api.GatewayHeartbeatRequest{Capabilities: capabilities}
 	sentAt := time.Now()
 	serverDate, err := api.CallGatewayHeartBeatV2(g.httpClient, req)
 	// Infisical answers only after probing the gateway back, so a slow round trip says nothing about the clock.
@@ -601,11 +583,6 @@ func (g *Gateway) registerHeartBeat(ctx context.Context, errCh chan error) {
 
 			for {
 				if err := sendHeartbeat(); err == nil {
-					// The connect that started heartbeats already queued a kick this heartbeat covers.
-					select {
-					case <-g.heartbeatKick:
-					default:
-					}
 					return
 				}
 				select {
@@ -620,23 +597,13 @@ func (g *Gateway) registerHeartBeat(ctx context.Context, errCh chan error) {
 		regularTicker := time.NewTicker(heartbeatInterval)
 		defer regularTicker.Stop()
 
-		lastSent := time.Now()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-regularTicker.C:
-			case <-g.heartbeatKick:
-				if wait := heartbeatKickMinInterval - time.Since(lastSent); wait > 0 {
-					select {
-					case <-ctx.Done():
-						return
-					case <-time.After(wait):
-					}
-				}
+				sendHeartbeat()
 			}
-			sendHeartbeat()
-			lastSent = time.Now()
 		}
 	}()
 }
@@ -738,7 +705,6 @@ func (g *Gateway) runRelayLoop(ctx context.Context, errCh chan error) error {
 				if registerErr := g.registerGateway(); registerErr != nil {
 					log.Warn().Msgf("Failed to refresh gateway registration: %v", registerErr)
 				}
-				g.reportStatusBeforeHeartbeats()
 				select {
 				case <-ctx.Done():
 					return nil
@@ -840,18 +806,6 @@ func (g *Gateway) recordAPIResult(err error) {
 	g.diagnostics.RecordDisconnected(diagnostics.TransportAPI, err)
 }
 
-// Heartbeats wait for a transport, so without this a gateway that never reaches its relay never says why.
-func (g *Gateway) reportStatusBeforeHeartbeats() {
-	g.heartbeatMu.Lock()
-	started := g.heartbeatStarted
-	g.heartbeatMu.Unlock()
-	if started || (!g.lastStatusReport.IsZero() && time.Since(g.lastStatusReport) < heartbeatInterval) {
-		return
-	}
-	g.lastStatusReport = time.Now()
-	go func() { _ = g.sendHeartbeat(nil) }()
-}
-
 func (g *Gateway) startHeartbeatOnce(ctx context.Context, errCh chan error) {
 	g.heartbeatMu.Lock()
 	defer g.heartbeatMu.Unlock()
@@ -882,17 +836,6 @@ func (g *Gateway) startDirectListener(ctx context.Context, fatal chan<- error) e
 	listener, err := net.Listen("tcp", bindAddress)
 	if err != nil {
 		g.diagnostics.RecordDisconnected(diagnostics.TransportDirect, err)
-		// The gateway exits next, so this is the only chance to tell Infisical why; a stalled API must not hold up the exit.
-		reported := make(chan struct{})
-		go func() {
-			_ = g.sendHeartbeat(nil)
-			close(reported)
-		}()
-		select {
-		case <-reported:
-		case <-ctx.Done():
-		case <-time.After(bindFailureReportTimeout):
-		}
 		return fmt.Errorf("failed to listen for direct gateway connections on %s: %w", bindAddress, err)
 	}
 

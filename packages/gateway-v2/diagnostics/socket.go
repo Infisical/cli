@@ -46,11 +46,10 @@ type GatewayInfo struct {
 }
 
 type StatusResponse struct {
-	Gateway GatewayInfo `json:"gateway"`
-	Status  Status      `json:"status"`
-	// Kept out of Status, which the heartbeat sends and older Infisical releases read strictly.
-	HeartbeatAcceptedAt *time.Time `json:"heartbeatAcceptedAt,omitempty"`
-	Resources           *Resources `json:"resources,omitempty"`
+	Gateway             GatewayInfo `json:"gateway"`
+	Status              Status      `json:"status"`
+	HeartbeatAcceptedAt *time.Time  `json:"heartbeatAcceptedAt,omitempty"`
+	Resources           *Resources  `json:"resources,omitempty"`
 }
 
 type Resources struct {

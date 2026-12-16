@@ -65,7 +65,6 @@ type Tracker struct {
 	probeError *TransportError
 	acceptedAt *time.Time
 	transports map[Transport]*TransportState
-	onConnect  func()
 }
 
 func NewTracker() *Tracker {
@@ -74,13 +73,6 @@ func NewTracker() *Tracker {
 		deployMode: DetectDeployMode(),
 		transports: map[Transport]*TransportState{},
 	}
-}
-
-// Not called on disconnect: an early report would have Infisical probe, and mark down, a transport about to reconnect.
-func (t *Tracker) OnConnect(fn func()) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.onConnect = fn
 }
 
 func (t *Tracker) state(transport Transport) *TransportState {
@@ -94,19 +86,13 @@ func (t *Tracker) state(transport Transport) *TransportState {
 
 func (t *Tracker) RecordConnected(transport Transport) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	s := t.state(transport)
-	changed := !s.Connected
-	if changed {
+	if !s.Connected {
 		now := time.Now().UTC()
 		s.LastConnectedAt = &now
 	}
 	s.Connected = true
-	notify := t.onConnect
-	t.mu.Unlock()
-
-	if changed && notify != nil {
-		notify()
-	}
 }
 
 func (t *Tracker) RecordDisconnected(transport Transport, err error) {

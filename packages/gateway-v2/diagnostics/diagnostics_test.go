@@ -118,10 +118,8 @@ func TestLogBufferKeepsMostRecentInOrder(t *testing.T) {
 	}
 }
 
-func TestTrackerNotifiesOnlyOnConnect(t *testing.T) {
+func TestTrackerRecordsTheLastError(t *testing.T) {
 	tr := NewTracker()
-	changes := 0
-	tr.OnConnect(func() { changes++ })
 
 	tr.RecordDisconnected(TransportRelay, errors.New("first"))
 	tr.RecordDisconnected(TransportRelay, errors.New("second"))
@@ -129,9 +127,6 @@ func TestTrackerNotifiesOnlyOnConnect(t *testing.T) {
 	tr.RecordConnected(TransportRelay)
 	tr.RecordDisconnected(TransportRelay, &net.OpError{Op: "dial", Err: timeoutErr{}})
 
-	if changes != 1 {
-		t.Fatalf("changes = %d, want 1", changes)
-	}
 	state := tr.Snapshot().Transports[TransportRelay]
 	if state.Connected || state.LastError == nil || state.LastError.Kind != FailureKindTCPTimeout || state.LastConnectedAt == nil {
 		t.Fatalf("unexpected state %+v", state)
