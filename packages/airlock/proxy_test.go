@@ -755,6 +755,32 @@ func TestNoServerNameIsRefused(t *testing.T) {
 	}
 }
 
+// After Close, the listener for decrypted connections must give no connection to the server, also when one
+// arrives in the same moment.
+func TestClosedListenerGivesNoConnection(t *testing.T) {
+	for round := 0; round < 100; round++ {
+		l := &chanListener{conns: make(chan net.Conn), done: make(chan struct{})}
+		client, server := net.Pipe()
+		offered := make(chan struct{})
+		go func() {
+			close(offered)
+			select {
+			case l.conns <- server:
+			case <-time.After(5 * time.Second):
+			}
+		}()
+		// With the connection on offer and the listener closed, Accept has both to choose from.
+		<-offered
+		time.Sleep(time.Millisecond)
+		l.Close()
+		if conn, err := l.Accept(); err == nil {
+			conn.Close()
+			t.Fatalf("round %d: a closed listener gave a connection", round)
+		}
+		client.Close()
+	}
+}
+
 // Without a CA Airlock would fail at the first handshake of a host it must decrypt, not at start.
 func TestAConfigThatDecryptsNeedsACA(t *testing.T) {
 	cfg, secrets := secretConfig()

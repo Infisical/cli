@@ -139,6 +139,8 @@ func runAirlockStart(cmd *cobra.Command, args []string) {
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-signals
+		// A second signal ends the process at once, if the stop does not finish.
+		signal.Stop(signals)
 		cancel()
 	}()
 

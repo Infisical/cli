@@ -550,7 +550,14 @@ type chanListener struct {
 func (l *chanListener) Accept() (net.Conn, error) {
 	select {
 	case conn := <-l.conns:
-		return conn, nil
+		// A connection that arrives in the same moment as Close would be served by a server that is closed.
+		select {
+		case <-l.done:
+			conn.Close()
+			return nil, net.ErrClosed
+		default:
+			return conn, nil
+		}
 	case <-l.done:
 		return nil, net.ErrClosed
 	}
