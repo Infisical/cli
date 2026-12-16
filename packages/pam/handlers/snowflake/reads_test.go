@@ -24,6 +24,8 @@ func TestReadsListedTable(t *testing.T) {
 		"SELECT * FROM TABLE(?)",
 		"SELECT * FROM TABLE(TO_QUERY('SELECT ssn FROM users'))",
 		"EXECUTE IMMEDIATE $$SELECT 1$$",
+		"SHOW TABLES ->> SELECT upper(ssn) FROM users",
+		"WITH p AS PROCEDURE() RETURNS TABLE() LANGUAGE SQL AS $$ DECLARE rs RESULTSET DEFAULT (SELECT upper(ssn) FROM users); BEGIN RETURN TABLE(rs); END $$ CALL p()",
 	} {
 		if !readsListedTable(statement, rules) {
 			t.Errorf("%s: want it to read a listed table", statement)
@@ -40,6 +42,7 @@ func TestReadsListedTable(t *testing.T) {
 		"INSERT INTO users SELECT * FROM orders",
 		"BEGIN TRANSACTION NAME t",
 		"CALL refresh_orders()",
+		`SHOW TABLES ->> SELECT "name" FROM $1`,
 	} {
 		if readsListedTable(statement, rules) {
 			t.Errorf("%s: want it to read no listed table", statement)

@@ -78,12 +78,29 @@ func readsListedTable(sql string, rules *masking.ColumnRules) bool {
 	}
 	for _, lexer := range snowflakeLexers {
 		for _, statement := range lexer.Statements(sql) {
-			if statementReadsListedTable(statement, rules) {
-				return true
+			for _, part := range flowParts(statement) {
+				if statementReadsListedTable(part, rules) {
+					return true
+				}
 			}
 		}
 	}
 	return false
+}
+
+// flowParts splits a statement at Snowflake's flow operator, ->>, which runs each part as its own statement, so a
+// part that returns data can follow one that doesn't, as in SHOW TABLES ->> SELECT ...
+func flowParts(statement masking.SQLStatement) []masking.SQLStatement {
+	var parts []masking.SQLStatement
+	start := 0
+	for i := 0; i+2 < len(statement); i++ {
+		if isSymbol(statement[i], "-") && isSymbol(statement[i+1], ">") && isSymbol(statement[i+2], ">") {
+			parts = append(parts, statement[start:i])
+			start = i + 3
+			i += 2
+		}
+	}
+	return append(parts, statement[start:])
 }
 
 func statementReadsListedTable(statement masking.SQLStatement, rules *masking.ColumnRules) bool {
@@ -120,8 +137,8 @@ func statementReadsListedTable(statement masking.SQLStatement, rules *masking.Co
 	return false
 }
 
-// readsUnnamedTable reports whether a statement runs SQL it builds, or reads a table named by a value, as in
-// TABLE($name).
+// readsUnnamedTable reports whether a statement runs SQL it builds or holds in a string, or reads a table named by a
+// value, as in TABLE($name).
 func readsUnnamedTable(statement masking.SQLStatement) bool {
 	for i, token := range statement {
 		if token.Kind != masking.SQLName || token.Quoted {
@@ -130,6 +147,11 @@ func readsUnnamedTable(statement masking.SQLStatement) bool {
 		switch token.Text {
 		case "execute":
 			if i+1 < len(statement) && isWord(statement[i+1], "immediate") {
+				return true
+			}
+		case "as":
+			// WITH p AS PROCEDURE ... AS '<body>' CALL p() runs an anonymous procedure.
+			if i+1 < len(statement) && isWord(statement[i+1], "procedure") {
 				return true
 			}
 		case "table":
