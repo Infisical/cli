@@ -409,6 +409,9 @@ func esoTemplate(tp obj, ns string, r *Resource) (Template, bool) {
 		switch {
 		case len(m(f, "configMap")) > 0:
 			describe("ConfigMap", m(f, "configMap"))
+			if ns != "" {
+				r.tplConfigMaps = append(r.tplConfigMaps, ns+"/"+s(m(f, "configMap"), "name"))
+			}
 		case len(m(f, "secret")) > 0:
 			describe("Secret", m(f, "secret"))
 			if ns != "" {
@@ -423,24 +426,22 @@ func esoTemplate(tp obj, ns string, r *Resource) (Template, bool) {
 	return t, true
 }
 
-// setOperatorParents links operator resources to their InfisicalAuth (and
-// auths to their connection), and pushes to the Secret they read.
+// setOperatorParents links pushes (the operator's and External Secrets Operator's) to the Secret they read,
+// and operator resources to their InfisicalAuth (and auths to their connection).
 func setOperatorParents(r *Resource) {
-	if r.Kind.APIGroup() != Group {
-		return
-	}
-	if r.AuthRef != "" {
-		parent := "InfisicalAuth/" + r.AuthRef
-		if r.Kind.Role == "auth" {
-			parent = "InfisicalConnection/" + r.AuthRef
-		}
-		r.Parents = append(r.Parents, parent)
-	}
 	for _, t := range r.Targets {
-		if from, ok := strings.CutPrefix(t, "from Secret "); ok {
+		if from, ok := strings.CutPrefix(t, "from Secret "); ok && !contains(r.Parents, "Secret/"+from) {
 			r.Parents = append(r.Parents, "Secret/"+from)
 		}
 	}
+	if r.Kind.APIGroup() != Group || r.AuthRef == "" {
+		return
+	}
+	parent := "InfisicalAuth/" + r.AuthRef
+	if r.Kind.Role == "auth" {
+		parent = "InfisicalConnection/" + r.AuthRef
+	}
+	r.Parents = append(r.Parents, parent)
 }
 
 // link keeps the stores and issuers that point at Infisical, and the
@@ -596,6 +597,26 @@ func link(all []Resource) []Resource {
 				}
 			}
 			addProduced(i)
+		}
+	}
+
+	// Template inputs of every kept ExternalSecret, including ones kept for their Infisical store, which the
+	// pass above skips.
+	for i := range all {
+		r := &all[i]
+		if !keep[i] || r.Kind.ID() != "ExternalSecret."+GroupESO {
+			continue
+		}
+		for _, name := range r.tplSecrets {
+			if len(produced[name]) > 0 && !contains(r.Parents, "Secret/"+name) {
+				r.Via = append(r.Via, "Secret "+name)
+				r.Parents = append(r.Parents, "Secret/"+name)
+			}
+		}
+		for _, name := range r.tplConfigMaps {
+			if !contains(r.Parents, "ConfigMap/"+name) {
+				r.Parents = append(r.Parents, "ConfigMap/"+name)
+			}
 		}
 	}
 

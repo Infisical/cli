@@ -37,7 +37,7 @@ func TestProblemsReloadAndStale(t *testing.T) {
 	if !strings.Contains(p, "won't restart when gateway-config, gateway-keys changes") || !strings.Contains(p, "reloader.stakater.com/auto") {
 		t.Errorf("gateway reload: %s", p)
 	}
-	if !strings.Contains(p, "pods started 3d ago still have the old values of gateway-config (changed 2h ago), gateway-keys (changed 6m ago)") {
+	if !strings.Contains(p, "pods started 3d ago may have old values of gateway-config (changed 2h ago), gateway-keys (changed 6m ago)") {
 		t.Errorf("gateway stale: %s", p)
 	}
 	if gw.Health != Pending || gw.Uses["Secret/api/gateway-config"] != "env" || gw.Uses["Secret/api/gateway-internal-tls"] != "volume" {

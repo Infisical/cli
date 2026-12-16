@@ -261,7 +261,8 @@ func ParseSecretTimes(data []byte) (map[string]time.Time, error) {
 				Name              string `json:"name"`
 				CreationTimestamp string `json:"creationTimestamp"`
 				ManagedFields     []struct {
-					Time string `json:"time"`
+					Time     string                     `json:"time"`
+					FieldsV1 map[string]json.RawMessage `json:"fieldsV1"`
 				} `json:"managedFields"`
 			} `json:"metadata"`
 		} `json:"items"`
@@ -273,6 +274,9 @@ func ParseSecretTimes(data []byte) (map[string]time.Time, error) {
 	for _, it := range list.Items {
 		latest := ts(it.Metadata.CreationTimestamp)
 		for _, f := range it.Metadata.ManagedFields {
+			if onlyMetadata(f.FieldsV1) {
+				continue
+			}
 			if t := ts(f.Time); t.After(latest) {
 				latest = t
 			}
@@ -280,4 +284,18 @@ func ParseSecretTimes(data []byte) (map[string]time.Time, error) {
 		out[it.Metadata.Name] = latest
 	}
 	return out, nil
+}
+
+// onlyMetadata reports whether a managedFields entry owns nothing but metadata, such as a label or an annotation
+// some controller set: its time isn't a change to the Secret's data.
+func onlyMetadata(fields map[string]json.RawMessage) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	for k := range fields {
+		if k != "f:metadata" {
+			return false
+		}
+	}
+	return true
 }

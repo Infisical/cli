@@ -201,23 +201,27 @@ func (g *Graph) Flow(namespace string) *Layout {
 	// apart, the start of the longest chain goes first and so stays level
 	// with its parent.
 	below := make([]int, len(L.Boxes))
-	var depthBelow func(i int, seen map[int]bool) int
-	depthBelow = func(i int, seen map[int]bool) int {
-		if seen[i] {
+	belowState := make([]int, len(L.Boxes)) // 0 new, 1 on stack, 2 done
+	var depthBelow func(i int) int
+	depthBelow = func(i int) int {
+		switch belowState[i] {
+		case 1:
 			return 0
+		case 2:
+			return below[i]
 		}
-		seen[i] = true
+		belowState[i] = 1
 		best := 0
 		for _, c := range children[i] {
-			best = max(best, depthBelow(c, seen)+1)
+			best = max(best, depthBelow(c)+1)
 		}
-		delete(seen, i)
-		below[i] = best
+		belowState[i], below[i] = 2, best
 		return best
 	}
 	for i := range L.Boxes {
-		depthBelow(i, map[int]bool{})
+		depthBelow(i)
 	}
+
 	for sweep := 0; sweep < 9; sweep++ { // odd count: end on a downward sweep (order follows parents)
 		down := sweep%2 == 0
 		for c := range cols {
@@ -282,6 +286,28 @@ func (g *Graph) Flow(namespace string) *Layout {
 		x += colW[l] + gapW[l]
 	}
 
+	// A side input is a chain that starts at a Secret or ConfigMap nothing writes, such as a ConfigMap an
+	// ExternalSecret templates from. A box lines up with its other parents, so the main flow stays straight.
+	origin := make([]int, len(L.Boxes))
+	for i := range origin {
+		origin[i] = -1
+	}
+	var originOf func(i int) int
+	originOf = func(i int) int {
+		if origin[i] >= 0 {
+			return origin[i]
+		}
+		origin[i] = i
+		if b := L.Boxes[i]; b.dummy && len(b.parent) > 0 {
+			origin[i] = originOf(b.parent[0])
+		}
+		return origin[i]
+	}
+	sideInput := func(i int) bool {
+		o := L.Boxes[originOf(i)]
+		return o.Node != nil && o.Node.Class == ClassData && len(o.parent) == 0
+	}
+
 	// Rows: stack each column, keeping a box level with its parents when
 	// there is room.
 	for l, col := range cols {
@@ -296,12 +322,22 @@ func (g *Graph) Flow(namespace string) *Layout {
 				}
 			}
 			want := next
-			if len(b.parent) > 0 {
+			parents := b.parent
+			var main []int
+			for _, p := range parents {
+				if !sideInput(p) {
+					main = append(main, p)
+				}
+			}
+			if len(main) > 0 {
+				parents = main
+			}
+			if len(parents) > 0 {
 				sum := 0
-				for _, p := range b.parent {
+				for _, p := range parents {
 					sum += L.Boxes[p].Attach()
 				}
-				want = max(next, sum/len(b.parent)-(b.Attach()-b.Y))
+				want = max(next, sum/len(parents)-(b.Attach()-b.Y))
 			}
 			b.Y = want
 			next = b.Y + b.H + 1

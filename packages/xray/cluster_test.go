@@ -33,7 +33,7 @@ func newFakeAPIServer(t *testing.T) *fakeAPIServer {
 		"/apis/external-secrets.io/v1/externalsecrets":               `{"items":[]}`,
 		"/apis/external-secrets.io/v1beta1/pushsecrets":              `{"items":[{"metadata":{"namespace":"api","name":"push-db"}}]}`,
 		"/api/v1/namespaces/api/pods":                                `{"items":[]}`,
-		"/api/v1/namespaces/api/secrets":                             `{"kind":"PartialObjectMetadataList","items":[{"metadata":{"name":"backend-env","creationTimestamp":"2026-01-01T00:00:00Z","managedFields":[{"time":"2026-03-01T00:00:00Z"},{"time":"2026-02-01T00:00:00Z"}]}}]}`,
+		"/api/v1/namespaces/api/secrets":                             `{"kind":"PartialObjectMetadataList","items":[{"metadata":{"name":"backend-env","creationTimestamp":"2026-01-01T00:00:00Z","managedFields":[{"time":"2026-03-01T00:00:00Z","fieldsV1":{"f:data":{}}},{"time":"2026-02-01T00:00:00Z"},{"time":"2026-04-01T00:00:00Z","fieldsV1":{"f:metadata":{"f:annotations":{}}}}]}}]}`,
 	}}
 	// client-go sends credentials only over TLS.
 	f.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -103,7 +103,7 @@ func TestFlowLayout(t *testing.T) {
 		}
 	}
 	txt := L.String()
-	for _, want := range []string{"│ Connection", "ready │──────▶│ Auth", "┆ Secret", "║ Deployment", "CrashLoopBackOff", "template: 2 keys"} {
+	for _, want := range []string{"│ Connection", "▶│ Auth", "┆ Secret", "║ Deployment", "CrashLoopBackOff", "template: 2 keys"} {
 		if !strings.Contains(txt, want) {
 			t.Errorf("chart lacks %q", want)
 		}

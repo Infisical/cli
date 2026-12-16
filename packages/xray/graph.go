@@ -66,19 +66,22 @@ type podJSON struct {
 			Type   string `json:"type"`
 			Status string `json:"status"`
 		} `json:"conditions"`
-		StartTime         string `json:"startTime"`
-		ContainerStatuses []struct {
-			State struct {
-				Waiting *struct {
-					Reason  string `json:"reason"`
-					Message string `json:"message"`
-				} `json:"waiting"`
-				Running *struct {
-					StartedAt string `json:"startedAt"`
-				} `json:"running"`
-			} `json:"state"`
-		} `json:"containerStatuses"`
+		StartTime             string                `json:"startTime"`
+		ContainerStatuses     []containerStatusJSON `json:"containerStatuses"`
+		InitContainerStatuses []containerStatusJSON `json:"initContainerStatuses"`
 	} `json:"status"`
+}
+
+type containerStatusJSON struct {
+	State struct {
+		Waiting *struct {
+			Reason  string `json:"reason"`
+			Message string `json:"message"`
+		} `json:"waiting"`
+		Running *struct {
+			StartedAt string `json:"startedAt"`
+		} `json:"running"`
+	} `json:"state"`
 }
 
 // containerJSON deliberately has no field for env values.
@@ -173,6 +176,14 @@ func ParsePods(data []byte) ([]Pod, error) {
 				p.Ready = c.Status == "True"
 			}
 		}
+		for _, cs := range it.Status.InitContainerStatuses {
+			if w := cs.State.Waiting; w != nil {
+				if w.Reason != "" && p.Reason == "" {
+					p.Reason = w.Reason
+				}
+				p.Missing = append(p.Missing, parseMissing(w.Message)...)
+			}
+		}
 		for _, cs := range it.Status.ContainerStatuses {
 			if w := cs.State.Waiting; w != nil {
 				if w.Reason != "" && p.Reason == "" {
@@ -246,6 +257,13 @@ type Node struct {
 	Updated   time.Time         // Secrets, with kubernetes.secretMetadata
 	Missing   bool              // a Secret/ConfigMap pods need that does not exist
 	Problems  []Problem
+	podEnv    []podEnv
+}
+
+// podEnv is when one pod started and the data nodes it reads into env.
+type podEnv struct {
+	Started time.Time
+	Secrets []string
 }
 
 func (n *Node) addProblem(sev int, text string) {
@@ -311,6 +329,7 @@ type Inputs struct {
 	WorkloadsRead bool
 	Ingresses     []Ingress
 	Events        []Event
+	IngressesRead bool
 	SecretTimes   map[string]time.Time
 	Now           time.Time
 }
@@ -350,11 +369,14 @@ func Build(resources []Resource, in Inputs) *Graph {
 	// Pods that need a missing Secret/ConfigMap: add it when an Infisical
 	// resource is supposed to write it or the pod otherwise uses the graph.
 	podMissing := map[string][]Missing{}
+	failing := map[string]bool{}
 	for _, p := range pods {
 		podMissing[p.Name] = append(podMissing[p.Name], p.Missing...)
+		failing[p.Name] = !p.Ready
 	}
+	// Events outlive the failure they report, so they only count for a pod that's still not ready.
 	for _, e := range in.Events {
-		if e.Kind == "Pod" && (e.Reason == "FailedMount" || e.Reason == "Failed") {
+		if e.Kind == "Pod" && failing[e.Name] && (e.Reason == "FailedMount" || e.Reason == "Failed") {
 			podMissing[e.Name] = append(podMissing[e.Name], parseMissing(e.Message)...)
 		}
 	}
@@ -396,6 +418,13 @@ func Build(resources []Resource, in Inputs) *Graph {
 		}
 		w.Pods++
 		w.PodNames = append(w.PodNames, p.Name)
+		envReads := podEnv{Started: p.Started}
+		for k, how := range uses {
+			if how == "env" {
+				envReads.Secrets = append(envReads.Secrets, k)
+			}
+		}
+		w.podEnv = append(w.podEnv, envReads)
 		if !p.Started.IsZero() && (w.Started.IsZero() || p.Started.Before(w.Started)) {
 			w.Started = p.Started
 		}
@@ -595,8 +624,8 @@ func (g *Graph) checkReload(in Inputs) {
 	}
 }
 
-// checkStale flags workloads whose pods started before a Secret they read
-// into env last changed (needs kubernetes.secretMetadata).
+// checkStale flags workloads with pods that started before a Secret the same pod reads into env last changed
+// (needs --secret-metadata). Each pod is compared with its own reads, so a rollout's new pods don't count as old.
 func (g *Graph) checkStale(in Inputs) {
 	if in.SecretTimes == nil {
 		return
@@ -607,27 +636,41 @@ func (g *Graph) checkStale(in Inputs) {
 		}
 	}
 	for _, n := range g.Nodes {
-		if n.Class != ClassConsumer || n.Started.IsZero() {
+		if n.Class != ClassConsumer {
+			continue
+		}
+		stale := map[string]bool{}
+		var oldest time.Time
+		for _, p := range n.podEnv {
+			for _, dk := range p.Secrets {
+				d := g.Nodes[dk]
+				if p.Started.IsZero() || d.Updated.IsZero() || !d.Updated.After(p.Started.Add(time.Minute)) {
+					continue
+				}
+				stale[dk] = true
+				if oldest.IsZero() || p.Started.Before(oldest) {
+					oldest = p.Started
+				}
+			}
+		}
+		if len(stale) == 0 {
 			continue
 		}
 		var old []string
-		for dk, how := range n.Uses {
+		for dk := range stale {
 			d := g.Nodes[dk]
-			if how == "env" && !d.Updated.IsZero() && d.Updated.After(n.Started.Add(time.Minute)) {
-				old = append(old, fmt.Sprintf("%s (changed %s ago)", d.Name, roundAge(in.Now.Sub(d.Updated))))
-			}
+			old = append(old, fmt.Sprintf("%s (changed %s ago)", d.Name, roundAge(in.Now.Sub(d.Updated))))
 		}
-		if len(old) > 0 {
-			sort.Strings(old)
-			n.addProblem(SevWarn, fmt.Sprintf("pods started %s ago still have the old values of %s: restart them", roundAge(in.Now.Sub(n.Started)), strings.Join(old, ", ")))
-		}
+		sort.Strings(old)
+		n.addProblem(SevWarn, fmt.Sprintf("pods started %s ago may have old values of %s: restart them", roundAge(in.Now.Sub(oldest)), strings.Join(old, ", ")))
 	}
 }
 
 // checkUnused flags Secrets written by Infisical resources in the namespace
 // that nothing in it uses (only when pods were readable).
 func (g *Graph) checkUnused(in Inputs) {
-	if !in.PodsRead || in.Namespace == "" {
+	// A Secret is only unused if everything that could read it was listed.
+	if !in.PodsRead || !in.IngressesRead || in.Namespace == "" {
 		return
 	}
 	for key, n := range g.Nodes {

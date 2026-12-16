@@ -197,19 +197,19 @@ func (r xrayReport) fails(failOn string) bool {
 
 func runXray(ctx context.Context, reader xray.Reader, opts xrayOptions, stdout, stderr io.Writer) (xrayReport, error) {
 	now := time.Now()
-	kubeContext := reader.Context()
+	kubeContext := util.SanitizeDisplay(reader.Context())
 	if opts.namespace == "" {
 		res, err := xray.Fetch(ctx, reader, now)
 		if err != nil {
 			return xrayReport{}, classifyKubernetesError(err, kubeContext)
 		}
-		return xrayReport{context: kubeContext}, writeXrayNamespaces(stdout, stderr, kubeContext, res, opts)
+		return xrayReport{context: kubeContext}, writeXrayNamespaces(stdout, stderr, kubeContext, res, kindNotes(reader, res), opts)
 	}
 	res, graph, notes, err := xray.Inspect(ctx, reader, opts.namespace, now)
 	if err != nil {
 		return xrayReport{}, classifyKubernetesError(err, kubeContext)
 	}
-	report := xrayReport{context: kubeContext, namespace: opts.namespace, graph: graph, notes: xrayNotes(reader, res, notes)}
+	report := xrayReport{context: kubeContext, namespace: opts.namespace, graph: graph, notes: xrayNotes(reader, res, notes, opts.silent)}
 	layout := graph.Flow(opts.namespace)
 	report.nodes = len(layout.Real)
 	out := xrayWriter{report: report, layout: layout}
@@ -241,8 +241,8 @@ func xrayTitle(r xrayReport) string {
 	return r.context + " / " + r.namespace
 }
 
-// xrayNotes say which checks couldn't run, so a short report isn't mistaken for a clean one.
-func xrayNotes(reader xray.Reader, res xray.Result, notes xray.Notes) []string {
+// kindNotes say which kinds couldn't be read, so a short list or chart isn't mistaken for a complete one.
+func kindNotes(reader xray.Reader, res xray.Result) []string {
 	var out []string
 	unreadable := map[string][]string{}
 	var reasons []string
@@ -267,21 +267,40 @@ func xrayNotes(reader xray.Reader, res xray.Result, notes xray.Notes) []string {
 			out = append(out, fmt.Sprintf("no permission to list %s in every namespace: only this namespace's are shown", strings.Join(scoped, ", ")))
 		}
 	}
+	return sanitizeNotes(out)
+}
+
+// xrayNotes say which checks couldn't run, so a short report isn't mistaken for a clean one. With --silent,
+// the tip to pass --secret-metadata is left out; notes about what couldn't be read stay.
+func xrayNotes(reader xray.Reader, res xray.Result, notes xray.Notes, silent bool) []string {
+	out := kindNotes(reader, res)
 	if notes.Pods != nil {
 		out = append(out, "pods not readable, workloads not shown: "+firstLineOf(notes.Pods.Error()))
 	} else if notes.Workloads != nil {
 		out = append(out, "reload check off: workloads not readable")
 	}
+	if notes.Ingresses != nil {
+		out = append(out, "Ingresses not readable, so Secrets used for Ingress TLS aren't linked to them and the unused-Secret check is off: "+firstLineOf(notes.Ingresses.Error()))
+	}
+	if notes.Events != nil {
+		out = append(out, "events not readable, so missing Secrets are found from pod statuses only: "+firstLineOf(notes.Events.Error()))
+	}
 	switch {
 	case errors.Is(notes.SecretMeta, xray.ErrSecretMetadataOff):
-		out = append(out, "stale-pod check off: pass --secret-metadata to compare pod start times with Secret changes")
+		if !silent {
+			out = append(out, "stale-pod check off: pass --secret-metadata to compare pod start times with Secret changes")
+		}
 	case notes.SecretMeta != nil:
 		out = append(out, "stale-pod check off: Secret metadata not readable: "+firstLineOf(notes.SecretMeta.Error()))
 	}
-	for i := range out {
-		out[i] = util.SanitizeDisplay(out[i])
+	return sanitizeNotes(out)
+}
+
+func sanitizeNotes(notes []string) []string {
+	for i := range notes {
+		notes[i] = util.SanitizeDisplay(notes[i])
 	}
-	return out
+	return notes
 }
 
 func firstLineOf(s string) string {
@@ -289,13 +308,17 @@ func firstLineOf(s string) string {
 	return s
 }
 
-func writeXrayNamespaces(stdout, stderr io.Writer, kubeContext string, res xray.Result, opts xrayOptions) error {
+func writeXrayNamespaces(stdout, stderr io.Writer, kubeContext string, res xray.Result, notes []string, opts xrayOptions) error {
 	namespaces := xray.Namespaces(res.Resources)
 	if opts.output == util.OUTPUT_FORMAT_JSON || opts.output == util.OUTPUT_FORMAT_YAML {
 		if namespaces == nil {
 			namespaces = []xray.NamespaceSummary{}
 		}
-		text, err := util.FormatOutput(opts.output, map[string]any{"context": kubeContext, "namespaces": namespaces}, nil)
+		doc := map[string]any{"context": kubeContext, "namespaces": namespaces}
+		if len(notes) > 0 {
+			doc["notes"] = notes
+		}
+		text, err := util.FormatOutput(opts.output, doc, nil)
 		if err != nil {
 			return err
 		}
@@ -307,18 +330,21 @@ func writeXrayNamespaces(stdout, stderr io.Writer, kubeContext string, res xray.
 		where = "context " + kubeContext
 	}
 	if len(namespaces) == 0 {
-		_, err := fmt.Fprintf(stdout, "No Infisical resources in %s.\n", where)
-		return err
+		fmt.Fprintf(stdout, "No Infisical resources in %s.\n", where)
+	} else {
+		t := table.NewWriter()
+		t.SetOutputMirror(stdout)
+		t.SetStyle(table.StyleLight)
+		t.AppendHeader(table.Row{"NAMESPACE", "RESOURCES", "FAILING", "PENDING", "USES"})
+		for _, n := range namespaces {
+			t.AppendRow(table.Row{n.Name, n.Resources, n.Failing, n.Pending, strings.Join(n.Kinds, ", ")})
+		}
+		t.Render()
 	}
-	t := table.NewWriter()
-	t.SetOutputMirror(stdout)
-	t.SetStyle(table.StyleLight)
-	t.AppendHeader(table.Row{"NAMESPACE", "RESOURCES", "FAILING", "PENDING", "USES"})
-	for _, n := range namespaces {
-		t.AppendRow(table.Row{n.Name, n.Resources, n.Failing, n.Pending, strings.Join(n.Kinds, ", ")})
+	for _, note := range notes {
+		fmt.Fprintln(stderr, xrayDim.Sprint(note))
 	}
-	t.Render()
-	if !opts.silent {
+	if len(namespaces) > 0 && !opts.silent {
 		fmt.Fprintf(stderr, "To map one of the namespaces in %s, run: infisical kubernetes xray <namespace>\n", util.SanitizeDisplay(where))
 	}
 	return nil

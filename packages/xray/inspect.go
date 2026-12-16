@@ -245,7 +245,7 @@ func Inspect(ctx context.Context, r Reader, namespace string, now time.Time) (Re
 	}
 	get("ingresses.networking.k8s.io", func(b []byte) error {
 		ing, err := ParseIngresses(b)
-		in.Ingresses = ing
+		in.Ingresses, in.IngressesRead = ing, err == nil
 		return err
 	}, &notes.Ingresses)
 	get("events", func(b []byte) error {

@@ -55,11 +55,12 @@ func xrayFixture(now time.Time) map[string]string {
 }
 
 type fakeXrayReader struct {
-	lists   map[string]string
-	err     error
-	mu      sync.Mutex
-	listed  []string
-	context string
+	lists     map[string]string
+	forbidden map[string]bool
+	err       error
+	mu        sync.Mutex
+	listed    []string
+	context   string
 }
 
 func (f *fakeXrayReader) Context() string { return f.context }
@@ -68,6 +69,9 @@ func (f *fakeXrayReader) List(_ context.Context, k xray.Kind) ([]byte, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
+	if f.forbidden[k.ID()] {
+		return nil, &xray.StatusError{Code: 403, Message: k.Plural + " is forbidden"}
+	}
 	if k.APIGroup() != xray.Group {
 		return nil, xray.ErrNotInstalled
 	}
@@ -75,6 +79,9 @@ func (f *fakeXrayReader) List(_ context.Context, k xray.Kind) ([]byte, error) {
 }
 
 func (f *fakeXrayReader) Get(_ context.Context, resource, namespace string) ([]byte, error) {
+	if f.forbidden[resource] {
+		return nil, &xray.StatusError{Code: 403, Message: resource + " is forbidden"}
+	}
 	return []byte(f.list(resource)), nil
 }
 
@@ -344,5 +351,34 @@ current-context: staging
 	}
 	if _, err := newXrayReader(xrayOptions{kubeconfig: kubeconfig, kubeContext: "prod"}); err == nil {
 		t.Fatal("an unknown context must fail")
+	}
+}
+
+func TestXrayNotes(t *testing.T) {
+	reader := &fakeXrayReader{lists: xrayFixture(time.Now()), forbidden: map[string]bool{"InfisicalAuth": true, "ingresses.networking.k8s.io": true, "events": true}}
+	_, _, stderr := runXrayForTest(t, reader, "api", "-o", "tree")
+	for _, want := range []string{"not read (forbidden): InfisicalAuth", "Ingresses not readable", "events not readable", "pass --secret-metadata"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, stderr)
+		}
+	}
+	_, out, stderr := runXrayForTest(t, reader, "api", "-o", "tree", "--silent")
+	if strings.Contains(stderr, "--secret-metadata") || !strings.Contains(stderr, "not read (forbidden)") {
+		t.Fatalf("--silent drops only the tip:\n%s", stderr)
+	}
+	if strings.Contains(out, "unused") {
+		t.Fatalf("a Secret can't be called unused when Ingresses weren't readable:\n%s", out)
+	}
+
+	_, out, stderr = runXrayForTest(t, reader)
+	if !strings.Contains(out, "api") || !strings.Contains(stderr, "not read (forbidden): InfisicalAuth") {
+		t.Fatalf("namespace list: %s\n%s", out, stderr)
+	}
+	_, out, _ = runXrayForTest(t, reader, "-o", "json")
+	var doc struct {
+		Notes []string `json:"notes"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil || len(doc.Notes) != 1 {
+		t.Fatalf("json notes = %s (%v)", out, err)
 	}
 }

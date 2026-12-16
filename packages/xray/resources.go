@@ -218,9 +218,10 @@ type Resource struct {
 	Parents []string
 	Owners  []string // ownerReferences as Kind/name
 
-	kubeRemoteNS string   // kubernetes-provider SecretStore: the namespace it reads
-	reads        []read   // ESO: (store, remote key) pairs
-	tplSecrets   []string // ESO templateFrom Secrets, ns/name
+	kubeRemoteNS  string   // kubernetes-provider SecretStore: the namespace it reads
+	reads         []read   // ESO: (store, remote key) pairs
+	tplSecrets    []string // ESO templateFrom Secrets, ns/name
+	tplConfigMaps []string // ESO templateFrom ConfigMaps, ns/name
 }
 
 // read is one ExternalSecret data source: a remote key through a store.
