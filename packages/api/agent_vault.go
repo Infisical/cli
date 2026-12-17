@@ -14,10 +14,21 @@ import (
 // A selector, not a second credential: the proxy's own bearer token is what authorizes the call.
 const AgentVaultSessionHeader = "X-Infisical-Agent-Session"
 
+// The other selector: the access token an app sent the MCP gateway, which Infisical checks and maps to
+// the session it signed in to. Sent only to Infisical.
+const AgentVaultAccessTokenHeader = "X-Infisical-Agent-Vault-Access-Token"
+
 type AgentVaultProxyConfig struct {
 	TrafficPolicy string `json:"trafficPolicy"`
 	AllowedHosts  string `json:"allowedHosts"`
 	PollInterval  int    `json:"pollInterval"`
+	// Set only for an MCP gateway.
+	MCP *AgentVaultProxyMCPConfig `json:"mcp"`
+}
+
+type AgentVaultProxyMCPConfig struct {
+	PublicURL           string `json:"publicUrl"`
+	AuthorizationServer string `json:"authorizationServer"`
 }
 
 type AgentVaultProxyRootCa struct {
@@ -27,13 +38,24 @@ type AgentVaultProxyRootCa struct {
 
 type AgentVaultProxyBootstrapRequest struct {
 	ServedCaCertificate string `json:"servedCaCertificate,omitempty"`
+	// The type the command expects, AgentVaultProxyTypeProxy or AgentVaultProxyTypeMCPGateway, so Infisical refuses
+	// another type's token before it does any certificate work.
+	Type string `json:"type,omitempty"`
 }
 
+const (
+	AgentVaultProxyTypeProxy      = "proxy"
+	AgentVaultProxyTypeMCPGateway = "mcp-gateway"
+)
+
 type AgentVaultProxyBootstrapResponse struct {
-	ProxyID string                 `json:"proxyId"`
-	Name    string                 `json:"name"`
-	Config  AgentVaultProxyConfig  `json:"config"`
-	RootCa  *AgentVaultProxyRootCa `json:"rootCa"`
+	ProxyID string `json:"proxyId"`
+	Name    string `json:"name"`
+	// AgentVaultProxyTypeProxy or AgentVaultProxyTypeMCPGateway. Servers from before MCP gateways leave it empty.
+	Type   string                `json:"type"`
+	Config AgentVaultProxyConfig `json:"config"`
+	// Nil for an MCP gateway, which has no certificate authority.
+	RootCa *AgentVaultProxyRootCa `json:"rootCa"`
 }
 
 func CallAgentVaultProxyBootstrap(httpClient *resty.Client, request AgentVaultProxyBootstrapRequest) (AgentVaultProxyBootstrapResponse, error) {
@@ -133,6 +155,26 @@ type AgentVaultService struct {
 	AccessBundleID *string `json:"accessBundleId"`
 	// Asked before each request its narrowing picks, or each database or SSH connection. Nil when the service has none.
 	Hook *AgentVaultServiceHook `json:"hook"`
+	// What to replace with [MASKED] in the service's response bodies. Nil masks nothing, and is all older servers send.
+	ResponseMasking *AgentVaultResponseMasking `json:"responseMasking"`
+	// The server couldn't read the service's masking rules. Sent only to a proxy that announced masking.
+	ResponseMaskingUnavailable bool `json:"responseMaskingUnavailable"`
+	// Where an MCP service's server is and how it talks. Nil for other services, and from older servers.
+	MCP *AgentVaultServiceMCP `json:"mcp"`
+}
+
+// Presets arrive expanded into patterns, so a proxy that masks at all masks every preset the server knows, except card
+// numbers, which need a checksum no pattern can express.
+type AgentVaultResponseMasking struct {
+	Patterns    []string `json:"patterns"`
+	JSONKeys    []string `json:"jsonKeys"`
+	CardNumbers bool     `json:"cardNumbers"`
+}
+
+type AgentVaultServiceMCP struct {
+	ServerURL string `json:"serverUrl"`
+	// "streamable-http" or "sse".
+	Transport string `json:"transport"`
 }
 
 // Older servers send only the URL and secret, which asks the hook about every request of the service.
@@ -154,6 +196,20 @@ type AgentVaultResolvedSession struct {
 	Actor      AgentVaultSessionActor       `json:"actor"`
 	OnBehalfOf *AgentVaultSessionOnBehalfOf `json:"onBehalfOf"`
 	Metadata   map[string]string            `json:"metadata"`
+	// "token" or "app": whether the session was started with a session token or by an app signing in. Empty from
+	// older servers, which only have token sessions.
+	Source string `json:"source"`
+	// The app the session signed in from. Nil for token sessions.
+	Client *AgentVaultSessionClient `json:"client"`
+}
+
+type AgentVaultSessionClient struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Null when the app's client ID isn't an https URL.
+	Host *string `json:"host"`
+	// The app Infisical recognised, such as "claude" or "chatgpt". Null for an app it doesn't recognise.
+	Key *string `json:"key"`
 }
 
 type AgentVaultSessionActor struct {
@@ -191,6 +247,9 @@ type AgentVaultSessionLogGrant struct {
 
 type ResolveAgentVaultSessionRequest struct {
 	HasSessionLogKey bool `json:"hasSessionLogKey"`
+	// What this proxy enforces beyond what every released proxy does. A server refuses a masked service to a proxy that
+	// doesn't name response-masking.
+	Capabilities []string `json:"capabilities"`
 }
 
 type ResolveAgentVaultSessionResponse struct {
@@ -202,12 +261,17 @@ type ResolveAgentVaultSessionResponse struct {
 }
 
 func CallResolveAgentVaultSession(httpClient *resty.Client, sessionToken string, request ResolveAgentVaultSessionRequest) (ResolveAgentVaultSessionResponse, error) {
+	return CallResolveAgentVaultSessionBy(httpClient, AgentVaultSessionHeader, sessionToken, request)
+}
+
+// selectorHeader is AgentVaultSessionHeader or AgentVaultAccessTokenHeader, whichever kind of token selects the session.
+func CallResolveAgentVaultSessionBy(httpClient *resty.Client, selectorHeader, selector string, request ResolveAgentVaultSessionRequest) (ResolveAgentVaultSessionResponse, error) {
 	var res ResolveAgentVaultSessionResponse
 	response, err := httpClient.
 		R().
 		SetResult(&res).
 		SetHeader("User-Agent", USER_AGENT).
-		SetHeader(AgentVaultSessionHeader, sessionToken).
+		SetHeader(selectorHeader, selector).
 		SetBody(request).
 		Post(fmt.Sprintf("%v/v1/agent-vault/proxy/resolve", config.INFISICAL_URL))
 
@@ -235,13 +299,17 @@ type RefreshAgentVaultServiceCredentialResponse struct {
 }
 
 func CallRefreshAgentVaultServiceCredential(httpClient *resty.Client, sessionToken, serviceID string, request RefreshAgentVaultServiceCredentialRequest) (RefreshAgentVaultServiceCredentialResponse, error) {
+	return CallRefreshAgentVaultServiceCredentialBy(httpClient, AgentVaultSessionHeader, sessionToken, serviceID, request)
+}
+
+func CallRefreshAgentVaultServiceCredentialBy(httpClient *resty.Client, selectorHeader, selector, serviceID string, request RefreshAgentVaultServiceCredentialRequest) (RefreshAgentVaultServiceCredentialResponse, error) {
 	var res RefreshAgentVaultServiceCredentialResponse
 	response, err := httpClient.
 		R().
 		SetResponseBodyLimit(agentVaultCredentialResponseLimit).
 		SetResult(&res).
 		SetHeader("User-Agent", USER_AGENT).
-		SetHeader(AgentVaultSessionHeader, sessionToken).
+		SetHeader(selectorHeader, selector).
 		SetBody(request).
 		Post(fmt.Sprintf("%v/v1/agent-vault/proxy/services/%s/credential-refresh", config.INFISICAL_URL, url.PathEscape(serviceID)))
 
@@ -261,11 +329,15 @@ type ReportAgentVaultServiceMissingScopesRequest struct {
 }
 
 func CallReportAgentVaultServiceMissingScopes(httpClient *resty.Client, sessionToken, serviceID string, request ReportAgentVaultServiceMissingScopesRequest) error {
+	return CallReportAgentVaultServiceMissingScopesBy(httpClient, AgentVaultSessionHeader, sessionToken, serviceID, request)
+}
+
+func CallReportAgentVaultServiceMissingScopesBy(httpClient *resty.Client, selectorHeader, selector, serviceID string, request ReportAgentVaultServiceMissingScopesRequest) error {
 	response, err := httpClient.
 		R().
 		SetResponseBodyLimit(agentVaultCredentialResponseLimit).
 		SetHeader("User-Agent", USER_AGENT).
-		SetHeader(AgentVaultSessionHeader, sessionToken).
+		SetHeader(selectorHeader, selector).
 		SetBody(request).
 		Post(fmt.Sprintf("%v/v1/agent-vault/proxy/services/%s/missing-scopes", config.INFISICAL_URL, url.PathEscape(serviceID)))
 

@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	infisicalconfig "github.com/Infisical/infisical-merge/packages/config"
+	"github.com/Infisical/infisical-merge/packages/iac"
 	"net"
 	"strconv"
 	"strings"
@@ -112,9 +114,18 @@ type GatewayConfig struct {
 	Pkcs11ModulePath string
 	ListenAddress    string
 	BindAddress      string
+	IacWorker        *IacWorkerConfig
 	// RelaySelector, when non-nil, is called to re-select a relay during failover.
 	// nil means relay was explicitly selected and failover is disabled.
 	RelaySelector func(httpClient *resty.Client) (string, error)
+}
+
+type IacWorkerConfig struct {
+	Runtime iac.Runtime
+	// RunAPIURL is the address runs use to reach Infisical. Empty means the gateway's own.
+	RunAPIURL    string
+	DefaultImage string
+	Concurrency  int
 }
 
 type pamSessionEntry struct {
@@ -516,11 +527,24 @@ func (g *Gateway) registerHeartBeat(ctx context.Context, errCh chan error) {
 		if g.pkcs11Module != nil {
 			capabilities[CapabilityPkcs11] = true
 			capabilities[CapabilityPkcs11MlDsa] = g.pkcs11Module.SupportsMlDsa()
+			capabilities[CapabilityPkcs11MlDsaContext] = g.pkcs11Module.SupportsMlDsa()
+		}
+		if g.config.IacWorker != nil {
+			// Reported only while the runtime answers, so the platform never offers a gateway that cannot start a run.
+			readyCtx, cancelReady := context.WithTimeout(ctx, 10*time.Second)
+			if err := g.config.IacWorker.Runtime.Ready(readyCtx); err != nil {
+				log.Warn().Err(err).Msg("IaC runs are enabled but the runtime is not ready")
+			} else {
+				capabilities[iac.CapabilityIacRuns] = true
+			}
+			cancelReady()
 		}
 		capabilities[CapabilitySupportedAccountTypes] = pam.GetSupportedResourceTypes()
 		capabilities[CapabilityClickhouseNativeProtocol] = true
 		capabilities[CapabilityAzureBlobRecording] = true
 		capabilities[CapabilityOutputMasking] = true
+		capabilities[CapabilityColumnMasking] = true
+		capabilities[CapabilityMaxRowsReturned] = true
 		capabilities[CapabilityCertificateScan] = true
 		capabilities[CapabilityWindowsCertificateScan] = true
 		capabilities[CapabilityAdcsKerberos] = true
@@ -618,6 +642,16 @@ func (g *Gateway) Start(ctx context.Context) error {
 	g.pamSessionUploader.Start()
 
 	go g.startIdleReaper(ctx)
+
+	if worker := g.config.IacWorker; worker != nil {
+		log.Info().Msgf("IaC runs enabled with the %s runtime", worker.Runtime.Name())
+		go iac.NewWorker(iac.WorkerConfig{
+			APIURL:       infisicalconfig.INFISICAL_URL,
+			RunAPIURL:    worker.RunAPIURL,
+			DefaultImage: worker.DefaultImage,
+			Concurrency:  worker.Concurrency,
+		}, worker.Runtime, g.httpClient).Run(ctx)
+	}
 
 	go func() {
 		for {

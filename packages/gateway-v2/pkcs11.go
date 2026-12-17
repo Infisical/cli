@@ -9,7 +9,7 @@ type Pkcs11Module interface {
 
 	GetPublicKey(slotLabel string, pin []byte, key KeyRef) ([]byte, error)
 
-	Sign(slotLabel string, pin []byte, key KeyRef, mechanism string, data []byte, isDigest bool, expectedPublicKey crypto.PublicKey) (SignResult, error)
+	Sign(slotLabel string, pin []byte, key KeyRef, mechanism string, data []byte, context []byte, isDigest bool, expectedPublicKey crypto.PublicKey) (SignResult, error)
 
 	FindPrivateKeys(slotLabel string, pin []byte, keyLabel string) ([]KeyInfo, error)
 

@@ -182,6 +182,22 @@ func (u *upstream) keyPairAssertion() (string, error) {
 // Bindings are passed through untouched: a prepared statement from a JDBC client carries its parameters
 // here, and dropping them makes every parameterised query fail.
 func (u *upstream) query(ctx context.Context, statement string, bindings json.RawMessage) (*queryResult, error) {
+	return u.run(ctx, statement, bindings, false)
+}
+
+// internalQuery runs a statement of the gateway's own, leaving the user's statement as the one an abort names.
+func (u *upstream) internalQuery(ctx context.Context, statement string) (*queryResult, error) {
+	return u.run(ctx, statement, nil, true)
+}
+
+func (u *upstream) rowCap() int {
+	if u.config.MaxRows > 0 && u.config.MaxRows < maxRows {
+		return u.config.MaxRows
+	}
+	return maxRows
+}
+
+func (u *upstream) run(ctx context.Context, statement string, bindings json.RawMessage, internal bool) (*queryResult, error) {
 	started := time.Now()
 	body := map[string]any{"sqlText": statement, "asyncExec": false, "sequenceId": 1, "isInternal": false}
 	if len(bindings) > 0 && string(bindings) != "null" {
@@ -192,9 +208,11 @@ func (u *upstream) query(ctx context.Context, statement string, bindings json.Ra
 	requestID := uuid.NewString()
 	params := url.Values{}
 	params.Set("requestId", requestID)
-	u.mu.Lock()
-	u.requestID = requestID
-	u.mu.Unlock()
+	if !internal {
+		u.mu.Lock()
+		u.requestID = requestID
+		u.mu.Unlock()
+	}
 
 	envelope, err := u.post(ctx, "/queries/v1/query-request", params, body, true)
 	// Snowflake expires a session token roughly hourly, well inside a long PAM session
@@ -230,7 +248,13 @@ func (u *upstream) query(ctx context.Context, statement string, bindings json.Ra
 		return nil, fmt.Errorf("Snowflake returned an unsupported result format (%s)", format)
 	}
 
-	result := &queryResult{columns: parsed.RowType, rows: parsed.RowSet, queryID: parsed.QueryID}
+	// The gateway's own metadata queries need every row, whatever cap the user's results get.
+	rowCap := maxRows
+	if !internal {
+		rowCap = u.rowCap()
+	}
+	result := &queryResult{columns: parsed.RowType, rows: parsed.RowSet, queryID: parsed.QueryID, rowCap: rowCap,
+		cappedByPolicy: rowCap < maxRows}
 	if result.rows == nil {
 		result.rows = [][]any{}
 	}
@@ -238,7 +262,7 @@ func (u *upstream) query(ctx context.Context, statement string, bindings json.Ra
 	// Rows past the first slice live in pre-signed object storage. The gateway fetches them so the data
 	// stays on its side of the tunnel rather than flowing straight to the client.
 	for _, chunk := range parsed.Chunks {
-		if len(result.rows) >= maxRows {
+		if len(result.rows) >= rowCap {
 			break
 		}
 		rows, err := u.fetchChunk(ctx, chunk, parsed.ChunkHeaders)
@@ -248,8 +272,8 @@ func (u *upstream) query(ctx context.Context, statement string, bindings json.Ra
 		result.rows = append(result.rows, rows...)
 	}
 
-	if len(result.rows) > maxRows {
-		result.rows = result.rows[:maxRows]
+	if len(result.rows) > rowCap {
+		result.rows = result.rows[:rowCap]
 	}
 	result.total = parsed.Total
 	result.truncated = int64(len(result.rows)) < parsed.Total

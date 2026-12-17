@@ -12,6 +12,11 @@ const CapabilityAzureBlobRecording = "azureBlobRecording"
 
 const CapabilityOutputMasking = "outputMasking"
 
+// Column masking, plus output masking for Snowflake and MongoDB, which an outputMasking-only gateway ignores.
+const CapabilityColumnMasking = "columnMasking"
+
+const CapabilityMaxRowsReturned = "maxRowsReturned"
+
 const CapabilityCertificateScan = "certificateScan"
 
 const CapabilityWindowsCertificateScan = "windowsCertificateScan"
@@ -19,5 +24,7 @@ const CapabilityWindowsCertificateScan = "windowsCertificateScan"
 const CapabilityKubernetesCertificateScan = "kubernetesCertificateScan"
 
 const CapabilityPkcs11MlDsa = "pkcs11MlDsa"
+
+const CapabilityPkcs11MlDsaContext = "pkcs11MlDsaContext"
 
 const CapabilityAdcsKerberos = "adcsKerberos"

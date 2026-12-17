@@ -1,6 +1,8 @@
 package masking
 
 import (
+	"bytes"
+	"encoding/json"
 	"regexp"
 	"sort"
 	"strings"
@@ -62,6 +64,30 @@ func CredentialSecrets(values []string) []string {
 		return m.secrets
 	}
 	return nil
+}
+
+// CredentialMatchers finds each credential both as written and as a JSON string holds it, since a JSON value,
+// such as a Snowflake VARIANT or a PostgreSQL json column, puts a backslash before a quote or backslash.
+func CredentialMatchers(values []string) []Matcher {
+	var matchers []Matcher
+	for _, secret := range CredentialSecrets(values) {
+		matchers = append(matchers, regexp.MustCompile(regexp.QuoteMeta(secret)))
+		if escaped := jsonEscaped(secret); escaped != secret {
+			matchers = append(matchers, regexp.MustCompile(regexp.QuoteMeta(escaped)))
+		}
+	}
+	return matchers
+}
+
+func jsonEscaped(s string) string {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(s); err != nil {
+		return s
+	}
+	encoded := strings.TrimSuffix(buf.String(), "\n")
+	return encoded[1 : len(encoded)-1]
 }
 
 // newCredentialMasker returns nil when nothing is worth redacting, so callers can skip the stage.
