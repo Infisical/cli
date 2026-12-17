@@ -204,7 +204,7 @@ func TestValidateCertificateSourceConfig_StatusCheckIntervalAllowedWithCertifica
 func TestStatusCheckInterval_DefaultsToOneHourWithoutSlowingFailureRetries(t *testing.T) {
 	cert := AgentCertificateConfig{}
 
-	assert.Equal(t, time.Hour, statusCheckIntervalFor(&cert))
+	assert.Equal(t, time.Hour, statusCheckIntervalFor(&cert, DEFAULT_STATUS_CHECK_INTERVAL))
 	assert.Equal(t, 10*time.Second, failureRetryIntervalFor(&cert))
 }
 
@@ -212,8 +212,16 @@ func TestFailureRetryInterval_FollowsConfiguredStatusCheckInterval(t *testing.T)
 	cert := AgentCertificateConfig{}
 	cert.Lifecycle.StatusCheckInterval = "6h"
 
-	assert.Equal(t, 6*time.Hour, statusCheckIntervalFor(&cert))
+	assert.Equal(t, 6*time.Hour, statusCheckIntervalFor(&cert, DEFAULT_STATUS_CHECK_INTERVAL))
 	assert.Equal(t, 6*time.Hour, failureRetryIntervalFor(&cert))
+}
+
+func TestStatusCheckInterval_InvalidValueChecksEveryTenSeconds(t *testing.T) {
+	cert := AgentCertificateConfig{}
+	cert.Lifecycle.StatusCheckInterval = "5min"
+
+	assert.Equal(t, DEFAULT_MONITORING_INTERVAL, statusCheckIntervalFor(&cert, DEFAULT_STATUS_CHECK_INTERVAL))
+	assert.Equal(t, DEFAULT_MONITORING_INTERVAL, failureRetryIntervalFor(&cert))
 }
 
 func TestResolveCertificateToFetch_KeepsCurrentWhenNoNewerCertificateIsNamed(t *testing.T) {
