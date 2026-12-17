@@ -10,16 +10,20 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	chproto "github.com/ClickHouse/ch-go/proto"
 	mysqlclient "github.com/go-mysql-org/go-mysql/client"
 	"github.com/go-mysql-org/go-mysql/mysql"
 	mysqlserver "github.com/go-mysql-org/go-mysql/server"
@@ -113,6 +117,27 @@ func TestTheDoorServesPlainHTTPAndTLSOnOnePort(t *testing.T) {
 	services, err := client.ListNativeServices(context.Background())
 	if err != nil || len(services) != 0 {
 		t.Fatalf("TLS door: services=%v err=%v", services, err)
+	}
+}
+
+func TestTheServiceListSaysWhichClickHouseServicesTakeANativeClient(t *testing.T) {
+	withNative := nativeServiceAt(serviceKindClickHouse, "events", "127.0.0.1:8123")
+	withNative.native.nativePort = 9000
+	_, client, _ := newNativeProxy(t, []*resolvedService{
+		withNative,
+		nativeServiceAt(serviceKindClickHouse, "metrics", "127.0.0.1:8123"),
+	})
+
+	services, err := client.ListNativeServices(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, svc := range services {
+		got[svc.Name] = svc.HasNativePort
+	}
+	if !got["events"] || got["metrics"] || len(got) != 2 {
+		t.Fatalf("hasNativePort by service: %v, want events true and metrics false", got)
 	}
 }
 
@@ -259,34 +284,39 @@ func TestAnInlineServiceWinsOverABundleServiceOfTheSameName(t *testing.T) {
 	}
 }
 
+// CockroachDB speaks the Postgres protocol and goes through the same handler, but its rows carry its own type.
 func TestPostgresThroughTheProxyLogsInAsTheServiceAccountAndIsRecorded(t *testing.T) {
-	upstream := startFakePostgres(t, "agent", "secret")
-	ps, client, _ := newNativeProxy(t, []*resolvedService{nativeServiceAt(serviceKindPostgres, "db", upstream)})
+	for _, kind := range []string{serviceKindPostgres, serviceKindCockroachDB} {
+		t.Run(kind, func(t *testing.T) {
+			upstream := startFakePostgres(t, "agent", "secret")
+			ps, client, _ := newNativeProxy(t, []*resolvedService{nativeServiceAt(kind, "db", upstream)})
 
-	tunnel, err := client.OpenTunnel(context.Background(), "db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tunnel.Close()
-	_ = tunnel.SetDeadline(time.Now().Add(5 * time.Second))
+			tunnel, err := client.OpenTunnel(context.Background(), "db")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tunnel.Close()
+			_ = tunnel.SetDeadline(time.Now().Add(5 * time.Second))
 
-	frontend := pgproto3.NewFrontend(tunnel, tunnel)
-	frontend.Send(&pgproto3.StartupMessage{ProtocolVersion: pgproto3.ProtocolVersionNumber, Parameters: map[string]string{"user": "whoever", "database": "other"}})
-	if err := frontend.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	waitFor[*pgproto3.ReadyForQuery](t, frontend)
-	frontend.Send(&pgproto3.Query{String: "SELECT 1"})
-	if err := frontend.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	waitFor[*pgproto3.ReadyForQuery](t, frontend)
-	frontend.Send(&pgproto3.Terminate{})
-	_ = frontend.Flush()
+			frontend := pgproto3.NewFrontend(tunnel, tunnel)
+			frontend.Send(&pgproto3.StartupMessage{ProtocolVersion: pgproto3.ProtocolVersionNumber, Parameters: map[string]string{"user": "whoever", "database": "other"}})
+			if err := frontend.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			waitFor[*pgproto3.ReadyForQuery](t, frontend)
+			frontend.Send(&pgproto3.Query{String: "SELECT 1"})
+			if err := frontend.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			waitFor[*pgproto3.ReadyForQuery](t, frontend)
+			frontend.Send(&pgproto3.Terminate{})
+			_ = frontend.Flush()
 
-	records := nativeRecords(t, ps, 1)
-	if len(records) != 1 || records[0].Native == nil || records[0].Native.Statement != "SELECT 1" || records[0].Method != "POSTGRES" {
-		t.Fatalf("records = %+v, want one POSTGRES row for SELECT 1", records)
+			records := nativeRecords(t, ps, 1)
+			if len(records) != 1 || records[0].Native == nil || records[0].Native.Statement != "SELECT 1" || records[0].Method != strings.ToUpper(kind) {
+				t.Fatalf("records = %+v, want one %s row for SELECT 1", records, strings.ToUpper(kind))
+			}
+		})
 	}
 }
 
@@ -878,5 +908,379 @@ func TestANativeConnectionAsksTheHookWhateverItsNarrowing(t *testing.T) {
 				t.Fatalf("hook calls = %d, want 1", got)
 			}
 		})
+	}
+}
+
+func TestRedisThroughTheProxyLogsInAsTheServiceAccountAndIsRecorded(t *testing.T) {
+	for _, tc := range []struct {
+		username string
+		wantAuth []string
+	}{
+		{"agent", []string{"AUTH", "agent", "secret"}},
+		// Redis's legacy AUTH takes only a password, which is the default user's.
+		{"default", []string{"AUTH", "secret"}},
+	} {
+		t.Run(tc.username, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			auths := startFakeRedis(t, ln, tc.wantAuth)
+			svc := nativeServiceAt(serviceKindRedis, "cache", ln.Addr().String())
+			svc.credential.username = tc.username
+			ps, client, _ := newNativeProxy(t, []*resolvedService{svc})
+
+			pingThroughRedisTunnel(t, client, "cache", [][]string{{"AUTH", "whoever", "guess"}, {"PING"}})
+
+			select {
+			case got := <-auths:
+				if strings.Join(got, " ") != strings.Join(tc.wantAuth, " ") {
+					t.Fatalf("the server got %q, want %q", got, tc.wantAuth)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("the proxy never logged in to the server")
+			}
+			select {
+			case got := <-auths:
+				t.Fatalf("the client's AUTH reached the server: %q", got)
+			default:
+			}
+
+			records := nativeRecords(t, ps, 1)
+			if len(records) != 1 || records[0].Native == nil || records[0].Native.Statement != "PING" || records[0].Method != "REDIS" {
+				t.Fatalf("records = %+v, want one REDIS row for PING", records)
+			}
+		})
+	}
+}
+
+// The proxy's leg to Redis verifies the server against the CA stored on the service, and fails without it.
+func TestRedisOverTLSTrustsOnlyTheServicesCA(t *testing.T) {
+	key, cert, err := generateRootCa()
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := newCaManager(key, cert).mintLeaf("127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))
+
+	for _, tc := range []struct {
+		name string
+		ca   string
+	}{
+		{"the service's CA", caPEM},
+		{"no CA", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{leaf}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			auths := startFakeRedis(t, ln, []string{"AUTH", "agent", "secret"})
+			svc := nativeServiceAt(serviceKindRedis, "cache", ln.Addr().String())
+			svc.native.tlsEnabled, svc.native.tlsVerify, svc.native.ca = true, true, tc.ca
+			ps, client, _ := newNativeProxy(t, []*resolvedService{svc})
+
+			if tc.ca == "" {
+				tunnel, err := client.OpenTunnel(context.Background(), "cache")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tunnel.Close()
+				if _, err := tunnel.Write(redisCommand("PING")); err != nil {
+					t.Fatal(err)
+				}
+				rows := errorRows(nativeRecords(t, ps, 1))
+				if len(rows) != 1 || rows[0].Native == nil || !strings.Contains(rows[0].Native.Note, "certificate") {
+					t.Fatalf("records = %+v, want one error row about the server's certificate", rows)
+				}
+				select {
+				case got := <-auths:
+					t.Fatalf("the proxy logged in to a server it couldn't verify: %q", got)
+				default:
+				}
+				return
+			}
+
+			pingThroughRedisTunnel(t, client, "cache", [][]string{{"PING"}})
+			select {
+			case <-auths:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the proxy never logged in to the server over TLS")
+			}
+		})
+	}
+}
+
+// Sends each command through a new tunnel and checks the answer: AUTH is answered by the proxy, PING by the server.
+func pingThroughRedisTunnel(t *testing.T, client *ConnectClient, service string, commands [][]string) {
+	t.Helper()
+	tunnel, err := client.OpenTunnel(context.Background(), service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tunnel.Close() })
+	_ = tunnel.SetDeadline(time.Now().Add(5 * time.Second))
+	reader := bufio.NewReader(tunnel)
+	for _, command := range commands {
+		if _, err := tunnel.Write(redisCommand(command...)); err != nil {
+			t.Fatal(err)
+		}
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("%s: %v", command[0], err)
+		}
+		if want := map[string]string{"AUTH": "+OK\r\n", "PING": "+PONG\r\n"}[command[0]]; line != want {
+			t.Fatalf("%s answered %q, want %q", command[0], line, want)
+		}
+	}
+}
+
+func redisCommand(args ...string) []byte {
+	var b strings.Builder
+	fmt.Fprintf(&b, "*%d\r\n", len(args))
+	for _, arg := range args {
+		fmt.Fprintf(&b, "$%d\r\n%s\r\n", len(arg), arg)
+	}
+	return []byte(b.String())
+}
+
+// A Redis server on ln that reports every AUTH to the channel, accepts only wantAuth, and answers PING only once
+// logged in, as a server whose default user is off would.
+func startFakeRedis(t *testing.T, ln net.Listener, wantAuth []string) <-chan []string {
+	t.Helper()
+	t.Cleanup(func() { _ = ln.Close() })
+	auths := make(chan []string, 4)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				reader := bufio.NewReader(conn)
+				loggedIn := false
+				for {
+					command, err := readRedisCommand(reader)
+					if err != nil {
+						return
+					}
+					switch strings.ToUpper(command[0]) {
+					case "AUTH":
+						auths <- command
+						if strings.Join(command, " ") != strings.Join(wantAuth, " ") {
+							_, _ = conn.Write([]byte("-WRONGPASS invalid username-password pair\r\n"))
+							continue
+						}
+						loggedIn = true
+						_, _ = conn.Write([]byte("+OK\r\n"))
+					case "PING":
+						if !loggedIn {
+							_, _ = conn.Write([]byte("-NOAUTH Authentication required.\r\n"))
+							continue
+						}
+						_, _ = conn.Write([]byte("+PONG\r\n"))
+					default:
+						_, _ = conn.Write([]byte("-ERR unknown command\r\n"))
+					}
+				}
+			}()
+		}
+	}()
+	return auths
+}
+
+func readRedisCommand(reader *bufio.Reader) ([]string, error) {
+	header, err := reader.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(header, "*")))
+	if err != nil || count < 1 {
+		return nil, fmt.Errorf("bad command header %q", header)
+	}
+	command := make([]string, count)
+	for i := range command {
+		lengthLine, err := reader.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		length, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(lengthLine, "$")))
+		if err != nil {
+			return nil, fmt.Errorf("bad bulk length %q", lengthLine)
+		}
+		arg := make([]byte, length+2)
+		if _, err := io.ReadFull(reader, arg); err != nil {
+			return nil, err
+		}
+		command[i] = string(arg[:length])
+	}
+	return command, nil
+}
+
+func TestClickHouseOverHTTPThroughTheProxyLogsInAsTheServiceAccountAndIsRecorded(t *testing.T) {
+	type seen struct{ user, key, authorization, queryUser, queryPassword, database, query string }
+	requests := make(chan seen, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		requests <- seen{
+			r.Header.Get("X-ClickHouse-User"), r.Header.Get("X-ClickHouse-Key"), r.Header.Get("Authorization"),
+			q.Get("user"), q.Get("password"), q.Get("database"), q.Get("query"),
+		}
+		_, _ = io.WriteString(w, "1\n")
+	}))
+	t.Cleanup(upstream.Close)
+	ps, client, _ := newNativeProxy(t, []*resolvedService{nativeServiceAt(serviceKindClickHouse, "events", upstream.Listener.Addr().String())})
+
+	tunnel, err := client.OpenTunnel(context.Background(), "events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+	_ = tunnel.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if _, err := io.WriteString(tunnel, "GET /?query=SELECT+1&user=whoever&password=guess&database=other HTTP/1.1\r\n"+
+		"Host: x\r\nX-ClickHouse-User: whoever\r\nX-ClickHouse-Key: guess\r\nAuthorization: Basic d2hvZXZlcjpndWVzcw==\r\n"+
+		"Connection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tunnel), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "1\n" {
+		t.Fatalf("answered %d %q", resp.StatusCode, body)
+	}
+
+	want := seen{user: "agent", key: "secret", database: "app", query: "SELECT 1"}
+	if got := <-requests; got != want {
+		t.Fatalf("the server got %+v, want only the service's account and database (%+v)", got, want)
+	}
+	records := nativeRecords(t, ps, 1)
+	if len(records) != 1 || records[0].Native == nil || records[0].Native.Statement != "SELECT 1" || records[0].Method != "CLICKHOUSE" {
+		t.Fatalf("records = %+v, want one CLICKHOUSE row for SELECT 1", records)
+	}
+}
+
+func TestAClickHouseServiceWithoutANativePortRefusesANativeClient(t *testing.T) {
+	_, client, _ := newNativeProxy(t, []*resolvedService{nativeServiceAt(serviceKindClickHouse, "events", "127.0.0.1:1")})
+
+	tunnel, err := client.OpenTunnel(context.Background(), "events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+	_ = tunnel.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if _, err := tunnel.Write([]byte{0x00}); err != nil {
+		t.Fatal(err)
+	}
+	reply, _ := io.ReadAll(tunnel)
+	if !bytes.Contains(reply, []byte("native port")) {
+		t.Fatalf("a native client got %q, want ClickHouse's error naming the missing native port", reply)
+	}
+}
+
+// A native client goes to the service's native port, and its Hello reaches the server with the service's account.
+func TestClickHouseNativeClientsLogInAsTheServiceAccountOnItsNativePort(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	hellos := make(chan chproto.ClientHello, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		r := chproto.NewReader(bufio.NewReader(conn))
+		code, err := r.UVarInt()
+		if err != nil || chproto.ClientCode(code) != chproto.ClientCodeHello {
+			return
+		}
+		var hello chproto.ClientHello
+		if hello.Decode(r) == nil {
+			hellos <- hello
+		}
+	}()
+
+	svc := nativeServiceAt(serviceKindClickHouse, "events", "127.0.0.1:1")
+	svc.native.nativePort = ln.Addr().(*net.TCPAddr).Port
+	_, client, _ := newNativeProxy(t, []*resolvedService{svc})
+	tunnel, err := client.OpenTunnel(context.Background(), "events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+	var b chproto.Buffer
+	chproto.ClientHello{
+		Name:            "test client",
+		Major:           24,
+		Minor:           8,
+		ProtocolVersion: chproto.Version,
+		Database:        "other",
+		User:            "whoever",
+		Password:        "guess",
+	}.Encode(&b)
+	if _, err := tunnel.Write(b.Buf); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case hello := <-hellos:
+		if hello.User != "agent" || hello.Password != "secret" || hello.Database != "app" {
+			t.Fatalf("the server got user %q password %q database %q, want the service's account and database", hello.User, hello.Password, hello.Database)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a native client wasn't sent to the service's native port")
+	}
+}
+
+// A MySQL client waits for the server's greeting, so only its tunnel opens before the client sends a byte.
+func TestOnlyMySQLTunnelsOpenBeforeTheClientSpeaks(t *testing.T) {
+	for _, kind := range []string{serviceKindPostgres, serviceKindCockroachDB, serviceKindRedis, serviceKindClickHouse, serviceKindSSH} {
+		if !waitsForClient(kind) {
+			t.Errorf("%s opens its tunnel before the client speaks, so a port check would log in", kind)
+		}
+	}
+	if waitsForClient(serviceKindMySQL) {
+		t.Error("mysql waits for a client that waits for the server")
+	}
+}
+
+// A hook is asked once per connection and the connection billed once, however many commands follow, and the hook
+// is told the service's own type rather than http.
+func TestARedisConnectionAsksItsHookAndIsBilledOnce(t *testing.T) {
+	fake := newFakeHook(t, answerHook(`{"decision":"allow"}`))
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	startFakeRedis(t, ln, []string{"AUTH", "agent", "secret"})
+	svc := nativeServiceAt(serviceKindRedis, "cache", ln.Addr().String())
+	svc.hook = fake.hook()
+	ps, client, _ := newNativeProxy(t, []*resolvedService{svc})
+	ps.usage = newUsageReporter(nil, nil)
+
+	pingThroughRedisTunnel(t, client, "cache", [][]string{{"PING"}, {"PING"}, {"PING"}})
+	nativeRecords(t, ps, 3)
+
+	var payload struct {
+		Service struct {
+			Type string `json:"type"`
+		} `json:"service"`
+	}
+	if err := json.Unmarshal(fake.only(t).body, &payload); err != nil || payload.Service.Type != serviceKindRedis {
+		t.Fatalf("the hook was told type %q (%v), want redis", payload.Service.Type, err)
+	}
+	if n := ps.usage.brokered.Load(); n != 1 {
+		t.Fatalf("billed %d for one connection with three commands, want 1", n)
 	}
 }
