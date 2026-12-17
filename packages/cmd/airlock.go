@@ -124,8 +124,10 @@ Limits:
   - A path in a rule is matched as whole segments: /v1/users covers /v1/users and /v1/users/7, and not
     /v1/users-export.
   - A method in a rule is the method on the request line. On a host with a method rule, Airlock refuses a
-    request that names another method in an override header or in a _method query parameter. It does not
-    read request bodies, so it does not see a _method field in a form.`,
+    request that names another method in an override header or in a _method query parameter, also when
+    the name has a form that PHP reads as _method, such as .method. It does not read request bodies, so it
+    does not see a _method field in a form: on a host that takes the method from that field, a rule that
+    allows POST lets the other methods through too.`,
 	Example: `# From a file
 infisical secrets-manager airlock start --config airlock.yaml
 

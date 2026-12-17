@@ -87,7 +87,7 @@ func stripMethodOverrideHeaders(header http.Header) {
 
 // HasMethodOverride reports whether the request asks for another method than the one on the wire, in an
 // override header or in a `_method` query parameter. A query that can't be parsed counts: a framework may
-// still read it. A `_method` field in a form body is not seen.
+// still read it. So does a name that PHP reads as `_method`. A `_method` field in a form body is not seen.
 func HasMethodOverride(req *http.Request) bool {
 	for name := range req.Header {
 		// Some servers read a name with "_" as the name with "-".
@@ -99,7 +99,26 @@ func HasMethodOverride(req *http.Request) bool {
 		}
 	}
 	query, err := url.ParseQuery(req.URL.RawQuery)
-	return err != nil || query.Has("_method")
+	if err != nil {
+		return true
+	}
+	for name := range query {
+		if phpParameterName(name) == "_method" {
+			return true
+		}
+	}
+	return false
+}
+
+// phpParameterName gives the name under which PHP hands a query parameter to a framework such as Laravel
+// or Symfony: without the spaces at its start, cut at a NUL byte, and with "_" for each space and dot. The
+// name also ends at a "[", which starts an array key.
+func phpParameterName(name string) string {
+	name = strings.TrimLeft(name, " ")
+	if end := strings.IndexAny(name, "\x00["); end >= 0 {
+		name = name[:end]
+	}
+	return strings.NewReplacer(" ", "_", ".", "_").Replace(name)
 }
 
 // Whether Go would escape a byte appearing unescaped in a path. Derived from the standard library rather

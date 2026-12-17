@@ -514,6 +514,13 @@ func TestMethodOverrideIsRefused(t *testing.T) {
 		"the query":               post("/x?a=1&_method=DELETE", ""),
 		// A framework may still read a query that Go can't.
 		"a query Go can't parse": post("/x?a=1;_method=DELETE", ""),
+		// PHP hands each of these names to the framework as _method.
+		"a dot for the underscore":   post("/x?.method=DELETE", ""),
+		"an escaped dot":             post("/x?%2Emethod=DELETE", ""),
+		"a NUL byte after the name":  post("/x?_method%00x=DELETE", ""),
+		"a space before the name":    post("/x?+_method=DELETE", ""),
+		"a space, a dot and a NUL":   post("/x?%20.method%00=DELETE", ""),
+		"the name with an array key": post("/x?_method[]=DELETE", ""),
 	} {
 		if status := h.raw(request); status != 400 {
 			t.Errorf("%s: status %d, want 400", name, status)
@@ -523,8 +530,11 @@ func TestMethodOverrideIsRefused(t *testing.T) {
 		}
 	}
 	h.noDial("a request with a method override")
-	if status := h.raw(post("/x?method=DELETE", "")); status != 200 {
-		t.Errorf("a request with no override returned %d, want 200", status)
+	// PHP reads the second name as "method": it drops a space at the start, and only then makes "_".
+	for _, query := range []string{"method=DELETE", "+method=DELETE", "_METHOD=DELETE", "x_method=DELETE"} {
+		if status := h.raw(post("/x?"+query, "")); status != 200 {
+			t.Errorf("a request with no override (%s) returned %d, want 200", query, status)
+		}
 	}
 
 	// On a host with no method rule the header is the application's own business.
