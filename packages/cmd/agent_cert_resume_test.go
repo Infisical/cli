@@ -167,7 +167,7 @@ func TestResumeCertificateFromDisk_ResumesValidCertificateOutsideRenewalWindow(t
 	assert.Equal(t, "active", state.Status)
 	assert.Equal(t, resumeTestCertificateID, state.CertificateID)
 	assert.True(t, state.ExpiresAt.Equal(notAfter))
-	assert.WithinDuration(t, time.Now().Add(DEFAULT_MONITORING_INTERVAL), state.NextRenewalCheck, time.Second)
+	assert.WithinDuration(t, time.Now().Add(DEFAULT_STATUS_CHECK_INTERVAL), state.NextRenewalCheck, time.Second)
 	assert.Zero(t, server.renewCalls)
 	assert.Zero(t, server.issueCalls)
 }
