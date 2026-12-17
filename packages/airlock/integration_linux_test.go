@@ -221,6 +221,10 @@ func TestAirlockRefusesAnotherServer(t *testing.T) {
 	<-airlock.exited
 }
 
+// Not 1.36: its wget can fail the TLS handshake with a Go server (alert 47), also with no Airlock in between.
+// The digest names the image for every platform.
+const busyboxImage = "busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028"
+
 func TestAirlockIntegration(t *testing.T) {
 	requireThrowawayMachine(t)
 	docker, secrets := os.Getenv("AIRLOCK_TEST_DOCKER") == "1", !allowlistOnly()
@@ -346,12 +350,12 @@ func TestAirlockIntegration(t *testing.T) {
 		if os.Getenv("AIRLOCK_TEST_DOCKER_AUTH") == "1" {
 			// No docker login ran. Docker Hub can only refuse the credentials if Airlock set them on the
 			// daemon's anonymous token request, and the daemon trusts Airlock's CA.
-			out, err := exec.Command("docker", "pull", "-q", "busybox:1.36").CombinedOutput()
+			out, err := exec.Command("docker", "pull", "-q", busyboxImage).CombinedOutput()
 			if err == nil || !strings.Contains(string(out), "unauthorized") {
 				t.Errorf("Docker Hub did not refuse the wrong credentials: %v: %s", err, out)
 			}
 		} else {
-			if out, err := exec.Command("docker", "pull", "-q", "busybox:1.36").CombinedOutput(); err != nil {
+			if out, err := exec.Command("docker", "pull", "-q", busyboxImage).CombinedOutput(); err != nil {
 				t.Errorf("the Docker daemon could not pull through Airlock: %v: %s", err, out)
 			}
 			sh(t, "docker network create airlock-test >/dev/null")
@@ -359,7 +363,7 @@ func TestAirlockIntegration(t *testing.T) {
 			// server, which asks the machine's resolver.
 			for _, network := range []string{"bridge", "airlock-test"} {
 				inContainer := func(url string) ([]byte, error) {
-					return exec.Command("docker", "run", "--rm", "--network", network, "busybox:1.36", "wget", "-q", "-T", "15", "-O", "-", url).CombinedOutput()
+					return exec.Command("docker", "run", "--rm", "--network", network, busyboxImage, "wget", "-q", "-T", "15", "-O", "-", url).CombinedOutput()
 				}
 				if out, err := inContainer("https://example.com/"); err != nil || !strings.Contains(string(out), "Example Domain") {
 					t.Errorf("a container on the network %s could not reach an open host: %v: %s", network, err, out)

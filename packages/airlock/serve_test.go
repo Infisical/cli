@@ -101,6 +101,27 @@ const startJWTVariable = "AIRLOCK_START_TEST_JWT"
 // A token in the developer's environment would take the place of the login in these tests.
 func init() { os.Unsetenv("INFISICAL_TOKEN") }
 
+// freeDNSAddress returns an address whose port is free for UDP and for TCP: the DNS server listens on both.
+// Another program can hold the port for one of the two, so a check of TCP alone is not enough.
+func freeDNSAddress(t *testing.T) string {
+	t.Helper()
+	for range 50 {
+		packets, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		address := packets.LocalAddr().String()
+		listener, err := net.Listen("tcp4", address)
+		packets.Close()
+		if err == nil {
+			listener.Close()
+			return address
+		}
+	}
+	t.Fatal("found no port that is free for UDP and for TCP")
+	return ""
+}
+
 // startAirlock runs Airlock's own start flow: the config from YAML, the CA from files, the token from the
 // environment, a login and a secret fetch against the mock, and listeners on real sockets. Only the ports and
 // the upstream host are the test's own.
@@ -117,7 +138,7 @@ func startAirlock(t *testing.T, edit func(yaml string) string) *started {
 		defer l.Close()
 		return l.Addr().String()
 	}
-	s.addrs = Addresses{DNS: free(), HTTP: free(), HTTPS: free()}
+	s.addrs = Addresses{DNS: freeDNSAddress(t), HTTP: free(), HTTPS: free()}
 
 	yaml := fmt.Sprintf(`
 version: 1
@@ -430,7 +451,7 @@ func TestPort443OpensLast(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer taken.Close()
-	addrs := Addresses{DNS: free(), HTTP: free(), HTTPS: taken.Addr().String()}
+	addrs := Addresses{DNS: freeDNSAddress(t), HTTP: free(), HTTPS: taken.Addr().String()}
 	_, err = start(context.Background(), cfg, addrs, nil, nil, io.Discard)
 	if failed := new(StartError); !errors.As(err, &failed) || failed.Step != StepListen {
 		t.Fatalf("on a port that another program holds: error = %v, want the listen step", err)

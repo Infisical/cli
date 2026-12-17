@@ -105,21 +105,35 @@ func TestDNSRefusesWhatIsNotOneQuestion(t *testing.T) {
 // returns the port.
 func serveDNS(t *testing.T, address string) string {
 	t.Helper()
-	packets, err := net.ListenPacket("udp4", address)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, port, _ := net.SplitHostPort(packets.LocalAddr().String())
 	host, _, _ := net.SplitHostPort(address)
-	listener, err := net.Listen("tcp4", net.JoinHostPort(host, port))
-	if err != nil {
-		t.Fatal(err)
+	// Another program can hold the port that UDP got for TCP, so try another port then.
+	for range 50 {
+		packets, err := net.ListenPacket("udp4", address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, port, _ := net.SplitHostPort(packets.LocalAddr().String())
+		// A listener on every address can share its port with another program's listener on 127.0.0.1,
+		// which then gets the test's connections. So the port must be free there too.
+		probe, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", port))
+		if err != nil {
+			packets.Close()
+			continue
+		}
+		probe.Close()
+		listener, err := net.Listen("tcp4", net.JoinHostPort(host, port))
+		if err != nil {
+			packets.Close()
+			continue
+		}
+		t.Cleanup(func() { packets.Close(); listener.Close() })
+		server := &dnsServer{address: testAnswer}
+		go server.serveUDP(packets)
+		go server.serveTCP(listener)
+		return port
 	}
-	t.Cleanup(func() { packets.Close(); listener.Close() })
-	server := &dnsServer{address: testAnswer}
-	go server.serveUDP(packets)
-	go server.serveTCP(listener)
-	return port
+	t.Fatal("found no port that is free for UDP and for TCP")
+	return ""
 }
 
 func resolverAt(network, server string) *net.Resolver {

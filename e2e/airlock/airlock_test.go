@@ -193,7 +193,17 @@ func startAirlock(t *testing.T, ctx context.Context, config, jwt string) (runnin
 		defer listener.Close()
 		return listener.Addr().String()
 	}
-	running := runningAirlock{addrs: airlock.Addresses{DNS: free(), HTTP: free(), HTTPS: free()}}
+	// The DNS server listens on UDP and on TCP, so its port must be free for both.
+	dns := free()
+	for range 50 {
+		packets, err := net.ListenPacket("udp4", dns)
+		if err == nil {
+			packets.Close()
+			break
+		}
+		dns = free()
+	}
+	running := runningAirlock{addrs: airlock.Addresses{DNS: dns, HTTP: free(), HTTPS: free()}}
 	_, err = airlock.Start(ctx, cfg, running.addrs, io.Discard)
 	return running, err
 }
