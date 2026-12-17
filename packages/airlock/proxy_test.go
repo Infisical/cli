@@ -665,14 +665,15 @@ func TestQueryIsNotChanged(t *testing.T) {
 	}
 }
 
-// The workload chooses the path, so it must not choose the size of a log line.
-func TestLoggedPathHasALimit(t *testing.T) {
+// The workload chooses the host, the method and the path, so it must not choose the size of a log line.
+func TestLoggedFieldsHaveALimit(t *testing.T) {
 	h := newHarness(t, baseConfig(), nil)
-	if status, _ := h.rawPlain("GET /" + strings.Repeat("a", 20000) + " HTTP/1.1\r\nHost: closed.example\r\n\r\n"); status != 403 {
-		t.Fatalf("status %d, want 403", status)
+	long := strings.Repeat("a", 20000)
+	if status, _ := h.rawPlain(long + " /" + long + " HTTP/1.1\r\nHost: " + long + "\r\n\r\n"); status != 400 {
+		t.Fatalf("status %d, want 400", status)
 	}
-	if line := h.log.String(); len(line) > maxLoggedPath+500 || !strings.Contains(line, `aaa..."`) {
-		t.Errorf("the log line has %d bytes, want the path cut at %d", len(line), maxLoggedPath)
+	if line := h.log.String(); len(line) > 3*maxLoggedField+500 || strings.Count(line, `aaa..."`) != 3 {
+		t.Errorf("the log line has %d bytes, want the host, the method and the path cut at %d", len(line), maxLoggedField)
 	}
 }
 

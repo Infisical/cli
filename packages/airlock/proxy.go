@@ -49,13 +49,16 @@ type eventLog struct {
 	w  io.Writer
 }
 
-// The workload chooses the path, so without a limit it would choose the size of every log line too.
-const maxLoggedPath = 1024
+// The workload chooses the host, the method and the path, so without a limit it would choose the size of every
+// log line too.
+const maxLoggedField = 1024
 
 func (l *eventLog) write(e event) {
 	e.Time = time.Now().UTC().Format(time.RFC3339)
-	if len(e.Path) > maxLoggedPath {
-		e.Path = e.Path[:maxLoggedPath] + "..."
+	for _, field := range []*string{&e.Host, &e.Method, &e.Path} {
+		if len(*field) > maxLoggedField {
+			*field = (*field)[:maxLoggedField] + "..."
+		}
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
