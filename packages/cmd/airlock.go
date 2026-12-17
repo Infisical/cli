@@ -120,6 +120,8 @@ Limits:
   - For its own lookups Airlock uses the DNS server in dns.upstream, or else the resolver of its machine.
     If that resolver is Airlock, Airlock asks itself, and its requests and the Infisical login fail.
   - Airlock does not connect to private, loopback or cloud metadata addresses.
+  - Airlock connects to the hosts of requests over IPv4 only. It can't reach a host that has only an IPv6
+    address, and on a machine with no IPv4 route it can't reach any host.
   - Secrets are read one time. Restart Airlock to read them again.
   - A path in a rule is matched as whole segments: /v1/users covers /v1/users and /v1/users/7, and not
     /v1/users-export.
