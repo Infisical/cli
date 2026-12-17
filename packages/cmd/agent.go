@@ -2052,7 +2052,7 @@ func validateCertificateLifecycleConfig(certificates *[]AgentCertificateConfig) 
 	for i, cert := range *certificates {
 		if cert.Lifecycle.StatusCheckInterval != "" {
 			if interval, err := parseDurationWithDays(cert.Lifecycle.StatusCheckInterval); err != nil || interval <= 0 {
-				log.Warn().Msgf("certificate %d: status-check-interval '%s' is not a valid duration such as '5m'; checking every %s instead", i+1, cert.Lifecycle.StatusCheckInterval, DEFAULT_MONITORING_INTERVAL)
+				log.Warn().Msgf("certificate %d: status-check-interval is not a valid duration such as '5m'; checking every %s instead", i+1, DEFAULT_MONITORING_INTERVAL)
 			}
 		}
 		if cert.Lifecycle.RenewBeforeExpiry == "" || cert.HasCertificateID() {
