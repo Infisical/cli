@@ -128,14 +128,15 @@ func init() {
 	secretsManagerCmd := &cobra.Command{
 		Use:     secretsManagerCommandName,
 		Aliases: []string{secretsManagerAlias},
-		Short:   "Secrets Management commands (secrets, folders, projects, environments, dynamic-secrets, run)",
+		Short:   "Secrets Management commands (secrets, folders, projects, environments, dynamic-secrets, run, airlock)",
 		Example: `  infisical secrets-manager secrets get DB_PASSWORD
   infisical secrets-manager projects create --name my-app
   infisical secrets-manager environments create qa --projectId <project-id>
   infisical secrets-manager folders create api --path /backend
   infisical secrets-manager dynamic-secrets lease create my-db-credentials
   infisical secrets-manager run --env=dev -- npm run dev
-  infisical secrets-manager secrets export --env=prod --format=json`,
+  infisical secrets-manager secrets export --env=prod --format=json
+  infisical secrets-manager airlock start --config airlock.yaml`,
 		DisableFlagsInUseLine: true,
 		// Without Args and Run, cobra prints help and exits 0 for `infisical secrets-manager rnu`,
 		// so a typo would look like success. NoArgs turns it into an "unknown command" error instead.
@@ -161,6 +162,7 @@ func init() {
 	secretsManagerCmd.AddCommand(buildProjectsCmd())
 	secretsManagerCmd.AddCommand(buildEnvironmentsCmd())
 	secretsManagerCmd.AddCommand(buildFoldersCmd())
+	secretsManagerCmd.AddCommand(airlockCmd)
 
 	secretsCmd, _, err := secretsManagerCmd.Find([]string{"secrets"})
 	if err != nil || secretsCmd == secretsManagerCmd {

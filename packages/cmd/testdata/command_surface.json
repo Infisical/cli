@@ -837,6 +837,10 @@
     "type": "|string|shared"
   },
   "infisical secrets-manager": {},
+  "infisical secrets-manager airlock": {},
+  "infisical secrets-manager airlock start": {
+    "config": "|string|"
+  },
   "infisical secrets-manager dynamic-secrets": {
     "env": "|string|dev",
     "output": "o|string|",
@@ -1179,6 +1183,10 @@
     "token-only": "|bool|false"
   },
   "infisical sm": {},
+  "infisical sm airlock": {},
+  "infisical sm airlock start": {
+    "config": "|string|"
+  },
   "infisical sm dynamic-secrets": {
     "env": "|string|dev",
     "output": "o|string|",

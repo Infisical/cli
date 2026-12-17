@@ -85,6 +85,42 @@ func stripMethodOverrideHeaders(header http.Header) {
 	}
 }
 
+// HasMethodOverride reports whether the request asks for another method than the one on the wire, in an
+// override header or in a `_method` query parameter. A query that can't be parsed counts: a framework may
+// still read it. So does a name that PHP reads as `_method`. A `_method` field in a form body is not seen.
+func HasMethodOverride(req *http.Request) bool {
+	for name := range req.Header {
+		// Some servers read a name with "_" as the name with "-".
+		name = http.CanonicalHeaderKey(strings.ReplaceAll(name, "_", "-"))
+		for _, override := range methodOverrideHeaders {
+			if name == http.CanonicalHeaderKey(override) {
+				return true
+			}
+		}
+	}
+	query, err := url.ParseQuery(req.URL.RawQuery)
+	if err != nil {
+		return true
+	}
+	for name := range query {
+		if phpParameterName(name) == "_method" {
+			return true
+		}
+	}
+	return false
+}
+
+// phpParameterName gives the name under which PHP hands a query parameter to a framework such as Laravel
+// or Symfony: without the spaces at its start, cut at a NUL byte, and with "_" for each space and dot. The
+// name also ends at a "[", which starts an array key.
+func phpParameterName(name string) string {
+	name = strings.TrimLeft(name, " ")
+	if end := strings.IndexAny(name, "\x00["); end >= 0 {
+		name = name[:end]
+	}
+	return strings.NewReplacer(" ", "_", ".", "_").Replace(name)
+}
+
 // Whether Go would escape a byte appearing unescaped in a path. Derived from the standard library rather
 // than transcribed from it: the table behind encodePath is generated, so a copy would be one Go release
 // away from disagreeing with the rebuild this guards against.
@@ -220,6 +256,20 @@ func matchesPrefix(escaped string, prefixes []string) bool {
 	}
 	return false
 }
+
+// NormalizedRequestPath returns the request's path in the escaped form that a proxy sends upstream, and
+// reports whether an upstream could read that form differently from a byte comparison against a prefix. It
+// fixes the request's URL to that form, so what is judged here is what is sent. Judging the raw request line
+// instead misses bytes that Go escapes on the way out, such as a raw overlong dot.
+func NormalizedRequestPath(req *http.Request) (escaped string, ambiguous bool) {
+	normalizeRequestTarget(req.URL)
+	escaped = requestPath(req)
+	return escaped, isAmbiguousPath(escaped)
+}
+
+// IsAmbiguousPath reports an escaped request path that an upstream could read differently from a byte
+// comparison against a prefix, such as /allowed/..;/admin.
+func IsAmbiguousPath(escaped string) bool { return isAmbiguousPath(escaped) }
 
 func isAmbiguousPath(escaped string) bool {
 	// Tomcat and Spring strip ;params before normalising, so /repos/..;/admin resolves to /admin upstream
