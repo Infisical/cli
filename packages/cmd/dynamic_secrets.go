@@ -184,7 +184,7 @@ func createDynamicSecretLeaseByName(cmd *cobra.Command, args []string) {
 
 		if loggedInUserDetails.LoginExpired {
 			loggedInUserDetails = util.EstablishUserLoginSession()
-		}
+		}ss
 		infisicalToken = loggedInUserDetails.UserCredentials.JTWToken
 	}
 
