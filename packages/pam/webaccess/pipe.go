@@ -53,6 +53,8 @@ func NewServedConn(client net.Conn) *ServedConn {
 }
 
 func (c *ServedConn) fill() {
+	defer c.markDone()
+	defer close(c.chunks)
 	for {
 		buf := make([]byte, pipeChunkBytes)
 		n, err := c.Conn.Read(buf)
@@ -67,8 +69,6 @@ func (c *ServedConn) fill() {
 			c.mu.Lock()
 			c.readErr = err
 			c.mu.Unlock()
-			close(c.chunks)
-			c.markDone()
 			return
 		}
 	}
@@ -85,6 +85,11 @@ func (c *ServedConn) markDone() {
 func (c *ServedConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
+	}
+	select {
+	case <-c.closed:
+		return 0, io.EOF
+	default:
 	}
 	if len(c.pending) > 0 {
 		n := copy(p, c.pending)
@@ -113,6 +118,9 @@ func (c *ServedConn) Read(p []byte) (int, error) {
 		}
 
 		select {
+		case <-c.closed:
+			stop()
+			return 0, io.EOF
 		case chunk, ok := <-c.chunks:
 			stop()
 			if !ok {
