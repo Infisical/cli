@@ -279,7 +279,7 @@ func runCertRenew(cmd *cobra.Command, args []string) {
 
 	request := api.RenewCertificateRequest{RemoveRootsFromChain: input.RemoveRoot, RenewalKeySource: "new", Attributes: input.Attributes}
 	if input.CSR != "" {
-		request.RenewalKeySource, request.CSR = "csr", input.CSR
+		request.RenewalKeySource, request.CSR = renewalKeySourceCSR, input.CSR
 	}
 	response, err := api.CallRenewCertificate(client, certificateID, request)
 	if err != nil {
