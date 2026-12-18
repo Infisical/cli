@@ -28,3 +28,6 @@ const CapabilityPkcs11MlDsa = "pkcs11MlDsa"
 const CapabilityPkcs11MlDsaContext = "pkcs11MlDsaContext"
 
 const CapabilityAdcsKerberos = "adcsKerberos"
+
+// The gateway runs browser sessions (data explorer, SSH and Redis terminals) itself, over infisical-pam-web-access.
+const CapabilityPamWebAccess = "pamWebAccess"

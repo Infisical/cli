@@ -188,7 +188,7 @@ func TestMaxRowsCapsTheResult(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.rows, 2)
 	require.True(t, result.truncated)
-	require.EqualValues(t, 3, result.data()["total"])
+	require.EqualValues(t, 3, result.data().Total)
 	require.Contains(t, result.summary(), "truncated at 2 by Max Rows Returned")
 
 	require.Equal(t, maxRows, newUpstream(SnowflakeProxyConfig{MaxRows: maxRows * 2}).rowCap())

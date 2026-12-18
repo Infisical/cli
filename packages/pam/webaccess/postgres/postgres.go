@@ -1,0 +1,464 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Infisical/infisical-merge/packages/pam/webaccess"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/rs/zerolog/log"
+)
+
+const (
+	connectTimeout        = 30 * time.Second
+	metadataTimeout       = 10 * time.Second
+	statementTimeoutMs    = "30000"
+	cancelTimeout         = 5 * time.Second
+	boolOID               = 16
+	maxNotices            = 50
+	cockroachdbAccount    = "cockroachdb"
+	splitDisagreementText = "Infisical couldn't split this script into statements. Run its statements one at a time."
+)
+
+// Serve runs a PostgreSQL or CockroachDB data explorer session.
+func Serve(ctx context.Context, s *webaccess.Session) error {
+	return webaccess.ServeDataExplorer(ctx, s, newDialect(s))
+}
+
+type dialect struct {
+	s           *webaccess.Session
+	cockroachdb bool
+}
+
+func newDialect(s *webaccess.Session) *dialect {
+	return &dialect{s: s, cockroachdb: s.AccountType == cockroachdbAccount}
+}
+
+func (d *dialect) Name() string {
+	if d.cockroachdb {
+		return "CockroachDB"
+	}
+	return "Postgres"
+}
+
+// connect opens a connection through the gateway's Postgres proxy, which injects the real credentials. The
+// configuration is built here in full, so nothing on the gateway host (PG* variables, a passfile, a service
+// file, certificates) can change where or how it connects.
+func (d *dialect) connect(ctx context.Context, timeout time.Duration, withSchema bool, notices *noticeSink) (*pgconn.PgConn, net.Conn, error) {
+	username, database, schema := "", "", ""
+	if d.s.Credentials != nil {
+		username, database, schema = d.s.Credentials.Username, d.s.Credentials.Database, d.s.Credentials.Schema
+	}
+
+	// A password is set only so that pgconn never looks for a passfile; the proxy ignores it.
+	config, err := pgconn.ParseConfig("host=localhost port=5432 sslmode=disable password=unused connect_timeout=0")
+	if err != nil {
+		return nil, nil, err
+	}
+	config.User = username
+	config.Database = database
+	config.TLSConfig = nil
+	config.Fallbacks = nil
+	config.ValidateConnect = nil
+	config.AfterConnect = nil
+	config.ConnectTimeout = 0
+	config.OnNotice = notices.receive
+	config.RuntimeParams = map[string]string{
+		"client_encoding":   "UTF8",
+		"statement_timeout": statementTimeoutMs,
+	}
+	// A startup option rather than a SET, so it is in place before the first statement and the session
+	// recording doesn't show a query the user never ran
+	if withSchema && schema != "" {
+		config.RuntimeParams["options"] = buildSearchPathStartupOption(schema)
+	}
+
+	var served net.Conn
+	var servedMu sync.Mutex
+	config.LookupFunc = func(_ context.Context, host string) ([]string, error) { return []string{host}, nil }
+	config.DialFunc = func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+		conn, err := d.s.Dial(dialCtx)
+		if err == nil {
+			servedMu.Lock()
+			if served == nil {
+				served = conn
+			}
+			servedMu.Unlock()
+		}
+		return conn, err
+	}
+
+	connectCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	pg, err := pgconn.ConnectConfig(connectCtx, config)
+	if err != nil {
+		return nil, nil, err
+	}
+	servedMu.Lock()
+	conn := served
+	servedMu.Unlock()
+	return pg, conn, nil
+}
+
+func (d *dialect) withMetadataConnection(ctx context.Context, fn func(pg *pgconn.PgConn, notices *noticeSink) error) error {
+	notices := &noticeSink{}
+	pg, _, err := d.connect(ctx, metadataTimeout, false, notices)
+	if err != nil {
+		return err
+	}
+	defer closeQuietly(pg)
+	return fn(pg, notices)
+}
+
+func closeQuietly(pg *pgconn.PgConn) {
+	ctx, cancel := context.WithTimeout(context.Background(), cancelTimeout)
+	defer cancel()
+	_ = pg.Close(ctx)
+}
+
+func (d *dialect) Verify(ctx context.Context) error {
+	return d.withMetadataConnection(ctx, func(pg *pgconn.PgConn, _ *noticeSink) error {
+		_, err := pg.Exec(ctx, "SELECT 1").ReadAll()
+		return err
+	})
+}
+
+func (d *dialect) FetchSchemas(ctx context.Context) ([]webaccess.SchemaInfo, error) {
+	var schemas []webaccess.SchemaInfo
+	err := d.withMetadataConnection(ctx, func(pg *pgconn.PgConn, notices *noticeSink) error {
+		rows, err := queryAllRows(ctx, pg, notices, schemasQuery, nil, "name")
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			schemas = append(schemas, webaccess.SchemaInfo{Name: string(row[0])})
+		}
+		return nil
+	})
+	return schemas, err
+}
+
+func (d *dialect) FetchTables(ctx context.Context, schema string) ([]webaccess.TableInfo, error) {
+	var tables []webaccess.TableInfo
+	err := d.withMetadataConnection(ctx, func(pg *pgconn.PgConn, notices *noticeSink) error {
+		rows, err := queryAllRows(ctx, pg, notices, tablesQuery, [][]byte{[]byte(schema)}, "name")
+		if err != nil {
+			return err
+		}
+		tables = toTables(rows)
+		return nil
+	})
+	return tables, err
+}
+
+func (d *dialect) MetadataError(err error) *webaccess.QueryError {
+	return toQueryError(err, false)
+}
+
+func toQueryError(err error, transactionOpen bool) *webaccess.QueryError {
+	var qe *webaccess.QueryError
+	if errors.As(err, &qe) {
+		return qe
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return &webaccess.QueryError{Message: pgErr.Message, Detail: pgErr.Detail, Hint: pgErr.Hint, TransactionOpen: transactionOpen}
+	}
+	return &webaccess.QueryError{Message: err.Error(), TransactionOpen: transactionOpen}
+}
+
+func (d *dialect) Open(ctx context.Context, onTerminated func(reason string)) (webaccess.Connection, error) {
+	notices := &noticeSink{}
+	pg, served, err := d.connect(ctx, connectTimeout, true, notices)
+	if err != nil {
+		return nil, err
+	}
+	c := &connection{d: d, pg: pg, notices: notices, closed: make(chan struct{})}
+	if done := webaccess.ConnDone(served); done != nil {
+		go func() {
+			select {
+			case <-done:
+				if !c.isClosing() {
+					onTerminated("Database connection ended")
+				}
+			case <-c.closed:
+			}
+		}()
+	}
+	return c, nil
+}
+
+type connection struct {
+	d       *dialect
+	pg      *pgconn.PgConn
+	notices *noticeSink
+
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+func (c *connection) isClosing() bool {
+	select {
+	case <-c.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *connection) NativeID() *int64 {
+	pid := int64(c.pg.PID())
+	return &pid
+}
+
+func (c *connection) Close() {
+	c.closeOnce.Do(func() {
+		close(c.closed)
+		closeQuietly(c.pg)
+	})
+}
+
+// Cancel sends the protocol-level cancel psql sends, since CockroachDB has no pg_cancel_backend().
+func (c *connection) Cancel() {
+	ctx, cancel := context.WithTimeout(context.Background(), cancelTimeout)
+	defer cancel()
+	if err := c.pg.CancelRequest(ctx); err != nil {
+		log.Debug().Err(err).Str("sessionId", c.d.s.SessionID).Msg("Failed to cancel the running Postgres statement")
+	}
+}
+
+func (c *connection) transactionOpen() bool {
+	return c.pg.TxStatus() != 'I'
+}
+
+// failed rolls back whatever transaction the failure left open, as the platform did, so the tab is usable again.
+func (c *connection) failed(ctx context.Context, err error) error {
+	qe := toQueryError(err, false)
+	if !c.pg.IsClosed() {
+		// ROLLBACK fails when no transaction is open, which is fine
+		_, _ = c.pg.Exec(ctx, "ROLLBACK").ReadAll()
+	}
+	result := *qe
+	result.TransactionOpen = false
+	return &result
+}
+
+func (c *connection) TableDetail(ctx context.Context, schema, table string) (*webaccess.TableDetailResult, error) {
+	detail, err := tableDetail(ctx, c.pg, c.notices, schema, table)
+	if err != nil {
+		return nil, c.failed(ctx, err)
+	}
+	return &webaccess.TableDetailResult{TransactionOpen: c.transactionOpen(), Data: detail}, nil
+}
+
+func (c *connection) Query(ctx context.Context, sql string) (*webaccess.QueryResult, error) {
+	start := time.Now()
+	// Only the gateway's row limit notice: column masking doesn't apply to notice text, so a routine's RAISE NOTICE
+	// could carry a masked value
+	var notices []string
+	defer c.notices.set(func(message string) {
+		if len(notices) < maxNotices && gatewayRowLimitNotice.MatchString(message) {
+			notices = append(notices, message)
+		}
+	})()
+
+	statements, err := c.splitStatements(ctx, sql)
+	if err != nil {
+		return nil, c.failed(ctx, err)
+	}
+
+	result := &webaccess.QueryResult{}
+	for _, statement := range statements {
+		if err := c.runStatement(ctx, statement, result); err != nil {
+			return nil, c.failed(ctx, err)
+		}
+	}
+	result.TransactionOpen = c.transactionOpen()
+	result.ExecutionTimeMs = time.Since(start).Milliseconds()
+	result.Messages = notices
+	return result, nil
+}
+
+// runStatement runs one statement and leaves its result in out, which keeps only the last statement's.
+func (c *connection) runStatement(ctx context.Context, statement string, out *webaccess.QueryResult) error {
+	statement = strings.TrimSpace(statement)
+	if isCopyFromStdin(statement) {
+		// The browser has no file to send, so the copy is refused the way node-postgres refused it
+		_, err := c.pg.CopyFrom(ctx, noCopySource{}, statement)
+		return err
+	}
+	multi := c.pg.Exec(ctx, statement)
+	for multi.NextResult() {
+		reader := multi.ResultReader()
+		descriptions := reader.FieldDescriptions()
+		fields := make([]webaccess.Field, len(descriptions))
+		for i, description := range descriptions {
+			fields[i] = webaccess.Field{Name: description.Name}
+		}
+
+		var rows []*webaccess.Row
+		bytes := 0
+		truncated := false
+		for reader.NextRow() {
+			// Rows past the cap are still read off the connection, so the statement completes, and dropped
+			if truncated || len(rows) == webaccess.MaxRows {
+				truncated = true
+				continue
+			}
+			row := toRow(descriptions, reader.Values())
+			bytes += webaccess.RowBytes(row)
+			if bytes > webaccess.MaxResultBytes {
+				truncated = true
+				continue
+			}
+			rows = append(rows, row)
+		}
+		tag, err := reader.Close()
+		if err != nil {
+			_ = multi.Close()
+			return err
+		}
+
+		tagText := tag.String()
+		out.Rows = rows
+		out.Fields = fields
+		out.Command = commandOf(tagText)
+		out.IsTruncated = truncated
+		// Postgres reports the rows of the last fetch only, so count what was read when rows came back
+		if len(fields) > 0 {
+			count := int64(len(rows))
+			out.RowCount = &count
+		} else {
+			out.RowCount = rowCountOf(tagText)
+		}
+	}
+	return multi.Close()
+}
+
+// toRow keeps the server's text for every value, as the platform did: only booleans are spelled out, and a
+// bytea stays in its \x hex form.
+func toRow(descriptions []pgconn.FieldDescription, values [][]byte) *webaccess.Row {
+	row := webaccess.NewRow(len(descriptions))
+	for i, description := range descriptions {
+		value := values[i]
+		switch {
+		case value == nil:
+			row.Set(description.Name, nil)
+		case description.DataTypeOID == boolOID:
+			if string(value) == "t" {
+				row.Set(description.Name, "true")
+			} else {
+				row.Set(description.Name, "false")
+			}
+		default:
+			row.Set(description.Name, string(value))
+		}
+	}
+	return row
+}
+
+// splitStatements splits a script into the statements to run one at a time, and refuses one it cannot split
+// reliably so that none of it runs. PostgreSQL parses the whole script first: a Parse message for a script with
+// several statements fails with a syntax error that carries no position, without analysing or running any of
+// it, while a real syntax error carries the position of the mistake. CockroachDB parses it with SHOW SYNTAX.
+func (c *connection) splitStatements(ctx context.Context, sql string) ([]string, error) {
+	statements := splitStatementsLexically(sql)
+	if len(statements) <= 1 {
+		return statements, nil
+	}
+	if c.d.cockroachdb {
+		count, err := c.countCockroachdbStatements(ctx, sql)
+		if err != nil {
+			return nil, err
+		}
+		if count != len(statements) {
+			return nil, &webaccess.QueryError{Message: splitDisagreementText}
+		}
+		return statements, nil
+	}
+
+	// On a connection of its own, because a failed Parse would abort a transaction the tab has open
+	var parseErr error
+	if err := c.d.withMetadataConnection(ctx, func(pg *pgconn.PgConn, _ *noticeSink) error {
+		_, parseErr = pg.Prepare(ctx, "", sql, nil)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	err := parseErr
+	if err == nil {
+		return nil, &webaccess.QueryError{Message: splitDisagreementText}
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return nil, err
+	}
+	if pgErr.Code == "42601" && pgErr.Position == 0 {
+		return statements, nil
+	}
+	if pgErr.Code == "42601" {
+		return nil, err
+	}
+	// Anything else came from analysing a single statement, which the server only does when it found one
+	return nil, &webaccess.QueryError{Message: splitDisagreementText}
+}
+
+// countCockroachdbStatements uses SHOW SYNTAX, which parses a script without running it.
+func (c *connection) countCockroachdbStatements(ctx context.Context, script string) (int, error) {
+	result, err := c.pg.Exec(ctx, "SHOW SYNTAX "+escapeLiteral(script)).ReadAll()
+	if err != nil {
+		return 0, err
+	}
+	if len(result) == 0 {
+		return 0, errors.New("CockroachDB did not answer SHOW SYNTAX")
+	}
+	last := result[len(result)-1]
+	fieldIndex, messageIndex := -1, -1
+	for i, description := range last.FieldDescriptions {
+		switch description.Name {
+		case "field":
+			fieldIndex = i
+		case "message":
+			messageIndex = i
+		}
+	}
+	if fieldIndex == -1 || messageIndex == -1 {
+		return 0, errors.New("CockroachDB answered SHOW SYNTAX in an unexpected shape")
+	}
+	values := map[string]string{}
+	count := 0
+	for _, row := range last.Rows {
+		field := string(row[fieldIndex])
+		if field == "sql" {
+			count++
+		}
+		if _, seen := values[field]; !seen {
+			values[field] = string(row[messageIndex])
+		}
+	}
+	if message, ok := values["error"]; ok && message != "" {
+		return 0, &webaccess.QueryError{Message: message, Detail: values["detail"], Hint: values["hint"]}
+	}
+	return count, nil
+}
+
+// escapeLiteral quotes a string the way node-postgres's escapeLiteral does.
+func escapeLiteral(value string) string {
+	hasBackslash := strings.Contains(value, `\`)
+	escaped := strings.ReplaceAll(value, `'`, `''`)
+	if hasBackslash {
+		escaped = strings.ReplaceAll(escaped, `\`, `\\`)
+		return ` E'` + escaped + `'`
+	}
+	return `'` + escaped + `'`
+}
+
+type noCopySource struct{}
+
+func (noCopySource) Read([]byte) (int, error) {
+	return 0, errors.New("No source stream defined")
+}
