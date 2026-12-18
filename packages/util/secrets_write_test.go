@@ -149,7 +149,7 @@ func TestWriteRawSecretsConflictSendsNoWrites(t *testing.T) {
 	for _, c := range cases {
 		fake := &fakeSecretsAPI{}
 		fake.serve(t)
-		_, err := WriteRawSecrets(c.mode, c.args, SECRET_TYPE_SHARED, "dev", "/", "project", identityToken, []string{"team"})
+		_, err := WriteRawSecrets(c.mode, c.args, SECRET_TYPE_SHARED, "dev", "/", "project", identityToken, []string{"team"}, false)
 		var conflict *SecretWriteConflict
 		if !errors.As(err, &conflict) || len(conflict.Keys) != 1 || conflict.Keys[0] != c.want {
 			t.Errorf("mode %d: got %v", c.mode, err)
@@ -173,7 +173,7 @@ func TestWriteRawSecretsWritesWhatItWasAsked(t *testing.T) {
 	for _, c := range cases {
 		fake := &fakeSecretsAPI{}
 		fake.serve(t)
-		if _, err := WriteRawSecrets(c.mode, c.args, SECRET_TYPE_SHARED, "dev", "/", "project", identityToken, []string{"team"}); err != nil {
+		if _, err := WriteRawSecrets(c.mode, c.args, SECRET_TYPE_SHARED, "dev", "/", "project", identityToken, []string{"team"}, false); err != nil {
 			t.Errorf("mode %d: %v", c.mode, err)
 		}
 		if got := strings.Join(fake.writes(), ", "); got != strings.Join(c.want, ", ") {
@@ -188,7 +188,7 @@ func TestWriteRawSecretsKeepsServiceTokenAPIErrors(t *testing.T) {
 	fake := &fakeSecretsAPI{expiredServiceToken: true}
 	fake.serve(t)
 	serviceToken := &models.TokenDetails{Type: SERVICE_TOKEN_IDENTIFIER, Token: "st.id.secret.key"}
-	_, err := WriteRawSecrets(SecretWriteCreateOnly, []string{"NEW=1"}, SECRET_TYPE_SHARED, "dev", "/", "project", serviceToken, nil)
+	_, err := WriteRawSecrets(SecretWriteCreateOnly, []string{"NEW=1"}, SECRET_TYPE_SHARED, "dev", "/", "project", serviceToken, nil, false)
 	var apiErr *api.APIError
 	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized {
 		t.Errorf("got %v", err)
@@ -229,5 +229,116 @@ func TestCollectSecretArgsReturnsFileProblems(t *testing.T) {
 				t.Errorf("mode %d, %s: got %#v (%v)", mode, filepath.Base(c.file), err, err)
 			}
 		}
+	}
+}
+
+// A dry run reads what it needs and reports the same operations as the real write, but sends nothing
+// that creates or changes anything: no secret, and no tag either.
+func TestWriteRawSecretsDryRunReportsTheSameOperationsWithoutWriting(t *testing.T) {
+	cases := []struct {
+		mode SecretWriteMode
+		args []string
+		tags []string
+	}{
+		{SecretWriteCreateOnly, []string{"NEW=1", "OTHER=2"}, nil},
+		{SecretWriteCreateOnly, []string{"NEW=1"}, []string{"team"}},
+		{SecretWriteUpdateOnly, []string{"EXISTING=2"}, nil},
+		{SecretWriteUpdateOnly, []string{"EXISTING=old"}, nil},
+		{SecretWriteUpdateOnly, []string{"EXISTING=old"}, []string{"team"}},
+		{SecretWriteUpsert, []string{"NEW=1", "EXISTING=2"}, []string{"team", "team"}},
+	}
+	for _, c := range cases {
+		real := &fakeSecretsAPI{}
+		real.serve(t)
+		want, err := WriteRawSecrets(c.mode, c.args, SECRET_TYPE_SHARED, "dev", "/", "project", identityToken, c.tags, false)
+		if err != nil {
+			t.Fatalf("mode %d %v: %v", c.mode, c.args, err)
+		}
+
+		dry := &fakeSecretsAPI{}
+		dry.serve(t)
+		got, err := WriteRawSecrets(c.mode, c.args, SECRET_TYPE_SHARED, "dev", "/", "project", identityToken, c.tags, true)
+		if err != nil {
+			t.Fatalf("mode %d %v dry run: %v", c.mode, c.args, err)
+		}
+		if writes := dry.writes(); len(writes) != 0 {
+			t.Errorf("mode %d %v: a dry run sent %v", c.mode, c.args, writes)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("mode %d %v: dry run %v, real %v", c.mode, c.args, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("mode %d %v: dry run reported %+v, the write did %+v", c.mode, c.args, got[i], want[i])
+			}
+		}
+	}
+}
+
+// The checks that make create and update refuse still run in a dry run, so a preview never shows a
+// write that would be refused.
+func TestWriteRawSecretsDryRunKeepsConflicts(t *testing.T) {
+	for mode, args := range map[SecretWriteMode][]string{
+		SecretWriteCreateOnly: {"EXISTING=1"},
+		SecretWriteUpdateOnly: {"MISSING=1"},
+	} {
+		fake := &fakeSecretsAPI{}
+		fake.serve(t)
+		_, err := WriteRawSecrets(mode, args, SECRET_TYPE_SHARED, "dev", "/", "project", identityToken, []string{"team"}, true)
+		var conflict *SecretWriteConflict
+		if !errors.As(err, &conflict) {
+			t.Errorf("mode %d: got %v", mode, err)
+		}
+		if writes := fake.writes(); len(writes) != 0 {
+			t.Errorf("mode %d: sent %v", mode, writes)
+		}
+	}
+}
+
+// A tag that exists keeps its real ID, so a secret that already has it reports no change.
+func TestWriteRawSecretsDryRunUsesExistingTags(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v4/secrets":
+			_, _ = w.Write([]byte(`{"secrets":[{"_id":"s1","id":"s1","secretKey":"EXISTING","secretValue":"old","type":"shared","tags":[{"id":"tag-1","slug":"team"}]}],"imports":[]}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/tags/slug/team"):
+			_, _ = w.Write([]byte(`{"tag":{"id":"tag-1","slug":"team"}}`))
+		default:
+			t.Errorf("a dry run sent %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	t.Cleanup(server.Close)
+	orig := config.INFISICAL_URL
+	config.INFISICAL_URL = server.URL
+	t.Cleanup(func() { config.INFISICAL_URL = orig })
+
+	got, err := WriteRawSecrets(SecretWriteUpdateOnly, []string{"EXISTING=old"}, SECRET_TYPE_SHARED, "dev", "/", "project", identityToken, []string{"team"}, true)
+	if err != nil || len(got) != 1 || got[0].SecretOperation != "SECRET VALUE UNCHANGED" {
+		t.Errorf("got %+v, %v", got, err)
+	}
+}
+
+// A tag lookup that fails for any reason but a missing tag fails the dry run instead of guessing.
+func TestWriteRawSecretsDryRunReportsTagLookupFailures(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v4/secrets" {
+			_, _ = w.Write([]byte(`{"secrets":[],"imports":[]}`))
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"PermissionDenied","message":"no","reqId":"req-test"}`))
+	}))
+	t.Cleanup(server.Close)
+	orig := config.INFISICAL_URL
+	config.INFISICAL_URL = server.URL
+	t.Cleanup(func() { config.INFISICAL_URL = orig })
+
+	_, err := WriteRawSecrets(SecretWriteCreateOnly, []string{"NEW=1"}, SECRET_TYPE_SHARED, "dev", "/", "project", identityToken, []string{"team"}, true)
+	var apiErr *api.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden || !strings.Contains(err.Error(), `"team"`) {
+		t.Errorf("got %v", err)
 	}
 }

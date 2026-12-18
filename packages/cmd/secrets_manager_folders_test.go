@@ -385,3 +385,83 @@ func TestFoldersInAnEnvironmentPendingDeletion(t *testing.T) {
 		}
 	}
 }
+
+// A dry run runs every check the real command does, prints what it would do in the same shape, and
+// sends no write. A dry-run delete doesn't ask, since it deletes nothing.
+func TestFoldersDryRunSendsNoWrites(t *testing.T) {
+	scope := []string{"--path", "/backend", "--projectId", testProjectID, "--dry-run", "-o", "json"}
+	cases := []struct {
+		args   []string
+		name   string
+		effect string
+	}{
+		{[]string{"create", "billing", "--description", "Invoices"}, "billing", "created"},
+		{[]string{"update", "api", "--name", "public-api"}, "public-api", "changed"},
+		{[]string{"update", "api", "--description", ""}, "api", "changed"},
+		{[]string{"delete", "api"}, "api", "deleted"},
+	}
+	for _, c := range cases {
+		fake := &fakeFoldersAPI{}
+		stderr, stdout, exited := runFolders(t, fake, append(c.args, scope...)...)
+		var folder folderOutput
+		if exited || json.Unmarshal([]byte(stdout), &folder) != nil || folder.Name != c.name || folder.Path != "/backend/"+c.name {
+			t.Errorf("%v: exited=%v stdout=%s stderr=%s", c.args, exited, stdout, stderr)
+		}
+		if writes := fake.writes(); len(writes) != 0 {
+			t.Errorf("%v: a dry run sent %v", c.args, writes)
+		}
+		if !strings.Contains(stderr, "Dry run: nothing was "+c.effect) {
+			t.Errorf("%v: no notice: %s", c.args, stderr)
+		}
+	}
+
+	fake := &fakeFoldersAPI{}
+	_, stdout, _ := runFolders(t, fake, "update", "api", "--name", "public-api", "--path", "/backend", "--projectId", testProjectID, "--dry-run", "-o", "json")
+	var folder folderOutput
+	_ = json.Unmarshal([]byte(stdout), &folder)
+	if folder.ID != testFolderID || folder.Description != "Public API" {
+		t.Errorf("an update preview keeps what it doesn't change: %s", stdout)
+	}
+}
+
+// The checks the real command makes still fail a dry run, before anything is sent.
+func TestFoldersDryRunKeepsTheChecks(t *testing.T) {
+	scope := []string{"--path", "/backend", "--projectId", testProjectID, "--dry-run", "-o", "json"}
+	cases := []struct {
+		args []string
+		code string
+	}{
+		{[]string{"create", "api"}, errCodeFolderExists},
+		{[]string{"update", "missing", "--name", "x"}, errCodeFolderNotFound},
+		{[]string{"update", "api", "--name", "jobs"}, errCodeFolderExists},
+		{[]string{"update", "api"}, errCodeNothingToUpdate},
+		{[]string{"delete", "missing"}, errCodeFolderNotFound},
+	}
+	for _, c := range cases {
+		fake := &fakeFoldersAPI{}
+		stderr, stdout, exited := runFolders(t, fake, append(c.args, scope...)...)
+		if !exited || errorCode(t, stderr) != c.code || stdout != "" || len(fake.writes()) != 0 {
+			t.Errorf("%v: exited=%v stdout=%q writes=%v stderr=%s", c.args, exited, stdout, fake.writes(), stderr)
+		}
+	}
+
+	fake := &fakeFoldersAPI{}
+	fake.serve(t)
+	setup := func() { t.Setenv(util.INFISICAL_PROJECT_ID_NAME, testProjectID) }
+	stderr, _, exited := runUnderSecretsManagerAfter(t, setup, buildFoldersCmd, "folders", "delete", "api", "--path", "/backend", "--dry-run", "-o", "json")
+	if !exited || errorCode(t, stderr) != errCodeProjectRequired {
+		t.Errorf("a dry-run delete still never falls back to INFISICAL_PROJECT_ID: exited=%v stderr=%s", exited, stderr)
+	}
+}
+
+func TestFoldersDeleteDryRunTextNamesEverythingInside(t *testing.T) {
+	fake := &fakeFoldersAPI{}
+	var calls *int
+	fake.serve(t)
+	setup := func() { calls = fakeTerminal(t, true, "api", nil) }
+	stderr, _, exited := runUnderSecretsManagerAfter(t, setup, buildFoldersCmd, "folders", "delete", "api", "--path", "/backend", "--projectId", testProjectID, "--dry-run")
+	want := `Would delete folder /backend/api in the dev environment of project "payments-api", with every secret, dynamic secret and folder inside it.`
+	if exited || *calls != 0 || !strings.Contains(stderr, want) || len(fake.writes()) != 0 {
+		t.Errorf("exited=%v prompts=%d writes=%v stderr=%s", exited, *calls, fake.writes(), stderr)
+	}
+}
