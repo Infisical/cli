@@ -54,7 +54,19 @@ type statementResult struct {
 	columns  []column
 	rows     []json.RawMessage
 	returned *int64
+	// The response held rows past the query's rowLimit, which were read and let go
+	rowsDropped bool
 }
+
+// rowLimit bounds the rows a query keeps while its response arrives, where zero keeps them all. The gateway sends
+// up to 10,000 rows, far more than a browser is shown, and holding every one could take the worker past its memory
+// limit.
+type rowLimit struct {
+	rows  int
+	bytes int
+}
+
+var errUnreadableQueryResponse = errors.New("the gateway returned an unreadable query response")
 
 // restClient speaks to the gateway's Snowflake proxy the REST API the Node driver spoke. Each Dial is a new proxy,
 // which logs in to Snowflake again, so a client holds exactly one connection and never opens another: a lost
@@ -173,9 +185,13 @@ type binding struct {
 	Value string `json:"value"`
 }
 
-// query runs one statement. The proxy runs it upstream on the session it already opened, so the binds and the
-// statement text are all that is sent.
 func (c *restClient) query(ctx context.Context, sql string, binds ...string) (*statementResult, error) {
+	return c.queryWithin(ctx, rowLimit{}, sql, binds...)
+}
+
+// queryWithin runs one statement, keeping the rows limit allows. The proxy runs it upstream on the session it
+// already opened, so the binds and the statement text are all that is sent.
+func (c *restClient) queryWithin(ctx context.Context, limit rowLimit, sql string, binds ...string) (*statementResult, error) {
 	// The platform refused file transfers before the driver saw them, and this client cannot perform one anyway
 	if isFileTransferStatement(sql) {
 		return nil, &sfError{message: fileTransferRefusal}
@@ -203,22 +219,125 @@ func (c *restClient) query(ctx context.Context, sql string, binds ...string) (*s
 	queryCtx, cancel := context.WithTimeout(ctx, statementTimeout)
 	defer cancel()
 
-	env, err := c.post(queryCtx, "/queries/v1/query-request", url.Values{"requestId": {requestID}}, body)
+	resp, err := c.send(queryCtx, "/queries/v1/query-request", url.Values{"requestId": {requestID}}, body)
 	if err != nil {
 		return nil, err
 	}
+	defer drain(resp)
+	return readQueryResponse(queryCtx, resp.Body, limit)
+}
 
-	var data struct {
-		RowType  []column          `json:"rowtype"`
-		RowSet   []json.RawMessage `json:"rowset"`
-		Returned *int64            `json:"returned"`
+// readQueryResponse reads a query's response as it arrives, so rows past limit are never all held at once.
+func readQueryResponse(ctx context.Context, body io.Reader, limit rowLimit) (*statementResult, error) {
+	dec := json.NewDecoder(body)
+	var env envelope
+	result := &statementResult{}
+	rows := &rowSink{limit: limit}
+	sqlState := ""
+
+	err := readObject(dec, func(key string) error {
+		switch key {
+		case "data":
+			return readObject(dec, func(key string) error {
+				switch key {
+				case "rowtype":
+					return dec.Decode(&result.columns)
+				case "rowset":
+					return readArray(dec, func() error { return dec.Decode(rows) })
+				case "returned":
+					return dec.Decode(&result.returned)
+				case "sqlState":
+					return dec.Decode(&sqlState)
+				}
+				return skipValue(dec)
+			})
+		case "success":
+			return dec.Decode(&env.Success)
+		case "message":
+			return dec.Decode(&env.Message)
+		case "code":
+			return dec.Decode(&env.Code)
+		}
+		return skipValue(dec)
+	})
+	if err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) || errors.Is(err, errUnreadableQueryResponse) {
+			return nil, errUnreadableQueryResponse
+		}
+		return nil, lostResponse(ctx, err)
 	}
-	if len(env.Data) > 0 && string(env.Data) != "null" {
-		if err := json.Unmarshal(env.Data, &data); err != nil {
-			return nil, errors.New("the gateway returned an unreadable query response")
+	if !env.Success {
+		return nil, env.failure(sqlState)
+	}
+	result.rows, result.rowsDropped = rows.kept, rows.dropped
+	return result, nil
+}
+
+// rowSink keeps a rowset's rows while they fit its limit. It copies only the rows it keeps, so reading past the
+// rest allocates nothing.
+type rowSink struct {
+	limit   rowLimit
+	kept    []json.RawMessage
+	held    int
+	dropped bool
+}
+
+func (s *rowSink) UnmarshalJSON(row []byte) error {
+	full := (s.limit.rows > 0 && len(s.kept) >= s.limit.rows) || (s.limit.bytes > 0 && s.held+len(row) > s.limit.bytes)
+	if s.dropped || full {
+		s.dropped = true
+		return nil
+	}
+	s.held += len(row)
+	s.kept = append(s.kept, append(json.RawMessage(nil), row...))
+	return nil
+}
+
+// readObject reads the object dec is at, calling field to read the value of each key. A null reads as no keys.
+func readObject(dec *json.Decoder, field func(key string) error) error {
+	start, err := dec.Token()
+	if err != nil || start == nil {
+		return err
+	}
+	if start != json.Delim('{') {
+		return errUnreadableQueryResponse
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		name, _ := key.(string)
+		if err := field(name); err != nil {
+			return err
 		}
 	}
-	return &statementResult{columns: data.RowType, rows: data.RowSet, returned: data.Returned}, nil
+	_, err = dec.Token()
+	return err
+}
+
+// readArray reads the array dec is at, calling element to read each of its values. A null reads as empty.
+func readArray(dec *json.Decoder, element func() error) error {
+	start, err := dec.Token()
+	if err != nil || start == nil {
+		return err
+	}
+	if start != json.Delim('[') {
+		return errUnreadableQueryResponse
+	}
+	for dec.More() {
+		if err := element(); err != nil {
+			return err
+		}
+	}
+	_, err = dec.Token()
+	return err
+}
+
+func skipValue(dec *json.Decoder) error {
+	var skipped json.RawMessage
+	return dec.Decode(&skipped)
 }
 
 // cancel asks the proxy to abort the running statement. The tab's own connection is busy with that statement, so
@@ -255,6 +374,28 @@ func (c *restClient) close() {
 }
 
 func (c *restClient) post(ctx context.Context, path string, params url.Values, body any) (*envelope, error) {
+	resp, err := c.send(ctx, path, params, body)
+	if err != nil {
+		return nil, err
+	}
+	defer drain(resp)
+
+	var env envelope
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		return nil, lostResponse(ctx, err)
+	}
+	if !env.Success {
+		var detail struct {
+			SQLState string `json:"sqlState"`
+		}
+		_ = json.Unmarshal(env.Data, &detail)
+		return nil, env.failure(detail.SQLState)
+	}
+	return &env, nil
+}
+
+// send posts body to the proxy. The caller reads the response and hands it to drain.
+func (c *restClient) send(ctx context.Context, path string, params url.Values, body any) (*http.Response, error) {
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -281,33 +422,29 @@ func (c *restClient) post(ctx context.Context, path string, params url.Values, b
 	if err != nil {
 		return nil, &networkError{cause: err}
 	}
-	// Draining the body is what lets the one connection carry the next request
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-	}()
+	return resp, nil
+}
 
-	var env envelope
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
-		if ctx.Err() != nil {
-			return nil, &networkError{cause: ctx.Err()}
-		}
-		return nil, &networkError{cause: err}
+// drain reads the rest of a response, which is what lets the one connection carry the next request.
+func drain(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+}
+
+func lostResponse(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return &networkError{cause: ctx.Err()}
 	}
-	if !env.Success {
-		failure := &sfError{}
-		if env.Message != nil {
-			failure.message = *env.Message
-		}
-		if env.Code != nil {
-			failure.code = *env.Code
-		}
-		var detail struct {
-			SQLState string `json:"sqlState"`
-		}
-		_ = json.Unmarshal(env.Data, &detail)
-		failure.sqlState = detail.SQLState
-		return nil, failure
+	return &networkError{cause: err}
+}
+
+func (e *envelope) failure(sqlState string) *sfError {
+	failure := &sfError{sqlState: sqlState}
+	if e.Message != nil {
+		failure.message = *e.Message
 	}
-	return &env, nil
+	if e.Code != nil {
+		failure.code = *e.Code
+	}
+	return failure
 }

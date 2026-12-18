@@ -234,8 +234,10 @@ func (c *connection) Query(ctx context.Context, sql string) (*webaccess.QueryRes
 	started := time.Now()
 	result := &webaccess.QueryResult{Rows: []*webaccess.Row{}, Fields: []webaccess.Field{}}
 
+	// Raw rows can run larger than the rows a browser is sent, such as escaped text or long numbers
+	limit := rowLimit{rows: webaccess.MaxRows, bytes: 2 * webaccess.MaxResultBytes}
 	for _, statement := range splitStatements(sql) {
-		executed, err := c.client.query(ctx, statement)
+		executed, err := c.client.queryWithin(ctx, limit, statement)
 		if err != nil {
 			return nil, c.failure(ctx, err)
 		}
@@ -318,5 +320,5 @@ func (vc valueConverter) readRows(result *statementResult, maxRows, maxBytes int
 		}
 		rows = append(rows, row)
 	}
-	return rows, false, nil
+	return rows, result.rowsDropped, nil
 }
