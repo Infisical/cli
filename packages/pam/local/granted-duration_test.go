@@ -46,6 +46,8 @@ func TestGrantedDuration(t *testing.T) {
 		{"capped by under a minute", api.PAMAccessResponse{GatewayClientCertificate: skewed(time.Minute)}, 90 * time.Second, issued, time.Minute},
 		{"client clock 3m fast", api.PAMAccessResponse{GatewayClientCertificate: skewed(time.Hour)}, time.Hour, issued.Add(3 * time.Minute), time.Hour},
 		{"client clock 10m slow", api.PAMAccessResponse{GatewayClientCertificate: skewed(time.Hour)}, 12 * time.Hour, issued.Add(-10 * time.Minute), time.Hour},
+		{"client clock 2m slow, server time known", api.PAMAccessResponse{GatewayClientCertificate: skewed(time.Hour), ServerTime: issued}, 12 * time.Hour, issued.Add(-2 * time.Minute), time.Hour},
+		{"server before skewed certificates, server time known", api.PAMAccessResponse{GatewayClientCertificate: unskewed(time.Hour), ServerTime: issued}, 12 * time.Hour, issued.Add(-2 * time.Minute), time.Hour},
 		{"server before skewed certificates, full grant", api.PAMAccessResponse{GatewayClientCertificate: unskewed(time.Hour)}, time.Hour, issued.Add(2 * time.Second), time.Hour},
 		{"server before skewed certificates, capped", api.PAMAccessResponse{GatewayClientCertificate: unskewed(time.Hour)}, 12 * time.Hour, issued.Add(2 * time.Second), time.Hour},
 		{"relay certificate only", api.PAMAccessResponse{RelayClientCertificate: skewed(30 * time.Minute)}, 2 * time.Hour, issued, 30 * time.Minute},

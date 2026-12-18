@@ -35,9 +35,12 @@ func sessionCertLifetime(response *api.PAMAccessResponse, now time.Time) (time.D
 			continue
 		}
 		lifetime := notAfter.Sub(notBefore)
-		// A skewed certificate starts minutes before it was issued; an older server's starts at issue.
-		// One that starts minutes in the future only means the client's clock is behind.
-		if age := now.Sub(notBefore); age > sessionCertClockSkew/2 || age < -sessionCertClockSkew/2 {
+		// The server's clock tells a padded certificate from an older server's unpadded one; the client's may be off.
+		issuedAt := now
+		if !response.ServerTime.IsZero() {
+			issuedAt = response.ServerTime
+		}
+		if age := issuedAt.Sub(notBefore); age > sessionCertClockSkew/2 || age < -sessionCertClockSkew/2 {
 			lifetime -= 2 * sessionCertClockSkew
 		}
 		return lifetime, true

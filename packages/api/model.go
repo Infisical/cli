@@ -1035,6 +1035,8 @@ type PAMAccessRequest struct {
 }
 
 type PAMAccessResponse struct {
+	// From the response Date header; zero when the server sent none.
+	ServerTime                    time.Time         `json:"-"`
 	SessionId                     string            `json:"sessionId"`
 	AccountType                   string            `json:"accountType"`
 	ResourceType                  string            `json:"resourceType"`
