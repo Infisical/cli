@@ -131,13 +131,15 @@ func resolveDomain(cmd *cobra.Command, flagValue string) (string, error) {
 	// repo, so they skip it. The domain comes from the flag, the variables, or the logged-in profile, which is returned
 	// here so paths that never load the login (proxy tokens, client secrets) use it too. A file that names another instance stops the command instead, so a user who relied on it is not
 	// sent to the profile's instance without knowing.
-	if isAgentVaultCommand(cmd) {
+	// KMS key and project commands do the same: encrypt and sign send plaintext, and every one sends the token. kms kmip is left out,
+	// as it must behave like the hidden top-level kmip that installed systemd units run.
+	if product, skipsRepoFile := repoFileDomainSkippedBy(cmd); skipsRepoFile {
 		effectiveDomain := util.ActiveProfileDomain()
 		if effectiveDomain == "" {
 			effectiveDomain = flagValue
 		}
 		if domain != "" && valid && util.AppendAPIEndpoint(effectiveDomain) != util.AppendAPIEndpoint(domain) && !agentVaultRunNeverContactsInfisical(cmd) {
-			return "", fmt.Errorf(".infisical.yaml names a server that Agent Vault commands don't read. Pass --domain <domain> or set INFISICAL_DOMAIN.")
+			return "", fmt.Errorf(".infisical.yaml names a server that %s commands don't read. Pass --domain <domain> or set INFISICAL_DOMAIN.", product)
 		}
 		return effectiveDomain, nil
 	}
@@ -179,6 +181,23 @@ func agentVaultRunNeverContactsInfisical(cmd *cobra.Command) bool {
 }
 
 func isAgentVaultCommand(cmd *cobra.Command) bool { return isUnder(cmd, agentVaultCmd) }
+
+// repoFileDomainSkippedBy reports whether cmd never reads the domain in .infisical.yaml, and the product
+// its error names.
+func repoFileDomainSkippedBy(cmd *cobra.Command) (string, bool) {
+	if isAgentVaultCommand(cmd) {
+		return "Agent Vault", true
+	}
+	if isUnder(cmd, kmsCmd) {
+		for current := cmd; current != kmsCmd; current = current.Parent() {
+			if current.Name() == "kmip" {
+				return "", false
+			}
+		}
+		return "KMS", true
+	}
+	return "", false
+}
 
 func isUnder(cmd, parent *cobra.Command) bool {
 	for current := cmd; current != nil; current = current.Parent() {

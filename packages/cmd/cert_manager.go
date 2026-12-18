@@ -876,13 +876,17 @@ func quotedPath(path string) string {
 	return strconv.Quote(path)
 }
 
-// exitCertError is exitWithError for the cert-manager commands: the commands an error suggests repeat
-// the instance flags, so they reach the same Infisical as the command that failed.
 func exitCertError(cmd *cobra.Command, err error, messages ...string) {
+	exitWithInstanceError(cmd, certManagerPrefix, err, messages...)
+}
+
+// exitWithInstanceError is exitWithError for a product's commands: the commands under prefix that an
+// error suggests repeat the instance flags, so they reach the same Infisical as the command that failed.
+func exitWithInstanceError(cmd *cobra.Command, prefix string, err error, messages ...string) {
 	var cliErr *util.CLIError
 	if instance := instanceFlags(cmd); instance != "" && errors.As(err, &cliErr) {
 		for i, next := range cliErr.Next {
-			if strings.HasPrefix(next.Command, certManagerPrefix) && !strings.Contains(next.Command, instance) {
+			if strings.HasPrefix(next.Command, prefix) && !strings.Contains(next.Command, instance) {
 				cliErr.Next[i].Command += instance
 			}
 		}
