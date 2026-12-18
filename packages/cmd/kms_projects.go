@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/api"
@@ -56,6 +57,10 @@ infisical kms projects get payments -o json`,
 	return projectsCmd
 }
 
+// A slug goes into the request URL, which a connection error repeats, so anything else (a pasted
+// token) is refused before it's sent.
+var kmsProjectSlug = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
+
 func runKmsProjectsGet(cmd *cobra.Command, args []string) {
 	outputFormat := projectsOutputFormat(cmd)
 	client := secretsManagerHTTPClient(cmd, "use KMS projects")
@@ -85,6 +90,8 @@ func runKmsProjectsGet(cmd *cobra.Command, args []string) {
 	var err error
 	if id, ok := pkiID(slugOrID); ok {
 		project, err = api.CallGetProject(client, id)
+	} else if !kmsProjectSlug.MatchString(slugOrID) {
+		exitKmsError(cmd, errKmsProjectNotFound(slugOrID, nil))
 	} else {
 		var settings api.ProjectSettings
 		settings, err = api.CallGetProjectBySlug(client, slugOrID)

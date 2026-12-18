@@ -41,6 +41,7 @@ func kmsConstructedErrors() []*util.CLIError {
 		errKmsSignatureInvalid("signature", "payments"),
 		errKmsInvalidKey("Not A Key"),
 		errKmsDataTooLarge(),
+		errKmsCiphertextTooLarge(),
 		errKmsSignDataTooLarge("ECDSA_SHA_256", "sign"),
 		errKmsSignDataTooLarge("ECDSA_SHA_256", "verify"),
 		errKmsSignDataTooLarge("RSASSA_PKCS1_V1_5_SHA_512", "sign"),
@@ -327,6 +328,8 @@ func TestKmsDataChecksHappenBeforeAnythingIsSent(t *testing.T) {
 		{"encrypt over 1 MB", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--file", "big"}, "over 1 MB"},
 		{"sign over 1 MB", kmsUsageSignVerify, []string{"sign", testKmsKeyID, "--signing-algorithm", "ECDSA_SHA_256", "--file", "big"}, "--digest"},
 		{"Ed25519 over 1 MB", kmsUsageSignVerify, []string{"sign", testKmsKeyID, "--signing-algorithm", "ED25519", "--file", "big"}, "ED25519 can't work on a hash"},
+		{"decrypt over 2 MB", kmsUsageEncryptDecrypt, []string{"decrypt", testKmsKeyID, "--file", "huge"}, "over 2 MB"},
+		{"broken link with --force", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--file", "small", "--output-file", "dangling", "--force"}, "--output-file"},
 		{"directory with --force", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--file", "small", "--output-file", "outdir", "--force"}, "isn't a regular file"},
 		{"digest with Ed25519", kmsUsageSignVerify, []string{"sign", testKmsKeyID, "--signing-algorithm", "ED25519", "--digest", "--file", "small"}, "--digest"},
 		{"digest with PSS", kmsUsageSignVerify, []string{"verify", testKmsKeyID, "--signing-algorithm", "RSASSA_PSS_SHA_256", "--digest", "--signature", "c2ln", "--file", "small"}, "--digest"},
@@ -334,14 +337,20 @@ func TestKmsDataChecksHappenBeforeAnythingIsSent(t *testing.T) {
 		{"wrong key usage", kmsUsageSignVerify, []string{"encrypt", "payments", "--project-id", testKmsProjectID, "--file", "small"}, "is for sign-verify, so it can't encrypt"},
 	} {
 		fake := &fakeKmsAPI{usage: tc.usage}
+		var linkErr error
 		stderr, _, exited := runKmsKeys(t, fake, func() {
 			writeTestFile(t, "big", big)
 			writeTestFile(t, "small", []byte("data"))
 			_ = os.Mkdir("outdir", 0755)
+			writeTestFile(t, "huge", bytes.Repeat([]byte("a"), kmsMaxCiphertextBytes+1))
+			linkErr = os.Symlink("missing-target", "dangling")
 			if tc.name == "no data on a terminal" {
 				fakeTerminal(t, true, "", errors.New("must not prompt"))
 			}
 		}, kmsJSONArgs(tc.args)...)
+		if linkErr != nil && tc.name == "broken link with --force" {
+			continue
+		}
 		local := tc.name != "wrong key usage"
 		if !exited || !strings.Contains(stderr, tc.want) || fake.sentData() || local && len(fake.requests) != 0 {
 			t.Errorf("%s: exited=%v requests=%v stderr=%s", tc.name, exited, fake.requests, stderr)
@@ -401,6 +410,62 @@ func TestKmsProjectsGetRefusesAnotherProductsProject(t *testing.T) {
 	stderr, _, exited := runUnderSecretsManager(t, buildKmsProjectsCmd, "projects", "get", testKmsProjectID, "-o", "json")
 	if !exited || errorCode(t, stderr) != errCodeProjectTypeNotSupported || !strings.Contains(stderr, "infisical kms projects get") {
 		t.Errorf("exited=%v stderr=%s", exited, stderr)
+	}
+}
+
+func TestKmsProjectsGetAndCreate(t *testing.T) {
+	var requests []string
+	var created map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		w.Header().Set("Content-Type", "application/json")
+		project := `{"id":"` + testKmsProjectID + `","name":"payments","slug":"payments-x1","type":"kms"}`
+		switch {
+		case r.Method == "POST":
+			_ = json.NewDecoder(r.Body).Decode(&created)
+			_, _ = io.WriteString(w, `{"project":`+project+`}`)
+		case r.URL.Path == "/api/v1/projects":
+			_, _ = io.WriteString(w, `{"projects":[`+project+`]}`)
+		case strings.HasPrefix(r.URL.Path, "/api/v1/projects/slug/"):
+			_, _ = io.WriteString(w, project)
+		default:
+			_, _ = io.WriteString(w, `{"project":`+project+`}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	withMockInfisicalURL(t, server.URL+"/api")
+
+	for _, tc := range []struct {
+		args    []string
+		request string
+	}{
+		{[]string{"get"}, "GET /api/v1/projects?type=kms"},
+		{[]string{"get", "payments-x1"}, "GET /api/v1/projects/slug/payments-x1"},
+		{[]string{"get", testKmsProjectID}, "GET /api/v1/projects/" + testKmsProjectID},
+		{[]string{"create", "payments"}, "POST /api/v1/projects"},
+	} {
+		requests, created = nil, nil
+		_, stdout, exited := runUnderSecretsManager(t, buildKmsProjectsCmd, append(append([]string{"projects"}, tc.args...), "-o", "json")...)
+		if exited || !strings.Contains(stdout, testKmsProjectID) || len(requests) != 1 || requests[0] != tc.request {
+			t.Errorf("%v: exited=%v requests=%v stdout=%s", tc.args, exited, requests, stdout)
+		}
+	}
+	if created["projectName"] != "payments" || created["type"] != "kms" {
+		t.Errorf("create body: %v", created)
+	}
+}
+
+// A slug goes into the request URL, and a connection error repeats the URL, so a pasted token never
+// gets that far.
+func TestKmsProjectsGetRefusesAnArgumentThatIsNotASlug(t *testing.T) {
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests++ }))
+	t.Cleanup(server.Close)
+	withMockInfisicalURL(t, server.URL+"/api")
+	token := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl"
+	stderr, _, exited := runUnderSecretsManager(t, buildKmsProjectsCmd, "projects", "get", token, "-o", "json")
+	if !exited || errorCode(t, stderr) != errCodeProjectNotFound || strings.Contains(stderr, token) || requests != 0 {
+		t.Errorf("exited=%v requests=%d stderr=%s", exited, requests, stderr)
 	}
 }
 

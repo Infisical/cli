@@ -209,6 +209,9 @@ func checkKmsOutputFile(cmd *cobra.Command, flag, path string) error {
 	if force, _ := cmd.Flags().GetBool("force"); !force {
 		return errOutputFileExists(flag, path)
 	}
+	if _, err := forcedTarget(path); err != nil {
+		return errInvalidFlag(flag, fmt.Sprintf("%s can't be written: %s", quotedPath(path), util.SanitizeDisplay(pathErrorReason(err))))
+	}
 	if info, err := os.Stat(resolved); err == nil && !info.Mode().IsRegular() {
 		return errInvalidFlag(flag, fmt.Sprintf("%s isn't a regular file: pass the path of a file to write", quotedPath(path)))
 	}

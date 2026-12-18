@@ -19,6 +19,10 @@ import (
 // kmsMaxPayloadBytes is the API's limit on the data one request takes (MAX_KMS_PAYLOAD_BYTES).
 const kmsMaxPayloadBytes = 1024 * 1024
 
+// kmsMaxCiphertextBytes is over the base64 of the largest payload plus its envelope, so a real
+// ciphertext always fits, and an endless pipe to decrypt doesn't grow memory without end.
+const kmsMaxCiphertextBytes = 2 * 1024 * 1024
+
 var kmsSigningAlgorithms = []string{
 	"RSASSA_PSS_SHA_256", "RSASSA_PSS_SHA_384", "RSASSA_PSS_SHA_512",
 	"RSASSA_PKCS1_V1_5_SHA_256", "RSASSA_PKCS1_V1_5_SHA_384", "RSASSA_PKCS1_V1_5_SHA_512",
@@ -223,17 +227,19 @@ func readKmsInput(cmd *cobra.Command, limit int64, tooLarge func() *util.CLIErro
 	default:
 		reader = os.Stdin
 	}
-	if limit > 0 {
-		reader = io.LimitReader(reader, limit+1)
-	}
-	data, err := io.ReadAll(reader)
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
 	if err != nil {
 		exitKmsError(cmd, fmt.Errorf("unable to read the data: %w", err))
 	}
-	if limit > 0 && int64(len(data)) > limit {
+	if int64(len(data)) > limit {
 		exitKmsError(cmd, tooLarge())
 	}
 	return data
+}
+
+func errKmsCiphertextTooLarge() *util.CLIError {
+	return &util.CLIError{Code: errCodeInvalidFlagValue,
+		Message: "The ciphertext is over 2 MB, more than a KMS key ever returns. Nothing was sent."}
 }
 
 func errKmsDataTooLarge() *util.CLIError {
@@ -319,7 +325,7 @@ func runKmsEncrypt(cmd *cobra.Command, args []string) {
 func runKmsDecrypt(cmd *cobra.Command, args []string) {
 	outputFormat := kmsOutputFormat(cmd)
 	outputFile := kmsOutputFile(cmd, outputFormat)
-	ciphertext := strings.TrimSpace(string(readKmsInput(cmd, 0, nil)))
+	ciphertext := strings.TrimSpace(string(readKmsInput(cmd, kmsMaxCiphertextBytes, errKmsCiphertextTooLarge)))
 	if ciphertext == "" {
 		exitKmsError(cmd, &util.CLIError{Code: errCodeInvalidFlagValue,
 			Message: "The ciphertext is empty: pass the base64 text that encrypt printed. Nothing was sent."})
