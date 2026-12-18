@@ -13,13 +13,13 @@ import (
 	"github.com/Infisical/infisical-merge/packages/api"
 )
 
-func certExpiringAt(t *testing.T, notAfter time.Time) string {
+func certValidFor(t *testing.T, notBefore, notAfter time.Time) string {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: notAfter.Add(-24 * time.Hour), NotAfter: notAfter}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: notBefore, NotAfter: notAfter}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
@@ -28,28 +28,36 @@ func certExpiringAt(t *testing.T, notAfter time.Time) string {
 }
 
 func TestGrantedDuration(t *testing.T) {
-	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC).Truncate(time.Second)
-	certFor := func(d time.Duration) string { return certExpiringAt(t, now.Add(d+sessionCertClockSkew)) }
+	issued := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	skewed := func(d time.Duration) string {
+		return certValidFor(t, issued.Add(-sessionCertClockSkew), issued.Add(d+sessionCertClockSkew))
+	}
+	unskewed := func(d time.Duration) string { return certValidFor(t, issued, issued.Add(d)) }
 
 	cases := []struct {
 		name      string
 		response  api.PAMAccessResponse
-		requested string
-		want      string
+		requested time.Duration
+		clientNow time.Time
+		want      time.Duration
 	}{
-		{"capped by the server", api.PAMAccessResponse{GatewayClientCertificate: certFor(time.Hour)}, "12h", "1h0m0s"},
-		{"granted in full", api.PAMAccessResponse{GatewayClientCertificate: certFor(12 * time.Hour)}, "12h", "12h"},
-		{"capped by under a minute", api.PAMAccessResponse{GatewayClientCertificate: certFor(time.Minute)}, "90s", "1m0s"},
-		{"issued a few seconds ago", api.PAMAccessResponse{GatewayClientCertificate: certFor(time.Hour - 5*time.Second)}, "1h", "1h"},
-		{"relay certificate only", api.PAMAccessResponse{RelayClientCertificate: certFor(30 * time.Minute)}, "2h", "30m0s"},
-		{"no certificate", api.PAMAccessResponse{}, "12h", "12h"},
-		{"unreadable certificate", api.PAMAccessResponse{GatewayClientCertificate: "not a cert"}, "12h", "12h"},
+		{"capped by the server", api.PAMAccessResponse{GatewayClientCertificate: skewed(time.Hour)}, 12 * time.Hour, issued, time.Hour},
+		{"granted in full", api.PAMAccessResponse{GatewayClientCertificate: skewed(12 * time.Hour)}, 12 * time.Hour, issued, 12 * time.Hour},
+		{"capped by under a minute", api.PAMAccessResponse{GatewayClientCertificate: skewed(time.Minute)}, 90 * time.Second, issued, time.Minute},
+		{"client clock 3m fast", api.PAMAccessResponse{GatewayClientCertificate: skewed(time.Hour)}, time.Hour, issued.Add(3 * time.Minute), time.Hour},
+		{"client clock 10m slow", api.PAMAccessResponse{GatewayClientCertificate: skewed(time.Hour)}, 12 * time.Hour, issued.Add(-10 * time.Minute), time.Hour},
+		{"server before skewed certificates, full grant", api.PAMAccessResponse{GatewayClientCertificate: unskewed(time.Hour)}, time.Hour, issued.Add(2 * time.Second), time.Hour},
+		{"server before skewed certificates, capped", api.PAMAccessResponse{GatewayClientCertificate: unskewed(time.Hour)}, 12 * time.Hour, issued.Add(2 * time.Second), time.Hour},
+		{"relay certificate only", api.PAMAccessResponse{RelayClientCertificate: skewed(30 * time.Minute)}, 2 * time.Hour, issued, 30 * time.Minute},
+		{"gateway certificate wins over relay", api.PAMAccessResponse{GatewayClientCertificate: skewed(10 * time.Minute), RelayClientCertificate: skewed(30 * time.Minute)}, 2 * time.Hour, issued, 10 * time.Minute},
+		{"no certificate", api.PAMAccessResponse{}, 12 * time.Hour, issued, 12 * time.Hour},
+		{"unreadable certificate", api.PAMAccessResponse{GatewayClientCertificate: "not a cert"}, 12 * time.Hour, issued, 12 * time.Hour},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := grantedDuration(&tc.response, tc.requested, now); got != tc.want {
-				t.Fatalf("grantedDuration() = %q, want %q", got, tc.want)
+			if got := GrantedDuration(&tc.response, tc.requested, tc.clientNow); got != tc.want {
+				t.Fatalf("GrantedDuration() = %s, want %s", got, tc.want)
 			}
 		})
 	}

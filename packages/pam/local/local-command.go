@@ -336,15 +336,20 @@ func capToCertificateExpiry(certPEM string, expiry time.Time) time.Time {
 }
 
 func certificateNotAfter(certPEM string) (time.Time, bool) {
+	_, notAfter, ok := certificateValidity(certPEM)
+	return notAfter, ok
+}
+
+func certificateValidity(certPEM string) (notBefore, notAfter time.Time, ok bool) {
 	block, _ := pem.Decode([]byte(certPEM))
 	if block == nil {
-		return time.Time{}, false
+		return time.Time{}, time.Time{}, false
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
 	if err != nil {
-		return time.Time{}, false
+		return time.Time{}, time.Time{}, false
 	}
-	return cert.NotAfter, true
+	return cert.NotBefore, cert.NotAfter, true
 }
 
 func runLocalChild(command []string, env []string, expiry time.Time, interrupts *interruptWatch) (int, error) {

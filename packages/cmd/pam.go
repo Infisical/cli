@@ -192,7 +192,7 @@ func runPAMAccess(cmd *cobra.Command, args []string) {
 		}
 
 		started := time.Now()
-		exitCode, err := pam.RunLocalCommand(httpClient, response, duration, port, command)
+		exitCode, err := pam.RunLocalCommand(httpClient, response, pam.GrantedDuration(response, duration, time.Now()), port, command)
 		stopAuth()
 		if errors.Is(err, pam.ErrSessionExpired) || errors.Is(err, pam.ErrCredentialsExpired) {
 			exitWithError(cmd, errPAMSessionExpired(invocation, time.Since(started).Round(time.Second), errors.Is(err, pam.ErrCredentialsExpired)))

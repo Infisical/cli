@@ -7,40 +7,40 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-// The server adds this to a session certificate's NotAfter for clock skew.
+// Since v0.163.0 the server widens session certificates by this much on each end for clock skew.
 const sessionCertClockSkew = 2 * time.Minute
 
-// Absorbs the time between the server issuing the certificate and the CLI reading it.
+// Absorbs rounding, and how long the request took against a skewed certificate's start.
 const grantedDurationTolerance = 15 * time.Second
 
-// grantedDuration returns how long the session the server created will actually last. The server
+// GrantedDuration returns how long the session the server created will actually last. The server
 // silently caps the requested duration (max session duration policy, approval grant), and the
-// response carries the cap only as the lifetime of the session certificates.
-func grantedDuration(response *api.PAMAccessResponse, requested string, now time.Time) string {
-	requestedDuration, err := time.ParseDuration(requested)
-	if err != nil {
+// response carries the cap only as the lifetime of the session certificates. The lifetime is read
+// from the certificate itself, so neither clock's offset changes it.
+func GrantedDuration(response *api.PAMAccessResponse, requested time.Duration, now time.Time) time.Duration {
+	granted, ok := sessionCertLifetime(response, now)
+	if !ok || granted <= 0 || granted >= requested-grantedDurationTolerance {
 		return requested
 	}
 
-	expiry, ok := sessionCertExpiry(response)
-	if !ok {
-		return requested
-	}
-
-	granted := expiry.Sub(now).Round(time.Second)
-	if granted <= 0 || granted >= requestedDuration-grantedDurationTolerance {
-		return requested
-	}
-
-	log.Warn().Msgf("Requested a %s session, but this account allows %s. The session ends when that runs out.", requestedDuration, granted)
-	return granted.String()
+	granted = granted.Round(time.Second)
+	log.Warn().Msgf("Requested a %s session, but only %s was granted, by the account's maximum session duration or the time left on your approved access. The session ends when that runs out.", requested, granted)
+	return granted
 }
 
-func sessionCertExpiry(response *api.PAMAccessResponse) (time.Time, bool) {
+func sessionCertLifetime(response *api.PAMAccessResponse, now time.Time) (time.Duration, bool) {
 	for _, certPEM := range []string{response.GatewayClientCertificate, response.RelayClientCertificate} {
-		if notAfter, ok := certificateNotAfter(certPEM); ok {
-			return notAfter.Add(-sessionCertClockSkew), true
+		notBefore, notAfter, ok := certificateValidity(certPEM)
+		if !ok {
+			continue
 		}
+		lifetime := notAfter.Sub(notBefore)
+		// A skewed certificate starts minutes before it was issued; an older server's starts at issue.
+		// One that starts minutes in the future only means the client's clock is behind.
+		if age := now.Sub(notBefore); age > sessionCertClockSkew/2 || age < -sessionCertClockSkew/2 {
+			lifetime -= 2 * sessionCertClockSkew
+		}
+		return lifetime, true
 	}
-	return time.Time{}, false
+	return 0, false
 }
