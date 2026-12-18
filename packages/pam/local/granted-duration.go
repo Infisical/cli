@@ -15,10 +15,12 @@ const grantedDurationTolerance = 15 * time.Second
 
 // GrantedDuration returns how long the session the server created will actually last. The server
 // silently caps the requested duration (max session duration policy, approval grant), and the
-// response carries the cap only as the lifetime of the session certificates. The lifetime is read
-// from the certificate itself, so neither clock's offset changes it.
+// response says the granted duration, or on older servers only the session certificates' lifetime.
 func GrantedDuration(response *api.PAMAccessResponse, requested time.Duration, now time.Time) time.Duration {
 	granted, ok := sessionCertLifetime(response, now)
+	if response.SessionDurationMs != nil {
+		granted, ok = time.Duration(*response.SessionDurationMs)*time.Millisecond, true
+	}
 	if !ok || granted <= 0 || granted >= requested-grantedDurationTolerance {
 		return requested
 	}

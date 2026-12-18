@@ -27,6 +27,8 @@ func certValidFor(t *testing.T, notBefore, notAfter time.Time) string {
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 }
 
+func ptr[T any](v T) *T { return &v }
+
 func TestGrantedDuration(t *testing.T) {
 	issued := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	skewed := func(d time.Duration) string {
@@ -53,6 +55,8 @@ func TestGrantedDuration(t *testing.T) {
 		{"relay certificate only", api.PAMAccessResponse{RelayClientCertificate: skewed(30 * time.Minute)}, 2 * time.Hour, issued, 30 * time.Minute},
 		{"gateway certificate wins over relay", api.PAMAccessResponse{GatewayClientCertificate: skewed(10 * time.Minute), RelayClientCertificate: skewed(30 * time.Minute)}, 2 * time.Hour, issued, 10 * time.Minute},
 		{"no certificate", api.PAMAccessResponse{}, 12 * time.Hour, issued, 12 * time.Hour},
+		{"server says the granted duration", api.PAMAccessResponse{GatewayClientCertificate: skewed(time.Hour), SessionDurationMs: ptr(int64(90_000))}, 12 * time.Hour, issued.Add(-2 * time.Minute), 90 * time.Second},
+		{"server grants the full duration", api.PAMAccessResponse{SessionDurationMs: ptr(int64(time.Hour / time.Millisecond))}, time.Hour, issued, time.Hour},
 		{"unreadable certificate", api.PAMAccessResponse{GatewayClientCertificate: "not a cert"}, 12 * time.Hour, issued, 12 * time.Hour},
 	}
 
