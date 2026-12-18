@@ -404,6 +404,32 @@ func TestWorkerThatCannotStartFailsTheSessionWithAReason(t *testing.T) {
 	assert.False(t, s.Available())
 }
 
+func TestWorkerThatCannotRestartIsNoLongerAdvertised(t *testing.T) {
+	s, w := newInProcessSupervisor(t)
+	require.True(t, s.Available())
+
+	s.mu.Lock()
+	p := s.current
+	s.mu.Unlock()
+	working := s.launch
+	s.launch = func(string, []string, uint64) (*child, error) {
+		return nil, errors.New("no sandbox here")
+	}
+	w.killAll()
+	require.Eventually(t, func() bool { return !p.running() }, wait, 10*time.Millisecond)
+
+	_, err := s.acquire()
+	require.Error(t, err)
+	assert.False(t, s.Available())
+
+	// A heartbeat after the retry backoff starts it again
+	s.launch = working
+	s.mu.Lock()
+	s.retryAt = time.Time{}
+	s.mu.Unlock()
+	assert.True(t, s.Available())
+}
+
 type nopWriteCloser struct{ io.Writer }
 
 func (nopWriteCloser) Close() error { return nil }

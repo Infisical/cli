@@ -324,6 +324,7 @@ func (s *Supervisor) ensureLocked() (*process, error) {
 		s.failures++
 		s.lastErr = err
 		s.retryAt = time.Now().Add(min(time.Duration(1<<min(s.failures, 6))*time.Second, maxStartBackoff))
+		s.available.Store(false)
 		return nil, err
 	}
 	s.failures = 0
