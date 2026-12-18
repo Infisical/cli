@@ -1,6 +1,8 @@
 package agentvault
 
 import (
+	"bytes"
+	"encoding/json"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,13 +89,18 @@ func (l *nativeSessionLogger) bill() {
 
 func (l *nativeSessionLogger) LogEntry(entry session.SessionLogEntry) error {
 	l.bill()
+	input := entry.Input
+	if l.svc.kind == serviceKindRedis {
+		input = redisCommandLine(input)
+	}
 	detail := &nativeDetail{}
-	appendCapped(&detail.Statement, entry.Input, nativeLogInputCap, &detail.Truncated)
+	appendCapped(&detail.Statement, input, nativeLogInputCap, &detail.Truncated)
 	appendCapped(&detail.Result, entry.Output, nativeLogOutputCap, &detail.Truncated)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	// PAM stamps a statement when it was sent, so a long query still shows when it started.
+	// PAM's Postgres handler stamps a statement when it was sent, so a long query still shows when it started. Its
+	// MySQL, Redis and ClickHouse handlers stamp it when the reply came back.
 	at := entry.Timestamp
 	if at.IsZero() {
 		at = l.now()
@@ -414,4 +421,51 @@ func appendLine(dst *string, line string, max int, truncated *bool) {
 		appendCapped(dst, "\n", max, truncated)
 	}
 	appendCapped(dst, line, max, truncated)
+}
+
+// PAM's Redis handler records a command as JSON, {"type":"cmd","cmd":["SET","k","v"]}, and server pushes and
+// MONITOR lines as {"type":"push"} or {"type":"monitor"}. A row reads better as the line typed into redis-cli, so
+// the command is written that way, an argument quoted only when it would otherwise be misread. Anything else is
+// kept as it came.
+func redisCommandLine(input string) string {
+	var entry struct {
+		Type string            `json:"type"`
+		Cmd  []json.RawMessage `json:"cmd"`
+	}
+	if err := json.Unmarshal([]byte(input), &entry); err != nil {
+		return input
+	}
+	switch entry.Type {
+	case "push", "monitor":
+		return "(" + entry.Type + ")"
+	case "cmd":
+	default:
+		return input
+	}
+	if len(entry.Cmd) == 0 {
+		return input
+	}
+	args := make([]string, len(entry.Cmd))
+	for i, raw := range entry.Cmd {
+		var arg string
+		if bytes.HasPrefix(raw, []byte(`"`)) && json.Unmarshal(raw, &arg) == nil {
+			args[i] = quoteRedisArg(arg)
+			continue
+		}
+		// A RESP3 client can send a number, a null or another non-string value; its JSON text is what it said.
+		args[i] = string(raw)
+	}
+	return strings.Join(args, " ")
+}
+
+func quoteRedisArg(arg string) string {
+	if arg == "" {
+		return `""`
+	}
+	for _, r := range arg {
+		if r == ' ' || r == '"' || r == '\'' || r == '\\' || !unicode.IsPrint(r) {
+			return strconv.Quote(arg)
+		}
+	}
+	return arg
 }

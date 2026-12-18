@@ -647,3 +647,39 @@ func TestTheLoggerBillsItsConnectionOnceOnTheFirstEntryOrEvent(t *testing.T) {
 		}
 	}
 }
+
+func TestARedisRowReadsAsTheCommandLine(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{`{"type":"cmd","cmd":["SET","user:1","hello"]}`, `SET user:1 hello`},
+		{`{"type":"cmd","cmd":["SET","my key","say \"hi\""]}`, `SET "my key" "say \"hi\""`},
+		{`{"type":"cmd","cmd":["SET","k","it's"]}`, `SET k "it's"`},
+		{`{"type":"cmd","cmd":["SET","k","a\nb\u0000"]}`, `SET k "a\nb\x00"`},
+		{`{"type":"cmd","cmd":["SET","k",""]}`, `SET k ""`},
+		{`{"type":"cmd","cmd":["GET","clé"]}`, `GET clé`},
+		{`{"type":"cmd","cmd":["CMD",5,null]}`, `CMD 5 null`},
+		{`{"type":"push"}`, `(push)`},
+		{`{"type":"monitor"}`, `(monitor)`},
+		{`{"type":"cmd"}`, `{"type":"cmd"}`},
+		{`{"type":"other","cmd":["X"]}`, `{"type":"other","cmd":["X"]}`},
+		{`not json`, `not json`},
+	} {
+		if got := redisCommandLine(tc.input); got != tc.want {
+			t.Errorf("%s: got %s, want %s", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestOnlyARedisServicesStatementIsRewritten(t *testing.T) {
+	for _, tc := range []struct{ kind, want string }{
+		{serviceKindRedis, `GET k`},
+		{serviceKindPostgres, `{"type":"cmd","cmd":["GET","k"]}`},
+	} {
+		logger, ps := newLoggerUnderTest(t)
+		logger.svc.kind = tc.kind
+		_ = logger.LogEntry(session.SessionLogEntry{Input: `{"type":"cmd","cmd":["GET","k"]}`, Output: `"v"`})
+		rows := loggedRows(ps)
+		if len(rows) != 1 || rows[0].Statement != tc.want || rows[0].Result != `"v"` {
+			t.Errorf("%s: rows = %+v, want statement %s and the reply unchanged", tc.kind, rows, tc.want)
+		}
+	}
+}
