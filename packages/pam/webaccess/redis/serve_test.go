@@ -341,6 +341,7 @@ func TestSetupFailures(t *testing.T) {
 	}{
 		{"closed before ready", func([]string) string { return closeConn }, "Redis connection closed before ready"},
 		{"ready check error", func([]string) string { return "-NOAUTH Authentication required.\r\n" }, "Ready check failed: NOAUTH Authentication required."},
+		{"ready check error with terminal controls", func([]string) string { return "-ERR \x1b[2J\x1b[Hfake\r\n" }, `Ready check failed: ERR \x1b[2J\x1b[Hfake`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

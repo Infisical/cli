@@ -115,7 +115,7 @@ func readyCheck(ctx context.Context, conn *redisConn) error {
 			if strings.Contains(v.message, "NOPERM") {
 				return nil
 			}
-			return fmt.Errorf("Ready check failed: %s", v.message)
+			return fmt.Errorf("Ready check failed: %s", escapeTerminalControlBytes(v.message))
 		case []byte:
 			info = decodeUTF8(v)
 		default:
