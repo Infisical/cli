@@ -758,7 +758,8 @@ func certAgent_LocalKeyIssuanceAndRenewal(t *testing.T) {
 		Timeout:          90 * time.Second,
 		Interval:         3 * time.Second,
 		Condition: func() helpers.ConditionResult {
-			if strings.Contains(cmd.Stderr(), "certificate renewed successfully") {
+			// The agent logs "certificate renewed successfully" before it writes the files.
+			if strings.Contains(cmd.Stderr(), "successfully renewed certificate") {
 				return helpers.ConditionSuccess
 			}
 			return helpers.ConditionWait

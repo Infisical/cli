@@ -702,8 +702,11 @@ func TestRenewCertificate_CSRPathRenewsFromTheReplacedFileAndResumesAfterRestart
 	server := &csrSigningServer{}
 	server.start(t)
 	cfg := newCSRPathTestConfig(t, newTestCSRPEM(t, "first.example.com"))
+	keyPath := filepath.Join(filepath.Dir(cfg.FileConfig.Certificate.Path), "key.pem")
+	cfg.FileConfig.PrivateKey.Path = keyPath
 	tm, cfg := newLocalKeyTestManager(cfg, &CertificateState{Status: "pending"})
 	require.NoError(t, tm.IssueCertificate(1, cfg))
+	assert.NoFileExists(t, keyPath, "the agent wrote a key when it issued for a CSR entry")
 
 	replaced := newTestCSRPEM(t, "second.example.com")
 	require.NoError(t, os.WriteFile(cfg.CSRPath, []byte(replaced), 0o600))
@@ -714,8 +717,7 @@ func TestRenewCertificate_CSRPathRenewsFromTheReplacedFileAndResumesAfterRestart
 	require.Len(t, server.renewBodies, 1)
 	assert.Equal(t, renewalKeySourceCSR, server.renewBodies[0].RenewalKeySource)
 	assert.Equal(t, replaced, server.renewBodies[0].CSR)
-	_, err := os.Stat(filepath.Join(filepath.Dir(cfg.FileConfig.Certificate.Path), "key.pem"))
-	assert.True(t, os.IsNotExist(err), "the agent wrote a key for a CSR entry")
+	assert.NoFileExists(t, keyPath, "the agent wrote a key when it renewed for a CSR entry")
 
 	// The restart loads the config again, outside the renewal window.
 	restarted := []AgentCertificateConfig{tm.certificates[0].Certificate}
