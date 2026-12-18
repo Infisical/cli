@@ -68,6 +68,7 @@ var CACHE_LEASE_EXPIRE_BUFFER = 30 * time.Second
 const EXTERNAL_CA_INITIAL_POLLING_INTERVAL = 10 * time.Second
 const EXTERNAL_CA_MAX_POLLING_INTERVAL = 1 * time.Hour
 const DEFAULT_MONITORING_INTERVAL = 10 * time.Second
+const DEFAULT_STATUS_CHECK_INTERVAL = 1 * time.Hour
 const DEFAULT_MAX_FAILURE_RETRIES = 10
 
 const CHECK_DUE_SLACK = time.Second
@@ -2049,6 +2050,11 @@ func processCertificateCSRPaths(certificates *[]AgentCertificateConfig) error {
 
 func validateCertificateLifecycleConfig(certificates *[]AgentCertificateConfig) error {
 	for i, cert := range *certificates {
+		if cert.Lifecycle.StatusCheckInterval != "" {
+			if interval, err := parseDurationWithDays(cert.Lifecycle.StatusCheckInterval); err != nil || interval <= 0 {
+				log.Warn().Msgf("certificate %d: status-check-interval is not a valid duration such as '5m'; checking every %s instead", i+1, DEFAULT_MONITORING_INTERVAL)
+			}
+		}
 		if cert.Lifecycle.RenewBeforeExpiry == "" || cert.HasCertificateID() {
 			continue
 		}
@@ -2056,6 +2062,9 @@ func validateCertificateLifecycleConfig(certificates *[]AgentCertificateConfig) 
 		renewBeforeDuration, err := parseDurationWithDays(cert.Lifecycle.RenewBeforeExpiry)
 		if err != nil {
 			return fmt.Errorf("certificate %d: invalid renew-before-expiry format '%s': %v", i+1, cert.Lifecycle.RenewBeforeExpiry, err)
+		}
+		if renewBeforeDuration < 0 {
+			return fmt.Errorf("certificate %d: renew-before-expiry '%s' cannot be negative", i+1, cert.Lifecycle.RenewBeforeExpiry)
 		}
 		if cert.Attributes == nil || cert.Attributes.TTL == "" {
 			continue
@@ -2361,7 +2370,10 @@ func newAuthenticatedClient(token string, policy util.RetryPolicy) (*resty.Clien
 	return httpClient, nil
 }
 
-func statusCheckIntervalFor(certificate *AgentCertificateConfig) time.Duration {
+func statusCheckIntervalFor(certificate *AgentCertificateConfig, fallback time.Duration) time.Duration {
+	if certificate.Lifecycle.StatusCheckInterval == "" {
+		return fallback
+	}
 	if interval, err := parseDurationWithDays(certificate.Lifecycle.StatusCheckInterval); err == nil && interval > 0 {
 		return interval
 	}
@@ -2372,7 +2384,7 @@ func failureRetryIntervalFor(certificate *AgentCertificateConfig) time.Duration 
 	if interval, err := parseDurationWithDays(certificate.Lifecycle.FailureRetryInterval); err == nil && interval > 0 {
 		return interval
 	}
-	return statusCheckIntervalFor(certificate)
+	return statusCheckIntervalFor(certificate, DEFAULT_MONITORING_INTERVAL)
 }
 
 func failureRetryCooldownFor(certificate *AgentCertificateConfig) time.Duration {
@@ -2444,12 +2456,52 @@ func renewalTime(certificate *AgentCertificateConfig, expiresAt time.Time) (time
 	return expiresAt.Add(-renewBefore), true
 }
 
-func nextCertificateCheck(certificate *AgentCertificateConfig, expiresAt time.Time, now time.Time) time.Time {
-	next := now.Add(statusCheckIntervalFor(certificate))
-	if renewAt, ok := renewalTime(certificate, expiresAt); ok && renewAt.After(now) && renewAt.Before(next) {
-		return renewAt
+func nextCertificateCheck(certificate *AgentCertificateConfig, issuedAt, expiresAt, now time.Time) time.Time {
+	statusInterval := statusCheckIntervalFor(certificate, DEFAULT_STATUS_CHECK_INTERVAL)
+	next := now.Add(statusInterval)
+	overdue := now.Add(min(DEFAULT_MONITORING_INTERVAL, statusInterval))
+	if renewAt, ok := renewalTime(certificate, expiresAt); ok && !certificate.HasCertificateID() && renewAt.After(issuedAt) && renewAt.Before(next) {
+		if renewAt.After(now) {
+			return renewAt
+		}
+		return overdue
+	}
+	if expiresAt.After(now) && expiresAt.Before(next) {
+		return expiresAt
 	}
 	return next
+}
+
+func rescheduleCertificateCheck(certificate *AgentCertificateConfig, state *CertificateState, lookupErr error) {
+	now := time.Now()
+	next := nextCertificateCheck(certificate, state.IssuedAt, state.ExpiresAt, now)
+	retryAt := next
+	switch {
+	case certificate.HasCertificateID() && certificate.Lifecycle.ReplaceOnRenewals && state.Status == string(api.CertificateStatusExpired):
+		retryAt = now.Add(failureRetryIntervalFor(certificate))
+	case lookupErr != nil && state.Status == string(api.CertificateStatusActive):
+		retryAt = now.Add(statusCheckIntervalFor(certificate, DEFAULT_MONITORING_INTERVAL))
+	}
+	if retryAt.Before(next) {
+		next = retryAt
+	}
+	state.NextRenewalCheck = next
+}
+
+func (tm *AgentManager) recordIssuedCertificate(certificateId int, certificate *AgentCertificateConfig, state *CertificateState, certificatePEM string) {
+	state.IssuedAt, state.ExpiresAt = tm.issuedCertificateValidity(certificate, certificatePEM, state.RequestedAt)
+	state.NextRenewalCheck = nextCertificateCheck(certificate, state.IssuedAt, state.ExpiresAt, time.Now())
+	if renewAt, ok := renewalTime(certificate, state.ExpiresAt); ok && !certificate.HasCertificateID() && !renewAt.After(state.IssuedAt) {
+		tm.warnRenewalWindowExceedsLifetime(certificateId, certificate, state)
+	}
+}
+
+func (tm *AgentManager) warnRenewalWindowExceedsLifetime(certificateId int, certificate *AgentCertificateConfig, state *CertificateState) {
+	if state.renewalWindowWarnedFor == state.CertificateID {
+		return
+	}
+	log.Warn().Str("Certificate", tm.getCertificateDisplayName(certificateId, certificate)).Msg("renew-before-expiry is longer than the certificate's lifetime; not renewing until it expires")
+	state.renewalWindowWarnedFor = state.CertificateID
 }
 
 // A CA may backdate NotBefore and a poller may pick a certificate up late, so the lifetime the
@@ -2683,7 +2735,7 @@ func (tm *AgentManager) fetchCertificate(certificateId int, certConfig *AgentCer
 	state.LastReportedStatus = "active"
 	state.LastError = ""
 	state.RetryCount = 0
-	state.NextRenewalCheck = time.Now().Add(statusCheckIntervalFor(certConfig))
+	state.NextRenewalCheck = nextCertificateCheck(certConfig, state.IssuedAt, state.ExpiresAt, time.Now())
 
 	log.Info().Str("Certificate", displayName).Str("serial", serialNumber).Msg("certificate fetched successfully")
 
@@ -2767,8 +2819,7 @@ func (tm *AgentManager) IssueCertificate(certificateId int, certificate *AgentCe
 		response.Certificate.PrivateKey = localKey
 	}
 
-	state.IssuedAt, state.ExpiresAt = tm.issuedCertificateValidity(certificate, response.Certificate.Certificate, state.RequestedAt)
-	state.NextRenewalCheck = nextCertificateCheck(certificate, state.ExpiresAt, time.Now())
+	tm.recordIssuedCertificate(certificateId, certificate, state, response.Certificate.Certificate)
 
 	err = tm.WriteCertificateFiles(certificate, response)
 	if err != nil {
@@ -2867,8 +2918,7 @@ func (tm *AgentManager) checkCertificateRequestStatus(certificateId int, certifi
 		state.Status = "active"
 		state.LastError = ""
 
-		state.IssuedAt, state.ExpiresAt = tm.issuedCertificateValidity(certificate, certData.Certificate, state.RequestedAt)
-		state.NextRenewalCheck = nextCertificateCheck(certificate, state.ExpiresAt, time.Now())
+		tm.recordIssuedCertificate(certificateId, certificate, state, certData.Certificate)
 
 		if err := tm.WriteCertificateFiles(certificate, &api.CertificateResponse{Certificate: &certData}); err != nil {
 			displayName := tm.getCertificateDisplayName(certificateId, certificate)
@@ -3260,11 +3310,7 @@ func (tm *AgentManager) MonitorCertificates(ctx context.Context) {
 
 	var monitoringInterval time.Duration = DEFAULT_MONITORING_INTERVAL
 	for _, cert := range tm.certificates {
-		if interval, err := parseDurationWithDays(cert.Certificate.Lifecycle.StatusCheckInterval); err == nil && interval > 0 {
-			if monitoringInterval == 0 || interval < monitoringInterval {
-				monitoringInterval = interval
-			}
-		}
+		monitoringInterval = min(monitoringInterval, statusCheckIntervalFor(&cert.Certificate, DEFAULT_MONITORING_INTERVAL))
 	}
 
 	if !tm.waitForToken(ctx) {
@@ -3334,12 +3380,13 @@ func (tm *AgentManager) CheckCertificateRenewals() {
 
 			if referencedCert.Lifecycle.ReplaceOnRenewals {
 				tm.mutex.Unlock()
-				if err := tm.SyncFetchedCertificate(cert.ID, referencedCert); err != nil {
-					log.Error().Str("Certificate", displayName).Msgf("failed to check for a renewed certificate: %v", err)
+				syncErr := tm.SyncFetchedCertificate(cert.ID, referencedCert)
+				if syncErr != nil {
+					log.Error().Str("Certificate", displayName).Msgf("failed to check for a renewed certificate: %v", syncErr)
 				}
 				tm.mutex.Lock()
 
-				state.NextRenewalCheck = time.Now().Add(statusCheckIntervalFor(referencedCert))
+				rescheduleCertificateCheck(referencedCert, state, syncErr)
 				continue
 			}
 
@@ -3348,12 +3395,13 @@ func (tm *AgentManager) CheckCertificateRenewals() {
 			}
 
 			tm.mutex.Unlock()
-			if err := tm.CheckCertificateStatus(cert.ID, state.CertificateID); err != nil {
-				log.Error().Str("Certificate", displayName).Msgf("failed to check certificate status: %v", err)
+			statusErr := tm.CheckCertificateStatus(cert.ID, state.CertificateID)
+			if statusErr != nil {
+				log.Error().Str("Certificate", displayName).Msgf("failed to check certificate status: %v", statusErr)
 			}
 			tm.mutex.Lock()
 
-			state.NextRenewalCheck = time.Now().Add(statusCheckIntervalFor(referencedCert))
+			rescheduleCertificateCheck(referencedCert, state, statusErr)
 			continue
 		}
 
@@ -3408,10 +3456,12 @@ func (tm *AgentManager) CheckCertificateRenewals() {
 
 		log.Info().Str("Certificate", displayName).Msg("checking certificate for renewal")
 
+		var statusErr error
 		if state.CertificateID != "" {
 			tm.mutex.Unlock()
-			if err := tm.CheckCertificateStatus(cert.ID, state.CertificateID); err != nil {
-				log.Error().Str("Certificate", displayName).Msgf("failed to check status: %v", err)
+			statusErr = tm.CheckCertificateStatus(cert.ID, state.CertificateID)
+			if statusErr != nil {
+				log.Error().Str("Certificate", displayName).Msgf("failed to check status: %v", statusErr)
 			}
 			tm.mutex.Lock()
 		}
@@ -3425,7 +3475,7 @@ func (tm *AgentManager) CheckCertificateRenewals() {
 			continue
 		}
 		if !tm.ShouldRenewCertificate(cert.ID) {
-			state.NextRenewalCheck = nextCertificateCheck(&cert.Certificate, state.ExpiresAt, time.Now())
+			rescheduleCertificateCheck(&cert.Certificate, state, statusErr)
 			continue
 		}
 
@@ -3518,10 +3568,7 @@ func (tm *AgentManager) ShouldRenewCertificate(certificateId int) bool {
 		return false
 	}
 	if !renewAt.After(state.IssuedAt) {
-		if state.renewalWindowWarnedFor != state.CertificateID {
-			log.Warn().Str("Certificate", tm.getCertificateDisplayName(certificateId, cert)).Msg("renew-before-expiry is longer than the certificate's lifetime; not renewing until it expires")
-			state.renewalWindowWarnedFor = state.CertificateID
-		}
+		tm.warnRenewalWindowExceedsLifetime(certificateId, cert, state)
 		return false
 	}
 	return true
@@ -3601,8 +3648,7 @@ func (tm *AgentManager) handleImmediateRenewalResponse(certificateId int, certif
 	state.SerialNumber = response.SerialNumber
 	state.Status = "active"
 	state.LastError = ""
-	state.IssuedAt, state.ExpiresAt = tm.issuedCertificateValidity(certificate, response.Certificate, state.RequestedAt)
-	state.NextRenewalCheck = nextCertificateCheck(certificate, state.ExpiresAt, time.Now())
+	tm.recordIssuedCertificate(certificateId, certificate, state, response.Certificate)
 
 	certData := response.CertificateData()
 	err := tm.WriteCertificateFiles(certificate, &api.CertificateResponse{Certificate: &certData})
@@ -3681,8 +3727,7 @@ func (tm *AgentManager) PollCertificateRequestForRenewal(certificateId int, cert
 				state.Status = "active"
 				state.LastError = ""
 				state.CertificateRequestID = requestID
-				state.IssuedAt, state.ExpiresAt = tm.issuedCertificateValidity(certificate, certData.Certificate, state.RequestedAt)
-				state.NextRenewalCheck = nextCertificateCheck(certificate, state.ExpiresAt, time.Now())
+				tm.recordIssuedCertificate(certificateId, certificate, state, certData.Certificate)
 
 			case api.CertificateRequestStatusFailed, api.CertificateRequestStatusRejected:
 				log.Error().Str("Certificate", displayName).Msg("certificate renewal failed")

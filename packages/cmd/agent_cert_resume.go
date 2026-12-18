@@ -249,7 +249,7 @@ func (tm *AgentManager) resumeCertificateFromDisk(certificateId int, certConfig 
 	state.RetryCount = 0
 	state.Delivered = true
 
-	state.NextRenewalCheck = nextCertificateCheck(certConfig, state.ExpiresAt, time.Now())
+	state.NextRenewalCheck = nextCertificateCheck(certConfig, state.IssuedAt, state.ExpiresAt, time.Now())
 
 	if !tm.ShouldRenewCertificate(certificateId) {
 		log.Info().Str("Certificate", displayName).Str("serial", state.SerialNumber).Time("expires", state.ExpiresAt).Msg("resuming management of the existing certificate on disk")
