@@ -245,6 +245,9 @@ type AgentCertificateConfig struct {
 	CSR             string                 `yaml:"csr,omitempty"`
 	CSRPath         string                 `yaml:"csr-path,omitempty"`
 	Attributes      *CertificateAttributes `yaml:"attributes,omitempty"`
+	// "infisical" (the default) or "local", where the agent makes the key pair and sends a CSR.
+	// A pointer, so an empty or blank value is refused instead of read as the default.
+	PrivateKeySource *string `yaml:"private-key-source,omitempty"`
 	// Certificate lifecycle and monitoring configuration
 	Lifecycle CertificateLifecycleConfig `yaml:"lifecycle"`
 	PostHooks struct {
@@ -2036,12 +2039,9 @@ func processCertificateCSRPaths(certificates *[]AgentCertificateConfig) error {
 				return fmt.Errorf("certificate configuration cannot specify both 'csr' and 'csr-path' fields")
 			}
 
-			csrBytes, err := os.ReadFile(cert.CSRPath)
-			if err != nil {
-				return fmt.Errorf("failed to read CSR file '%s': %v", cert.CSRPath, err)
+			if err := cert.loadCSRFile(); err != nil {
+				return fmt.Errorf("certificate %d: %v", i+1, err)
 			}
-
-			cert.CSR = string(csrBytes)
 		}
 	}
 	return nil
@@ -2193,6 +2193,10 @@ func validateCertificateSourceConfig(version string, certificates *[]AgentCertif
 	for i, cert := range *certificates {
 		certIndex := i + 1
 
+		if err := validatePrivateKeySource(certIndex, &cert); err != nil {
+			return err
+		}
+
 		if cert.FileConfig.CombineCertificateChain && cert.FileConfig.Chain.Path != "" {
 			log.Warn().Msgf("certificate %d: 'file-output.chain' is ignored when 'combine-certificate-chain' is true because the chain is written to 'certificate.path'. The agent will not update or remove %s", certIndex, cert.FileConfig.Chain.Path)
 		}
@@ -2240,7 +2244,7 @@ func validateCertificateSourceConfig(version string, certificates *[]AgentCertif
 			}
 		}
 	}
-	return nil
+	return checkLocalKeyPathsNotShared(*certificates)
 }
 
 func (tm *AgentManager) getCertificateTTL(certificate *AgentCertificateConfig) string {
@@ -2291,21 +2295,25 @@ func buildCertificateAttributes(certificate *AgentCertificateConfig) *api.Certif
 	}
 
 	setString(&attributes.TTL, certAttrs.TTL)
-	setString(&attributes.CommonName, certAttrs.CommonName)
-	setString(&attributes.KeyAlgorithm, certAttrs.KeyAlgorithm)
-	setString(&attributes.SignatureAlgorithm, certAttrs.SignatureAlgorithm)
 	setString(&attributes.NotBefore, certAttrs.NotBefore)
 	setString(&attributes.NotAfter, certAttrs.NotAfter)
-	setStringSlice(&attributes.KeyUsages, certAttrs.KeyUsages)
-	setStringSlice(&attributes.ExtendedKeyUsages, certAttrs.ExtendedKeyUsages)
 
-	if len(certAttrs.AltNames) > 0 {
-		altNames := make([]api.AltName, len(certAttrs.AltNames))
-		for i, altName := range certAttrs.AltNames {
-			altNames[i] = api.AltName{Type: "dns_name", Value: altName}
+	// A locally made key's CSR carries the names, usages and algorithms; only the validity goes alongside it.
+	if !certificate.generatesKeyLocally() {
+		setString(&attributes.CommonName, certAttrs.CommonName)
+		setString(&attributes.KeyAlgorithm, certAttrs.KeyAlgorithm)
+		setString(&attributes.SignatureAlgorithm, certAttrs.SignatureAlgorithm)
+		setStringSlice(&attributes.KeyUsages, certAttrs.KeyUsages)
+		setStringSlice(&attributes.ExtendedKeyUsages, certAttrs.ExtendedKeyUsages)
+
+		if len(certAttrs.AltNames) > 0 {
+			altNames := make([]api.AltName, len(certAttrs.AltNames))
+			for i, altName := range certAttrs.AltNames {
+				altNames[i] = api.AltName{Type: "dns_name", Value: altName}
+			}
+			attributes.AltNames = altNames
+			hasAny = true
 		}
-		attributes.AltNames = altNames
-		hasAny = true
 	}
 
 	if !hasAny {
@@ -2699,9 +2707,18 @@ func (tm *AgentManager) IssueCertificate(certificateId int, certificate *AgentCe
 		RemoveRootsFromChain: omitRootFromChain(certificate),
 	}
 
-	if certificate.CSR != "" {
-		request.CSR = certificate.CSR
+	fail := func(err error) error {
+		markCertificateFailed(state, err.Error())
+		log.Error().Str("Certificate", displayName).Msgf("failed to issue certificate: %v", err)
+		tm.runFailureHook(certificateId, certificate)
+		return err
 	}
+
+	csr, localKey, err := tm.prepareSigningRequest(certificateId, certificate)
+	if err != nil {
+		return fail(err)
+	}
+	request.CSR = csr
 
 	if attributes := buildCertificateAttributes(certificate); attributes != nil {
 		request.Attributes = attributes
@@ -2709,17 +2726,13 @@ func (tm *AgentManager) IssueCertificate(certificateId int, certificate *AgentCe
 
 	httpClient, err := tm.createAuthenticatedClient()
 	if err != nil {
-		markCertificateFailed(state, err.Error())
-		return err
+		return fail(err)
 	}
 
 	state.RequestedAt = time.Now()
 	response, err := api.CallIssueCertificate(httpClient, request)
 	if err != nil {
-		markCertificateFailed(state, err.Error())
-		displayName := tm.getCertificateDisplayName(certificateId, certificate)
-		log.Error().Str("Certificate", displayName).Msgf("failed to issue certificate: %v", err)
-		return fmt.Errorf("failed to issue certificate: %v", err)
+		return fmt.Errorf("failed to issue certificate: %v", fail(err))
 	}
 
 	setCommonName := func() {
@@ -2746,8 +2759,12 @@ func (tm *AgentManager) IssueCertificate(certificateId int, certificate *AgentCe
 		state.Status = "pending_issuance"
 		state.LastError = ""
 
-		go tm.PollCertificateRequest(certificateId, certificate)
+		go tm.PollCertificateRequest(certificateId, certificate, localKey)
 		return nil
+	}
+
+	if localKey != "" {
+		response.Certificate.PrivateKey = localKey
 	}
 
 	state.IssuedAt, state.ExpiresAt = tm.issuedCertificateValidity(certificate, response.Certificate.Certificate, state.RequestedAt)
@@ -2770,12 +2787,13 @@ func (tm *AgentManager) IssueCertificate(certificateId int, certificate *AgentCe
 	return nil
 }
 
-func (tm *AgentManager) PollCertificateRequest(certificateId int, certificate *AgentCertificateConfig) {
+// localKey is the key the agent made for the request, or empty when Infisical makes the key.
+func (tm *AgentManager) PollCertificateRequest(certificateId int, certificate *AgentCertificateConfig, localKey string) {
 	displayName := tm.getCertificateDisplayName(certificateId, certificate)
 	pollingInterval := EXTERNAL_CA_INITIAL_POLLING_INTERVAL
 
 	for {
-		if err := tm.checkCertificateRequestStatus(certificateId, certificate); err != nil {
+		if err := tm.checkCertificateRequestStatus(certificateId, certificate, localKey); err != nil {
 			log.Error().Str("Certificate", displayName).Msgf("failed to check certificate request status: %v", err)
 		}
 
@@ -2805,7 +2823,7 @@ func (tm *AgentManager) PollCertificateRequest(certificateId int, certificate *A
 	}
 }
 
-func (tm *AgentManager) checkCertificateRequestStatus(certificateId int, certificate *AgentCertificateConfig) error {
+func (tm *AgentManager) checkCertificateRequestStatus(certificateId int, certificate *AgentCertificateConfig, localKey string) error {
 	var requestID string
 	func() {
 		tm.mutex.Lock()
@@ -2823,16 +2841,8 @@ func (tm *AgentManager) checkCertificateRequestStatus(certificateId int, certifi
 		return fmt.Errorf("no certificate request ID found for certificate %s", displayName)
 	}
 
-	httpClient, err := tm.createAuthenticatedClient()
+	response, err := tm.checkCertificateRequestStatusByID(certificate, requestID)
 	if err != nil {
-		return err
-	}
-
-	response, err := api.CallGetCertificateRequest(context.Background(), httpClient, requestID)
-	if err != nil {
-		return fmt.Errorf("failed to get certificate request status: %v", err)
-	}
-	if err := fillCertificateRequestChain(httpClient, certificate, response); err != nil {
 		return err
 	}
 
@@ -2842,40 +2852,25 @@ func (tm *AgentManager) checkCertificateRequestStatus(certificateId int, certifi
 	state := tm.certificateStates[certificateId]
 
 	switch response.Status {
-	case "issued":
-		if response.Certificate == nil || response.SerialNumber == nil || response.CertificateID == nil {
+	case api.CertificateRequestStatusIssued:
+		certData, ok := response.IssuedCertificateData()
+		if !ok {
 			return nil
+		}
+		if localKey != "" {
+			certData.PrivateKey = localKey
 		}
 
 		replacing := state.Delivered
-		state.CertificateID = *response.CertificateID
-		state.SerialNumber = *response.SerialNumber
+		state.CertificateID = certData.CertificateID
+		state.SerialNumber = certData.SerialNumber
 		state.Status = "active"
 		state.LastError = ""
 
-		state.IssuedAt, state.ExpiresAt = tm.issuedCertificateValidity(certificate, *response.Certificate, state.RequestedAt)
+		state.IssuedAt, state.ExpiresAt = tm.issuedCertificateValidity(certificate, certData.Certificate, state.RequestedAt)
 		state.NextRenewalCheck = nextCertificateCheck(certificate, state.ExpiresAt, time.Now())
 
-		certData := api.CertificateData{
-			Certificate:   *response.Certificate,
-			CertificateID: *response.CertificateID,
-			SerialNumber:  *response.SerialNumber,
-		}
-		if response.IssuingCaCertificate != nil {
-			certData.IssuingCaCertificate = *response.IssuingCaCertificate
-		}
-		if response.CertificateChain != nil {
-			certData.CertificateChain = *response.CertificateChain
-		}
-		if response.PrivateKey != nil {
-			certData.PrivateKey = *response.PrivateKey
-		}
-
-		certResponse := &api.CertificateResponse{
-			Certificate: &certData,
-		}
-
-		if err := tm.WriteCertificateFiles(certificate, certResponse); err != nil {
+		if err := tm.WriteCertificateFiles(certificate, &api.CertificateResponse{Certificate: &certData}); err != nil {
 			displayName := tm.getCertificateDisplayName(certificateId, certificate)
 			log.Error().Str("Certificate", displayName).Msgf("failed to write certificate files: %v", err)
 			markCertificateFailed(state, fmt.Sprintf("failed to write files: %v", err))
@@ -2885,23 +2880,25 @@ func (tm *AgentManager) checkCertificateRequestStatus(certificateId int, certifi
 		state.Delivered = true
 
 		displayName := tm.getCertificateDisplayName(certificateId, certificate)
-		log.Info().Str("Certificate", displayName).Str("serial", *response.SerialNumber).Msg("certificate issued successfully")
+		log.Info().Str("Certificate", displayName).Str("serial", certData.SerialNumber).Msg("certificate issued successfully")
 
 		tm.runDeliveryHook(replacing, certificateId, certificate)
 
-	case "failed":
+	case api.CertificateRequestStatusFailed, api.CertificateRequestStatusRejected:
 		errorMsg := "unknown error"
-		if response.ErrorMessage != nil {
-			errorMsg = *response.ErrorMessage
+		if response.Status == api.CertificateRequestStatusRejected {
+			errorMsg = "the request was rejected"
+		}
+		if message := errorMessage(response); message != "" {
+			errorMsg = message
 		}
 		tm.handleFailedCertificateRequest(certificateId, errorMsg)
 
-	case "pending":
-		// Still waiting, no action needed
-
 	default:
-		displayName := tm.getCertificateDisplayName(certificateId, certificate)
-		log.Warn().Str("Certificate", displayName).Msg("unknown certificate request status")
+		if !isPendingRequestStatus(response.Status) {
+			displayName := tm.getCertificateDisplayName(certificateId, certificate)
+			log.Warn().Str("Certificate", displayName).Msg("unknown certificate request status")
+		}
 	}
 
 	return nil
@@ -2922,8 +2919,8 @@ func (tm *AgentManager) handleFailedCertificateRequest(certificateId int, errorM
 	displayName := tm.getCertificateDisplayName(certificateId, certificate)
 	log.Error().Str("Certificate", displayName).Msgf("certificate request failed: %s", errorMsg)
 
-	if certificate != nil && certificate.PostHooks.OnFailure.Command != "" {
-		tm.ExecutePostHook(certificate.PostHooks.OnFailure.Command, certificate.PostHooks.OnFailure.Timeout, "failure", certificateId, certificate)
+	if certificate != nil {
+		tm.runFailureHook(certificateId, certificate)
 	}
 }
 
@@ -3098,28 +3095,28 @@ func serialEquals(serial *big.Int, serialNumber string) bool {
 	return serial.Cmp(expected) == 0
 }
 
+func outputFilePermission(permission string) os.FileMode {
+	if permission != "" {
+		if perms, err := strconv.ParseInt(permission, 8, 32); err == nil {
+			return os.FileMode(perms)
+		}
+	}
+	return os.FileMode(0600)
+}
+
 func (tm *AgentManager) WriteCertificateFiles(certificate *AgentCertificateConfig, response *api.CertificateResponse) error {
 	return tm.writeCertificateFiles(certificate, response, false)
 }
 
 func (tm *AgentManager) writeCertificateFiles(certificate *AgentCertificateConfig, response *api.CertificateResponse, isReplacement bool) error {
-	getFilePermission := func(permission string) os.FileMode {
-		if permission != "" {
-			if perms, err := strconv.ParseInt(permission, 8, 32); err == nil {
-				return os.FileMode(perms)
-			}
-		}
-		return os.FileMode(0600)
-	}
-
 	privateKeyPath := certificate.FileConfig.PrivateKey.Path
-	privateKeyPerms := getFilePermission(certificate.FileConfig.PrivateKey.Permission)
+	privateKeyPerms := outputFilePermission(certificate.FileConfig.PrivateKey.Permission)
 
 	certificatePath := certificate.FileConfig.Certificate.Path
-	certificatePerms := getFilePermission(certificate.FileConfig.Certificate.Permission)
+	certificatePerms := outputFilePermission(certificate.FileConfig.Certificate.Permission)
 
 	chainPath := certificate.FileConfig.Chain.Path
-	chainPerms := getFilePermission(certificate.FileConfig.Chain.Permission)
+	chainPerms := outputFilePermission(certificate.FileConfig.Chain.Permission)
 
 	if certificatePath == "" {
 		return fmt.Errorf("certificate.path is required in file-output configuration")
@@ -3133,6 +3130,15 @@ func (tm *AgentManager) writeCertificateFiles(certificate *AgentCertificateConfi
 			return fmt.Errorf(
 				"refusing to replace the certificate at %s: the new certificate has no private key in Infisical (expected for CSR or ACME issuance), so the existing key at %s would no longer match it. Remove 'private-key.path', or manage the key on this machine and reload the service yourself",
 				certificatePath, privateKeyPath)
+		}
+	}
+
+	if certificate.generatesKeyLocally() {
+		if response.Certificate.PrivateKey == "" {
+			return errors.New("refusing to write the certificate without its private key, which the agent makes on this machine")
+		}
+		if err := certificate.checkLocalKeyOutputsDistinct(); err != nil {
+			return err
 		}
 	}
 
@@ -3150,10 +3156,23 @@ func (tm *AgentManager) writeCertificateFiles(certificate *AgentCertificateConfi
 		if err := os.MkdirAll(path.Dir(privateKeyPath), 0755); err != nil {
 			return fmt.Errorf("failed to create directory for private key %s: %v", privateKeyPath, err)
 		}
-		if err := ioutil.WriteFile(privateKeyPath, []byte(response.Certificate.PrivateKey), privateKeyPerms); err != nil {
+		var err error
+		if certificate.generatesKeyLocally() {
+			err = writeLocalPrivateKey(privateKeyPath, response.Certificate.PrivateKey, privateKeyPerms)
+		} else {
+			err = ioutil.WriteFile(privateKeyPath, []byte(response.Certificate.PrivateKey), privateKeyPerms)
+		}
+		if err != nil {
 			return fmt.Errorf("failed to write private key to %s: %v", privateKeyPath, err)
 		}
 		writtenFiles[privateKeyPath] = contentHash(response.Certificate.PrivateKey)
+		// Before the key existed, missing paths were compared by name, which a volume that ignores
+		// letter case can join; the certificate must not replace the only copy of the key.
+		if certificate.generatesKeyLocally() {
+			if err := certificate.checkLocalKeyOutputsDistinct(); err != nil {
+				return err
+			}
+		}
 	} else if privateKeyPath != "" {
 		log.Warn().Str("path", privateKeyPath).Msg("private-key.path is configured but the certificate response does not include a private key (this is expected for certificates issued via ACME or stored without a private key); skipping private key file write")
 	}
@@ -3339,7 +3358,6 @@ func (tm *AgentManager) CheckCertificateRenewals() {
 		}
 
 		displayName := tm.getCertificateDisplayName(cert.ID, &cert.Certificate)
-		hasCSR := cert.Certificate.CSR != "" || cert.Certificate.CSRPath != ""
 
 		if state.Status == "failed" {
 			if !claimFailureRetry(state, &cert.Certificate, now, displayName) {
@@ -3357,14 +3375,14 @@ func (tm *AgentManager) CheckCertificateRenewals() {
 					reissue = true
 				case err != nil:
 					log.Warn().Str("Certificate", displayName).Str("certificateId", certificateID).Msgf("unable to look up the certificate before retrying: %v", err)
-					reissue = !state.Delivered || hasCSR || now.After(state.ExpiresAt)
+					reissue = !state.Delivered || now.After(state.ExpiresAt)
 				default:
 					status := effectiveCertificateStatus(existing)
 					if status == api.CertificateStatusRevoked {
 						tm.handleRevokedCertificate(cert.ID, &cert.Certificate, state)
 						continue
 					}
-					reissue = !state.Delivered || hasCSR || status == api.CertificateStatusExpired || existing.Certificate.RenewedByCertificateID != ""
+					reissue = !state.Delivered || status == api.CertificateStatusExpired || existing.Certificate.RenewedByCertificateID != ""
 				}
 			}
 			if reissue {
@@ -3381,10 +3399,6 @@ func (tm *AgentManager) CheckCertificateRenewals() {
 				log.Error().Str("Certificate", displayName).Msgf("certificate renewal retry failed: %v", err)
 				markCertificateFailed(state, err.Error())
 			}
-			continue
-		}
-
-		if hasCSR {
 			continue
 		}
 
@@ -3514,37 +3528,65 @@ func (tm *AgentManager) ShouldRenewCertificate(certificateId int) bool {
 }
 
 func (tm *AgentManager) RenewCertificate(certificateId int, certificate *AgentCertificateConfig) error {
+	return tm.renewCertificate(certificateId, certificate, true)
+}
+
+// runFailureHook is false only for the renewal tried at start, where a refusal is followed at once
+// by a fresh issuance that runs the hook itself if it fails.
+func (tm *AgentManager) renewCertificate(certificateId int, certificate *AgentCertificateConfig, runFailureHook bool) error {
 	state := tm.certificateStates[certificateId]
+	displayName := tm.getCertificateDisplayName(certificateId, certificate)
 
 	if state.CertificateID == "" {
-		displayName := tm.getCertificateDisplayName(certificateId, certificate)
 		return fmt.Errorf("no certificate ID found for certificate %s", displayName)
+	}
+
+	fail := func(err error) error {
+		if runFailureHook {
+			tm.runFailureHook(certificateId, certificate)
+		}
+		return err
 	}
 
 	httpClient, err := tm.createAuthenticatedClient()
 	if err != nil {
-		return err
+		return fail(err)
 	}
 
 	request := api.RenewCertificateRequest{
 		RemoveRootsFromChain: omitRootFromChain(certificate),
 	}
+	csr, localKey, err := tm.prepareSigningRequest(certificateId, certificate)
+	if err != nil {
+		return fail(err)
+	}
+	if csr != "" {
+		log.Info().Str("Certificate", displayName).Msg("renewing the certificate from a signing request")
+		request.RenewalKeySource, request.CSR = renewalKeySourceCSR, csr
+	}
+
 	state.RequestedAt = time.Now()
 	response, err := api.CallRenewCertificate(httpClient, state.CertificateID, request)
 	if err != nil {
-		return fmt.Errorf("failed to renew certificate: %v", err)
+		return fail(fmt.Errorf("failed to renew certificate: %v", err))
+	}
+	// Writing an empty reply would replace the working certificate, and the key for a local entry.
+	if response.CertificateRequestID == "" && response.Certificate == "" {
+		return fail(errors.New("failed to renew certificate: Infisical's reply had neither a certificate nor a request to wait for"))
+	}
+	if localKey != "" {
+		response.PrivateKey = localKey
 	}
 
 	// The renew response omits the new private key, so the issued certificate is read from the request.
 	if response.CertificateRequestID != "" {
-		displayName := tm.getCertificateDisplayName(certificateId, certificate)
 		log.Info().Str("Certificate", displayName).Msg("certificate submitted for renewal to external CA")
 
 		state.CertificateRequestID = response.CertificateRequestID
 		state.Status = "renewing"
 		state.LastError = ""
 
-		go tm.PollCertificateRequestForRenewal(certificateId, certificate, response.CertificateRequestID)
+		go tm.PollCertificateRequestForRenewal(certificateId, certificate, response.CertificateRequestID, localKey)
 
 		return nil
 	}
@@ -3562,18 +3604,8 @@ func (tm *AgentManager) handleImmediateRenewalResponse(certificateId int, certif
 	state.IssuedAt, state.ExpiresAt = tm.issuedCertificateValidity(certificate, response.Certificate, state.RequestedAt)
 	state.NextRenewalCheck = nextCertificateCheck(certificate, state.ExpiresAt, time.Now())
 
-	certResponse := &api.CertificateResponse{
-		Certificate: &api.CertificateData{
-			Certificate:          response.Certificate,
-			IssuingCaCertificate: response.IssuingCaCertificate,
-			CertificateChain:     response.CertificateChain,
-			PrivateKey:           response.PrivateKey,
-			SerialNumber:         response.SerialNumber,
-			CertificateID:        response.CertificateID,
-		},
-	}
-
-	err := tm.WriteCertificateFiles(certificate, certResponse)
+	certData := response.CertificateData()
+	err := tm.WriteCertificateFiles(certificate, &api.CertificateResponse{Certificate: &certData})
 	if err != nil {
 		displayName := tm.getCertificateDisplayName(certificateId, certificate)
 		log.Error().Str("Certificate", displayName).Msgf("failed to write renewed certificate files: %v", err)
@@ -3594,12 +3626,13 @@ func (tm *AgentManager) handleImmediateRenewalResponse(certificateId int, certif
 	return nil
 }
 
-func (tm *AgentManager) PollCertificateRequestForRenewal(certificateId int, certificate *AgentCertificateConfig, requestID string) {
+// localKey is the key the agent made for the request, or empty when Infisical makes the key.
+func (tm *AgentManager) PollCertificateRequestForRenewal(certificateId int, certificate *AgentCertificateConfig, requestID string, localKey string) {
 	pollingInterval := EXTERNAL_CA_INITIAL_POLLING_INTERVAL
 	displayName := tm.getCertificateDisplayName(certificateId, certificate)
 
 	for {
-		status, certResponse, err := tm.checkCertificateRequestStatusByID(certificate, requestID)
+		response, err := tm.checkCertificateRequestStatusByID(certificate, requestID)
 		if err != nil {
 			log.Error().Str("Certificate", displayName).Msgf("failed to check renewal status: %v", err)
 
@@ -3619,6 +3652,7 @@ func (tm *AgentManager) PollCertificateRequestForRenewal(certificateId int, cert
 			continue
 		}
 
+		var certResponse *api.CertificateResponse
 		var shouldReturn bool
 		var shouldContinue bool
 
@@ -3628,41 +3662,43 @@ func (tm *AgentManager) PollCertificateRequestForRenewal(certificateId int, cert
 
 			state := tm.certificateStates[certificateId]
 
-			switch status {
-			case "issued":
-				if certResponse == nil {
+			switch response.Status {
+			case api.CertificateRequestStatusIssued:
+				certData, ok := response.IssuedCertificateData()
+				if !ok {
 					shouldContinue = true
 					return
 				}
-
-				if certResponse.Certificate == nil {
-					log.Error().Str("Certificate", displayName).Msg("certificate renewal failed: no certificate data received")
-					tm.handleFailedCertificateRenewal(certificateId, certificate, "no certificate data in issued response")
-					shouldReturn = true
-					return
+				if localKey != "" {
+					certData.PrivateKey = localKey
 				}
+				certResponse = &api.CertificateResponse{Certificate: &certData}
 
 				log.Info().Str("Certificate", displayName).Msg("certificate renewed successfully")
 
-				state.CertificateID = certResponse.Certificate.CertificateID
-				state.SerialNumber = certResponse.Certificate.SerialNumber
+				state.CertificateID = certData.CertificateID
+				state.SerialNumber = certData.SerialNumber
 				state.Status = "active"
 				state.LastError = ""
 				state.CertificateRequestID = requestID
-				state.IssuedAt, state.ExpiresAt = tm.issuedCertificateValidity(certificate, certResponse.Certificate.Certificate, state.RequestedAt)
+				state.IssuedAt, state.ExpiresAt = tm.issuedCertificateValidity(certificate, certData.Certificate, state.RequestedAt)
 				state.NextRenewalCheck = nextCertificateCheck(certificate, state.ExpiresAt, time.Now())
 
-			case "failed":
+			case api.CertificateRequestStatusFailed, api.CertificateRequestStatusRejected:
 				log.Error().Str("Certificate", displayName).Msg("certificate renewal failed")
-				tm.handleFailedCertificateRenewal(certificateId, certificate, "external CA renewal failed")
+				// Infisical's reason for a request that ended without a certificate, such as an expired approval.
+				reason := "external CA renewal " + response.Status
+				if message := errorMessage(response); message != "" {
+					reason = message
+				}
+				tm.handleFailedCertificateRenewal(certificateId, certificate, reason)
 				shouldReturn = true
 				return
 
-			case "pending":
-				// Continue polling
-
 			default:
-				log.Warn().Str("Certificate", displayName).Msg("unknown renewal status")
+				if !isPendingRequestStatus(response.Status) {
+					log.Warn().Str("Certificate", displayName).Msg("unknown renewal status")
+				}
 			}
 		}()
 
@@ -3675,7 +3711,7 @@ func (tm *AgentManager) PollCertificateRequestForRenewal(certificateId int, cert
 			continue
 		}
 
-		if status == "issued" && certResponse != nil && certResponse.Certificate != nil {
+		if certResponse != nil {
 			if err := tm.WriteCertificateFiles(certificate, certResponse); err != nil {
 				log.Error().Str("Certificate", displayName).Msgf("failed to write renewed certificate files: %v", err)
 
@@ -3720,9 +3756,7 @@ func (tm *AgentManager) handleFailedCertificateRenewal(certificateId int, certif
 	displayName := tm.getCertificateDisplayName(certificateId, certificate)
 	log.Error().Str("Certificate", displayName).Msgf("renewal failed: %s", reason)
 
-	if certificate.PostHooks.OnFailure.Command != "" {
-		tm.ExecutePostHook(certificate.PostHooks.OnFailure.Command, certificate.PostHooks.OnFailure.Timeout, "failure", certificateId, certificate)
-	}
+	tm.runFailureHook(certificateId, certificate)
 
 	if state.RetryCount < effectiveMaxFailureRetries(certificate) {
 		log.Info().Str("Certificate", displayName).Msg("scheduling retry for certificate renewal")
@@ -3745,45 +3779,20 @@ func fillCertificateRequestChain(httpClient *resty.Client, certConfig *AgentCert
 	return nil
 }
 
-func (tm *AgentManager) checkCertificateRequestStatusByID(certConfig *AgentCertificateConfig, requestID string) (string, *api.CertificateResponse, error) {
+func (tm *AgentManager) checkCertificateRequestStatusByID(certConfig *AgentCertificateConfig, requestID string) (*api.GetCertificateRequestResponse, error) {
 	httpClient, err := tm.createAuthenticatedClient()
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 
 	response, err := api.CallGetCertificateRequest(context.Background(), httpClient, requestID)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to get certificate request status: %v", err)
+		return nil, fmt.Errorf("failed to get certificate request status: %v", err)
 	}
 	if err := fillCertificateRequestChain(httpClient, certConfig, response); err != nil {
-		return "", nil, err
+		return nil, err
 	}
-
-	if response.Status == "issued" {
-		if response.Certificate == nil || response.SerialNumber == nil || response.CertificateID == nil {
-			return response.Status, nil, nil
-		}
-
-		certData := &api.CertificateData{
-			Certificate:   *response.Certificate,
-			SerialNumber:  *response.SerialNumber,
-			CertificateID: *response.CertificateID,
-		}
-
-		if response.IssuingCaCertificate != nil {
-			certData.IssuingCaCertificate = *response.IssuingCaCertificate
-		}
-		if response.CertificateChain != nil {
-			certData.CertificateChain = *response.CertificateChain
-		}
-		if response.PrivateKey != nil {
-			certData.PrivateKey = *response.PrivateKey
-		}
-
-		return response.Status, &api.CertificateResponse{Certificate: certData}, nil
-	}
-
-	return response.Status, nil, nil
+	return response, nil
 }
 
 // runCmd represents the run command

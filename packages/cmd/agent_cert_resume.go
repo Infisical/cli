@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Infisical/infisical-merge/packages/api"
+	"github.com/Infisical/infisical-merge/packages/util"
 	"github.com/rs/zerolog/log"
 )
 
@@ -55,6 +56,8 @@ func configFingerprint(certConfig *AgentCertificateConfig) string {
 		ChainOmitRoot   *bool
 		// Omitted when false so records written before this field existed stay valid.
 		CombineCertificateChain bool `json:",omitempty"`
+		// Omitted unless the key is made locally, so records written before this field existed stay valid.
+		LocalPrivateKey bool `json:",omitempty"`
 	}{
 		ProfileID:               certConfig.ProfileID,
 		ApplicationID:           certConfig.ApplicationID,
@@ -65,6 +68,7 @@ func configFingerprint(certConfig *AgentCertificateConfig) string {
 		ChainPath:               output.Chain.Path,
 		ChainOmitRoot:           output.Chain.OmitRoot,
 		CombineCertificateChain: output.CombineCertificateChain,
+		LocalPrivateKey:         certConfig.generatesKeyLocally(),
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
@@ -112,6 +116,10 @@ func removeCertificateStateFile(certConfig *AgentCertificateConfig) error {
 		return nil
 	}
 	if err := os.Remove(statePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		// A read-only mount refuses to remove even a file that isn't there.
+		if _, statErr := os.Lstat(statePath); errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
 	return nil
@@ -156,10 +164,8 @@ func readCertificateStateFile(certConfig *AgentCertificateConfig) (*certificateS
 
 // resumesOnRestart reports whether the agent saves state for this certificate and picks it
 // back up on restart. Certificates distributed by certificate-id are fetched, not issued.
-// CSR-based certificates are left out because the agent never renews them while running,
-// so issuing on every start is what keeps them from expiring.
 func (c *AgentCertificateConfig) resumesOnRestart() bool {
-	return !c.HasCertificateID() && c.CSR == "" && c.CSRPath == ""
+	return !c.HasCertificateID()
 }
 
 // resumeCertificateFromDisk adopts the certificate already on disk when it is still the
@@ -220,6 +226,14 @@ func (tm *AgentManager) resumeCertificateFromDisk(certificateId int, certConfig 
 		return false
 	}
 
+	// A changed permission reaches a resumed local key now rather than at its next renewal.
+	if certConfig.generatesKeyLocally() {
+		keyPath := certConfig.FileConfig.PrivateKey.Path
+		if err := setFileMode(keyPath, outputFilePermission(certConfig.FileConfig.PrivateKey.Permission)); err != nil {
+			log.Warn().Str("Certificate", displayName).Msgf("unable to set the permission of the private key file %s (%s); run the agent as the file's owner, or set 'file-output.private-key.permission' to the file's current mode", quotedPath(keyPath), util.SanitizeDisplay(pathErrorReason(err)))
+		}
+	}
+
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
 
@@ -243,7 +257,7 @@ func (tm *AgentManager) resumeCertificateFromDisk(certificateId int, certConfig 
 	}
 
 	log.Info().Str("Certificate", displayName).Msg("certificate on disk is within its renewal window; renewing")
-	if err := tm.RenewCertificate(certificateId, certConfig); err != nil {
+	if err := tm.renewCertificate(certificateId, certConfig, false); err != nil {
 		// Issue now rather than wait out failure-retry-interval while the certificate on disk runs out.
 		log.Error().Str("Certificate", displayName).Msgf("failed to renew certificate; issuing a new certificate: %v", err)
 		state.Status = "pending"
