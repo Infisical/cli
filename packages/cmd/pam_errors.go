@@ -214,7 +214,7 @@ func errPAMMFARequired(invocation pamAccessInvocation, url, mfaSessionID string,
 	then := "then run the command again with --mfa-session."
 	if needsReason {
 		rerun += " --reason \"<reason>\""
-		then = "then run the command again with --mfa-session and a --reason, which this account also requires."
+		then = "then run the command again with --mfa-session and a --reason, which this account also requires. Replace <reason> with the real reason: it's recorded for audit."
 	}
 	return &util.CLIError{Code: errCodeMFARequired,
 		Message: fmt.Sprintf("%s requires MFA. Ask the person you're working for to open %s and complete verification, %s", pamAccountArg(invocation.Path), url, then),
@@ -225,17 +225,22 @@ func errPAMMFARequiredAfterApproval(invocation pamAccessInvocation, url, mfaSess
 	err := errPAMMFARequired(invocation, url, mfaSessionID, needsReason)
 	then := "then run the command again with --mfa-session."
 	if needsReason {
-		then = "then run the command again with --mfa-session and a --reason, which this account also requires."
+		then = "then run the command again with --mfa-session and a --reason, which this account also requires. Replace <reason> with the real reason: it's recorded for audit."
 	}
 	err.Message = fmt.Sprintf("Access to %s was approved. The account also requires MFA, and each verification works for one connection, so it needs MFA once more. Ask the person you're working for to open %s and complete verification, %s", pamAccountArg(invocation.Path), url, then)
 	return err
 }
 
-func errPAMSessionExpired(invocation pamAccessInvocation, ranFor time.Duration, awsCredentials bool) *util.CLIError {
+func errPAMSessionExpired(invocation pamAccessInvocation, ranFor time.Duration, awsCredentials, capped bool) *util.CLIError {
 	if awsCredentials {
 		return &util.CLIError{Code: errCodeSessionExpired,
 			Message: fmt.Sprintf("The AWS credentials for %s expired after %s, before the command finished, so the command was stopped. A longer --duration doesn't extend them.", pamAccountArg(invocation.Path), ranFor),
 			Next:    []util.NextStep{{Purpose: "To run it again with new credentials", Command: invocation.accessCommand("")}}}
+	}
+	if capped {
+		return &util.CLIError{Code: errCodeSessionExpired,
+			Message: fmt.Sprintf("The PAM session for %s ended after %s, before the command finished, because the account's maximum session duration or the time left on your approved access is shorter than --duration. A longer --duration doesn't extend it.", pamAccountArg(invocation.Path), ranFor),
+			Next:    []util.NextStep{{Purpose: "To run it again in a new session", Command: invocation.accessCommand("")}}}
 	}
 	return &util.CLIError{Code: errCodeSessionExpired,
 		Message: fmt.Sprintf("The PAM session for %s ended after %s, before the command finished, so the command was stopped.", pamAccountArg(invocation.Path), ranFor),

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -536,8 +537,20 @@ func PromptForReason(required bool) (string, error) {
 
 const reasonRequiredErrorName = "PAM_REASON_REQUIRED"
 
-// Shaped like the server's error so the command reports it with its usual rerun hint.
-var errReasonRequired = &api.APIError{Name: reasonRequiredErrorName, StatusCode: 400, ErrorMessage: "A reason is required to access this account"}
+// ErrReasonRequired means the account requires a reason, none was given, and stdin can't be prompted.
+var ErrReasonRequired = errors.New("a reason is required to access this account")
+
+func promptForRequiredReason() (string, error) {
+	if !isatty.IsTerminal(os.Stdin.Fd()) {
+		return "", ErrReasonRequired
+	}
+	log.Info().Msg("A reason is required to access this account.")
+	reason, err := PromptForReason(true)
+	if err != nil {
+		return "", fmt.Errorf("reason prompt cancelled: %w", err)
+	}
+	return reason, nil
+}
 
 // CallPAMAccessWithMFA creates a PAM session, prompting for a reason or completing MFA in the
 // browser when it can prompt. Otherwise the API error is returned unchanged for the caller to report.
@@ -551,10 +564,9 @@ func CallPAMAccessWithMFA(
 		if apiErr, ok := err.(*api.APIError); ok && interactive {
 			// The reason prompt reads stdin; browser MFA only needs a person, so piped input still gets it.
 			if apiErr.Name == reasonRequiredErrorName && isatty.IsTerminal(os.Stdin.Fd()) {
-				log.Info().Msg("A reason is required to access this account.")
-				reason, promptErr := PromptForReason(true)
+				reason, promptErr := promptForRequiredReason()
 				if promptErr != nil {
-					return api.PAMAccessResponse{}, fmt.Errorf("reason prompt cancelled: %w", promptErr)
+					return api.PAMAccessResponse{}, promptErr
 				}
 				pamRequest.Reason = reason
 				// The server spent any MFA session before it checked the reason.
@@ -573,13 +585,9 @@ func CallPAMAccessWithMFA(
 							// An approval gate is checked before the reason, and the request flow asks for it.
 							if account, found, lookupErr := LookupAccessibleAccount(httpClient, pamRequest.Path); lookupErr == nil && found && account.RequireReason &&
 								(!account.RequiresApproval || account.AccessStatus == AccessStatusGranted) {
-								if !isatty.IsTerminal(os.Stdin.Fd()) {
-									return api.PAMAccessResponse{}, errReasonRequired
-								}
-								log.Info().Msg("A reason is required to access this account.")
-								reason, promptErr := PromptForReason(true)
+								reason, promptErr := promptForRequiredReason()
 								if promptErr != nil {
-									return api.PAMAccessResponse{}, fmt.Errorf("reason prompt cancelled: %w", promptErr)
+									return api.PAMAccessResponse{}, promptErr
 								}
 								pamRequest.Reason = reason
 							}
@@ -593,9 +601,6 @@ func CallPAMAccessWithMFA(
 						log.Debug().Msg("Retrying PAM access with MFA session...")
 						pamRequest.MfaSessionId = mfaSessionId
 						pamResponse, err = api.CallPAMAccess(httpClient, pamRequest)
-						if IsReasonRequired(err) {
-							return api.PAMAccessResponse{}, err
-						}
 						if err != nil {
 							return api.PAMAccessResponse{}, fmt.Errorf("failed to access PAM account after MFA: %w", err)
 						}

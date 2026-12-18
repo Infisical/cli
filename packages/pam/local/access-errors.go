@@ -59,6 +59,9 @@ func ApprovalGateFrom(err error) (ApprovalGate, bool) {
 }
 
 func IsReasonRequired(err error) bool {
+	if errors.Is(err, ErrReasonRequired) {
+		return true
+	}
 	_, ok := apiErrorNamed(err, reasonRequiredErrorName)
 	return ok
 }

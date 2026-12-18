@@ -165,9 +165,13 @@ func runPAMAccess(cmd *cobra.Command, args []string) {
 
 	response, err := openPAMSession(cmd, httpClient, &opts, failure)
 	if err != nil {
-		approved, deviceVerificationID := handlePAMAccessError(cmd, httpClient, err, failure)
+		approved, requestReason, deviceVerificationID := handlePAMAccessError(cmd, httpClient, err, failure)
 		if !approved {
 			return
+		}
+		if opts.Reason == "" {
+			opts.Reason = requestReason
+			invocation.Reason = requestReason
 		}
 		// The backend uses up an MFA session before it checks for approval, so it can't be sent twice.
 		opts.MfaSessionId = ""
@@ -185,6 +189,9 @@ func runPAMAccess(cmd *cobra.Command, args []string) {
 		}
 	}
 
+	granted := pam.GrantedDuration(response, duration, time.Now())
+	opts.Duration = granted.String()
+
 	if len(command) > 0 && response.AccountType != pam.AccountTypeSSH {
 		if !pam.SupportsLocalCommand(response.AccountType) {
 			pam.EndSession(httpClient, response.SessionId)
@@ -192,10 +199,10 @@ func runPAMAccess(cmd *cobra.Command, args []string) {
 		}
 
 		started := time.Now()
-		exitCode, err := pam.RunLocalCommand(httpClient, response, pam.GrantedDuration(response, duration, time.Now()), port, command)
+		exitCode, err := pam.RunLocalCommand(httpClient, response, duration, granted, port, command)
 		stopAuth()
 		if errors.Is(err, pam.ErrSessionExpired) || errors.Is(err, pam.ErrCredentialsExpired) {
-			exitWithError(cmd, errPAMSessionExpired(invocation, time.Since(started).Round(time.Second), errors.Is(err, pam.ErrCredentialsExpired)))
+			exitWithError(cmd, errPAMSessionExpired(invocation, time.Since(started).Round(time.Second), errors.Is(err, pam.ErrCredentialsExpired), granted < duration))
 		}
 		if errors.Is(err, pam.ErrInterrupted) {
 			os.Exit(exitCode)
@@ -262,8 +269,9 @@ type pamAccessFailure struct {
 }
 
 // handlePAMAccessError exits with why a session couldn't be created. It returns true only when an
-// auto-approval rule approved the request it filed, with the device check the session can reuse.
-func handlePAMAccessError(cmd *cobra.Command, httpClient *resty.Client, err error, f pamAccessFailure) (bool, string) {
+// auto-approval rule approved the request it filed, with that request's reason and the device check
+// the session can reuse.
+func handlePAMAccessError(cmd *cobra.Command, httpClient *resty.Client, err error, f pamAccessFailure) (bool, string, string) {
 	opts, invocation := f.opts, f.invocation
 	if gate, ok := pam.ApprovalGateFrom(err); ok {
 		switch {
@@ -276,17 +284,17 @@ func handlePAMAccessError(cmd *cobra.Command, httpClient *resty.Client, err erro
 		}
 
 		if stdinIsTerminal() {
-			if handled, approved, deviceVerificationID, deviceErr := pam.PromptAccessRequest(httpClient, err, opts); handled {
+			if handled, approved, reason, deviceVerificationID, deviceErr := pam.PromptAccessRequest(httpClient, err, opts); handled {
 				if deviceErr != nil {
 					exitWithError(cmd, classifyPAMDeviceError(deviceErr, opts.Path, f.machineIdentity))
 				}
 				if approved {
-					return true, deviceVerificationID
+					return true, reason, deviceVerificationID
 				}
 				if invocation.HasCommand {
 					os.Exit(1)
 				}
-				return false, ""
+				return false, "", ""
 			}
 		}
 
@@ -302,7 +310,7 @@ func handlePAMAccessError(cmd *cobra.Command, httpClient *resty.Client, err erro
 			exitWithError(cmd, classifyPAMAPIError(requestErr, opts.Path, pamDeniedRequest, f.machineIdentity), "Failed to file an access request")
 		}
 		if approved {
-			return true, deviceVerificationID
+			return true, strings.TrimSpace(opts.Reason), deviceVerificationID
 		}
 		exitWithError(cmd, errPAMApprovalPending(invocation, requestID, gate.Expired))
 	}
@@ -316,7 +324,7 @@ func handlePAMAccessError(cmd *cobra.Command, httpClient *resty.Client, err erro
 	}
 
 	exitWithError(cmd, classifyPAMAPIError(err, opts.Path, pamDeniedLaunch, f.machineIdentity), "Failed to create PAM session")
-	return false, ""
+	return false, "", ""
 }
 
 func pamReasonStillNeeded(httpClient *resty.Client, invocation pamAccessInvocation) bool {

@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -234,8 +235,11 @@ func newLoopbackSetup(accountType string, expiry time.Time) (loopbackSetup, erro
 
 // RunLocalCommand serves a loopback proxy for an open session, runs command with the connection in
 // its environment, and ends the session when the command exits. It returns the command's exit code.
-func RunLocalCommand(httpClient *resty.Client, response *api.PAMAccessResponse, duration time.Duration, port int, command []string) (int, error) {
+// RunLocalCommand runs command against the session. The tunnel closes when the granted time ends; the
+// command itself may finish local work until the session certificate expires.
+func RunLocalCommand(httpClient *resty.Client, response *api.PAMAccessResponse, duration, granted time.Duration, port int, command []string) (int, error) {
 	expiry := time.Now().Add(duration)
+	tunnelExpiry := time.Now().Add(granted)
 
 	interrupts := watchInterrupts()
 	defer interrupts.stop()
@@ -295,6 +299,16 @@ func RunLocalCommand(httpClient *resty.Client, response *api.PAMAccessResponse, 
 		waitWithTimeout(&connections, 5*time.Second)
 	}()
 
+	var tunnelClosed atomic.Bool
+	if tunnelExpiry.Before(session.Expiry) {
+		closeTunnel := time.AfterFunc(time.Until(tunnelExpiry), func() {
+			tunnelClosed.Store(true)
+			cancel()
+			listener.Close()
+		})
+		defer closeTunnel.Stop()
+	}
+
 	tempDir, err := os.MkdirTemp("", "infisical-pam-")
 	if err != nil {
 		return 1, fmt.Errorf("failed to create a temporary directory: %w", err)
@@ -323,21 +337,21 @@ func RunLocalCommand(httpClient *resty.Client, response *api.PAMAccessResponse, 
 	if code, interrupted := interrupts.setupFinished(); interrupted {
 		return code, ErrInterrupted
 	}
-	return runLocalChild(command, env, session.Expiry, interrupts)
+	code, err := runLocalChild(command, env, session.Expiry, interrupts)
+	// The gateway can end the session moments before the local timer closes the tunnel.
+	if err == nil && code != 0 && (tunnelClosed.Load() || time.Until(tunnelExpiry) < grantedDurationTolerance) {
+		return code, ErrSessionExpired
+	}
+	return code, err
 }
 
 // The backend can shorten the requested duration, and the gateway enforces the certificate's lifetime.
 func capToCertificateExpiry(certPEM string, expiry time.Time) time.Time {
-	notAfter, ok := certificateNotAfter(certPEM)
+	_, notAfter, ok := certificateValidity(certPEM)
 	if !ok || !notAfter.Before(expiry) {
 		return expiry
 	}
 	return notAfter
-}
-
-func certificateNotAfter(certPEM string) (time.Time, bool) {
-	_, notAfter, ok := certificateValidity(certPEM)
-	return notAfter, ok
 }
 
 func certificateValidity(certPEM string) (notBefore, notAfter time.Time, ok bool) {
