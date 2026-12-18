@@ -27,6 +27,9 @@ type fakeDialect struct {
 	opened      atomic.Int32
 	mu          sync.Mutex
 	connections []*fakeConnection
+
+	// Ends each connection with this reason as the explorer reads its native ID, just after opening it
+	endsAsOpened string
 }
 
 func (d *fakeDialect) Name() string                 { return "Fake" }
@@ -61,7 +64,7 @@ func (d *fakeDialect) Open(ctx context.Context, onTerminated func(string)) (weba
 		return nil, d.openErr
 	}
 	id := int64(d.opened.Add(1))
-	c := &fakeConnection{id: id, terminate: onTerminated, release: make(chan struct{})}
+	c := &fakeConnection{id: id, terminate: onTerminated, release: make(chan struct{}), endsAsOpened: d.endsAsOpened}
 	d.mu.Lock()
 	d.connections = append(d.connections, c)
 	d.mu.Unlock()
@@ -81,11 +84,18 @@ type fakeConnection struct {
 	cancelled atomic.Int32
 	closed    atomic.Int32
 	running   atomic.Int32
+
+	endsAsOpened string
 }
 
-func (c *fakeConnection) NativeID() *int64 { return &c.id }
-func (c *fakeConnection) Cancel()          { c.cancelled.Add(1); c.releaseOnce() }
-func (c *fakeConnection) Close()           { c.closed.Add(1); c.releaseOnce() }
+func (c *fakeConnection) NativeID() *int64 {
+	if c.endsAsOpened != "" {
+		c.terminate(c.endsAsOpened)
+	}
+	return &c.id
+}
+func (c *fakeConnection) Cancel() { c.cancelled.Add(1); c.releaseOnce() }
+func (c *fakeConnection) Close()  { c.closed.Add(1); c.releaseOnce() }
 
 func (c *fakeConnection) releaseOnce() {
 	defer func() { _ = recover() }()
@@ -353,6 +363,16 @@ func TestDataExplorerUnexpectedTermination(t *testing.T) {
 
 	h.Send(map[string]any{"type": "query", "id": uuid.NewString(), "connectionId": connectionID, "sql": "echo x"})
 	require.Equal(t, "Connection not found", h.Expect("error", wait).String("error"))
+}
+
+func TestDataExplorerConnectionEndingAsItOpensIsAnnouncedFirst(t *testing.T) {
+	h := startExplorer(t, &fakeDialect{endsAsOpened: "Database connection ended"})
+	h.Expect("ready", wait)
+
+	connectionID := openTab(t, h)
+	msg := h.Expect("connection-closed", wait)
+	require.Equal(t, connectionID, msg.String("connectionId"))
+	require.Equal(t, "Database connection ended", msg.String("reason"))
 }
 
 func TestDataExplorerOpenFailure(t *testing.T) {

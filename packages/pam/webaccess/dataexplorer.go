@@ -398,17 +398,18 @@ func (e *explorer) connectTab(requestID, connectionID string) {
 		return
 	}
 
-	terminatedMu.Lock()
-	opened = t
-	early := terminatedEarly
-	terminatedMu.Unlock()
-
+	// Announced before onTerminated can see the tab, so the browser never hears of its close first
 	e.send(connectionOpenedMessage{
 		Type:               ExplorerConnectionOpened,
 		ID:                 requestID,
 		ConnectionID:       connectionID,
 		NativeConnectionID: conn.NativeID(),
 	})
+
+	terminatedMu.Lock()
+	opened = t
+	early := terminatedEarly
+	terminatedMu.Unlock()
 
 	if early != "" {
 		onTerminated(early)
