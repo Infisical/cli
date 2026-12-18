@@ -155,20 +155,31 @@ func decodeVariant(b []byte) any {
 	if !ok {
 		panic(protocolError{err: fmt.Errorf("Invalid type!")})
 	}
+	need := func(dataBytes, propBytes int) {
+		if len(data) < dataBytes || len(props) < propBytes {
+			panic(protocolError{err: fmt.Errorf("invalid sql_variant")})
+		}
+	}
 	switch name {
 	case "UniqueIdentifier":
+		need(16, 0)
 		return guidString(data[:16])
 	case "Bit", "TinyInt", "SmallInt", "Int", "BigInt", "SmallDateTime", "DateTime", "Real", "Float", "SmallMoney", "Money":
+		need(fixedLength(name), 0)
 		return decodeFixed(name, data[:fixedLength(name)], false)
 	case "Date":
+		need(3, 0)
 		return jsDate{ms: dateMs(data[:3])}
 	case "Time", "DateTime2", "DateTimeOffset":
+		need(0, 1)
 		return decodeTemporal(name, data, int(props[0]))
 	case "VarBinary", "Binary":
 		return data
 	case "NumericN", "DecimalN":
+		need(1, 2)
 		return decodeNumeric(data, int(props[1]))
 	case "VarChar", "Char":
+		need(0, 7)
 		return parseCollation(props[2:7]).decode(data)
 	case "NVarChar", "NChar":
 		return decodeUCS2(data)

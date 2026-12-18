@@ -48,6 +48,25 @@ func TestDecodeValues(t *testing.T) {
 		assert.Equal(t, 1.5, decodeVariant(append([]byte{0x6A, 2, 10, 2, 1}, le32(150)...)))
 	})
 
+	t.Run("a short sql_variant is a protocol error rather than a crash", func(t *testing.T) {
+		decode := func(b []byte) (recovered any) {
+			defer func() { recovered = recover() }()
+			decodeVariant(b)
+			return nil
+		}
+		for _, b := range [][]byte{
+			{0x24, 0},
+			{0x38, 0, 7, 0},
+			{0x28, 0, 1},
+			{0x2A, 0, 1, 2, 3, 4, 5, 6},
+			{0x6C, 1, 10},
+			{0x6C, 2, 10, 2},
+			{0xA7, 2, 0, 0, 'a'},
+		} {
+			assert.IsType(t, protocolError{}, decode(b), "% x", b)
+		}
+	})
+
 	t.Run("varchar decodes in its collation's code page", func(t *testing.T) {
 		latin1 := parseCollation([]byte{0x09, 0x04, 0xD0, 0x00, 0x34})
 		assert.Equal(t, "café €", latin1.decode([]byte{'c', 'a', 'f', 0xE9, ' ', 0x80}))
