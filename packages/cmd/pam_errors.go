@@ -208,15 +208,26 @@ func errPAMReasonRequired(invocation pamAccessInvocation, forRequest bool) *util
 		Next: []util.NextStep{{Purpose: "To try again with a reason", Command: invocation.accessCommand("--reason \"<reason>\"")}}}
 }
 
-func errPAMMFARequired(invocation pamAccessInvocation, url, mfaSessionID string) *util.CLIError {
+// The server spends the MFA session before it checks the reason, so a rerun needs both at once.
+func errPAMMFARequired(invocation pamAccessInvocation, url, mfaSessionID string, needsReason bool) *util.CLIError {
+	rerun := "--mfa-session " + util.SuggestedValue(mfaSessionID, "mfa-session-id")
+	then := "then run the command again with --mfa-session."
+	if needsReason {
+		rerun += " --reason \"<reason>\""
+		then = "then run the command again with --mfa-session and a --reason, which this account also requires."
+	}
 	return &util.CLIError{Code: errCodeMFARequired,
-		Message: fmt.Sprintf("%s requires MFA. Ask the person you're working for to open %s and complete verification, then run the command again with --mfa-session.", pamAccountArg(invocation.Path), url),
-		Next:    []util.NextStep{{Purpose: "To connect after verification", Command: invocation.accessCommand("--mfa-session " + util.SuggestedValue(mfaSessionID, "mfa-session-id"))}}}
+		Message: fmt.Sprintf("%s requires MFA. Ask the person you're working for to open %s and complete verification, %s", pamAccountArg(invocation.Path), url, then),
+		Next:    []util.NextStep{{Purpose: "To connect after verification", Command: invocation.accessCommand(rerun)}}}
 }
 
-func errPAMMFARequiredAfterApproval(invocation pamAccessInvocation, url, mfaSessionID string) *util.CLIError {
-	err := errPAMMFARequired(invocation, url, mfaSessionID)
-	err.Message = fmt.Sprintf("Access to %s was approved. The account also requires MFA, and each verification works for one connection, so it needs MFA once more. Ask the person you're working for to open %s and complete verification, then run the command again with --mfa-session.", pamAccountArg(invocation.Path), url)
+func errPAMMFARequiredAfterApproval(invocation pamAccessInvocation, url, mfaSessionID string, needsReason bool) *util.CLIError {
+	err := errPAMMFARequired(invocation, url, mfaSessionID, needsReason)
+	then := "then run the command again with --mfa-session."
+	if needsReason {
+		then = "then run the command again with --mfa-session and a --reason, which this account also requires."
+	}
+	err.Message = fmt.Sprintf("Access to %s was approved. The account also requires MFA, and each verification works for one connection, so it needs MFA once more. Ask the person you're working for to open %s and complete verification, %s", pamAccountArg(invocation.Path), url, then)
 	return err
 }
 

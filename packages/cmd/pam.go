@@ -177,7 +177,7 @@ func runPAMAccess(cmd *cobra.Command, args []string) {
 			exitWithError(cmd, errPAMApprovedRerun(invocation))
 		}
 		if challenge, ok := pam.MFAChallengeFrom(err); ok {
-			exitWithError(cmd, errPAMMFARequiredAfterApproval(invocation, challenge.URL(), challenge.SessionID))
+			exitWithError(cmd, errPAMMFARequiredAfterApproval(invocation, challenge.URL(), challenge.SessionID, pamReasonStillNeeded(httpClient, invocation)))
 		}
 		if err != nil {
 			handlePAMAccessError(cmd, httpClient, err, failure)
@@ -312,11 +312,19 @@ func handlePAMAccessError(cmd *cobra.Command, httpClient *resty.Client, err erro
 	}
 
 	if challenge, ok := pam.MFAChallengeFrom(err); ok {
-		exitWithError(cmd, errPAMMFARequired(invocation, challenge.URL(), challenge.SessionID))
+		exitWithError(cmd, errPAMMFARequired(invocation, challenge.URL(), challenge.SessionID, pamReasonStillNeeded(httpClient, invocation)))
 	}
 
 	exitWithError(cmd, classifyPAMAPIError(err, opts.Path, pamDeniedLaunch, f.machineIdentity), "Failed to create PAM session")
 	return false, ""
+}
+
+func pamReasonStillNeeded(httpClient *resty.Client, invocation pamAccessInvocation) bool {
+	if invocation.Reason != "" {
+		return false
+	}
+	account, found, err := pam.LookupAccessibleAccount(httpClient, invocation.Path)
+	return err == nil && found && account.RequireReason
 }
 
 // classifyPAMAPIError reads only the status code and the error names the backend guarantees.

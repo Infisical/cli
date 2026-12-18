@@ -1,8 +1,6 @@
 package pam
 
 import (
-	"crypto/x509"
-	"encoding/pem"
 	"time"
 
 	"github.com/Infisical/infisical-merge/packages/api"
@@ -12,7 +10,8 @@ import (
 // The server adds this to a session certificate's NotAfter for clock skew.
 const sessionCertClockSkew = 2 * time.Minute
 
-const grantedDurationTolerance = time.Minute
+// Absorbs the time between the server issuing the certificate and the CLI reading it.
+const grantedDurationTolerance = 15 * time.Second
 
 // grantedDuration returns how long the session the server created will actually last. The server
 // silently caps the requested duration (max session duration policy, approval grant), and the
@@ -39,15 +38,9 @@ func grantedDuration(response *api.PAMAccessResponse, requested string, now time
 
 func sessionCertExpiry(response *api.PAMAccessResponse) (time.Time, bool) {
 	for _, certPEM := range []string{response.GatewayClientCertificate, response.RelayClientCertificate} {
-		block, _ := pem.Decode([]byte(certPEM))
-		if block == nil {
-			continue
+		if notAfter, ok := certificateNotAfter(certPEM); ok {
+			return notAfter.Add(-sessionCertClockSkew), true
 		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			continue
-		}
-		return cert.NotAfter.Add(-sessionCertClockSkew), true
 	}
 	return time.Time{}, false
 }

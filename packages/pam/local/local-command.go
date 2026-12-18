@@ -328,15 +328,23 @@ func RunLocalCommand(httpClient *resty.Client, response *api.PAMAccessResponse, 
 
 // The backend can shorten the requested duration, and the gateway enforces the certificate's lifetime.
 func capToCertificateExpiry(certPEM string, expiry time.Time) time.Time {
+	notAfter, ok := certificateNotAfter(certPEM)
+	if !ok || !notAfter.Before(expiry) {
+		return expiry
+	}
+	return notAfter
+}
+
+func certificateNotAfter(certPEM string) (time.Time, bool) {
 	block, _ := pem.Decode([]byte(certPEM))
 	if block == nil {
-		return expiry
+		return time.Time{}, false
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil || !cert.NotAfter.Before(expiry) {
-		return expiry
+	if err != nil {
+		return time.Time{}, false
 	}
-	return cert.NotAfter
+	return cert.NotAfter, true
 }
 
 func runLocalChild(command []string, env []string, expiry time.Time, interrupts *interruptWatch) (int, error) {

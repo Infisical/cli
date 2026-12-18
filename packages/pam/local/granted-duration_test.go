@@ -39,6 +39,8 @@ func TestGrantedDuration(t *testing.T) {
 	}{
 		{"capped by the server", api.PAMAccessResponse{GatewayClientCertificate: certFor(time.Hour)}, "12h", "1h0m0s"},
 		{"granted in full", api.PAMAccessResponse{GatewayClientCertificate: certFor(12 * time.Hour)}, "12h", "12h"},
+		{"capped by under a minute", api.PAMAccessResponse{GatewayClientCertificate: certFor(time.Minute)}, "90s", "1m0s"},
+		{"issued a few seconds ago", api.PAMAccessResponse{GatewayClientCertificate: certFor(time.Hour - 5*time.Second)}, "1h", "1h"},
 		{"relay certificate only", api.PAMAccessResponse{RelayClientCertificate: certFor(30 * time.Minute)}, "2h", "30m0s"},
 		{"no certificate", api.PAMAccessResponse{}, "12h", "12h"},
 		{"unreadable certificate", api.PAMAccessResponse{GatewayClientCertificate: "not a cert"}, "12h", "12h"},

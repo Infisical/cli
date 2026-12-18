@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -535,6 +536,8 @@ func PromptForReason(required bool) (string, error) {
 
 const reasonRequiredErrorName = "PAM_REASON_REQUIRED"
 
+var errReasonRequiredAfterMFA = errors.New("a reason is required to access this account. Run the command again with --reason \"<reason>\"")
+
 // CallPAMAccessWithMFA creates a PAM session, prompting for a reason or completing MFA in the
 // browser when it can prompt. Otherwise the API error is returned unchanged for the caller to report.
 func CallPAMAccessWithMFA(
@@ -563,8 +566,11 @@ func CallPAMAccessWithMFA(
 
 					if mfaSessionId != "" {
 						// The retry spends the MFA session before the reason is checked, so ask for it now.
-						if pamRequest.Reason == "" && isatty.IsTerminal(os.Stdin.Fd()) {
+						if pamRequest.Reason == "" {
 							if account, found, lookupErr := LookupAccessibleAccount(httpClient, pamRequest.Path); lookupErr == nil && found && account.RequireReason {
+								if !isatty.IsTerminal(os.Stdin.Fd()) {
+									return api.PAMAccessResponse{}, errReasonRequiredAfterMFA
+								}
 								log.Info().Msg("A reason is required to access this account.")
 								reason, promptErr := PromptForReason(true)
 								if promptErr != nil {
@@ -583,7 +589,7 @@ func CallPAMAccessWithMFA(
 						pamRequest.MfaSessionId = mfaSessionId
 						pamResponse, err = api.CallPAMAccess(httpClient, pamRequest)
 						if retryErr, ok := err.(*api.APIError); ok && retryErr.Name == reasonRequiredErrorName {
-							return api.PAMAccessResponse{}, fmt.Errorf("a reason is required to access this account. Run the command again with --reason \"<reason>\"")
+							return api.PAMAccessResponse{}, errReasonRequiredAfterMFA
 						}
 						if err != nil {
 							return api.PAMAccessResponse{}, fmt.Errorf("failed to access PAM account after MFA: %w", err)
