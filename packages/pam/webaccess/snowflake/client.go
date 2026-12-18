@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Infisical/infisical-merge/packages/pam/webaccess"
 	"github.com/google/uuid"
 )
 
@@ -52,15 +53,15 @@ type envelope struct {
 
 type statementResult struct {
 	columns  []column
-	rows     []json.RawMessage
+	rows     []*webaccess.Row
 	returned *int64
 	// The response held rows past the query's rowLimit, which were read and let go
-	rowsDropped bool
+	truncated bool
 }
 
-// rowLimit bounds the rows a query keeps while its response arrives, where zero keeps them all. The gateway sends
-// up to 10,000 rows, far more than a browser is shown, and holding every one could take the worker past its memory
-// limit.
+// rowLimit bounds the rows a query keeps while its response arrives, measuring each as the browser is sent it, where
+// zero keeps them all. The gateway sends up to 10,000 rows, far more than a browser is shown, and holding every one
+// could take the worker past its memory limit.
 type rowLimit struct {
 	rows  int
 	bytes int
@@ -224,15 +225,15 @@ func (c *restClient) queryWithin(ctx context.Context, limit rowLimit, sql string
 		return nil, err
 	}
 	defer drain(resp)
-	return readQueryResponse(queryCtx, resp.Body, limit)
+	return readQueryResponse(queryCtx, resp.Body, c.values, limit)
 }
 
 // readQueryResponse reads a query's response as it arrives, so rows past limit are never all held at once.
-func readQueryResponse(ctx context.Context, body io.Reader, limit rowLimit) (*statementResult, error) {
+func readQueryResponse(ctx context.Context, body io.Reader, values valueConverter, limit rowLimit) (*statementResult, error) {
 	dec := json.NewDecoder(body)
 	var env envelope
 	result := &statementResult{}
-	rows := &rowSink{limit: limit}
+	rows := &rowSink{values: values, limit: limit, kept: []*webaccess.Row{}}
 	sqlState := ""
 
 	err := readObject(dec, func(key string) error {
@@ -241,7 +242,7 @@ func readQueryResponse(ctx context.Context, body io.Reader, limit rowLimit) (*st
 			return readObject(dec, func(key string) error {
 				switch key {
 				case "rowtype":
-					return dec.Decode(&result.columns)
+					return dec.Decode(&rows.columns)
 				case "rowset":
 					return readArray(dec, func() error { return dec.Decode(rows) })
 				case "returned":
@@ -270,27 +271,42 @@ func readQueryResponse(ctx context.Context, body io.Reader, limit rowLimit) (*st
 	if !env.Success {
 		return nil, env.failure(sqlState)
 	}
-	result.rows, result.rowsDropped = rows.kept, rows.dropped
+	result.columns, result.rows, result.truncated = rows.columns, rows.kept, rows.truncated
 	return result, nil
 }
 
-// rowSink keeps a rowset's rows while they fit its limit. It copies only the rows it keeps, so reading past the
-// rest allocates nothing.
+// rowSink converts a rowset's rows as they arrive and keeps them while they fit its limit, as the platform's stream
+// reader did. A row's size depends on its columns, so the gateway sends rowtype first.
 type rowSink struct {
-	limit   rowLimit
-	kept    []json.RawMessage
-	held    int
-	dropped bool
+	values    valueConverter
+	limit     rowLimit
+	columns   []column
+	kept      []*webaccess.Row
+	held      int
+	truncated bool
 }
 
-func (s *rowSink) UnmarshalJSON(row []byte) error {
-	full := (s.limit.rows > 0 && len(s.kept) >= s.limit.rows) || (s.limit.bytes > 0 && s.held+len(row) > s.limit.bytes)
-	if s.dropped || full {
-		s.dropped = true
+func (s *rowSink) UnmarshalJSON(raw []byte) error {
+	if s.columns == nil {
+		return errUnreadableQueryResponse
+	}
+	if s.truncated || (s.limit.rows > 0 && len(s.kept) >= s.limit.rows) {
+		s.truncated = true
 		return nil
 	}
-	s.held += len(row)
-	s.kept = append(s.kept, append(json.RawMessage(nil), row...))
+	row, extra, err := s.values.buildRow(s.columns, raw)
+	if err != nil {
+		return err
+	}
+	if s.limit.bytes > 0 {
+		size := webaccess.RowBytes(row) + extra
+		if s.held+size > s.limit.bytes {
+			s.truncated = true
+			return nil
+		}
+		s.held += size
+	}
+	s.kept = append(s.kept, row)
 	return nil
 }
 

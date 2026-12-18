@@ -107,43 +107,6 @@ func TestDateBytesAreCountedAtTheDriversLength(t *testing.T) {
 	require.Zero(t, extra)
 }
 
-func rawRows(n int, cell string) []json.RawMessage {
-	rows := make([]json.RawMessage, n)
-	for i := range rows {
-		rows[i] = json.RawMessage(`["` + cell + `"]`)
-	}
-	return rows
-}
-
-func TestReadRowsTruncatesByRowCount(t *testing.T) {
-	result := &statementResult{columns: []column{{Name: "N", Type: "text"}}, rows: rawRows(1000, "x")}
-	rows, truncated, err := valueConverter{}.readRows(result, webaccess.MaxRows, webaccess.MaxResultBytes)
-	require.NoError(t, err)
-	require.Len(t, rows, 1000)
-	require.False(t, truncated)
-
-	result.rows = rawRows(1001, "x")
-	rows, truncated, err = valueConverter{}.readRows(result, webaccess.MaxRows, webaccess.MaxResultBytes)
-	require.NoError(t, err)
-	require.Len(t, rows, 1000)
-	require.True(t, truncated)
-}
-
-func TestReadRowsTruncatesByBytes(t *testing.T) {
-	row := `{"N":"xxxx"}`
-	result := &statementResult{columns: []column{{Name: "N", Type: "text"}}, rows: rawRows(10, "xxxx")}
-
-	rows, truncated, err := valueConverter{}.readRows(result, 1000, 3*len(row))
-	require.NoError(t, err)
-	require.Len(t, rows, 3)
-	require.True(t, truncated)
-
-	rows, truncated, err = valueConverter{}.readRows(result, 1000, 10*len(row))
-	require.NoError(t, err)
-	require.Len(t, rows, 10)
-	require.False(t, truncated)
-}
-
 func TestParseJSValueKeepsJavaScriptKeyOrder(t *testing.T) {
 	value, err := parseJSValue(`{"b":1,"4294967295":0,"7":0,"a":{"1":0,"z":0,"0":0},"b":2}`)
 	require.NoError(t, err)

@@ -200,7 +200,18 @@ func (f *fakeProxy) handler(connID int) http.Handler {
 	})
 }
 
-func rowsData(result fakeResult) map[string]any {
+// fakeRowsData lists rowtype before rowset, as the gateway's queryData does
+type fakeRowsData struct {
+	RowType           []map[string]any `json:"rowtype"`
+	RowSet            [][]any          `json:"rowset"`
+	Total             int              `json:"total"`
+	Returned          int              `json:"returned"`
+	QueryID           string           `json:"queryId"`
+	QueryResultFormat string           `json:"queryResultFormat"`
+	Parameters        []any            `json:"parameters"`
+}
+
+func rowsData(result fakeResult) fakeRowsData {
 	rowtype := result.rowtype
 	if rowtype == nil {
 		rowtype = []map[string]any{}
@@ -209,9 +220,9 @@ func rowsData(result fakeResult) map[string]any {
 	if rowset == nil {
 		rowset = [][]any{}
 	}
-	return map[string]any{
-		"rowtype": rowtype, "rowset": rowset, "total": len(rowset), "returned": len(rowset),
-		"queryId": uuid.NewString(), "queryResultFormat": "json", "parameters": []any{},
+	return fakeRowsData{
+		RowType: rowtype, RowSet: rowset, Total: len(rowset), Returned: len(rowset),
+		QueryID: uuid.NewString(), QueryResultFormat: "json", Parameters: []any{},
 	}
 }
 

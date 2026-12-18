@@ -221,16 +221,27 @@ func (r *queryResult) summary() string {
 	return summary
 }
 
-func (r *queryResult) data() map[string]any {
-	return map[string]any{
-		"rowtype": r.columns,
-		"rowset":  r.rows,
-		// total is what the statement produced; returned is what survived the row cap
-		"total":             max(r.total, int64(len(r.rows))),
-		"returned":          len(r.rows),
-		"queryId":           r.queryID,
-		"queryResultFormat": "json",
-		"parameters":        []any{},
+// queryData lists rowtype before rowset, which web access relies on to size each row as it reads it
+type queryData struct {
+	RowType []column `json:"rowtype"`
+	RowSet  [][]any  `json:"rowset"`
+	// Total is what the statement produced; Returned is what survived the row cap
+	Total             int64  `json:"total"`
+	Returned          int    `json:"returned"`
+	QueryID           string `json:"queryId"`
+	QueryResultFormat string `json:"queryResultFormat"`
+	Parameters        []any  `json:"parameters"`
+}
+
+func (r *queryResult) data() queryData {
+	return queryData{
+		RowType:           r.columns,
+		RowSet:            r.rows,
+		Total:             max(r.total, int64(len(r.rows))),
+		Returned:          len(r.rows),
+		QueryID:           r.queryID,
+		QueryResultFormat: "json",
+		Parameters:        []any{},
 	}
 }
 

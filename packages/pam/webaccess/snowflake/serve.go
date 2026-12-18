@@ -234,21 +234,16 @@ func (c *connection) Query(ctx context.Context, sql string) (*webaccess.QueryRes
 	started := time.Now()
 	result := &webaccess.QueryResult{Rows: []*webaccess.Row{}, Fields: []webaccess.Field{}}
 
-	// Raw rows can run larger than the rows a browser is sent, such as escaped text or long numbers
-	limit := rowLimit{rows: webaccess.MaxRows, bytes: 2 * webaccess.MaxResultBytes}
+	limit := rowLimit{rows: webaccess.MaxRows, bytes: webaccess.MaxResultBytes}
 	for _, statement := range splitStatements(sql) {
 		executed, err := c.client.queryWithin(ctx, limit, statement)
-		if err != nil {
-			return nil, c.failure(ctx, err)
-		}
-		rows, truncated, err := c.client.values.readRows(executed, webaccess.MaxRows, webaccess.MaxResultBytes)
 		if err != nil {
 			return nil, c.failure(ctx, err)
 		}
 
 		result.Command = extractCommand(statement)
 		c.isInTransaction = nextTransactionState(result.Command, c.isInTransaction)
-		result.Rows = rows
+		result.Rows = executed.rows
 		result.Fields = make([]webaccess.Field, 0, len(executed.columns))
 		for _, col := range executed.columns {
 			result.Fields = append(result.Fields, webaccess.Field{Name: col.Name})
@@ -256,7 +251,7 @@ func (c *connection) Query(ctx context.Context, sql string) (*webaccess.QueryRes
 		// The driver could not count updated rows without the statement type the proxy leaves out, so it
 		// reported the rows returned, which for DML is the one summary row
 		result.RowCount = executed.returned
-		result.IsTruncated = truncated
+		result.IsTruncated = executed.truncated
 	}
 
 	result.TransactionOpen = c.isInTransaction
@@ -271,21 +266,13 @@ func (c *restClient) execute(ctx context.Context, sql string, binds ...string) (
 	if err != nil {
 		return nil, err
 	}
-	rows := make([]*webaccess.Row, 0, len(executed.rows))
-	for _, raw := range executed.rows {
-		row, _, err := c.values.buildRow(executed.columns, raw)
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, row)
-	}
-	return rows, nil
+	return executed.rows, nil
 }
 
 func (vc valueConverter) buildRow(columns []column, raw json.RawMessage) (*webaccess.Row, int, error) {
 	var cells []any
 	if err := json.Unmarshal(raw, &cells); err != nil {
-		return nil, 0, errors.New("the gateway returned an unreadable result row")
+		return nil, 0, errUnreadableQueryResponse
 	}
 	row := webaccess.NewRow(len(columns))
 	extra := 0
@@ -299,26 +286,4 @@ func (vc valueConverter) buildRow(columns []column, raw json.RawMessage) (*webac
 		extra += counted
 	}
 	return row, extra, nil
-}
-
-// readRows keeps at most maxRows rows and maxBytes of them, and marks the result truncated once a row is left out,
-// as the platform's stream reader did.
-func (vc valueConverter) readRows(result *statementResult, maxRows, maxBytes int) ([]*webaccess.Row, bool, error) {
-	rows := []*webaccess.Row{}
-	total := 0
-	for _, raw := range result.rows {
-		if len(rows) >= maxRows {
-			return rows, true, nil
-		}
-		row, extra, err := vc.buildRow(result.columns, raw)
-		if err != nil {
-			return nil, false, err
-		}
-		total += webaccess.RowBytes(row) + extra
-		if total > maxBytes {
-			return rows, true, nil
-		}
-		rows = append(rows, row)
-	}
-	return rows, result.rowsDropped, nil
 }
