@@ -121,6 +121,7 @@ func PromptAccessRequest(httpClient *resty.Client, err error, opts AccessOptions
 // RunAccess hands an open session to the handler for its account type, and returns once it ends.
 func RunAccess(httpClient *resty.Client, pamResponse *api.PAMAccessResponse, opts AccessOptions) {
 	displayPath := normalizePath(opts.Path)
+	opts.Duration = grantedDuration(pamResponse, opts.Duration, time.Now())
 	durationStr, port := opts.Duration, opts.Port
 
 	log.Debug().Msgf("Session created with ID: %s", pamResponse.SessionId)

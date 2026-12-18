@@ -562,6 +562,18 @@ func CallPAMAccessWithMFA(
 					mfaMethod, _ := details["mfaMethod"].(string)
 
 					if mfaSessionId != "" {
+						// The retry spends the MFA session before the reason is checked, so ask for it now.
+						if pamRequest.Reason == "" && isatty.IsTerminal(os.Stdin.Fd()) {
+							if account, found, lookupErr := LookupAccessibleAccount(httpClient, pamRequest.Path); lookupErr == nil && found && account.RequireReason {
+								log.Info().Msg("A reason is required to access this account.")
+								reason, promptErr := PromptForReason(true)
+								if promptErr != nil {
+									return api.PAMAccessResponse{}, fmt.Errorf("reason prompt cancelled: %w", promptErr)
+								}
+								pamRequest.Reason = reason
+							}
+						}
+
 						err := util.HandleMFASession(httpClient, mfaSessionId, mfaMethod, config.INFISICAL_URL)
 						if err != nil {
 							return api.PAMAccessResponse{}, fmt.Errorf("MFA verification failed: %w", err)
@@ -570,6 +582,9 @@ func CallPAMAccessWithMFA(
 						log.Debug().Msg("Retrying PAM access with MFA session...")
 						pamRequest.MfaSessionId = mfaSessionId
 						pamResponse, err = api.CallPAMAccess(httpClient, pamRequest)
+						if retryErr, ok := err.(*api.APIError); ok && retryErr.Name == reasonRequiredErrorName {
+							return api.PAMAccessResponse{}, fmt.Errorf("a reason is required to access this account. Run the command again with --reason \"<reason>\"")
+						}
 						if err != nil {
 							return api.PAMAccessResponse{}, fmt.Errorf("failed to access PAM account after MFA: %w", err)
 						}
