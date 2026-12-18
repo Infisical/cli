@@ -167,7 +167,13 @@ func (h *RelayHandler) Handle(ctx context.Context) error {
 					monitorMode.Store(true)
 				}
 
-				reply := <-serverReplyCh
+				// The reader stops without a reply once ctx ends
+				var reply serverReply
+				select {
+				case reply = <-serverReplyCh:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 				if reply.err != nil {
 					return reply.err
 				}

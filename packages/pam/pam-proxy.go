@@ -32,6 +32,7 @@ import (
 	"github.com/Infisical/infisical-merge/packages/pam/handlers/ssh"
 	"github.com/Infisical/infisical-merge/packages/pam/session"
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
+	"github.com/Infisical/infisical-merge/packages/pam/webaccess/worker"
 	"github.com/Infisical/infisical-merge/packages/util"
 	"github.com/go-resty/resty/v2"
 	"github.com/rs/zerolog/log"
@@ -50,6 +51,8 @@ type GatewayPAMConfig struct {
 	SessionUploader    *session.SessionUploader
 	GetMongoProxy      MongoProxyGetter // Session-level MongoDB proxy sharing
 	OnActivity         func()           // Called on data flow
+	// Runs browser sessions in a sandboxed process
+	WebAccessWorker *worker.Supervisor
 }
 
 type PAMCapabilitiesResponse struct {
@@ -225,10 +228,18 @@ func compilePolicyPatterns(patterns []string, sessionID string, ruleType string)
 	return compiled
 }
 
-// HandlePAMProxy handles a PAM session connection. `browserRDP` selects
-// the browser RDP flow (RDCleanPath over the inbound stream) when the
-// resource is Windows; ignored for other resource types.
-func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMConfig, httpClient *resty.Client, browserRDP bool) error {
+type ProxyMode int
+
+const (
+	ProxyModeStandard ProxyMode = iota
+	// The browser RDP flow (RDCleanPath over the inbound stream); Windows resources only
+	ProxyModeRDPBrowser
+	// A browser session the gateway runs itself, with the platform relaying its messages
+	ProxyModeWebAccess
+)
+
+// HandlePAMProxy handles a PAM session connection.
+func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMConfig, httpClient *resty.Client, mode ProxyMode) error {
 	credentialExpiryTime := pamConfig.ExpiryTime
 	if pamConfig.ResourceType == session.ResourceTypeGcpServiceAccount ||
 		pamConfig.ResourceType == session.ResourceTypeAzureCli {
@@ -381,11 +392,47 @@ func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMCo
 		}
 	}
 
+	resource := &resourceSession{
+		pamConfig:      pamConfig,
+		credentials:    credentials,
+		sessionLogger:  sessionLogger,
+		tlsConfig:      tlsConfig,
+		outputMatchers: outputMatchers,
+		outputMasker:   outputMasker,
+		columnRules:    columnRules,
+		maxRows:        maxRows,
+	}
+
+	if mode == ProxyModeWebAccess {
+		return serveWebAccess(ctx, conn, resource)
+	}
+
 	// Wrap the connection so every read/write resets the idle reaper timer
 	var handlerConn net.Conn = conn
 	if pamConfig.OnActivity != nil {
 		handlerConn = &activityConn{Conn: conn, onActivity: pamConfig.OnActivity}
 	}
+
+	return resource.serve(ctx, conn, handlerConn, mode == ProxyModeRDPBrowser)
+}
+
+// resourceSession is what one session's proxies share: its credentials, policies and recording.
+type resourceSession struct {
+	pamConfig      *GatewayPAMConfig
+	credentials    *session.PAMCredentials
+	sessionLogger  session.SessionLogger
+	tlsConfig      *tls.Config
+	outputMatchers []masking.Matcher
+	outputMasker   masking.Masker
+	columnRules    *masking.ColumnRules
+	maxRows        int
+}
+
+// serve runs the resource's proxy for one client connection.
+func (r *resourceSession) serve(ctx context.Context, conn net.Conn, handlerConn net.Conn, browserRDP bool) error {
+	pamConfig, credentials, sessionLogger, tlsConfig := r.pamConfig, r.credentials, r.sessionLogger, r.tlsConfig
+	outputMatchers, outputMasker := r.outputMatchers, r.outputMasker
+	columnRules, maxRows := r.columnRules, r.maxRows
 
 	switch pamConfig.ResourceType {
 	case session.ResourceTypePostgres:
