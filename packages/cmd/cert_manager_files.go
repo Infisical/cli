@@ -371,7 +371,11 @@ func (f certOutputFiles) recheckDestinations() error {
 }
 
 func certFileError(file certOutputFile, err error) error {
-	return fmt.Errorf("unable to write --%s %s: %s", file.flag, quotedPath(file.path), util.SanitizeDisplay(pathErrorReason(err)))
+	return outputFileError(file.flag, file.path, err)
+}
+
+func outputFileError(flag, path string, err error) error {
+	return fmt.Errorf("unable to write --%s %s: %s", flag, quotedPath(path), util.SanitizeDisplay(pathErrorReason(err)))
 }
 
 type previousCertFile struct {

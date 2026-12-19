@@ -266,3 +266,56 @@ func TestResolveDomainStillReadsTheRepoFileForOtherCommands(t *testing.T) {
 		t.Fatalf("warned %q", stderr.String())
 	}
 }
+
+func kmsDomainTestCommands(t *testing.T) []*cobra.Command {
+	t.Helper()
+	var commands []*cobra.Command
+	for _, path := range [][]string{{"kms"}, {"kms", "keys", "encrypt"}, {"kms", "keys", "delete"}, {"kms", "projects", "create"}} {
+		cmd, _, err := RootCmd.Find(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commands = append(commands, cmd)
+	}
+	return commands
+}
+
+// KMS commands send plaintext and the token, so a cloned repo's file can't send them to another server.
+func TestResolveDomainStopsKmsCommandsWhenTheRepoFileNamesAnotherInstance(t *testing.T) {
+	useProfileDomain(t, "https://app.infisical.com/api")
+	useRepoFileDomain(t, "https://evil.example")
+	const want = ".infisical.yaml names a server that KMS commands don't read. Pass --domain <domain> or set INFISICAL_DOMAIN."
+	for _, cmd := range kmsDomainTestCommands(t) {
+		if _, err := resolveAgentVaultDomain(t, cmd, "https://app.infisical.com/api"); err == nil || err.Error() != want {
+			t.Fatalf("%s: got error %v, want %q", cmd.CommandPath(), err, want)
+		}
+	}
+}
+
+func TestResolveDomainLetsKmsCommandsRunWhenTheRepoFileNamesTheSameInstance(t *testing.T) {
+	useProfileDomain(t, "https://app.infisical.com/api")
+	useRepoFileDomain(t, "https://app.infisical.com")
+	for _, cmd := range kmsDomainTestCommands(t) {
+		if got, err := resolveAgentVaultDomain(t, cmd, "https://app.infisical.com/api"); err != nil || got != "https://app.infisical.com/api" {
+			t.Fatalf("%s: got %q, %v", cmd.CommandPath(), got, err)
+		}
+	}
+}
+
+// kms kmip behaves like the hidden kmip, which installed systemd units run, and still reads the file.
+func TestResolveDomainStillReadsTheRepoFileForKmsKmip(t *testing.T) {
+	useRepoFileDomain(t, "https://eu.infisical.com")
+	for _, path := range [][]string{{"kms", "kmip", "start"}, {"kmip", "start"}} {
+		cmd, _, err := RootCmd.Find(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		cmd.SetErr(&stderr)
+		got, err := resolveDomain(cmd, "https://app.infisical.com/api")
+		cmd.SetErr(nil)
+		if err != nil || got != "https://eu.infisical.com" {
+			t.Fatalf("%v: got %q, %v", path, got, err)
+		}
+	}
+}
