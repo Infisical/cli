@@ -39,11 +39,15 @@ const containerBinaryPath = "/infisical-iac"
 // The networks the gateway creates for runs when none is named, with fixed bridge names so the firewall rules that keep
 // runs from the cloud metadata address can name them. Those rules hold for every run on a network, whichever gateway
 // started it, so gateways that let runs reach the address get a network of their own instead of removing them.
+//
+// Earlier gateways created infisical-iac and infisical-iac-metadata, which let runs reach each other. A network's
+// options cannot be changed once it exists, so these are new names rather than the old networks recreated under
+// runs that may still be on them.
 const (
-	DefaultRunNetwork  = "infisical-iac"
-	runBridgeName      = "infisical-iac0"
-	MetadataRunNetwork = "infisical-iac-metadata"
-	metadataBridgeName = "infisical-iac1"
+	DefaultRunNetwork  = "infisical-iac-isolated"
+	runBridgeName      = "infisical-iac2"
+	MetadataRunNetwork = "infisical-iac-metadata-isolated"
+	metadataBridgeName = "infisical-iac3"
 )
 
 // DockerRuntime drives the local Docker (or Podman) daemon through its CLI, so the gateway needs no daemon client
