@@ -68,3 +68,24 @@ func TestGrantedDuration(t *testing.T) {
 		})
 	}
 }
+
+func TestGatewayEndedSession(t *testing.T) {
+	expiry := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name   string
+		hangup int64
+		want   bool
+	}{
+		{"no hangup", 0, false},
+		{"hangup just before the grant ends", expiry.Add(-time.Second).UnixNano(), true},
+		{"hangup after the grant ends", expiry.Add(time.Second).UnixNano(), true},
+		{"hangup well before the grant ends", expiry.Add(-time.Minute).UnixNano(), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := gatewayEndedSession(tc.hangup, expiry); got != tc.want {
+				t.Fatalf("gatewayEndedSession() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
