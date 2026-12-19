@@ -187,14 +187,14 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 		return err
 	}
 
-	if err := run(engine, "init", "-input=false", "-no-color"); err != nil {
+	if err := run(engine, withColor(spec, "init", "-input=false")...); err != nil {
 		return err
 	}
 	planPath := filepath.Join(workDir, planFileName)
 
 	switch spec.Type {
 	case jobTypePlan:
-		args := []string{"plan", "-input=false", "-no-color", "-out=" + planFileName}
+		args := withColor(spec, "plan", "-input=false", "-out="+planFileName)
 		if spec.IsDestroy {
 			args = append(args, "-destroy")
 		}
@@ -247,7 +247,7 @@ func Exec(ctx context.Context, stdout io.Writer) error {
 		if err := os.WriteFile(planPath, planFile, 0o600); err != nil {
 			return err
 		}
-		return run(engine, "apply", "-input=false", "-no-color", planFileName)
+		return run(engine, withColor(spec, "apply", "-input=false", planFileName)...)
 	default:
 		return fmt.Errorf("unknown job type %q", spec.Type)
 	}
@@ -755,3 +755,12 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 func (b *cappedBuffer) Bytes() []byte { return b.buf.Bytes() }
 
 func (b *cappedBuffer) Len() int { return b.buf.Len() }
+
+// withColor builds an engine command. The engine colors its output unless told not to, and a server that does not
+// render the color codes would show them as text.
+func withColor(spec JobSpec, command string, args ...string) []string {
+	if spec.SupportsColoredLogs {
+		return append([]string{command}, args...)
+	}
+	return append([]string{command, "-no-color"}, args...)
+}

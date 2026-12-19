@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -389,5 +390,17 @@ func TestDownloadKeepsTheAddressOutOfItsError(t *testing.T) {
 
 	if err == nil || strings.Contains(err.Error(), "download-secret") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestWithColorKeepsColorsOnlyForAServerThatRendersThem(t *testing.T) {
+	plain := withColor(JobSpec{}, "plan", "-input=false")
+	colored := withColor(JobSpec{SupportsColoredLogs: true}, "plan", "-input=false")
+
+	if !slices.Equal(plain, []string{"plan", "-no-color", "-input=false"}) {
+		t.Fatalf("an older server's job ran %v", plain)
+	}
+	if !slices.Equal(colored, []string{"plan", "-input=false"}) {
+		t.Fatalf("a job from a server that renders colors ran %v", colored)
 	}
 }
