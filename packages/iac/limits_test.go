@@ -52,7 +52,7 @@ func TestDockerRuntimeStartsRunsWithTheirResourceLimits(t *testing.T) {
 	dir := t.TempDir()
 	calls := filepath.Join(dir, "calls")
 	docker := filepath.Join(dir, "docker")
-	script := "#!/bin/sh\necho \"$@\" >> " + calls + "\nif [ \"$1\" = create ]; then echo container-id; fi\n"
+	script := "#!/bin/sh\necho \"$@\" >> " + calls + "\nif [ \"$1\" = create ]; then echo container-id; fi\nif [ \"$1 $2\" = \"network inspect\" ]; then echo '" + loopbackBridgeNetwork + "'; fi\n"
 	if err := os.WriteFile(docker, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

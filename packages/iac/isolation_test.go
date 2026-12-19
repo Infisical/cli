@@ -81,7 +81,7 @@ func readLines(t *testing.T, path string) []string {
 }
 
 func TestDockerRuntimeHandsTheJobTokenOverAsAFileNotAnEnvironmentVariable(t *testing.T) {
-	docker, dir := fakeDocker(t, "")
+	docker, dir := fakeDocker(t, loopbackBridgeNetwork)
 	runtime := &DockerRuntime{GatewayName: "gw", BinaryPath: "/bin/true", AllowMetadataAccess: true, command: docker}
 
 	_, err := runtime.Start(context.Background(), RunSpec{
@@ -204,7 +204,7 @@ func TestNewDockerRuntimeRefusesNetworksSharedWithTheHostOrAnotherContainer(t *t
 }
 
 // lo stands in for the runs' bridge: it is the one interface every test host has.
-const loopbackBridgeNetwork = `{"Id":"0123456789abcdef","Driver":"bridge","EnableIPv6":false,"Options":{"com.docker.network.bridge.name":"lo"}}`
+const loopbackBridgeNetwork = `{"Id":"0123456789abcdef","Driver":"bridge","EnableIPv6":false,"Options":{"com.docker.network.bridge.name":"lo","com.docker.network.bridge.enable_icc":"false"}}`
 
 func TestDockerRuntimeBlocksTheMetadataAddressForItsRunsOnce(t *testing.T) {
 	docker, _ := fakeDocker(t, loopbackBridgeNetwork)
@@ -256,8 +256,7 @@ func TestDockerRuntimeTakesNoRunsWhenItCannotBlockTheMetadataAddress(t *testing.
 		failWith string
 	}{
 		"no firewall access": {network: loopbackBridgeNetwork, failWith: "Permission denied (you must be root)"},
-		"not a bridge":       {network: `{"Id":"0123456789abcdef","Driver":"macvlan","Options":{}}`},
-		"bridge not visible": {network: `{"Id":"0123456789abcdef","Driver":"bridge","Options":{"com.docker.network.bridge.name":"not-on-this-host"}}`},
+		"bridge not visible": {network: `{"Id":"0123456789abcdef","Driver":"bridge","Options":{"com.docker.network.bridge.name":"not-on-this-host","com.docker.network.bridge.enable_icc":"false"}}`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			docker, dir := fakeDocker(t, setup.network)
@@ -273,6 +272,46 @@ func TestDockerRuntimeTakesNoRunsWhenItCannotBlockTheMetadataAddress(t *testing.
 				t.Fatal("a run was created anyway")
 			}
 		})
+	}
+}
+
+func TestDockerRuntimeTakesRunsOnANetworkThatSpellsTheOptionAsDockerAccepts(t *testing.T) {
+	for _, value := range []string{"false", "False", "0", "f"} {
+		docker, _ := fakeDocker(t, strings.Replace(loopbackBridgeNetwork, `"enable_icc":"false"`, `"enable_icc":"`+value+`"`, 1))
+		fakeFirewall(t, "")
+		runtime := &DockerRuntime{Network: "runs", command: docker}
+
+		if err := runtime.prepareNetwork(context.Background()); err != nil {
+			t.Fatalf("%q: %v", value, err)
+		}
+	}
+}
+
+func TestDockerRuntimeTakesNoRunsOnANetworkWhereRunsReachEachOther(t *testing.T) {
+	for name, network := range map[string]string{
+		"traffic between containers left on": `{"Id":"0123456789abcdef","Driver":"bridge","Options":{"com.docker.network.bridge.name":"lo"}}`,
+		"traffic between containers enabled": `{"Id":"0123456789abcdef","Driver":"bridge","Options":{"com.docker.network.bridge.name":"lo","com.docker.network.bridge.enable_icc":"true"}}`,
+		"not a bridge":                       `{"Id":"0123456789abcdef","Driver":"macvlan","Options":{}}`,
+	} {
+		for _, allowMetadataAccess := range []bool{false, true} {
+			t.Run(name, func(t *testing.T) {
+				docker, dir := fakeDocker(t, network)
+				fakeFirewall(t, "")
+				runtime := &DockerRuntime{GatewayName: "gw", Network: "runs", BinaryPath: "/bin/true", AllowMetadataAccess: allowMetadataAccess, command: docker}
+
+				_, err := runtime.Start(context.Background(), RunSpec{JobID: jid("a"), Image: "alpine", Token: "t"})
+
+				if err == nil || !strings.Contains(err.Error(), "com.docker.network.bridge.enable_icc=false") {
+					t.Fatalf("got %v", err)
+				}
+				if strings.Contains(strings.Join(readLines(t, filepath.Join(dir, "calls")), "\n"), "create ") {
+					t.Fatal("a run was created anyway")
+				}
+				if err := runtime.Ready(context.Background()); err == nil {
+					t.Fatal("the gateway reported itself ready to take runs")
+				}
+			})
+		}
 	}
 }
 
@@ -319,7 +358,11 @@ func TestDockerRuntimeCreatesItsOwnNetworkWithItsBridgeName(t *testing.T) {
 	dir := t.TempDir()
 	script := `#!/bin/sh
 echo "$@" >> "` + dir + `/calls"
-if [ "$1 $2" = "network inspect" ]; then exit 1; fi
+if [ "$1 $2" = "network create" ]; then touch "` + dir + `/created"; fi
+if [ "$1 $2" = "network inspect" ]; then
+  [ -f "` + dir + `/created" ] || exit 1
+  echo '` + loopbackBridgeNetwork + `'
+fi
 `
 	docker := filepath.Join(dir, "docker")
 	if err := os.WriteFile(docker, []byte(script), 0o755); err != nil {
@@ -332,7 +375,7 @@ if [ "$1 $2" = "network inspect" ]; then exit 1; fi
 		t.Fatal(err)
 	}
 
-	if !strings.Contains(strings.Join(readLines(t, filepath.Join(dir, "calls")), "\n"), "network create --driver bridge --opt com.docker.network.bridge.name="+metadataBridgeName+" "+MetadataRunNetwork) {
+	if !strings.Contains(strings.Join(readLines(t, filepath.Join(dir, "calls")), "\n"), "network create --driver bridge --opt com.docker.network.bridge.name="+metadataBridgeName+" --opt com.docker.network.bridge.enable_icc=false "+MetadataRunNetwork) {
 		t.Fatalf("calls:\n%s", strings.Join(readLines(t, filepath.Join(dir, "calls")), "\n"))
 	}
 }

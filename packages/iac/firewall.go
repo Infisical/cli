@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -31,8 +32,11 @@ const networkSetupTimeout = time.Minute
 
 const firewallComment = "infisical-iac: runs may not reach the cloud metadata address"
 
-// prepareNetwork makes sure the runs' network exists and, unless the operator allowed it, that runs on it cannot reach
-// the cloud metadata address.
+// Runs execute repository code side by side on one network, and one run has no reason to reach another.
+const interContainerOption = "com.docker.network.bridge.enable_icc"
+
+// prepareNetwork makes sure the runs' network exists, that runs on it cannot reach each other and, unless the operator
+// allowed it, that they cannot reach the cloud metadata address.
 func (d *DockerRuntime) prepareNetwork(ctx context.Context) error {
 	// Bounded, and the wait for the lock gives up with the caller, so a stalled Docker or firewall call cannot hold up
 	// the readiness check the gateway's heartbeat waits on.
@@ -49,6 +53,9 @@ func (d *DockerRuntime) prepareNetwork(ctx context.Context) error {
 		if err := d.ensureNetwork(ctx); err != nil {
 			return err
 		}
+	}
+	if err := d.refuseConnectedRuns(ctx); err != nil {
+		return err
 	}
 	if d.AllowMetadataAccess {
 		// The gateway never removes these rules: another gateway's runs on the same network may rely on them. Its own
@@ -68,7 +75,7 @@ func (d *DockerRuntime) ensureNetwork(ctx context.Context) error {
 	if _, err := d.run(ctx, "network", "inspect", "--format", "{{.Id}}", d.Network); err == nil {
 		return nil
 	}
-	_, err := d.run(ctx, "network", "create", "--driver", "bridge", "--opt", "com.docker.network.bridge.name="+d.bridgeName, d.Network)
+	_, err := d.run(ctx, "network", "create", "--driver", "bridge", "--opt", "com.docker.network.bridge.name="+d.bridgeName, "--opt", interContainerOption+"=false", d.Network)
 	if err == nil {
 		return nil
 	}
@@ -77,6 +84,37 @@ func (d *DockerRuntime) ensureNetwork(ctx context.Context) error {
 		return nil
 	}
 	return fmt.Errorf("could not create the %s network for runs: %w", d.Network, err)
+}
+
+func (d *DockerRuntime) refuseConnectedRuns(ctx context.Context) error {
+	network, err := d.inspectNetwork(ctx)
+	if err != nil {
+		return err
+	}
+	// Docker keeps the option as it was written, and reads 0 and False as false too.
+	if allowed, err := strconv.ParseBool(network.Options[interContainerOption]); network.Driver == "bridge" && err == nil && !allowed {
+		return nil
+	}
+	return fmt.Errorf("runs on the %s network could reach each other, so this gateway takes no runs on it. Leave --iac-docker-network unset for the gateway to create a network, or name a bridge network created with:\n  docker network create --driver bridge --opt %s=false <name>", d.Network, interContainerOption)
+}
+
+type runNetwork struct {
+	ID         string `json:"Id"`
+	Driver     string
+	EnableIPv6 bool
+	Options    map[string]string
+}
+
+func (d *DockerRuntime) inspectNetwork(ctx context.Context) (runNetwork, error) {
+	var network runNetwork
+	out, err := d.run(ctx, "network", "inspect", "--format", "{{json .}}", d.Network)
+	if err != nil {
+		return network, err
+	}
+	if err := json.Unmarshal([]byte(out), &network); err != nil {
+		return network, fmt.Errorf("could not read the %s network: %w", d.Network, err)
+	}
+	return network, nil
 }
 
 func (d *DockerRuntime) blockMetadata(ctx context.Context) error {
@@ -145,18 +183,9 @@ func metadataRule(bridge, cidr string) []string {
 // runsBridge finds the host interface the runs' traffic leaves through. Only a bridge network's traffic passes
 // through this host's firewall, and only when the gateway shares the host's network namespace.
 func (d *DockerRuntime) runsBridge(ctx context.Context) (name string, ipv6 bool, err error) {
-	out, err := d.run(ctx, "network", "inspect", "--format", "{{json .}}", d.Network)
+	network, err := d.inspectNetwork(ctx)
 	if err != nil {
 		return "", false, err
-	}
-	var network struct {
-		ID         string `json:"Id"`
-		Driver     string
-		EnableIPv6 bool
-		Options    map[string]string
-	}
-	if err := json.Unmarshal([]byte(out), &network); err != nil {
-		return "", false, fmt.Errorf("could not read the %s network: %w", d.Network, err)
 	}
 	if network.Driver != "bridge" {
 		return "", false, fmt.Errorf("the %s network uses the %s driver, and only a bridge network's traffic passes through this host's firewall", d.Network, network.Driver)
