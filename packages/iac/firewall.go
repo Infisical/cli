@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -90,7 +91,8 @@ func (d *DockerRuntime) refuseConnectedRuns(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if network.Driver == "bridge" && network.Options[interContainerOption] == "false" {
+	// Docker keeps the option as it was written, and reads 0 and False as false too.
+	if allowed, err := strconv.ParseBool(network.Options[interContainerOption]); network.Driver == "bridge" && err == nil && !allowed {
 		return nil
 	}
 	return fmt.Errorf("runs on the %s network could reach each other, so this gateway takes no runs on it. Leave --iac-docker-network unset for the gateway to create a network, or name a bridge network created with:\n  docker network create --driver bridge --opt %s=false <name>", d.Network, interContainerOption)

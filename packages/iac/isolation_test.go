@@ -275,6 +275,18 @@ func TestDockerRuntimeTakesNoRunsWhenItCannotBlockTheMetadataAddress(t *testing.
 	}
 }
 
+func TestDockerRuntimeTakesRunsOnANetworkThatSpellsTheOptionAsDockerAccepts(t *testing.T) {
+	for _, value := range []string{"false", "False", "0", "f"} {
+		docker, _ := fakeDocker(t, strings.Replace(loopbackBridgeNetwork, `"enable_icc":"false"`, `"enable_icc":"`+value+`"`, 1))
+		fakeFirewall(t, "")
+		runtime := &DockerRuntime{Network: "runs", command: docker}
+
+		if err := runtime.prepareNetwork(context.Background()); err != nil {
+			t.Fatalf("%q: %v", value, err)
+		}
+	}
+}
+
 func TestDockerRuntimeTakesNoRunsOnANetworkWhereRunsReachEachOther(t *testing.T) {
 	for name, network := range map[string]string{
 		"traffic between containers left on": `{"Id":"0123456789abcdef","Driver":"bridge","Options":{"com.docker.network.bridge.name":"lo"}}`,
