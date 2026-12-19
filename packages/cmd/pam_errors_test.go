@@ -28,9 +28,10 @@ func pamConstructedErrors() []*util.CLIError {
 		errPAMApprovalNotConfigured(invocation),
 		errPAMReasonRequired(invocation, false),
 		errPAMReasonRequired(invocation, true),
-		errPAMMFARequired(invocation, "https://app.infisical.com/mfa-session/abc123", "abc123"),
-		errPAMSessionExpired(invocation, time.Hour, false),
-		errPAMSessionExpired(invocation, time.Hour, true),
+		errPAMMFARequired(invocation, "https://app.infisical.com/mfa-session/abc123", "abc123", false),
+		errPAMSessionExpired(invocation, time.Hour, false, false),
+		errPAMSessionExpired(invocation, time.Hour, true, false),
+		errPAMSessionExpired(invocation, time.Hour, false, true),
 		errPAMMissingCommand("prod/orders-db"),
 		errPAMTokenExpired("INFISICAL_TOKEN environment variable"),
 		errPAMCommandNotSupported(invocation, "Windows RDP"),
@@ -44,7 +45,7 @@ func pamConstructedErrors() []*util.CLIError {
 		errPAMLoginUnreadable(cause, false),
 		errPAMLoginUnreadable(cause, true),
 		errPAMApprovedRerun(invocation),
-		errPAMMFARequiredAfterApproval(invocation, "https://app.infisical.com/mfa-session/abc123", "abc123"),
+		errPAMMFARequiredAfterApproval(invocation, "https://app.infisical.com/mfa-session/abc123", "abc123", false),
 		errPAMNotMember(cause, true),
 		errPAMDeviceCheckFailed(nil),
 		errPAMDeviceInfoUnavailable(cause),
@@ -88,9 +89,13 @@ func TestPAMTokenExpiredNamesTheFlagWithoutLookingLikeAValue(t *testing.T) {
 
 func TestPAMRerunHintsKeepTheReason(t *testing.T) {
 	invocation := pamAccessInvocation{Path: "prod/orders-db", HasCommand: true, Reason: "INC-4021"}
-	got := errPAMMFARequired(invocation, "https://app.infisical.com/mfa", "abc123").Next[0].Command
+	got := errPAMMFARequired(invocation, "https://app.infisical.com/mfa", "abc123", false).Next[0].Command
 	if !strings.Contains(got, `--reason "INC-4021"`) {
 		t.Errorf("MFA rerun drops the reason: %q", got)
+	}
+	noReason := pamAccessInvocation{Path: "prod/orders-db"}
+	if got := errPAMMFARequired(noReason, "https://app.infisical.com/mfa", "abc123", true).Next[0].Command; !strings.Contains(got, `--reason "<reason>"`) {
+		t.Errorf("MFA rerun for a reason-required account has no reason: %q", got)
 	}
 	if got := errPAMReasonRequired(invocation, false).Next[0].Command; strings.Count(got, "--reason") != 1 {
 		t.Errorf("reason given twice: %q", got)
