@@ -118,3 +118,27 @@ func TestFindSocketReportsAnUnreadableDir(t *testing.T) {
 		}
 	}
 }
+
+func TestMakePrivateDirRefusesAPlantedParentInSharedTemp(t *testing.T) {
+	base := t.TempDir()
+	oldBase := shortSocketBase
+	shortSocketBase = base
+	t.Cleanup(func() { shortSocketBase = oldBase })
+
+	elsewhere := t.TempDir()
+	if err := os.Symlink(elsewhere, filepath.Join(base, "infisical-1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := makePrivateDir(filepath.Join(base, "infisical-1", "logs")); err == nil {
+		t.Fatal("expected a planted parent directory to be refused")
+	}
+
+	fresh := filepath.Join(base, "infisical-2", "logs")
+	if err := makePrivateDir(fresh); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(filepath.Dir(fresh))
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("parent should be created private, got %v %v", info.Mode(), err)
+	}
+}

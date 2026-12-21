@@ -7,20 +7,52 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
 // Kubernetes re-applies fsGroup permissions to a volume on every mount, so a directory we own is made private again.
 func makePrivateDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+	chain := sharedTempChain(dir)
+	if len(chain) == 0 {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		chain = []string{dir}
 	}
-	if info, err := os.Lstat(dir); err == nil && info.IsDir() && info.Mode().Perm()&0o077 != 0 {
-		if owner, ok := ownerOf(info); ok && owner == os.Geteuid() {
-			_ = os.Chmod(dir, 0o700)
+	for _, d := range chain {
+		if err := os.Mkdir(d, 0o700); err != nil && !os.IsExist(err) {
+			return err
+		}
+		if info, err := os.Lstat(d); err == nil && info.IsDir() && info.Mode().Perm()&0o077 != 0 {
+			if owner, ok := ownerOf(info); ok && owner == os.Geteuid() {
+				_ = os.Chmod(d, 0o700)
+			}
+		}
+		if err := checkPrivateDir(d); err != nil {
+			return err
 		}
 	}
-	return checkPrivateDir(dir)
+	return nil
+}
+
+// Another user can create or rename entries in a shared temp directory, so every directory below it must be ours.
+func sharedTempChain(dir string) []string {
+	dir = filepath.Clean(dir)
+	for _, root := range []string{filepath.Clean(os.TempDir()), filepath.Clean(shortSocketBase)} {
+		rel, err := filepath.Rel(root, dir)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		chain := []string{}
+		current := root
+		for _, part := range strings.Split(rel, string(filepath.Separator)) {
+			current = filepath.Join(current, part)
+			chain = append(chain, current)
+		}
+		return chain
+	}
+	return nil
 }
 
 // Another user could pre-create the /tmp fallback directory, so it must be ours and not writable by others.
