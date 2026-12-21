@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -234,8 +235,11 @@ func newLoopbackSetup(accountType string, expiry time.Time) (loopbackSetup, erro
 
 // RunLocalCommand serves a loopback proxy for an open session, runs command with the connection in
 // its environment, and ends the session when the command exits. It returns the command's exit code.
-func RunLocalCommand(httpClient *resty.Client, response *api.PAMAccessResponse, duration time.Duration, port int, command []string) (int, error) {
+// RunLocalCommand runs command against the session. The tunnel closes when the granted time ends; the
+// command itself may finish local work until the session certificate expires.
+func RunLocalCommand(httpClient *resty.Client, response *api.PAMAccessResponse, duration, granted time.Duration, port int, command []string) (int, error) {
 	expiry := time.Now().Add(duration)
+	tunnelExpiry := time.Now().Add(granted)
 
 	interrupts := watchInterrupts()
 	defer interrupts.stop()
@@ -287,13 +291,27 @@ func RunLocalCommand(httpClient *resty.Client, response *api.PAMAccessResponse, 
 	}
 	boundPort := listener.Addr().(*net.TCPAddr).Port
 
+	// The port stays bound until the command exits, so nothing else can take it while the command
+	// still points at it; once the grant ends, connections to it are cut and refused.
+	tunnelCtx, closeTunnels := context.WithCancel(ctx)
+	var lastGatewayHangup atomic.Int64
 	var connections sync.WaitGroup
-	go serveLoopback(ctx, listener, transport, session, setup, &connections)
+	go serveLoopback(tunnelCtx, listener, transport, session, setup, &connections, &lastGatewayHangup)
 	defer func() {
+		closeTunnels()
 		cancel()
 		listener.Close()
 		waitWithTimeout(&connections, 5*time.Second)
 	}()
+
+	var tunnelClosed atomic.Bool
+	if tunnelExpiry.Before(session.Expiry) {
+		closeTunnel := time.AfterFunc(time.Until(tunnelExpiry), func() {
+			tunnelClosed.Store(true)
+			closeTunnels()
+		})
+		defer closeTunnel.Stop()
+	}
 
 	tempDir, err := os.MkdirTemp("", "infisical-pam-")
 	if err != nil {
@@ -323,20 +341,40 @@ func RunLocalCommand(httpClient *resty.Client, response *api.PAMAccessResponse, 
 	if code, interrupted := interrupts.setupFinished(); interrupted {
 		return code, ErrInterrupted
 	}
-	return runLocalChild(command, env, session.Expiry, interrupts)
+	code, err := runLocalChild(command, env, session.Expiry, interrupts)
+	if err == nil && code != 0 && (tunnelClosed.Load() || gatewayEndedSession(lastGatewayHangup.Load(), tunnelExpiry)) {
+		return code, ErrSessionExpired
+	}
+	return code, err
+}
+
+// The gateway ends the session on the server's clock, moments before the local timer, so a hangup
+// just before the grant ends is the session ending.
+const gatewaySessionEndWindow = 5 * time.Second
+
+func gatewayEndedSession(lastHangupUnixNano int64, tunnelExpiry time.Time) bool {
+	return lastHangupUnixNano != 0 && time.Unix(0, lastHangupUnixNano).After(tunnelExpiry.Add(-gatewaySessionEndWindow))
 }
 
 // The backend can shorten the requested duration, and the gateway enforces the certificate's lifetime.
 func capToCertificateExpiry(certPEM string, expiry time.Time) time.Time {
+	_, notAfter, ok := certificateValidity(certPEM)
+	if !ok || !notAfter.Before(expiry) {
+		return expiry
+	}
+	return notAfter
+}
+
+func certificateValidity(certPEM string) (notBefore, notAfter time.Time, ok bool) {
 	block, _ := pem.Decode([]byte(certPEM))
 	if block == nil {
-		return expiry
+		return time.Time{}, time.Time{}, false
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil || !cert.NotAfter.Before(expiry) {
-		return expiry
+	if err != nil {
+		return time.Time{}, time.Time{}, false
 	}
-	return cert.NotAfter
+	return cert.NotBefore, cert.NotAfter, true
 }
 
 func runLocalChild(command []string, env []string, expiry time.Time, interrupts *interruptWatch) (int, error) {
@@ -664,7 +702,7 @@ func writeLocalKubeconfig(tempDir string, port int) (string, error) {
 	return path, nil
 }
 
-func serveLoopback(ctx context.Context, listener net.Listener, transport *BaseProxyServer, session LiveSession, setup loopbackSetup, connections *sync.WaitGroup) {
+func serveLoopback(ctx context.Context, listener net.Listener, transport *BaseProxyServer, session LiveSession, setup loopbackSetup, connections *sync.WaitGroup, lastGatewayHangup *atomic.Int64) {
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -686,54 +724,60 @@ func serveLoopback(ctx context.Context, listener net.Listener, transport *BasePr
 		connections.Add(1)
 		go func() {
 			defer connections.Done()
-			relayLoopbackConnection(ctx, conn, transport, session, setup)
+			if relayLoopbackConnection(ctx, conn, transport, session, setup) {
+				lastGatewayHangup.Store(time.Now().UnixNano())
+			}
 		}()
 	}
 }
 
-func relayLoopbackConnection(ctx context.Context, clientConn net.Conn, transport *BaseProxyServer, session LiveSession, setup loopbackSetup) {
+// relayLoopbackConnection reports whether the gateway hung up while the client was still connected.
+func relayLoopbackConnection(ctx context.Context, clientConn net.Conn, transport *BaseProxyServer, session LiveSession, setup loopbackSetup) bool {
 	defer clientConn.Close()
+	if ctx.Err() != nil {
+		return false
+	}
 
 	var initial []byte
 	if header := setup.proxyAuthHeader(); header != "" {
 		var ok bool
 		if initial, ok = readAuthorizedProxyRequest(clientConn, header); !ok {
-			return
+			return false
 		}
 	}
 
 	relayConn, err := transport.DialRelay(session)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to connect to relay")
-		return
+		return false
 	}
 	defer relayConn.Close()
 
 	gatewayConn, err := transport.DialGateway(relayConn, ALPNInfisicalPAMProxy, session)
 	if err != nil {
 		log.Error().Err(err).Msg("Failed to connect to gateway")
-		return
+		return false
 	}
 	defer gatewayConn.Close()
 
 	if setup.caCertPEM != nil {
 		if err := writeLengthPrefixed(gatewayConn, setup.caCertPEM); err != nil {
 			log.Error().Err(err).Msg("Failed to send CA cert to gateway")
-			return
+			return false
 		}
 		if err := writeLengthPrefixed(gatewayConn, setup.caKeyPEM); err != nil {
 			log.Error().Err(err).Msg("Failed to send CA key to gateway")
-			return
+			return false
 		}
 	}
 	if len(initial) > 0 {
 		if _, err := gatewayConn.Write(initial); err != nil {
 			log.Error().Err(err).Msg("Failed to forward initial request to gateway")
-			return
+			return false
 		}
 	}
 
-	relayBothWays(ctx, clientConn, gatewayConn)
+	return relayBothWays(ctx, clientConn, gatewayConn)
 }
 
 // readAuthorizedProxyRequest reads the client's first request and returns every byte read so far,
@@ -759,7 +803,7 @@ func readAuthorizedProxyRequest(clientConn net.Conn, header string) ([]byte, boo
 
 // relayBothWays copies until one side finishes. A client that half-closes after a request (HTTP,
 // kubectl) still reads the reply, so the gateway side is drained before returning.
-func relayBothWays(ctx context.Context, clientConn, gatewayConn net.Conn) {
+func relayBothWays(ctx context.Context, clientConn, gatewayConn net.Conn) (gatewayHungUp bool) {
 	gatewayDone := make(chan struct{})
 	clientDone := make(chan struct{})
 
@@ -781,8 +825,10 @@ func relayBothWays(ctx context.Context, clientConn, gatewayConn net.Conn) {
 		case <-ctx.Done():
 		}
 	case <-gatewayDone:
+		return true
 	case <-ctx.Done():
 	}
+	return false
 }
 
 func halfCloseWrite(conn net.Conn) {
