@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -29,7 +30,7 @@ const (
 )
 
 func LogDir() string {
-	if os.Geteuid() == 0 {
+	if os.Geteuid() == 0 && runtime.GOOS != "windows" {
 		return rootLogDir
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" && home != "/" {
@@ -40,6 +41,9 @@ func LogDir() string {
 
 func logDirs() []string {
 	dirs := []string{LogDir()}
+	if runtime.GOOS == "windows" {
+		return dirs
+	}
 	if os.Geteuid() != 0 {
 		dirs = append(dirs, rootLogDir)
 	} else if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" {
@@ -93,10 +97,7 @@ func (b *LogBuffer) PersistTo(gatewayName string, maxSizeMB int) (string, error)
 		return "", nil
 	}
 	path := LogFilePath(gatewayName)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return "", err
-	}
-	if err := checkPrivateDir(filepath.Dir(path)); err != nil {
+	if err := makePrivateDir(filepath.Dir(path)); err != nil {
 		return "", err
 	}
 	b.attachFile(&lumberjack.Logger{Filename: path, MaxSize: maxSizeMB, MaxBackups: 1})
@@ -133,6 +134,7 @@ func (e *MultipleLogFilesError) Error() string {
 // Returns the rotated file, if any, before the current one, so the lines read oldest first.
 func FindLogFiles(gatewayName string) ([]string, error) {
 	var bases []struct{ dir, base string }
+	unreadableDir := ""
 	if gatewayName != "" {
 		for _, dir := range logDirs() {
 			bases = append(bases, struct{ dir, base string }{dir, logFileBase(gatewayName)})
@@ -142,6 +144,9 @@ func FindLogFiles(gatewayName string) ([]string, error) {
 		for _, dir := range logDirs() {
 			entries, err := os.ReadDir(dir)
 			if err != nil {
+				if errors.Is(err, os.ErrPermission) && unreadableDir == "" {
+					unreadableDir = dir
+				}
 				continue
 			}
 			for _, entry := range entries {
@@ -162,12 +167,11 @@ func FindLogFiles(gatewayName string) ([]string, error) {
 		}
 	}
 
-	var unreadable error
 	for _, candidate := range bases {
 		current := filepath.Join(candidate.dir, candidate.base+logFileSuffix)
 		if _, err := os.Stat(current); err != nil {
-			if errors.Is(err, os.ErrPermission) {
-				unreadable = fmt.Errorf("%s is not readable by this user; run as the gateway's user, usually with sudo", candidate.dir)
+			if errors.Is(err, os.ErrPermission) && unreadableDir == "" {
+				unreadableDir = candidate.dir
 			}
 			continue
 		}
@@ -180,8 +184,8 @@ func FindLogFiles(gatewayName string) ([]string, error) {
 		}
 		return append(files, current), nil
 	}
-	if unreadable != nil {
-		return nil, unreadable
+	if unreadableDir != "" {
+		return nil, &UnreadableError{Path: unreadableDir}
 	}
 	return nil, ErrNoLogFile
 }

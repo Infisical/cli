@@ -10,6 +10,19 @@ import (
 	"syscall"
 )
 
+// Kubernetes re-applies fsGroup permissions to a volume on every mount, so a directory we own is made private again.
+func makePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(dir); err == nil && info.IsDir() && info.Mode().Perm()&0o077 != 0 {
+		if owner, ok := ownerOf(info); ok && owner == os.Geteuid() {
+			_ = os.Chmod(dir, 0o700)
+		}
+	}
+	return checkPrivateDir(dir)
+}
+
 // Another user could pre-create the /tmp fallback directory, so it must be ours and not writable by others.
 func checkPrivateDir(dir string) error {
 	info, err := os.Lstat(dir)

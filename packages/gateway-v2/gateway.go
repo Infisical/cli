@@ -66,8 +66,6 @@ const (
 
 const heartbeatInterval = 3 * time.Minute
 
-const clockSkewMaxRoundTrip = 2 * time.Second
-
 var errRelayConnectionClosed = errors.New("the relay closed the connection")
 
 // Kept off the heartbeat because that handler probes back through the relay and writes to the
@@ -562,14 +560,7 @@ func (g *Gateway) sendHeartbeat(ctx context.Context, errCh chan error) error {
 	// Says this version serves the RPC, not that the gateway runs in a cluster.
 	capabilities[CapabilityKubernetesCertificateScan] = true
 	req := api.GatewayHeartbeatRequest{Capabilities: capabilities}
-	sentAt := time.Now()
-	serverDate, err := api.CallGatewayHeartBeatV2(g.httpClient, req)
-	// Infisical answers only after probing the gateway back, so a slow round trip says nothing about the clock.
-	if roundTrip := time.Since(sentAt); !serverDate.IsZero() && roundTrip < clockSkewMaxRoundTrip {
-		// The Date header has one-second resolution, so compare against the middle of the request.
-		g.diagnostics.RecordClockSkew(sentAt.Add(roundTrip / 2).Sub(serverDate))
-	}
-	if err != nil {
+	if err := api.CallGatewayHeartBeatV2(g.httpClient, req); err != nil {
 		g.recordAPIResult(err)
 		var apiErr *api.APIError
 		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest {
@@ -577,12 +568,10 @@ func (g *Gateway) sendHeartbeat(ctx context.Context, errCh chan error) error {
 			g.diagnostics.RecordInfisicalProbe(apiErr.ErrorMessage)
 		}
 		log.Warn().Msgf("Heartbeat failed: %v", err)
-		if errCh != nil {
-			select {
-			case errCh <- err:
-			default:
-				log.Warn().Msg("Error channel full, skipping heartbeat error report")
-			}
+		select {
+		case errCh <- err:
+		default:
+			log.Warn().Msg("Error channel full, skipping heartbeat error report")
 		}
 		return err
 	}
@@ -869,12 +858,10 @@ func (g *Gateway) startDirectListener(ctx context.Context, fatal chan<- error) e
 
 	listener, err := net.Listen("tcp", bindAddress)
 	if err != nil {
-		g.diagnostics.RecordDisconnected(diagnostics.TransportDirect, err)
 		return fmt.Errorf("failed to listen for direct gateway connections on %s: %w", bindAddress, err)
 	}
 
 	g.directListening.Store(true)
-	g.diagnostics.RecordConnected(diagnostics.TransportDirect)
 	log.Info().Str("address", g.certs().DirectAddress).Str("bind", listener.Addr().String()).Msg("Direct gateway listener started")
 	pending := make(chan struct{}, maxPendingDirectHandshakes)
 	go func() {
@@ -886,7 +873,6 @@ func (g *Gateway) startDirectListener(ctx context.Context, fatal chan<- error) e
 			conn, acceptErr := listener.Accept()
 			if acceptErr != nil {
 				if ctx.Err() == nil {
-					g.diagnostics.RecordDisconnected(diagnostics.TransportDirect, acceptErr)
 					log.Error().Err(acceptErr).Msg("Direct gateway listener stopped")
 					// systemd was already told ready, so supervision has to hear about this.
 					select {
@@ -1000,7 +986,9 @@ func (g *Gateway) handleConnection(client *ssh.Client) error {
 	g.isConnected = true
 	g.mu.Unlock()
 
+	done := make(chan struct{})
 	defer func() {
+		close(done)
 		g.mu.Lock()
 		g.sshClient = nil
 		g.isConnected = false
@@ -1034,11 +1022,18 @@ func (g *Gateway) handleConnection(client *ssh.Client) error {
 			select {
 			case <-ticker.C:
 				if err := util.SSHKeepalive(client, 15*time.Second); err != nil {
+					select {
+					case <-done:
+						return
+					default:
+					}
 					g.diagnostics.RecordDisconnected(diagnostics.TransportRelay, fmt.Errorf("relay stopped answering keepalives: %w", err))
 					log.Warn().Err(err).Msg("Relay SSH keepalive failed, closing connection")
 					client.Close()
 					return
 				}
+			case <-done:
+				return
 			case <-g.ctx.Done():
 				return
 			}

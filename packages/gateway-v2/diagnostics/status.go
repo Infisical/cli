@@ -8,9 +8,8 @@ import (
 type Transport string
 
 const (
-	TransportAPI    Transport = "api"
-	TransportRelay  Transport = "relay"
-	TransportDirect Transport = "direct"
+	TransportAPI   Transport = "api"
+	TransportRelay Transport = "relay"
 )
 
 const maxErrorMessageLength = 500
@@ -33,7 +32,6 @@ type Status struct {
 	OS                  string                       `json:"os"`
 	Arch                string                       `json:"arch"`
 	DeployMode          DeployMode                   `json:"deployMode"`
-	ClockSkewSeconds    *int64                       `json:"clockSkewSeconds,omitempty"`
 	Transports          map[Transport]TransportState `json:"transports"`
 	InfisicalProbeError *TransportError              `json:"infisicalProbeError,omitempty"`
 }
@@ -61,7 +59,6 @@ type Tracker struct {
 	mu         sync.Mutex
 	startedAt  time.Time
 	deployMode DeployMode
-	clockSkew  *int64
 	probeError *TransportError
 	acceptedAt *time.Time
 	transports map[Transport]*TransportState
@@ -134,13 +131,6 @@ func (t *Tracker) HeartbeatAcceptedAt() *time.Time {
 	return &at
 }
 
-func (t *Tracker) RecordClockSkew(skew time.Duration) {
-	seconds := int64(skew.Round(time.Second) / time.Second)
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.clockSkew = &seconds
-}
-
 func (t *Tracker) Snapshot() Status {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -153,12 +143,6 @@ func (t *Tracker) Snapshot() Status {
 			copied.LastError = &lastErr
 		}
 		transports[name] = copied
-	}
-
-	var skew *int64
-	if t.clockSkew != nil {
-		value := *t.clockSkew
-		skew = &value
 	}
 
 	var probeError *TransportError
@@ -175,7 +159,6 @@ func (t *Tracker) Snapshot() Status {
 		OS:                  host.OS,
 		Arch:                host.Arch,
 		DeployMode:          t.deployMode,
-		ClockSkewSeconds:    skew,
 		Transports:          transports,
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Infisical/infisical-merge/packages/config"
 	"github.com/go-resty/resty/v2"
@@ -1111,8 +1110,7 @@ func CallUpdateRawSecretsV3(httpClient *resty.Client, request UpdateRawSecretByN
 	return nil
 }
 
-// Returns Infisical's Date header, zero when absent, so the caller can measure clock skew.
-func CallGatewayHeartBeatV2(httpClient *resty.Client, request GatewayHeartbeatRequest) (time.Time, error) {
+func CallGatewayHeartBeatV2(httpClient *resty.Client, request GatewayHeartbeatRequest) error {
 	response, err := httpClient.
 		R().
 		SetHeader("User-Agent", USER_AGENT).
@@ -1120,15 +1118,14 @@ func CallGatewayHeartBeatV2(httpClient *resty.Client, request GatewayHeartbeatRe
 		Post(fmt.Sprintf("%v/v2/gateways/heartbeat", config.INFISICAL_URL))
 
 	if err != nil {
-		return time.Time{}, NewGenericRequestError(operationCallGatewayHeartBeatV2, err)
+		return NewGenericRequestError(operationCallGatewayHeartBeatV2, err)
 	}
 
-	serverDate, _ := http.ParseTime(response.Header().Get("Date"))
 	if response.IsError() {
-		return serverDate, NewAPIErrorWithResponse(operationCallGatewayHeartBeatV2, response, nil)
+		return NewAPIErrorWithResponse(operationCallGatewayHeartBeatV2, response, nil)
 	}
 
-	return serverDate, nil
+	return nil
 }
 
 func CallGatewayMetricsReportV2(ctx context.Context, httpClient *resty.Client, request GatewayMetricsReportRequest) error {

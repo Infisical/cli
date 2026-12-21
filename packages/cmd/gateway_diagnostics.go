@@ -156,10 +156,13 @@ func collectGatewayLogs(gatewayName string, running *diagnostics.StatusResponse)
 	}
 
 	var multiple *diagnostics.MultipleLogFilesError
+	var unreadable *diagnostics.UnreadableError
 	switch {
 	case reason != "":
 	case errors.As(findErr, &multiple):
 		reason = fmt.Sprintf("%s; name the gateway to include its logs", findErr)
+	case errors.As(findErr, &unreadable):
+		reason = fmt.Sprintf("%s; run with sudo to include the gateway's logs", findErr)
 	case errors.Is(findErr, diagnostics.ErrNoLogFile):
 		reason = fmt.Sprintf("no gateway log file in %s", diagnostics.SearchedLogDirs())
 	default:
@@ -186,60 +189,91 @@ func runGatewayDoctor(cmd *cobra.Command, args []string) (diagnostics.DoctorRepo
 		gatewayName = args[0]
 	}
 
-	running, runningErr, err := findRunningGateway(cmd, gatewayName)
+	running, runningErr, unreadablePath, err := findRunningGateway(cmd, gatewayName)
 	if err != nil {
 		return diagnostics.DoctorReport{}, nil, "", err
 	}
 
-	apiURL := config.INFISICAL_URL
-	apiURLSource := "--domain"
-	if !config.INFISICAL_DOMAIN_EXPLICITLY_SET {
-		apiURLSource = "the CLI default; pass --domain to check your instance"
-		switch {
-		case running != nil && running.Gateway.Domain != "":
-			apiURL = running.Gateway.Domain
-			apiURLSource = "the running gateway"
-		case gatewayName != "":
-			if stored, _ := gatewayv2.LoadStoredDomain(gatewayName); stored != "" {
-				apiURL = stored
-				apiURLSource = "the gateway's stored configuration"
-			}
+	envDomain, envName, _ := util.GetEnvDomainSource()
+	storedDomain := func() string {
+		if gatewayName == "" {
+			return ""
 		}
+		return gatewayv2.LoadConfiguredDomain(gatewayName)
 	}
+	domain := chooseDoctorDomain(cmd.Flags().Changed("domain"), config.INFISICAL_URL, running, envDomain, envName, storedDomain)
 
 	relayHost, _ := cmd.Flags().GetString("relay-host")
+	if err := validateRelayHost(relayHost); err != nil {
+		return diagnostics.DoctorReport{}, nil, "", &util.CLIError{Code: errCodeInvalidFlagValue, Message: err.Error() + "."}
+	}
 	report := diagnostics.RunDoctor(cmd.Context(), diagnostics.DoctorInput{
-		APIURL:        util.AppendAPIEndpoint(apiURL),
-		APIURLSource:  apiURLSource,
-		RelayHost:     relayHost,
-		RequestedName: gatewayName,
-		Running:       running,
-		RunningErr:    runningErr,
+		APIURL:         util.AppendAPIEndpoint(domain.url),
+		APIURLSource:   domain.source,
+		RelayHost:      relayHost,
+		RequestedName:  gatewayName,
+		Running:        running,
+		RunningErr:     runningErr,
+		UnreadablePath: unreadablePath,
 	})
 	return report, running, runningErr, nil
 }
 
-func findRunningGateway(cmd *cobra.Command, gatewayName string) (*diagnostics.StatusResponse, string, error) {
+type doctorDomain struct {
+	url    string
+	source string
+}
+
+// A running gateway knows its real domain, so only an explicit --domain overrides it.
+func chooseDoctorDomain(flagSet bool, cliURL string, running *diagnostics.StatusResponse, envDomain, envName string, stored func() string) doctorDomain {
+	switch {
+	case flagSet:
+		return doctorDomain{cliURL, "--domain"}
+	case running != nil && running.Gateway.Domain != "":
+		return doctorDomain{running.Gateway.Domain, "the running gateway"}
+	case envDomain != "":
+		return doctorDomain{envDomain, envName}
+	}
+	if value := stored(); value != "" {
+		return doctorDomain{value, "the gateway's stored configuration"}
+	}
+	return doctorDomain{cliURL, "the CLI default; pass --domain to check your instance"}
+}
+
+func validateRelayHost(relayHost string) error {
+	if relayHost == "" {
+		return nil
+	}
+	if strings.Contains(relayHost, "://") || strings.ContainsAny(relayHost, "/?#@ ") {
+		return errors.New("--relay-host takes a host or host:port, not a URL")
+	}
+	return nil
+}
+
+func findRunningGateway(cmd *cobra.Command, gatewayName string) (*diagnostics.StatusResponse, string, string, error) {
 	socketPath, err := diagnostics.FindSocket(gatewayName)
 	var multiple *diagnostics.MultipleGatewaysError
+	var unreadable *diagnostics.UnreadableError
 	switch {
+	case errors.As(err, &unreadable):
+		return nil, unreadable.Error() + "; run with sudo to include it", unreadable.Path, nil
 	case errors.As(err, &multiple):
-		return nil, "", &util.CLIError{Code: errCodeInvalidArgument,
+		return nil, "", "", &util.CLIError{Code: errCodeInvalidArgument,
 			Message: fmt.Sprintf("More than one gateway runs on this host (%s), so name the one to check.", strings.Join(multiple.Names, ", ")),
 			Next: []util.NextStep{{Purpose: "To check one of them",
 				Command: cmd.CommandPath() + " " + util.SuggestedValue(multiple.Names[0], "name")}}}
 	case err != nil:
-		return nil, fmt.Sprintf("no gateway socket in %s", diagnostics.SearchedDirs()), nil
+		return nil, fmt.Sprintf("no gateway socket in %s", diagnostics.SearchedDirs()), "", nil
 	}
 
 	status, err := diagnostics.NewSocketClient(socketPath).Status()
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), "permission denied") {
-			return nil, fmt.Sprintf("%s is not readable by this user; run as the gateway's user, usually with sudo", socketPath), nil
+			return nil, fmt.Sprintf("can't read %s as this user", socketPath), socketPath, nil
 		}
-		return nil, fmt.Sprintf("%s did not answer: %v", socketPath, err), nil
+		return nil, fmt.Sprintf("%s did not answer: %v", socketPath, err), "", nil
 	}
-	return status, "", nil
+	return status, "", "", nil
 }
 
 func init() {

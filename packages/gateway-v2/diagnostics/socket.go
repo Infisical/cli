@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -67,7 +68,7 @@ const rootSocketDir = "/var/run/infisical"
 const maxSocketPathLength = 100
 
 func SocketDir() string {
-	if os.Geteuid() == 0 {
+	if os.Geteuid() == 0 && runtime.GOOS != "windows" {
 		return rootSocketDir
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" && home != "/" {
@@ -79,12 +80,19 @@ func SocketDir() string {
 var shortSocketBase = "/tmp"
 
 func shortSocketDir() string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(os.TempDir(), "infisical")
+	}
 	return filepath.Join(shortSocketBase, fmt.Sprintf("infisical-%d", os.Geteuid()))
 }
 
 // A doctor run with or without sudo must still find a gateway run by the other user.
 func searchDirs() []string {
 	dirs := []string{SocketDir(), shortSocketDir()}
+	// Windows has no root user, and any local user can create folders under C:\, so only this user's own folders count.
+	if runtime.GOOS == "windows" {
+		return dirs
+	}
 	if os.Geteuid() != 0 {
 		dirs = append(dirs, rootSocketDir)
 	} else if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" {
@@ -138,12 +146,8 @@ func SocketPath(gatewayName string) string {
 // Never fails the gateway: a socket it cannot create only costs the diagnostics commands their live data.
 func ServeSocket(ctx context.Context, gatewayName string, status func() StatusResponse, logs *LogBuffer) {
 	path := SocketPath(gatewayName)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		log.Warn().Err(err).Msgf("Unable to create the diagnostics socket directory %s; gateway diagnostics will not see this gateway", filepath.Dir(path))
-		return
-	}
-	if err := checkPrivateDir(filepath.Dir(path)); err != nil {
-		log.Warn().Err(err).Msgf("Not serving gateway diagnostics from %s", filepath.Dir(path))
+	if err := makePrivateDir(filepath.Dir(path)); err != nil {
+		log.Warn().Err(err).Msgf("Not serving gateway diagnostics from %s; gateway diagnostics will not see this gateway", filepath.Dir(path))
 		return
 	}
 
@@ -193,6 +197,15 @@ func ServeSocket(ctx context.Context, gatewayName string, status func() StatusRe
 
 var ErrNoRunningGateway = errors.New("no running gateway found")
 
+// A gateway run by root keeps its socket where another user can't look.
+type UnreadableError struct {
+	Path string
+}
+
+func (e *UnreadableError) Error() string {
+	return fmt.Sprintf("can't read %s as this user", e.Path)
+}
+
 type MultipleGatewaysError struct {
 	Names []string
 }
@@ -208,12 +221,12 @@ func SearchedDirs() string {
 // A socket that refuses connections was left by a gateway that crashed, so it is ignored.
 func FindSocket(gatewayName string) (string, error) {
 	if gatewayName != "" {
-		var unreadable string
+		var stale, unreadable string
 		for _, dir := range searchDirs() {
 			path := socketPathIn(dir, gatewayName)
 			if _, err := os.Stat(path); err != nil {
-				if errors.Is(err, os.ErrPermission) {
-					unreadable = path
+				if errors.Is(err, os.ErrPermission) && unreadable == "" {
+					unreadable = filepath.Dir(path)
 				}
 				continue
 			}
@@ -223,18 +236,25 @@ func FindSocket(gatewayName string) (string, error) {
 			if isLive(path) {
 				return path, nil
 			}
-			if unreadable == "" {
-				unreadable = path
+			if stale == "" {
+				stale = path
 			}
 		}
 		if unreadable != "" {
-			return unreadable, nil
+			return "", &UnreadableError{Path: unreadable}
+		}
+		if stale != "" {
+			return stale, nil
 		}
 		return "", ErrNoRunningGateway
 	}
 
 	var live []string
+	unreadable := ""
 	for _, dir := range searchDirs() {
+		if _, err := os.ReadDir(dir); errors.Is(err, os.ErrPermission) && unreadable == "" {
+			unreadable = dir
+		}
 		matches, _ := filepath.Glob(filepath.Join(dir, socketPrefix+"*"+socketSuffix))
 		for _, match := range matches {
 			if isTrustedSocket(match) && isLive(match) {
@@ -242,10 +262,12 @@ func FindSocket(gatewayName string) (string, error) {
 			}
 		}
 	}
-	switch len(live) {
-	case 0:
+	switch {
+	case len(live) == 0 && unreadable != "":
+		return "", &UnreadableError{Path: unreadable}
+	case len(live) == 0:
 		return "", ErrNoRunningGateway
-	case 1:
+	case len(live) == 1:
 		return live[0], nil
 	}
 	names := make([]string, 0, len(live))

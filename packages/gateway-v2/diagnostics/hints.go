@@ -27,6 +27,8 @@ var hints = map[FailureKind]string{
 
 func hintFor(kind FailureKind, h hop) string {
 	switch {
+	case (h == hopTLS || h == hopAPI) && kind == FailureKindCertExpired:
+		return "Infisical's certificate has expired, or this host's clock is wrong. Check this host's clock first."
 	case h == hopGatewayToRelay && kind == FailureKindTCPTimeout:
 		return "The gateway cannot reach the relay. Allow outbound TCP from this host to the relay's SSH port (2222 by default)."
 	case h == hopGatewayToRelay && kind == FailureKindTCPRefused:

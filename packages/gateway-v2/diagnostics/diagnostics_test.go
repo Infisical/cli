@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -392,8 +393,13 @@ func TestDoctorRunningGatewayChecks(t *testing.T) {
 	}
 
 	missing := RunDoctor(context.Background(), DoctorInput{APIURL: "https://infisical.invalid/api", RequestedName: "gw-x"})
-	if missing.Checks[0].ID != "gateway_running" || missing.Checks[0].Result != CheckFail {
-		t.Errorf("a named gateway that is not running should fail: %+v", missing.Checks[0])
+	if c := missing.Checks[0]; c.ID != "gateway_running" || c.Result != CheckWarn || !strings.Contains(c.Hint, "restart the gateway") {
+		t.Errorf("a named gateway that is not running should warn and mention restarting after an update: %+v", c)
+	}
+
+	unreadable := RunDoctor(context.Background(), DoctorInput{APIURL: "https://infisical.invalid/api", RequestedName: "gw-x", UnreadablePath: "/var/run/infisical"})
+	if c := unreadable.Checks[0]; c.Result != CheckWarn || !strings.Contains(c.Detail, "/var/run/infisical") || !strings.Contains(c.Hint, "sudo") {
+		t.Errorf("an unreadable socket folder should point at sudo: %+v", c)
 	}
 }
 
@@ -408,5 +414,93 @@ func TestScrubStripsQueriesFromURLsInText(t *testing.T) {
 	in := "Proxying GET /o to https://storage.googleapis.com/b/o?X-Goog-Signature=abc123&X-Goog-Expires=900 now"
 	if got := Scrub(in); got != "Proxying GET /o to https://storage.googleapis.com/b/o?[REDACTED] now" {
 		t.Fatalf("Scrub = %q", got)
+	}
+}
+
+func TestBundleScrubsEveryFile(t *testing.T) {
+	at := time.Now().UTC()
+	secrets := []string{"gwe_statuslasterror", "gwe_probeerror", "hunter2", "sig-in-url", "gwe_doctordetail", "apiuserpass"}
+	running := &StatusResponse{
+		Gateway: GatewayInfo{Name: "gw", Domain: "https://user:apiuserpass@infisical.example.com/api?token=sig-in-url"},
+		Status: Status{
+			Transports: map[Transport]TransportState{
+				TransportRelay: {LastError: &TransportError{Kind: FailureKindUnknown, Message: "enroll failed for gwe_statuslasterror", At: at}},
+			},
+			InfisicalProbeError: &TransportError{Kind: FailureKindUnknown, Message: "probe with gwe_probeerror password=hunter2", At: at},
+		},
+	}
+	doctor := DoctorReport{
+		APIURL: "https://user:apiuserpass@infisical.example.com/api?sig=sig-in-url",
+		Checks: []Check{{ID: "x", Name: "X", Result: CheckFail, Detail: "token=gwe_doctordetail"}},
+	}
+	var buf bytes.Buffer
+	if _, err := WriteBundle(&buf, BundleInput{Doctor: doctor, Running: running}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range reader.File {
+		rc, _ := f.Open()
+		data, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		for _, secret := range secrets {
+			if strings.Contains(string(data), secret) {
+				t.Errorf("%s leaks %q: %s", f.Name, secret, data)
+			}
+		}
+	}
+}
+
+func TestShortenLogLineKeepsTheStartOfLongValues(t *testing.T) {
+	stack := strings.Repeat(`goroutine 1 [running]:\n`, 600)
+	line := []byte(`{"level":"error","time":"2026-12-21T10:00:00Z","message":"recovered from a panic","stack":"` + stack + `","password":"hunter2"}`)
+	b := NewLogBuffer(5)
+	_, _ = b.Write(line)
+	got := b.Lines()[0]
+	if len(got) > maxLogLineBytes {
+		t.Fatalf("line is %d bytes, more than %d", len(got), maxLogLineBytes)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(got, &fields); err != nil {
+		t.Fatalf("shortened line is not JSON: %v: %s", err, got)
+	}
+	if fields["message"] != "recovered from a panic" || fields["level"] != "error" || fields["time"] == nil {
+		t.Fatalf("level, time and message should survive: %s", got)
+	}
+	if stackText, _ := fields["stack"].(string); !strings.HasPrefix(stackText, "goroutine 1 [running]:") || !strings.Contains(stackText, "more bytes cut") {
+		t.Fatalf("stack should keep its start and say it was cut: %.200s", stackText)
+	}
+	if strings.Contains(string(got), "hunter2") {
+		t.Fatalf("shortened line leaks a password: %s", got)
+	}
+}
+
+func TestClockSkewFailsWhereConnectionsBreak(t *testing.T) {
+	cases := []struct {
+		skew time.Duration
+		want CheckResult
+	}{
+		{10 * time.Second, CheckPass},
+		{-90 * time.Second, CheckWarn},
+		{-3 * time.Minute, CheckFail},
+		{5 * time.Minute, CheckWarn},
+		{8 * time.Minute, CheckFail},
+	}
+	for _, tc := range cases {
+		skew := tc.skew
+		if got := checkClockSkew(&skew).Result; got != tc.want {
+			t.Errorf("skew %s = %s, want %s", tc.skew, got, tc.want)
+		}
+	}
+}
+
+func TestExpiredInfisicalCertificatePointsAtTheClock(t *testing.T) {
+	if hint := hintFor(FailureKindCertExpired, hopTLS); !strings.Contains(hint, "clock") || strings.Contains(hint, "restart the gateway") {
+		t.Fatalf("hint = %q", hint)
+	}
+	if hint := hintFor(FailureKindCertExpired, hopGatewayToRelay); !strings.Contains(hint, "restart the gateway") {
+		t.Fatalf("the gateway's own certificates still need a restart: %q", hint)
 	}
 }

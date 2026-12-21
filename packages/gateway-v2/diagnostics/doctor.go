@@ -30,6 +30,9 @@ const (
 	DefaultRelaySSHPort  = 2222
 	checkTimeout         = 5 * time.Second
 	clockSkewWarnSeconds = 30
+	// Infisical's connection certificates last 5 minutes and allow 2 minutes of skew each way.
+	clockBehindFailSeconds = 2 * 60
+	clockAheadFailSeconds  = 7 * 60
 	// Certificates last a day and renew every 6 hours, so a healthy gateway always has more than this left.
 	certExpiryWarnWindow = 12 * time.Hour
 )
@@ -45,13 +48,14 @@ type Check struct {
 }
 
 type DoctorInput struct {
-	APIURL        string
-	APIURLSource  string
-	RelayHost     string
-	RelaySSHPort  int
-	RequestedName string
-	Running       *StatusResponse
-	RunningErr    string
+	APIURL         string
+	APIURLSource   string
+	RelayHost      string
+	RelaySSHPort   int
+	RequestedName  string
+	Running        *StatusResponse
+	RunningErr     string
+	UnreadablePath string
 }
 
 type DoctorSummary struct {
@@ -203,22 +207,29 @@ func RunDoctor(ctx context.Context, in DoctorInput) (report DoctorReport) {
 func checkRunning(in DoctorInput) Check {
 	running := in.Running
 	c := Check{ID: "gateway_running", Name: "Gateway process"}
+	if running == nil && in.UnreadablePath != "" {
+		c.Result = CheckWarn
+		c.Detail = fmt.Sprintf("Can't read %s as this user, so the running gateway's status is unknown.", in.UnreadablePath)
+		c.Hint = "Run doctor with sudo to see the running gateway."
+		return c
+	}
 	if running == nil {
 		c.Result = CheckSkip
 		c.Detail = "No running gateway found on this host, so only network checks ran."
+		c.Hint = "Run this on the gateway's host, or inside its container."
 		if in.RequestedName != "" {
-			c.Result = CheckFail
-			c.Detail = "No gateway with that name is running on this host"
+			c.Result = CheckWarn
+			c.Detail = "No running gateway with that name found on this host"
 			if shown := displayName(in.RequestedName); shown != "" {
-				c.Detail = fmt.Sprintf("No gateway named %s is running on this host", shown)
+				c.Detail = fmt.Sprintf("No running gateway named %s found on this host", shown)
 			}
+			c.Hint = "Check that the gateway is running and that the name matches the one it was started with. If you updated Infisical while this gateway was running, restart the gateway so doctor can read its status."
 		}
 		if in.RunningErr != "" {
 			c.Detail += " (" + in.RunningErr + ")."
 		} else {
 			c.Detail += "."
 		}
-		c.Hint = "Run this on the gateway's host, or inside its container. Check that the gateway is running and that the name matches the one it was started with."
 		return c
 	}
 	c.Result = CheckPass
@@ -317,7 +328,7 @@ func checkTLS(ctx context.Context, host string, port int) (c Check) {
 	if err != nil {
 		c = failed(c, err, hopTLS, address)
 		if issuer := peekIssuer(ctx, host, address); issuer != "" {
-			c.Detail += fmt.Sprintf(" The certificate presented was issued by %q.", issuer)
+			c.Detail = strings.TrimSuffix(c.Detail, ".") + fmt.Sprintf(". The certificate presented was issued by %q.", issuer)
 		}
 		return c
 	}
@@ -358,7 +369,9 @@ func checkAPI(ctx context.Context, apiURL *url.URL) (c Check, skew *time.Duratio
 	client, err := util.GetRestyClientWithPolicy(util.RetryPolicy{})
 	if err != nil {
 		// The parse error quotes the whole variable, header values included.
-		return failed(c, errors.New("invalid INFISICAL_CUSTOM_HEADERS configuration"), hopAPI, apiURL.Host), nil
+		c = failed(c, errors.New("invalid INFISICAL_CUSTOM_HEADERS configuration"), hopAPI, apiURL.Host)
+		c.Hint = "INFISICAL_CUSTOM_HEADERS isn't valid. Use space-separated key=value pairs, such as X-Header=value."
+		return c, nil
 	}
 	client.SetTimeout(2 * checkTimeout)
 
@@ -414,6 +427,10 @@ func checkClockSkew(skew *time.Duration) Check {
 	c.Kind = FailureKindClockSkew
 	c.Detail = fmt.Sprintf("This host's clock is %ds %s Infisical's.", abs, direction)
 	c.Hint = hints[FailureKindClockSkew]
+	if (seconds < 0 && abs >= clockBehindFailSeconds) || (seconds > 0 && abs >= clockAheadFailSeconds) {
+		c.Result = CheckFail
+		c.Detail += " That is too far off for the gateway to accept Infisical's connections."
+	}
 	return c
 }
 

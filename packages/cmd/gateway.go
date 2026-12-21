@@ -166,6 +166,13 @@ var gatewayStartCmd = &cobra.Command{
 		}
 
 		logFileMaxSize, _ := cmd.Flags().GetInt("diagnostics-log-max-size")
+		if envValue := strings.TrimSpace(os.Getenv(gatewayv2.DIAGNOSTICS_LOG_MAX_SIZE_ENV_NAME)); envValue != "" && !cmd.Flags().Changed("diagnostics-log-max-size") {
+			if size, err := strconv.Atoi(envValue); err == nil && size >= 0 {
+				logFileMaxSize = size
+			} else {
+				log.Warn().Msgf("Ignoring %s=%q: it must be a whole number of MB, 0 or more", gatewayv2.DIAGNOSTICS_LOG_MAX_SIZE_ENV_NAME, envValue)
+			}
+		}
 		if logFilePath, err := logBuffer.PersistTo(gatewayName, logFileMaxSize); err != nil {
 			log.Warn().Err(err).Msg("Unable to keep a log file for infisical gateway diagnostics; it will only see this gateway's logs while it runs")
 		} else if logFilePath != "" {
