@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -16,11 +17,12 @@ const (
 )
 
 type LogBuffer struct {
-	mu    sync.Mutex
-	lines [][]byte
-	next  int
-	full  bool
-	file  io.Writer
+	mu      sync.Mutex
+	lines   [][]byte
+	next    int
+	full    bool
+	file    io.Writer
+	fileErr string
 }
 
 func NewLogBuffer(capacity int) *LogBuffer {
@@ -39,19 +41,43 @@ func (b *LogBuffer) Write(p []byte) (int, error) {
 	copy(copied, line)
 
 	b.mu.Lock()
-	b.lines[b.next] = copied
-	b.next = (b.next + 1) % len(b.lines)
-	if b.next == 0 {
-		b.full = true
-	}
+	b.appendLocked(copied)
 	file := b.file
 	b.mu.Unlock()
 
 	if file != nil {
-		writeScrubbedLine(file, copied)
+		if err := writeScrubbedLine(file, copied); err != nil {
+			b.stopFile(file, err)
+		}
 	}
 
 	return len(p), nil
+}
+
+func (b *LogBuffer) appendLocked(line []byte) {
+	b.lines[b.next] = line
+	b.next = (b.next + 1) % len(b.lines)
+	if b.next == 0 {
+		b.full = true
+	}
+}
+
+// Logging the failure through zerolog would write to the same file again, so the notice goes only into the buffer.
+func (b *LogBuffer) stopFile(file io.Writer, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.file != file {
+		return
+	}
+	b.file = nil
+	b.fileErr = err.Error()
+	notice, _ := json.Marshal(map[string]string{
+		"level":   "warn",
+		"time":    time.Now().UTC().Format(time.RFC3339),
+		"message": "Stopped writing the diagnostics log file",
+		"error":   b.fileErr,
+	})
+	b.appendLocked(notice)
 }
 
 // Scrubs before cutting, so a cut can't split a secret into a piece the scrubber no longer recognizes.

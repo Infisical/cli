@@ -145,6 +145,9 @@ Run it on the gateway's host, or inside its container.`,
 
 // The log file comes first: it also holds the lines from before a restart and those of a gateway that has stopped.
 func collectGatewayLogs(gatewayName string, running *diagnostics.StatusResponse) ([]byte, string, string) {
+	if running != nil && running.LogFileError != "" {
+		return liveGatewayLogs(running, fmt.Sprintf("the running gateway stopped writing its log file: %s", running.LogFileError))
+	}
 	files, findErr := diagnostics.FindLogFiles(gatewayName)
 	reason := ""
 	if findErr == nil {
@@ -172,6 +175,10 @@ func collectGatewayLogs(gatewayName string, running *diagnostics.StatusResponse)
 	if running == nil {
 		return nil, "", reason
 	}
+	return liveGatewayLogs(running, reason)
+}
+
+func liveGatewayLogs(running *diagnostics.StatusResponse, reason string) ([]byte, string, string) {
 	socketPath, _ := diagnostics.FindSocket(running.Gateway.Name)
 	if socketPath == "" {
 		return nil, "", reason

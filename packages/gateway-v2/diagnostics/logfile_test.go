@@ -181,3 +181,56 @@ func TestRecentLogLinesKeepsTheWindowAndTheNewestBytes(t *testing.T) {
 		t.Fatalf("size cap: omitted %d, got %s", omitted, logs)
 	}
 }
+
+func TestSudoSearchesTheCallersTempLogDir(t *testing.T) {
+	t.Setenv("SUDO_USER", "")
+	t.Setenv("SUDO_UID", "501")
+	want := filepath.Join(shortSocketBase, "infisical-501", "logs")
+	for _, dir := range logDirsFor(0, rootLogDir) {
+		if dir == want {
+			return
+		}
+	}
+	t.Fatalf("logDirs under sudo should include %s, got %v", want, logDirsFor(0, rootLogDir))
+}
+
+type failAfter struct {
+	writes int
+	ok     int
+}
+
+func (f *failAfter) Write(p []byte) (int, error) {
+	f.writes++
+	if f.writes > f.ok {
+		return 0, errors.New("no space left on device")
+	}
+	return len(p), nil
+}
+
+func TestLogFileWriteFailureIsReported(t *testing.T) {
+	b := NewLogBuffer(10)
+	if err := b.attachFile(&failAfter{ok: 0}); err == nil {
+		t.Fatal("a log file that can't be written at start should be reported")
+	}
+
+	file := &failAfter{ok: 1}
+	if err := b.attachFile(file); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = b.Write([]byte(`{"level":"info","message":"first"}`))
+	if b.FileError() == "" {
+		t.Fatal("a failed write should be recorded")
+	}
+	_, _ = b.Write([]byte(`{"level":"info","message":"second"}`))
+	if file.writes != 2 {
+		t.Fatalf("the gateway should stop writing to a failed log file, got %d writes", file.writes)
+	}
+	var lines []string
+	for _, line := range b.Lines() {
+		lines = append(lines, string(line))
+	}
+	all := strings.Join(lines, "\n")
+	if !strings.Contains(all, "Stopped writing the diagnostics log file") || !strings.Contains(all, "second") {
+		t.Fatalf("the live logs should say the file stopped and keep later lines, got %s", all)
+	}
+}

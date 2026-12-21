@@ -40,15 +40,24 @@ func LogDir() string {
 }
 
 func logDirs() []string {
-	dirs := []string{LogDir()}
+	return logDirsFor(os.Geteuid(), LogDir())
+}
+
+func logDirsFor(euid int, ownDir string) []string {
+	dirs := []string{ownDir}
 	if runtime.GOOS == "windows" {
 		return dirs
 	}
-	if os.Geteuid() != 0 {
+	if euid != 0 {
 		dirs = append(dirs, rootLogDir)
-	} else if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" {
-		if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
-			dirs = append(dirs, filepath.Join(u.HomeDir, ".infisical", "logs"))
+	} else {
+		if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" {
+			if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
+				dirs = append(dirs, filepath.Join(u.HomeDir, ".infisical", "logs"))
+			}
+		}
+		if uid := os.Getenv("SUDO_UID"); uid != "" {
+			dirs = append(dirs, filepath.Join(os.TempDir(), "infisical-"+uid, "logs"), filepath.Join(shortSocketBase, "infisical-"+uid, "logs"))
 		}
 	}
 	seen := map[string]bool{}
@@ -62,8 +71,12 @@ func logDirs() []string {
 	return unique
 }
 
-// Two names that differ only in characters a file name can't hold get different files.
 func logFileBase(gatewayName string) string {
+	return logFilePrefix + safeFileName(gatewayName)
+}
+
+// Two names that differ only in characters a file name can't hold get different files.
+func safeFileName(gatewayName string) string {
 	var b strings.Builder
 	for _, r := range gatewayName {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
@@ -74,13 +87,13 @@ func logFileBase(gatewayName string) string {
 	}
 	safe := b.String()
 	if safe == gatewayName && len(safe) <= maxLogFileNameLength {
-		return logFilePrefix + safe
+		return safe
 	}
 	sum := sha256.Sum256([]byte(gatewayName))
 	if len(safe) > maxLogFileNameLength-17 {
 		safe = safe[:maxLogFileNameLength-17]
 	}
-	return logFilePrefix + safe + "-" + hex.EncodeToString(sum[:8])
+	return safe + "-" + hex.EncodeToString(sum[:8])
 }
 
 func SearchedLogDirs() string {
@@ -100,25 +113,45 @@ func (b *LogBuffer) PersistTo(gatewayName string, maxSizeMB int) (string, error)
 	if err := makePrivateDir(filepath.Dir(path)); err != nil {
 		return "", err
 	}
-	b.attachFile(&lumberjack.Logger{Filename: path, MaxSize: maxSizeMB, MaxBackups: 1})
+	if err := b.attachFile(&lumberjack.Logger{Filename: path, MaxSize: maxSizeMB, MaxBackups: 1}); err != nil {
+		return "", err
+	}
 	return path, nil
 }
 
-func (b *LogBuffer) attachFile(w io.Writer) {
+func (b *LogBuffer) attachFile(w io.Writer) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var earlier bytes.Buffer
 	for _, line := range b.linesLocked() {
-		writeScrubbedLine(&earlier, line)
+		if scrubbed, ok := ScrubLogLine(line); ok {
+			earlier.Write(append(scrubbed, '\n'))
+		}
 	}
-	_, _ = w.Write(earlier.Bytes())
+	if _, err := w.Write(earlier.Bytes()); err != nil {
+		return err
+	}
 	b.file = w
+	b.fileErr = ""
+	return nil
 }
 
-func writeScrubbedLine(w io.Writer, line []byte) {
+func writeScrubbedLine(w io.Writer, line []byte) error {
 	if scrubbed, ok := ScrubLogLine(line); ok {
-		_, _ = w.Write(append(scrubbed, '\n'))
+		_, err := w.Write(append(scrubbed, '\n'))
+		return err
 	}
+	return nil
+}
+
+// Diagnostics reads the live logs instead while this is set, since the file stopped at an older line.
+func (b *LogBuffer) FileError() string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.fileErr
 }
 
 var ErrNoLogFile = errors.New("no gateway log file found")

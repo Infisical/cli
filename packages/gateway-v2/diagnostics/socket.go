@@ -51,6 +51,7 @@ type StatusResponse struct {
 	Status              Status      `json:"status"`
 	HeartbeatAcceptedAt *time.Time  `json:"heartbeatAcceptedAt,omitempty"`
 	Resources           *Resources  `json:"resources,omitempty"`
+	LogFileError        string      `json:"logFileError,omitempty"`
 }
 
 type Resources struct {
@@ -115,15 +116,7 @@ func searchDirs() []string {
 }
 
 func socketName(gatewayName string) string {
-	var b strings.Builder
-	for _, r := range gatewayName {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			b.WriteRune(r)
-		} else {
-			b.WriteRune('_')
-		}
-	}
-	return socketPrefix + b.String() + socketSuffix
+	return socketPrefix + safeFileName(gatewayName) + socketSuffix
 }
 
 func socketPathIn(dir, gatewayName string) string {
@@ -170,7 +163,9 @@ func ServeSocket(ctx context.Context, gatewayName string, status func() StatusRe
 	mux := http.NewServeMux()
 	mux.HandleFunc(statusPath, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(status())
+		response := status()
+		response.LogFileError = logs.FileError()
+		_ = json.NewEncoder(w).Encode(response)
 	})
 	mux.HandleFunc(logsPath, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ndjson")

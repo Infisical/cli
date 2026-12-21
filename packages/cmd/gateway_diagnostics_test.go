@@ -1,6 +1,9 @@
 package cmd
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Infisical/infisical-merge/packages/gateway-v2/diagnostics"
@@ -46,5 +49,25 @@ func TestValidateRelayHost(t *testing.T) {
 		if err := validateRelayHost(bad); err == nil {
 			t.Errorf("validateRelayHost(%q) should fail", bad)
 		}
+	}
+}
+
+func TestCollectGatewayLogsSkipsAStoppedLogFile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".infisical", "logs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "gateway-gw-stale.jsonl"), []byte(`{"level":"info","message":"old"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	running := &diagnostics.StatusResponse{Gateway: diagnostics.GatewayInfo{Name: "gw-stale"}, LogFileError: "no space left on device"}
+	_, source, reason := collectGatewayLogs("gw-stale", running)
+	if strings.Contains(source, "gateway-gw-stale.jsonl") {
+		t.Fatal("a log file the gateway stopped writing should not be used")
+	}
+	if !strings.Contains(reason, "stopped writing its log file") {
+		t.Fatalf("the reason should say the log file stopped, got %q", reason)
 	}
 }
