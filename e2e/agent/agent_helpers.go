@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -566,16 +567,17 @@ type agentUniversalAuthConfig struct {
 }
 
 type agentCertificateConfig struct {
-	ProjectSlug     string                      `yaml:"project-slug,omitempty"`
-	ApplicationName string                      `yaml:"application-name,omitempty"`
-	ProfileName     string                      `yaml:"profile-name,omitempty"`
-	CertificateID   string                      `yaml:"certificate-id,omitempty"`
-	CSR             string                      `yaml:"csr,omitempty"`
-	CSRPath         string                      `yaml:"csr-path,omitempty"`
-	Attributes      *agentCertificateAttributes `yaml:"attributes,omitempty"`
-	Lifecycle       agentCertificateLifecycle   `yaml:"lifecycle"`
-	FileOutput      agentCertificateFileOutput  `yaml:"file-output"`
-	PostHooks       *agentCertificatePostHooks  `yaml:"post-hooks,omitempty"`
+	ProjectSlug      string                      `yaml:"project-slug,omitempty"`
+	ApplicationName  string                      `yaml:"application-name,omitempty"`
+	ProfileName      string                      `yaml:"profile-name,omitempty"`
+	CertificateID    string                      `yaml:"certificate-id,omitempty"`
+	CSR              string                      `yaml:"csr,omitempty"`
+	CSRPath          string                      `yaml:"csr-path,omitempty"`
+	PrivateKeySource string                      `yaml:"private-key-source,omitempty"`
+	Attributes       *agentCertificateAttributes `yaml:"attributes,omitempty"`
+	Lifecycle        agentCertificateLifecycle   `yaml:"lifecycle"`
+	FileOutput       agentCertificateFileOutput  `yaml:"file-output"`
+	PostHooks        *agentCertificatePostHooks  `yaml:"post-hooks,omitempty"`
 }
 
 type agentCertificateAttributes struct {
@@ -622,12 +624,13 @@ func (h *CertAgentTestHelper) GenerateAgentConfig(opts AgentConfigOptions) strin
 	var certs []agentCertificateConfig
 	for _, cert := range opts.Certificates {
 		c := agentCertificateConfig{
-			ProjectSlug:     cert.ProjectSlug,
-			ApplicationName: cert.ApplicationName,
-			ProfileName:     cert.ProfileSlug,
-			CertificateID:   cert.CertificateID,
-			CSR:             cert.CSR,
-			CSRPath:         cert.CSRPath,
+			ProjectSlug:      cert.ProjectSlug,
+			ApplicationName:  cert.ApplicationName,
+			ProfileName:      cert.ProfileSlug,
+			CertificateID:    cert.CertificateID,
+			CSR:              cert.CSR,
+			CSRPath:          cert.CSRPath,
+			PrivateKeySource: cert.PrivateKeySource,
 			Attributes: &agentCertificateAttributes{
 				CommonName:         cert.CommonName,
 				TTL:                cert.TTL,
@@ -729,6 +732,7 @@ type CertificateConfigEntry struct {
 	ReplaceOnRenewals   bool
 	CSR                 string
 	CSRPath             string
+	PrivateKeySource    string
 	KeyAlgorithm        string
 	SignatureAlgorithm  string
 	KeyUsages           []string
@@ -1085,4 +1089,51 @@ func (h *CertAgentTestHelper) CertificateSerialNumber(certificateID string) stri
 	require.NotEmpty(t, parsed.Certificate.SerialNumber)
 
 	return parsed.Certificate.SerialNumber
+}
+
+// CertificateKeyState reports whether Infisical holds a private key for the certificate,
+// and which certificate it was renewed from.
+func (h *CertAgentTestHelper) CertificateKeyState(certificateID string) (hasPrivateKey bool, renewedFromCertificateID string) {
+	t := h.T
+
+	respBody := h.doRequestWithToken("GET", "/v1/cert-manager/certificates/"+certificateID, nil, h.IdentityToken)
+
+	var parsed struct {
+		Certificate struct {
+			HasPrivateKey            bool   `json:"hasPrivateKey"`
+			RenewedFromCertificateID string `json:"renewedFromCertificateId"`
+		} `json:"certificate"`
+	}
+	require.NoError(t, json.Unmarshal(respBody, &parsed))
+
+	return parsed.Certificate.HasPrivateKey, parsed.Certificate.RenewedFromCertificateID
+}
+
+// AgentStateCertificateID reads the certificate ID the agent recorded next to the certificate file.
+func AgentStateCertificateID(t *testing.T, certPath string) string {
+	t.Helper()
+
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(certPath), "."+filepath.Base(certPath)+".infisical-agent-state.json"))
+	require.NoError(t, err)
+
+	var state struct {
+		CertificateID string `json:"certificate_id"`
+	}
+	require.NoError(t, json.Unmarshal(data, &state))
+	require.NotEmpty(t, state.CertificateID)
+
+	return state.CertificateID
+}
+
+// VerifyKeyMatchesCertificate checks that the private key file holds the key of the certificate file.
+func VerifyKeyMatchesCertificate(t *testing.T, certPath, keyPath string) {
+	t.Helper()
+
+	certPEM, err := os.ReadFile(certPath)
+	require.NoError(t, err)
+	keyPEM, err := os.ReadFile(keyPath)
+	require.NoError(t, err)
+
+	_, err = tls.X509KeyPair(certPEM, keyPEM)
+	require.NoError(t, err, "the key at %s doesn't match the certificate at %s", keyPath, certPath)
 }
