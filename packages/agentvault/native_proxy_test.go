@@ -728,6 +728,10 @@ func startFakeMySQL(t *testing.T) string {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 	srv := mysqlserver.NewServer("8.0.11", mysql.DEFAULT_COLLATION_ID, mysql.AUTH_NATIVE_PASSWORD, nil, nil)
+	authHandler := mysqlserver.NewInMemoryAuthenticationHandler(mysql.AUTH_NATIVE_PASSWORD)
+	if err := authHandler.AddUser("agent", "secret"); err != nil {
+		t.Fatal(err)
+	}
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -736,7 +740,7 @@ func startFakeMySQL(t *testing.T) string {
 			}
 			go func() {
 				defer conn.Close()
-				served, err := srv.NewConn(conn, "agent", "secret", quietMySQLHandler{})
+				served, err := srv.NewCustomizedConn(conn, authHandler, quietMySQLHandler{})
 				if err != nil {
 					return
 				}
