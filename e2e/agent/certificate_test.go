@@ -688,6 +688,97 @@ func certAgent_CSRPathBasedIssuance(t *testing.T) {
 	agentHelpers.VerifyChainFile(t, chainPath)
 }
 
+func certAgent_LocalKeyIssuanceAndRenewal(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	helper := setupCertAgentTest(t, ctx,
+		agentHelpers.WithAllowKeyAlgorithms("RSA_2048"),
+		agentHelpers.WithAllowSignatureAlgorithms("SHA256-RSA"),
+	)
+
+	certDir := filepath.Join(helper.TempDir, "certs")
+	require.NoError(t, os.MkdirAll(certDir, 0755))
+	certPath, keyPath, chainPath := agentHelpers.CertFilePaths(certDir)
+
+	clientIDPath, clientSecretPath := helper.WriteCredentialFiles()
+
+	configPath := helper.GenerateAgentConfig(agentHelpers.AgentConfigOptions{
+		ClientIDPath:     clientIDPath,
+		ClientSecretPath: clientSecretPath,
+		Certificates: []agentHelpers.CertificateConfigEntry{
+			{
+				ApplicationName:     helper.ApplicationName,
+				ProfileSlug:         helper.ProfileSlug,
+				PrivateKeySource:    "local",
+				CommonName:          "local-key.example.com",
+				TTL:                 "2m",
+				RenewBeforeExpiry:   "1m30s",
+				StatusCheckInterval: "5s",
+				CertPath:            certPath,
+				KeyPath:             keyPath,
+				ChainPath:           chainPath,
+				KeyAlgorithm:        "RSA_2048",
+				SignatureAlgorithm:  "RSA-SHA256",
+			},
+		},
+	})
+
+	cmd := helpers.Command{
+		Test: t,
+		Args: []string{"cert-manager", "agent", "--config", configPath, "--verbose"},
+		Env:  map[string]string{},
+	}
+	cmd.Start(ctx)
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("Agent stderr:\n%s", cmd.Stderr())
+			t.Logf("Agent stdout:\n%s", cmd.Stdout())
+		}
+		cmd.Stop()
+	})
+
+	result := helpers.WaitForStderr(t, helpers.WaitForStderrOptions{
+		EnsureCmdRunning: &cmd,
+		ExpectedString:   "certificate issued successfully",
+		Timeout:          120 * time.Second,
+		Interval:         2 * time.Second,
+	})
+	require.Equal(t, helpers.WaitSuccess, result, "Initial certificate was not issued")
+
+	agentHelpers.VerifyKeyMatchesCertificate(t, certPath, keyPath)
+	initialKey, err := os.ReadFile(keyPath)
+	require.NoError(t, err)
+	initialID := agentHelpers.AgentStateCertificateID(t, certPath)
+	hasKey, _ := helper.CertificateKeyState(initialID)
+	require.False(t, hasKey, "Infisical should hold no private key for a certificate whose key the agent made")
+
+	waitResult := helpers.WaitFor(t, helpers.WaitForOptions{
+		EnsureCmdRunning: &cmd,
+		Timeout:          90 * time.Second,
+		Interval:         3 * time.Second,
+		Condition: func() helpers.ConditionResult {
+			// The agent logs "certificate renewed successfully" before it writes the files.
+			if strings.Contains(cmd.Stderr(), "successfully renewed certificate") {
+				return helpers.ConditionSuccess
+			}
+			return helpers.ConditionWait
+		},
+	})
+	require.Equal(t, helpers.WaitSuccess, waitResult, "Certificate renewal should complete. stderr:\n%s", cmd.Stderr())
+
+	agentHelpers.VerifyKeyMatchesCertificate(t, certPath, keyPath)
+	renewedKey, err := os.ReadFile(keyPath)
+	require.NoError(t, err)
+	require.NotEqual(t, string(initialKey), string(renewedKey), "Renewal should use a new key")
+
+	renewedID := agentHelpers.AgentStateCertificateID(t, certPath)
+	require.NotEqual(t, initialID, renewedID)
+	hasKey, renewedFrom := helper.CertificateKeyState(renewedID)
+	require.False(t, hasKey, "Infisical should hold no private key for the renewed certificate")
+	require.Equal(t, initialID, renewedFrom, "Infisical should link the renewed certificate to the one it renews")
+}
+
 func certAgent_AcmeCA_CertificateIssuance(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -2544,6 +2635,7 @@ func TestCertAgent_InternalCA(t *testing.T) {
 	t.Run("AltNames", certAgent_AltNames)
 	t.Run("CSRBasedIssuance", certAgent_CSRBasedIssuance)
 	t.Run("CSRPathBasedIssuance", certAgent_CSRPathBasedIssuance)
+	t.Run("LocalKeyIssuanceAndRenewal", certAgent_LocalKeyIssuanceAndRenewal)
 	t.Run("IssuanceFailureReporting", certAgent_IssuanceFailureReporting)
 	t.Run("CertificateWithFullAttributes", certAgent_CertificateWithFullAttributes)
 	t.Run("Validation_RenewBeforeExpiryExceedsTTL", certAgent_Validation_RenewBeforeExpiryExceedsTTL)

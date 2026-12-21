@@ -15,6 +15,14 @@ var errPolicyBlocked = errors.New("blocked by service policy")
 // own status rather than landing in either of theirs.
 var errBodyUnreadable = errors.New("could not read the request body")
 
+// A service a person has to set up in Infisical before the proxy can use it. It still counts as errPolicyBlocked,
+// so every refusal path keeps refusing it, but its message names that fix instead of the service's rules.
+type credentialSetupError struct{ message string }
+
+func (e *credentialSetupError) Error() string { return e.message }
+
+func (e *credentialSetupError) Unwrap() error { return errPolicyBlocked }
+
 // Shared by HTTP requests and database or SSH connections, so the agent's owner reads the same fix either way.
 func errPersonalValuesMissing(svc *resolvedService) error {
 	// A database or SSH login has no sign-in to set up, only a username or a password.
@@ -22,20 +30,23 @@ func errPersonalValuesMissing(svc *resolvedService) error {
 	if svc.native != nil {
 		what = "username or password"
 	}
-	return fmt.Errorf("service %q needs your own %s, which isn't set up yet: %w. Set it up under Services in Infisical Agent Vault, or for a machine identity, start the session on behalf of a user who has set it up. It can take a few minutes to apply.", svc.name, what, errPolicyBlocked)
+	return &credentialSetupError{fmt.Sprintf("service %q needs your own %s, which isn't set up yet, so nothing was sent to it. Set it up under Services in Infisical Agent Vault, or for a machine identity, start the session on behalf of a user who has set it up. It can take a few minutes to apply.", svc.name, what)}
 }
 
 func errCredentialRemoved(svc *resolvedService) error {
-	return fmt.Errorf("service %q: %w. This service's sign-in was removed in Infisical Agent Vault.", svc.name, errPolicyBlocked)
+	return &credentialSetupError{fmt.Sprintf("service %q can't be used: the OAuth variable it signs in with was deleted in Infisical Agent Vault, so the request was not sent. This session can't use it again; start a new session.", svc.name)}
 }
 
 func errCredentialNotConnected(svc *resolvedService) error {
-	return fmt.Errorf("service %q: %w. The sign-in used by this service isn't connected in Infisical Agent Vault.", svc.name, errPolicyBlocked)
+	return &credentialSetupError{fmt.Sprintf("service %q can't be used: its sign-in isn't connected in Infisical Agent Vault, so the request was not sent. An admin has to authorize the service, or the OAuth variable it uses.", svc.name)}
 }
 
 func checkServicePolicy(svc *resolvedService, req *http.Request) error {
 	// First, so the refusal names what the agent's owner can fix rather than a method or path rule. A removed or
 	// unconnected sign-in comes before missing personal values, which the server also sets on it for older proxies.
+	if svc.maskingUnavailable {
+		return errResponseMaskingUnavailable(svc)
+	}
 	if svc.credentialRemoved {
 		return errCredentialRemoved(svc)
 	}
@@ -72,6 +83,42 @@ func stripMethodOverrideHeaders(header http.Header) {
 	for _, name := range methodOverrideHeaders {
 		header.Del(name)
 	}
+}
+
+// HasMethodOverride reports whether the request asks for another method than the one on the wire, in an
+// override header or in a `_method` query parameter. A query that can't be parsed counts: a framework may
+// still read it. So does a name that PHP reads as `_method`. A `_method` field in a form body is not seen.
+func HasMethodOverride(req *http.Request) bool {
+	for name := range req.Header {
+		// Some servers read a name with "_" as the name with "-".
+		name = http.CanonicalHeaderKey(strings.ReplaceAll(name, "_", "-"))
+		for _, override := range methodOverrideHeaders {
+			if name == http.CanonicalHeaderKey(override) {
+				return true
+			}
+		}
+	}
+	query, err := url.ParseQuery(req.URL.RawQuery)
+	if err != nil {
+		return true
+	}
+	for name := range query {
+		if phpParameterName(name) == "_method" {
+			return true
+		}
+	}
+	return false
+}
+
+// phpParameterName gives the name under which PHP hands a query parameter to a framework such as Laravel
+// or Symfony: without the spaces at its start, cut at a NUL byte, and with "_" for each space and dot. The
+// name also ends at a "[", which starts an array key.
+func phpParameterName(name string) string {
+	name = strings.TrimLeft(name, " ")
+	if end := strings.IndexAny(name, "\x00["); end >= 0 {
+		name = name[:end]
+	}
+	return strings.NewReplacer(" ", "_", ".", "_").Replace(name)
 }
 
 // Whether Go would escape a byte appearing unescaped in a path. Derived from the standard library rather
@@ -209,6 +256,20 @@ func matchesPrefix(escaped string, prefixes []string) bool {
 	}
 	return false
 }
+
+// NormalizedRequestPath returns the request's path in the escaped form that a proxy sends upstream, and
+// reports whether an upstream could read that form differently from a byte comparison against a prefix. It
+// fixes the request's URL to that form, so what is judged here is what is sent. Judging the raw request line
+// instead misses bytes that Go escapes on the way out, such as a raw overlong dot.
+func NormalizedRequestPath(req *http.Request) (escaped string, ambiguous bool) {
+	normalizeRequestTarget(req.URL)
+	escaped = requestPath(req)
+	return escaped, isAmbiguousPath(escaped)
+}
+
+// IsAmbiguousPath reports an escaped request path that an upstream could read differently from a byte
+// comparison against a prefix, such as /allowed/..;/admin.
+func IsAmbiguousPath(escaped string) bool { return isAmbiguousPath(escaped) }
 
 func isAmbiguousPath(escaped string) bool {
 	// Tomcat and Spring strip ;params before normalising, so /repos/..;/admin resolves to /admin upstream

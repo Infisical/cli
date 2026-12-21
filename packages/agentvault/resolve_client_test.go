@@ -315,3 +315,113 @@ func TestAResolveCarriesCredentialRemoved(t *testing.T) {
 		t.Fatal("a service without the field resolved as having its sign-in removed")
 	}
 }
+
+// The proxy announces that it masks, and builds a masker from what Infisical sends: an HTTP one, an MCP one that
+// leaves the JSON-RPC protocol fields as sent, and a refusal for rules it can't apply.
+func TestAResolveCarriesResponseMasking(t *testing.T) {
+	var sent api.ResolveAgentVaultSessionRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&sent)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"sessionId":"s1","services":[
+			{"id":"a","name":"crm","hostPattern":"crm.example","credential":{"type":"passthrough"},"responseMasking":{"patterns":["SN-\\d+"],"jsonKeys":["email"],"cardNumbers":true}},
+			{"id":"b","name":"notion","type":"mcp","hostPattern":"mcp.notion.com","credential":{"type":"passthrough"},"responseMasking":{"patterns":[],"jsonKeys":["email"]}},
+			{"id":"c","name":"unreadable","hostPattern":"c.example","credential":{"type":"passthrough"},"responseMasking":null,"responseMaskingUnavailable":true},
+			{"id":"d","name":"lookbehind","hostPattern":"d.example","credential":{"type":"passthrough"},"responseMasking":{"patterns":["(?<=x)y"],"jsonKeys":[]}},
+			{"id":"e","name":"plain","hostPattern":"e.example","credential":{"type":"passthrough"},"responseMasking":null}
+		],"sessionLogs":{"enabled":false}}`))
+	}))
+	defer srv.Close()
+	old := config.INFISICAL_URL
+	config.INFISICAL_URL = srv.URL + "/api"
+	defer func() { config.INFISICAL_URL = old }()
+
+	resolver, err := newInfisicalResolver(func() string { return "ptok" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := resolver.resolve("tok", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(sent.Capabilities, []string{capabilityResponseMasking}) {
+		t.Fatalf("capabilities sent = %v", sent.Capabilities)
+	}
+	byName := map[string]*resolvedService{}
+	for _, svc := range result.Services {
+		byName[svc.name] = svc
+	}
+	if crm := byName["crm"]; crm.masking == nil || crm.masking.jsonRPC || len(crm.masking.matchers) != 2 || !crm.masking.jsonKeys["email"] || crm.maskingUnavailable {
+		t.Fatalf("crm = %+v", crm.masking)
+	}
+	if notion := byName["notion"]; notion.masking == nil || !notion.masking.jsonRPC {
+		t.Fatalf("an MCP service's masker must treat its JSON as JSON-RPC, got %+v", notion.masking)
+	}
+	for _, name := range []string{"unreadable", "lookbehind"} {
+		if svc := byName[name]; svc.masking != nil || !svc.maskingUnavailable {
+			t.Fatalf("%s: masking %+v, unavailable %v, want it refused", name, svc.masking, svc.maskingUnavailable)
+		}
+	}
+	if plain := byName["plain"]; plain.masking != nil || plain.maskingUnavailable {
+		t.Fatalf("a service without masking resolved as %+v, %v", plain.masking, plain.maskingUnavailable)
+	}
+}
+
+func TestTheMCPResolverDoesNotFollowARedirectWithTheAppsToken(t *testing.T) {
+	var otherHits atomic.Int64
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		otherHits.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer other.Close()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer api.Close()
+	old := config.INFISICAL_URL
+	config.INFISICAL_URL = api.URL + "/api"
+	defer func() { config.INFISICAL_URL = old }()
+
+	resolver, err := newMCPResolver(func() string { return "ptok" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolver.resolve("app-access-token", nil); err == nil {
+		t.Fatal("a redirect resolved successfully")
+	}
+	if got := otherHits.Load(); got != 0 {
+		t.Fatalf("the resolver followed a 307 and sent the app's token to another host (%d requests)", got)
+	}
+}
+
+func TestTheNewDatabaseTypesResolveAsNativeServices(t *testing.T) {
+	for _, kind := range []string{serviceKindRedis, serviceKindCockroachDB, serviceKindClickHouse} {
+		if got := toServiceKind(kind); got != kind {
+			t.Errorf("%s resolved as %s", kind, got)
+		}
+		if toNativeTarget(kind, &api.AgentVaultNativeTarget{Host: "db.internal", Port: 1}) == nil {
+			t.Errorf("%s got no native target", kind)
+		}
+	}
+}
+
+// The server sends nativePort only for ClickHouse, and null when the service has none.
+func TestANativeTargetReadsClickHousesNativePort(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		want  int
+	}{
+		{``, 0},
+		{`,"nativePort":null`, 0},
+		{`,"nativePort":9440`, 9440},
+	} {
+		var wire api.AgentVaultNativeTarget
+		if err := json.Unmarshal([]byte(`{"host":"ch.internal","port":8443,"database":"default"`+tc.field+`}`), &wire); err != nil {
+			t.Fatalf("%q: %v", tc.field, err)
+		}
+		target := toNativeTarget(serviceKindClickHouse, &wire)
+		if target == nil || target.port != 8443 || target.nativePort != tc.want {
+			t.Errorf("%q: target %+v, want HTTP port 8443 and native port %d", tc.field, target, tc.want)
+		}
+	}
+}

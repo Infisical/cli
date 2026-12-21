@@ -2,6 +2,7 @@ package masking
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -27,5 +28,14 @@ func TestMatcherMaskerMergesOverlappingMatches(t *testing.T) {
 	})
 	if got := masker.MaskString("postgres://svc:hunter2@10.0.4.12:5432/app"); got != "[MASKED]:5432/app" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+func TestCredentialMatchersFindCredentialsInsideJSON(t *testing.T) {
+	masker := NewMatcherMasker(CredentialMatchers([]string{`se"cret\pass`}))
+	for _, text := range []string{`se"cret\pass`, `{"password": "se\"cret\\pass"}`} {
+		if got := masker.MaskString(text); strings.Contains(got, "cret") {
+			t.Fatalf("%s came back as %s", text, got)
+		}
 	}
 }

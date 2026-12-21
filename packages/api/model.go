@@ -1035,6 +1035,9 @@ type PAMAccessRequest struct {
 }
 
 type PAMAccessResponse struct {
+	// From the response Date header; zero when the server sent none.
+	ServerTime                    time.Time         `json:"-"`
+	SessionDurationMs             *int64            `json:"sessionDurationMs,omitempty"`
 	SessionId                     string            `json:"sessionId"`
 	AccountType                   string            `json:"accountType"`
 	ResourceType                  string            `json:"resourceType"`
@@ -1165,14 +1168,26 @@ type PAMSessionLogMaskingConfig struct {
 }
 
 type PAMOutputMaskingConfig struct {
-	Patterns           []string `json:"patterns"`
-	AccountCredentials bool     `json:"accountCredentials"`
-	CreditCards        bool     `json:"creditCards"`
+	Patterns           []string                `json:"patterns"`
+	AccountCredentials bool                    `json:"accountCredentials"`
+	CreditCards        bool                    `json:"creditCards"`
+	Columns            *PAMColumnMaskingConfig `json:"columns,omitempty"`
+}
+
+// Mode is "deny" (mask the listed columns) or "allow" (show only the listed columns).
+type PAMColumnMaskingConfig struct {
+	Mode  string   `json:"mode"`
+	Rules []string `json:"rules"`
+}
+
+type PAMMaxRowsReturnedConfig struct {
+	MaxRows int `json:"maxRows"`
 }
 
 type PAMPolicyRules struct {
 	CommandBlocking   *PAMPolicyRuleConfig        `json:"command-blocking,omitempty"`
 	OutputMasking     *PAMOutputMaskingConfig     `json:"output-masking,omitempty"`
+	MaxRowsReturned   *PAMMaxRowsReturnedConfig   `json:"max-rows-returned,omitempty"`
 	SessionLogMasking *PAMSessionLogMaskingConfig `json:"session-log-masking,omitempty"`
 }
 

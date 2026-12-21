@@ -1438,6 +1438,9 @@ func CallPAMAccess(httpClient *resty.Client, request PAMAccessRequest) (PAMAcces
 		return PAMAccessResponse{}, NewAPIErrorWithResponse(operationCallPAMAccess, response, nil)
 	}
 
+	if serverTime, err := http.ParseTime(response.Header().Get("Date")); err == nil {
+		pamAccessResponse.ServerTime = serverTime
+	}
 	return pamAccessResponse, nil
 }
 

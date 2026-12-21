@@ -119,6 +119,12 @@ func resolveDomain(cmd *cobra.Command, flagValue string) (string, error) {
 		return envDomain, nil
 	}
 
+	// Airlock takes the server from its own config, and stops when the flag or a variable names another
+	// one. A .infisical.yaml can arrive with a cloned repo, so it is not read, and no line says that it is.
+	if isUnder(cmd, airlockCmd) {
+		return flagValue, nil
+	}
+
 	domain, valid := util.GetDomainFromFile()
 
 	// Agent Vault commands send session tokens and mint sessions, and a .infisical.yaml can arrive with a cloned
@@ -172,9 +178,11 @@ func agentVaultRunNeverContactsInfisical(cmd *cobra.Command) bool {
 	return err == nil && useToken
 }
 
-func isAgentVaultCommand(cmd *cobra.Command) bool {
+func isAgentVaultCommand(cmd *cobra.Command) bool { return isUnder(cmd, agentVaultCmd) }
+
+func isUnder(cmd, parent *cobra.Command) bool {
 	for current := cmd; current != nil; current = current.Parent() {
-		if current == agentVaultCmd {
+		if current == parent {
 			return true
 		}
 	}

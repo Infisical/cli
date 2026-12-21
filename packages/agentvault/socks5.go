@@ -51,6 +51,8 @@ const (
 const (
 	sessionTokenPrefix = "agv_"
 	sessionTokenLen    = len(sessionTokenPrefix) + 43
+	// Infisical refuses a longer session header.
+	maxSessionHeaderLen = 128
 )
 
 func plausibleSessionToken(s string) bool {

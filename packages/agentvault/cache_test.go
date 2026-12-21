@@ -277,6 +277,30 @@ func TestAFreeLimitRefusalIsNotReResolvedEveryRequest(t *testing.T) {
 	}
 }
 
+func TestABlockInInfisicalDropsTheSessionAtOnceAndIsNotASessionVerdict(t *testing.T) {
+	for _, name := range []string{accountBlockedName, organizationBlockedName} {
+		err := &api.APIError{StatusCode: 403, Name: name, ErrorMessage: "This account has been blocked."}
+		if isSessionGone(err) || isProxyTokenRejected(err) || isProxyTypeMismatch(err) {
+			t.Fatalf("%s: a block was read as the session or the proxy being gone", name)
+		}
+
+		resolver := &stubResolver{result: &resolveResult{SessionID: "s1", Services: []*resolvedService{serviceWithSecret("v")}}}
+		cache := newTestCache(resolver)
+		if _, e := cache.get("tok"); e != nil {
+			t.Fatal(e)
+		}
+		resolver.err = err
+		cache.refresh()
+		_, e := cache.get("tok")
+		if !isBlockedInInfisical(e) || infisicalRefusalBody(e) != err.ErrorMessage {
+			t.Fatalf("%s: the credential kept flowing after the block, or the refusal lost its message: %v", name, e)
+		}
+		if got := resolver.callCount(); got != 2 {
+			t.Fatalf("%s: got %d resolves, want the block remembered rather than asked again", name, got)
+		}
+	}
+}
+
 func TestAnUnnamed401StillEndsTheSession(t *testing.T) {
 	if !isSessionGone(&api.APIError{StatusCode: 401, Name: "UnauthorizedError", ErrorMessage: "Session revoked"}) {
 		t.Fatal("a plain 401 from an older server must still end the session")

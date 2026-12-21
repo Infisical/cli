@@ -212,14 +212,20 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // writeProxyError answers a request the proxy itself refused or could not complete. The message is the same fixed
 // text the proxy always sent; the code and hint are for an agent deciding what to do next.
 func writeProxyError(w http.ResponseWriter, status int, decision, code, message string) {
+	writeProxyErrorHint(w, status, decision, code, message, proxyErrorHint(code))
+}
+
+// writeProxyErrorHint is writeProxyError with a hint other than the code's own, for a refusal whose fix differs from
+// the usual one for its code.
+func writeProxyErrorHint(w http.ResponseWriter, status int, decision, code, message, hint string) {
 	// A caller whose session the proxy refused, or couldn't check, learns nothing about where its Infisical is.
-	writeProxyErrorAPIURL(w, status, decision, code, message, !refusesSession(code))
+	writeProxyErrorAPIURL(w, status, decision, code, message, hint, !refusesSession(code))
 }
 
 // writeUncheckedProxyError answers a request refused before its session was checked, so it never names the proxy's
 // Infisical, whatever the code.
 func writeUncheckedProxyError(w http.ResponseWriter, status int, decision, code, message string) {
-	writeProxyErrorAPIURL(w, status, decision, code, message, false)
+	writeProxyErrorAPIURL(w, status, decision, code, message, proxyErrorHint(code), false)
 }
 
 // Seconds a client waits before retrying a request the hook couldn't answer.
@@ -232,19 +238,24 @@ func setRetryAfter(h http.Header, code string) {
 	}
 }
 
-func writeProxyErrorAPIURL(w http.ResponseWriter, status int, decision, code, message string, namesAPIURL bool) {
+func writeProxyErrorAPIURL(w http.ResponseWriter, status int, decision, code, message, hint string, namesAPIURL bool) {
 	w.Header().Set(HeaderDecision, decision)
 	w.Header().Set(HeaderError, code)
 	setRetryAfter(w.Header(), code)
 	if apiURL := proxyAPIURL(); apiURL != "" && namesAPIURL {
 		w.Header().Set(HeaderAPIURL, apiURL)
 	}
-	writeJSON(w, status, proxyErrorBody{Error: code, Message: message, Hint: proxyErrorHint(code)})
+	writeJSON(w, status, proxyErrorBody{Error: code, Message: message, Hint: hint})
 }
 
 // refusesSession reports whether a refusal with code is about the session itself, which no check has shown valid.
 func refusesSession(code string) bool {
 	return code == errorCodeSessionInvalid || code == errorCodeSessionUnresolvable || code == errorCodeProxyRevoked
+}
+
+// refusesInInfisical reports whether a refusal with code is Infisical refusing the session's org or user.
+func refusesInInfisical(code string) bool {
+	return code == errorCodeFreeLimitReached || code == errorCodeBlockedInInfisical
 }
 
 // IsProxyRefusal reports whether decision marks an answer the proxy wrote itself rather than one it passed on.
@@ -284,9 +295,19 @@ const (
 	errorCodeHookDenied           = "hook_denied"
 	errorCodeHookFailed           = "hook_failed"
 	errorCodeFreeLimitReached     = "free_limit_reached"
+	errorCodeResponseUnmaskable   = "response_unmaskable"
+	errorCodeBlockedInInfisical   = "blocked_in_infisical"
 )
 
+// Sent with policy_blocked when a person has to set the service up in Infisical first, which the service's rules can't
+// explain.
+const credentialSetupHint = "This is the Agent Vault proxy, not the API: this service's credential or sign-in isn't set up in " +
+	"Infisical, so the request was not sent and a different key will not help. Pass the message on to the user; nothing in " +
+	"this environment can fix it."
+
 var proxyErrorHints = map[string]string{
+	errorCodeBlockedInInfisical: "This is the Agent Vault proxy, not the API: Infisical blocked this account or organization, so " +
+		"every request is refused. Pass the message on to the user; nothing in this environment can fix it.",
 	errorCodeFreeLimitReached: "This is the Agent Vault proxy, not the API: this organization used its free Agent Vault requests " +
 		"for this month, so every request is refused. Pass the message on to the user: an admin can add a payment method in " +
 		"Infisical under Usage & Billing, or the user can wait for the monthly reset; nothing in this environment can fix it.",
@@ -312,4 +333,9 @@ var proxyErrorHints = map[string]string{
 		"message says, including whether to try again.",
 	errorCodeHookFailed: "This is the Agent Vault proxy, not the API. Try again in a moment; if it keeps failing, an admin has to " +
 		"check the hook server.",
+	errorCodeResponseUnmaskable: "This is the Agent Vault proxy, not the API: the service masks its responses, and the proxy couldn't " +
+		"mask this one, so it was withheld. The API received the request and may have acted on it, so check before repeating a " +
+		"write. The message says why. If the response was too large, ask for less at once, such as a smaller page of results. If " +
+		"the proxy was busy, try again in a moment. If it was encoded in a way the proxy can't read, retrying won't help: pass the " +
+		"message on to the user.",
 }

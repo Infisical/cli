@@ -308,6 +308,12 @@ func TestValidateCertificateLifecycleConfig_RejectsMalformedRenewBeforeExpiryWit
 	assert.ErrorContains(t, validateCertificateLifecycleConfig(&certificates), "invalid renew-before-expiry")
 }
 
+func TestValidateCertificateLifecycleConfig_RejectsNegativeRenewBeforeExpiry(t *testing.T) {
+	certificates := []AgentCertificateConfig{{ProfileID: "profile-uuid-1", Lifecycle: CertificateLifecycleConfig{RenewBeforeExpiry: "-30m"}}}
+
+	assert.ErrorContains(t, validateCertificateLifecycleConfig(&certificates), "cannot be negative")
+}
+
 func TestCheckCertificateRenewals_ReissuesActiveCertificateFoundPastNotAfter(t *testing.T) {
 	server := &retryTestServer{notAfter: time.Now().Add(-time.Minute), certificatePEM: newResumeTestCertificatePEM(t, 2, time.Now().Add(90*24*time.Hour))}
 	server.start(t)
@@ -524,4 +530,113 @@ func TestExecutePostHook_RunsOneCertificatesHooksInOrder(t *testing.T) {
 	data, err := os.ReadFile(out)
 	require.NoError(t, err)
 	assert.Equal(t, "failure\nrenewal\n", string(data))
+}
+
+func TestNextCertificateCheck_SchedulesDueRenewalsAndExpiryBeforeTheStatusInterval(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name      string
+		cfg       AgentCertificateConfig
+		issuedAt  time.Time
+		expiresAt time.Time
+		want      time.Time
+	}{
+		{
+			name:      "renewal already due when the certificate arrives",
+			cfg:       AgentCertificateConfig{Lifecycle: CertificateLifecycleConfig{RenewBeforeExpiry: "1h"}},
+			issuedAt:  now.Add(-2 * time.Hour),
+			expiresAt: now.Add(30 * time.Minute),
+			want:      now.Add(DEFAULT_MONITORING_INTERVAL),
+		},
+		{
+			name:      "renew-before-expiry longer than the lifetime waits for expiry",
+			cfg:       AgentCertificateConfig{Lifecycle: CertificateLifecycleConfig{RenewBeforeExpiry: "10m"}},
+			issuedAt:  now,
+			expiresAt: now.Add(5 * time.Minute),
+			want:      now.Add(5 * time.Minute),
+		},
+		{
+			name:      "certificate-id ignores renew-before-expiry",
+			cfg:       AgentCertificateConfig{CertificateID: "cert-1", Lifecycle: CertificateLifecycleConfig{RenewBeforeExpiry: "1h"}},
+			issuedAt:  now.Add(-2 * time.Hour),
+			expiresAt: now.Add(30 * time.Minute),
+			want:      now.Add(30 * time.Minute),
+		},
+		{
+			name:      "renewal and expiry past the status interval",
+			cfg:       AgentCertificateConfig{Lifecycle: CertificateLifecycleConfig{RenewBeforeExpiry: "30d"}},
+			issuedAt:  now,
+			expiresAt: now.Add(60 * 24 * time.Hour),
+			want:      now.Add(DEFAULT_STATUS_CHECK_INTERVAL),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, nextCertificateCheck(&tc.cfg, tc.issuedAt, tc.expiresAt, now))
+		})
+	}
+}
+
+func TestCheckCertificateRenewals_RetriesSoonAfterStatusCheckFails(t *testing.T) {
+	cases := []struct {
+		name                 string
+		certificateID        string
+		replaceOnRenewals    bool
+		accessToken          string
+		failureRetryInterval string
+	}{
+		{"managed certificate", "", false, "token", ""},
+		{"certificate-id", "cert-1", false, "token", ""},
+		{"certificate-id replacing renewals without a token", "cert-1", true, "", ""},
+		{"a long failure-retry-interval does not pace status checks", "", false, "token", "30m"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := &retryTestServer{retrieveStatus: http.StatusInternalServerError}
+			server.start(t)
+			state := &CertificateState{
+				Status:           string(api.CertificateStatusActive),
+				CertificateID:    "cert-1",
+				ExpiresAt:        time.Now().Add(60 * 24 * time.Hour),
+				NextRenewalCheck: time.Now().Add(-time.Second),
+			}
+			tm, cfg := newRetryTestManager(t, CertificateLifecycleConfig{RenewBeforeExpiry: "30d", ReplaceOnRenewals: tc.replaceOnRenewals, FailureRetryInterval: tc.failureRetryInterval}, state)
+			cfg.CertificateID = tc.certificateID
+			tm.accessToken = tc.accessToken
+
+			tm.CheckCertificateRenewals()
+
+			assert.Equal(t, string(api.CertificateStatusActive), state.Status)
+			assert.WithinDuration(t, time.Now().Add(DEFAULT_MONITORING_INTERVAL), state.NextRenewalCheck, 2*time.Second)
+		})
+	}
+}
+
+func TestCheckCertificateRenewals_ExpiredReplacementRetriesAtTheFailureCadence(t *testing.T) {
+	server := &retryTestServer{status: string(api.CertificateStatusExpired), notAfter: time.Now().Add(-time.Hour)}
+	server.start(t)
+	state := &CertificateState{
+		Status:           string(api.CertificateStatusActive),
+		CertificateID:    "cert-1",
+		ExpiresAt:        time.Now().Add(-time.Hour),
+		NextRenewalCheck: time.Now().Add(-time.Second),
+	}
+	tm, cfg := newRetryTestManager(t, CertificateLifecycleConfig{ReplaceOnRenewals: true}, state)
+	cfg.CertificateID = "cert-1"
+
+	tm.CheckCertificateRenewals()
+
+	assert.Equal(t, string(api.CertificateStatusExpired), state.Status)
+	assert.WithinDuration(t, time.Now().Add(DEFAULT_MONITORING_INTERVAL), state.NextRenewalCheck, 2*time.Second)
+}
+
+func TestRecordIssuedCertificate_WarnsWhenRenewBeforeExpiryExceedsTheLifetime(t *testing.T) {
+	state := &CertificateState{CertificateID: "cert-1", RequestedAt: time.Now().Add(-time.Minute)}
+	tm, cfg := newRetryTestManager(t, CertificateLifecycleConfig{RenewBeforeExpiry: "1h"}, state)
+	notBefore := time.Now().Add(-time.Minute).Truncate(time.Second)
+
+	tm.recordIssuedCertificate(1, cfg, state, newTestCertificatePEM(t, 4, notBefore, notBefore.Add(45*time.Minute)))
+
+	assert.Equal(t, "cert-1", state.renewalWindowWarnedFor)
+	assert.WithinDuration(t, notBefore.Add(45*time.Minute), state.NextRenewalCheck, time.Second)
 }

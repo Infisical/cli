@@ -15,7 +15,7 @@ import (
 var (
 	crudActions      = map[string]bool{"get": true, "create": true, "update": true, "delete": true}
 	lifecycleActions = map[string]bool{"start": true, "stop": true, "install": true, "uninstall": true}
-	workflowCommands = map[string]bool{"run": true, "export": true, "proxy": true, "connect": true, "access": true, "verify-device": true, "doctor": true, "diagnostics": true}
+	workflowCommands = map[string]bool{"run": true, "export": true, "proxy": true, "mcp-gateway": true, "connect": true, "access": true, "verify-device": true, "doctor": true, "diagnostics": true}
 	resourceActions  = map[string]bool{"revoke": true, "push": true, "pull": true, "issue": true, "renew": true}
 )
 
@@ -36,7 +36,7 @@ var conventionRules = []conventionRule{
 		return fmt.Sprintf("%q is not an action from CLI.md (get, create, update, delete, revoke, push, pull, issue, renew, or a lifecycle or workflow command)", name)
 	}},
 	{"plural-resource", func(cmd *cobra.Command) string {
-		if !cmd.HasAvailableSubCommands() || cmd.Parent() == RootCmd || strings.HasSuffix(cmd.Name(), "s") {
+		if !cmd.HasAvailableSubCommands() || cmd.Parent() == RootCmd || strings.HasSuffix(cmd.Name(), "s") || isService(cmd) {
 			return ""
 		}
 		return fmt.Sprintf("resource %q should be a plural noun", cmd.Name())
@@ -95,6 +95,17 @@ var conventionRules = []conventionRule{
 		}
 		return ""
 	}},
+}
+
+// A service is one long-running thing and not a set of items, so its name is singular
+// (`secrets-manager airlock start`). Every command under it is a lifecycle action.
+func isService(cmd *cobra.Command) bool {
+	for _, sub := range cmd.Commands() {
+		if sub.IsAvailableCommand() && !lifecycleActions[sub.Name()] {
+			return false
+		}
+	}
+	return true
 }
 
 // conventionExceptions lists commands that predate CLI.md, with the rules each one breaks. It is

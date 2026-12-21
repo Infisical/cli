@@ -167,7 +167,7 @@ func TestResumeCertificateFromDisk_ResumesValidCertificateOutsideRenewalWindow(t
 	assert.Equal(t, "active", state.Status)
 	assert.Equal(t, resumeTestCertificateID, state.CertificateID)
 	assert.True(t, state.ExpiresAt.Equal(notAfter))
-	assert.WithinDuration(t, time.Now().Add(DEFAULT_MONITORING_INTERVAL), state.NextRenewalCheck, time.Second)
+	assert.WithinDuration(t, time.Now().Add(DEFAULT_STATUS_CHECK_INTERVAL), state.NextRenewalCheck, time.Second)
 	assert.Zero(t, server.renewCalls)
 	assert.Zero(t, server.issueCalls)
 }
@@ -268,33 +268,6 @@ func TestResumeCertificateFromDisk_IssuesWhenCertificateHasExpired(t *testing.T)
 	assert.False(t, tm.resumeCertificateFromDisk(1, cfg))
 }
 
-// CSR-based certificates are never renewed while the agent runs, so they keep being
-// issued on every start instead of resumed, and no state is saved for them.
-func TestResumeCertificateFromDisk_NeverResumesCSRCertificates(t *testing.T) {
-	for name, setCSR := range map[string]func(cfg *AgentCertificateConfig){
-		"csr":      func(cfg *AgentCertificateConfig) { cfg.CSR = "-----BEGIN CERTIFICATE REQUEST-----" },
-		"csr-path": func(cfg *AgentCertificateConfig) { cfg.CSRPath = "./request.csr" },
-	} {
-		t.Run(name, func(t *testing.T) {
-			cfg := newResumeTestConfig(t.TempDir())
-			setCSR(cfg)
-			notAfter := time.Now().Add(80 * 24 * time.Hour)
-			deliverCertificate(t, cfg, 0x1234, notAfter)
-
-			_, err := os.Stat(certificateStateFilePath(cfg))
-			assert.True(t, os.IsNotExist(err), "no state file is saved for CSR certificates")
-
-			server := &resumeTestServer{status: "active", serial: "1234", notAfter: notAfter}
-			server.start(t, nil)
-
-			tm := newResumeTestManager(cfg)
-			assert.False(t, tm.resumeCertificateFromDisk(1, cfg))
-			assert.Zero(t, server.renewCalls)
-			assert.Equal(t, "pending", tm.certificateStates[1].Status)
-		})
-	}
-}
-
 func TestResumeCertificateFromDisk_ResumesWhenNoKeyOrChainWasIssued(t *testing.T) {
 	cfg := newResumeTestConfig(t.TempDir())
 	cfg.FileConfig.Chain.Path = filepath.Join(filepath.Dir(cfg.FileConfig.Certificate.Path), "chain.pem")
@@ -331,10 +304,14 @@ func TestResumeCertificateFromDisk_IssuesWhenWrittenPrivateKeyIsMissing(t *testi
 	assert.False(t, tm.resumeCertificateFromDisk(1, cfg))
 }
 
+// The fresh issuance that follows runs the failure hook itself if it fails, so the refused
+// renewal runs none.
 func TestResumeCertificateFromDisk_IssuesWhenRenewalAtStartupFails(t *testing.T) {
 	cfg := newResumeTestConfig(t.TempDir())
 	notAfter := time.Now().Add(10 * 24 * time.Hour)
 	deliverCertificate(t, cfg, 0x1234, notAfter)
+	marker := filepath.Join(t.TempDir(), "failures")
+	cfg.PostHooks.OnFailure.Command = "echo failed >> " + marker
 
 	server := &resumeTestServer{status: "active", serial: "1234", notAfter: notAfter}
 	server.start(t, nil)
@@ -343,6 +320,8 @@ func TestResumeCertificateFromDisk_IssuesWhenRenewalAtStartupFails(t *testing.T)
 	assert.False(t, tm.resumeCertificateFromDisk(1, cfg))
 	assert.Equal(t, 1, server.renewCalls)
 	assert.Equal(t, "pending", tm.certificateStates[1].Status)
+	waitForHooks(t, tm)
+	assert.Zero(t, countLines(t, marker))
 }
 
 func TestWriteCertificateFiles_FailedWriteDropsSavedState(t *testing.T) {
