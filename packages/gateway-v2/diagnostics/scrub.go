@@ -33,10 +33,11 @@ func Scrub(text string) string {
 	return text
 }
 
-// Fields that carry what a user ran against a target (SQL, shell commands), which can hold passwords in any form.
+// Fields that carry what a user ran against a target or a policy rule matches, which can hold passwords in any form.
 var targetDataLogFields = map[string]bool{
 	"query": true, "command": true, "cmd": true, "statement": true, "sql": true, "args": true, "params": true,
 	"body": true, "payload": true, "notice": true, "detail": true, "hint": true,
+	"pattern": true,
 }
 
 var sessionLogFields = []string{"sessionID", "sessionId", "session_id"}

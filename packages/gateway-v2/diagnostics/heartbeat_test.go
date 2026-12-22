@@ -17,12 +17,12 @@ func TestDoctorReportsRejectedHeartbeats(t *testing.T) {
 	}{
 		{"accepted", 200, "", CheckPass, CheckPass},
 		{"infisical can't connect back", 400, "connect ECONNREFUSED", CheckPass, CheckFail},
-		{"identity revoked", 401, "Token expired", CheckFail, CheckPass},
-		{"access removed", 403, "Forbidden", CheckFail, CheckPass},
-		{"gateway deleted", 404, "Gateway gw not found", CheckFail, CheckPass},
-		{"rate limited", 429, "Too many requests", CheckWarn, CheckPass},
-		{"server error", 500, "Something went wrong", CheckWarn, CheckPass},
-		{"network error", 0, "dial tcp: connection refused", CheckFail, CheckPass},
+		{"identity revoked", 401, "Token expired", CheckFail, CheckSkip},
+		{"access removed", 403, "Forbidden", CheckFail, CheckSkip},
+		{"gateway deleted", 404, "Gateway gw not found", CheckFail, CheckSkip},
+		{"rate limited", 429, "Too many requests", CheckWarn, CheckSkip},
+		{"server error", 500, "Something went wrong", CheckWarn, CheckSkip},
+		{"network error", 0, "dial tcp: connection refused", CheckFail, CheckSkip},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -59,5 +59,16 @@ func TestDoctorReportsRejectedHeartbeats(t *testing.T) {
 				t.Error("both checks should pass again after an accepted heartbeat")
 			}
 		})
+	}
+}
+
+func TestDoctorDropsAnOldProbeErrorAfterARejectedHeartbeat(t *testing.T) {
+	tracker := NewTracker()
+	tracker.RecordConnected(TransportAPI)
+	tracker.RecordHeartbeat(400, "connect ECONNREFUSED")
+	tracker.RecordHeartbeat(404, "Gateway gw not found")
+	probe := checkInfisicalProbe(&StatusResponse{Status: tracker.Snapshot(), LastHeartbeat: tracker.LastHeartbeat()})
+	if probe.Result != CheckSkip || strings.Contains(probe.Detail, "ECONNREFUSED") {
+		t.Errorf("Infisical to gateway = %+v, want a skip without the old error", probe)
 	}
 }

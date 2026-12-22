@@ -521,7 +521,11 @@ func checkGatewayAPI(running *StatusResponse) Check {
 func checkInfisicalProbe(running *StatusResponse) Check {
 	c := Check{ID: "infisical_to_gateway", Name: "Infisical to gateway"}
 	probeErr := running.Status.InfisicalProbeError
+	last := running.LastHeartbeat
 	switch {
+	case last != nil && last.StatusCode != http.StatusOK && last.StatusCode != http.StatusBadRequest:
+		c.Result = CheckSkip
+		c.Detail = "The last heartbeat wasn't accepted, so this can't be checked right now."
 	case probeErr != nil:
 		c.Result = CheckFail
 		c.Detail = fmt.Sprintf("At %s Infisical could not connect back to this gateway: %s", probeErr.At.Format(time.RFC3339), probeErr.Message)
