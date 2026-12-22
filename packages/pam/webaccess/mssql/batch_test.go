@@ -282,11 +282,16 @@ func TestRunScript(t *testing.T) {
 	})
 
 	t.Run("one time limit covers the whole script", func(t *testing.T) {
+		// Batch 2 would finish within a limit of its own, but not within what batch 1 leaves of the script's.
+		// The margins are wide so a slow runner's late timers can't change the outcome.
 		conn := newFakeConn(
-			func(req *fakeRequest) { time.AfterFunc(30*time.Millisecond, func() { req.callback(nil) }) },
-			func(req *fakeRequest) { req.columns("Int", "n") },
+			func(req *fakeRequest) { time.AfterFunc(400*time.Millisecond, func() { req.callback(nil) }) },
+			func(req *fakeRequest) {
+				req.columns("Int", "n")
+				time.AfterFunc(800*time.Millisecond, func() { req.callback(nil) })
+			},
 		)
-		_, err := runScript(conn, "WAITFOR\nGO\nWAITFOR", 40*time.Millisecond)
+		_, err := runScript(conn, "WAITFOR\nGO\nWAITFOR", time.Second)
 		var script *scriptError
 		require.ErrorAs(t, err, &script)
 		assert.Equal(t, queryTimeoutMessage, script.Error())
