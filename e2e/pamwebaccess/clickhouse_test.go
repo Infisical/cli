@@ -92,33 +92,28 @@ func (s clickhouseWAServer) mustExec(t *testing.T, statement string) string {
 	return out
 }
 
-// clickhouseWADialer hands connections to the real proxy and can drop every live one, which is what the platform
+// clickhouseWAGateway hands connections to the real proxy and can drop every live one, which is what the platform
 // sees when the gateway's side of the session goes away.
-type clickhouseWADialer struct {
+type clickhouseWAGateway struct {
 	mu    sync.Mutex
 	live  map[net.Conn]struct{}
-	inner func(ctx context.Context) (net.Conn, error)
+	inner func(ctx context.Context, conn net.Conn) error
 	gone  bool
 }
 
-func (d *clickhouseWADialer) dial(ctx context.Context) (net.Conn, error) {
+func (d *clickhouseWAGateway) serve(ctx context.Context, conn net.Conn) error {
 	d.mu.Lock()
-	gone := d.gone
-	d.mu.Unlock()
-	if gone {
-		return nil, net.ErrClosed
+	if d.gone {
+		d.mu.Unlock()
+		conn.Close()
+		return net.ErrClosed
 	}
-	conn, err := d.inner(ctx)
-	if err != nil {
-		return nil, err
-	}
-	d.mu.Lock()
 	d.live[conn] = struct{}{}
 	d.mu.Unlock()
-	return conn, nil
+	return d.inner(ctx, conn)
 }
 
-func (d *clickhouseWADialer) dropAll() {
+func (d *clickhouseWAGateway) dropAll() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.gone = true
@@ -130,7 +125,7 @@ func (d *clickhouseWADialer) dropAll() {
 type clickhouseWASession struct {
 	*webaccesstest.Harness
 	recording *webaccesstest.RecordingLogger
-	dialer    *clickhouseWADialer
+	gateway   *clickhouseWAGateway
 }
 
 func startClickHouseWASession(t *testing.T, server clickhouseWAServer, blocked ...string) *clickhouseWASession {
@@ -149,7 +144,7 @@ func startClickHouseWASession(t *testing.T, server clickhouseWAServer, blocked .
 		SessionLogger:   recording,
 		BlockedCommands: patterns,
 	})
-	dialer := &clickhouseWADialer{live: map[net.Conn]struct{}{}, inner: webaccesstest.DialVia(proxy.HandleConnection)}
+	gateway := &clickhouseWAGateway{live: map[net.Conn]struct{}{}, inner: proxy.HandleConnection}
 	host, port, _ := net.SplitHostPort(server.addr)
 	h := workertest.Start(t, webaccesstest.Config{
 		ResourceType: session.ResourceTypeClickhouse,
@@ -161,12 +156,12 @@ func startClickHouseWASession(t *testing.T, server clickhouseWAServer, blocked .
 			Password: clickhouseWAPassword,
 			Database: clickhouseWADatabase,
 		},
-		Dial:    dialer.dial,
+		Proxy:   gateway.serve,
 		Handler: chwebaccess.Serve,
 	})
 	msg := h.Expect("ready", stepTimeout)
 	require.Equal(t, "Connected to e2e-clickhouse (analytics) as pam\n\n", msg.String("data"))
-	return &clickhouseWASession{Harness: h, recording: recording, dialer: dialer}
+	return &clickhouseWASession{Harness: h, recording: recording, gateway: gateway}
 }
 
 func clickhouseWAAtoi(t *testing.T, value string) int {
@@ -451,7 +446,7 @@ func TestClickHouseWebAccess(t *testing.T) {
 		marker := "wa_lost_" + strings.ReplaceAll(uuid.NewString()[:8], "-", "")
 		s.sendQuery(connectionID, clickhouseWASlowQuery+", log_comment = '"+marker+"'")
 		server.waitRunningQuery(t, marker)
-		s.dialer.dropAll()
+		s.gateway.dropAll()
 		msg := s.Expect("connection-closed", stepTimeout)
 		assert.Equal(t, connectionID, msg.String("connectionId"))
 		assert.Equal(t, "Session ended", msg.String("reason"))

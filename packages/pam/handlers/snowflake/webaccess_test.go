@@ -341,7 +341,7 @@ func startWebAccess(t *testing.T, blocked ...string) *webAccessEnv {
 		ResourceType: session.ResourceTypeSnowflake,
 		Init:         webaccess.Init{ResourceName: "snowflake-prod", AccountType: session.ResourceTypeSnowflake},
 		Credentials:  &session.PAMCredentials{Username: "ANALYST", Database: "SALES", Account: "acme-test"},
-		Dial:         webaccesstest.DialVia(serve),
+		Proxy:        serve,
 		Handler:      sfwebaccess.Serve,
 	})
 	return &webAccessEnv{upstream: upstream, recorder: recorder, harness: h, kill: kill}
