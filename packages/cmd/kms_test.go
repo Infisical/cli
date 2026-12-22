@@ -908,7 +908,7 @@ func TestKmsPermissionAdviceKeepsTheProjectCheck(t *testing.T) {
 	} {
 		fake := &fakeKmsAPI{denyRead: true}
 		stderr, _, exited := runKmsKeys(t, fake, func() { writeTestFile(t, "card.txt", []byte("card")) }, kmsJSONArgs([]string{"encrypt", tc.key, "--project-id", testKmsProjectID, "--file", "card.txt"})...)
-		if !exited || errorCode(t, stderr) != errCodePermissionDenied || !strings.Contains(stderr, tc.want) || strings.Contains(stderr, tc.notWant) || fake.sentData() {
+		if !exited || errorCode(t, stderr) != errCodePermissionDenied || !strings.Contains(stderr, tc.want) || strings.Contains(stderr, tc.notWant) || strings.Count(stderr, kmsPermissionAdminTarget) > 1 || fake.sentData() {
 			t.Errorf("%s: exited=%v stderr=%s", tc.key, exited, stderr)
 		}
 	}
