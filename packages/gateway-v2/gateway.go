@@ -9,10 +9,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	infisicalconfig "github.com/Infisical/infisical-merge/packages/config"
 	"github.com/Infisical/infisical-merge/packages/iac"
 	"net"
+	"net/http"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +23,8 @@ import (
 	"time"
 
 	"github.com/Infisical/infisical-merge/packages/api"
+	"github.com/Infisical/infisical-merge/packages/config"
+	"github.com/Infisical/infisical-merge/packages/gateway-v2/diagnostics"
 	"github.com/Infisical/infisical-merge/packages/pam"
 	"github.com/Infisical/infisical-merge/packages/pam/handlers/mongodb"
 	"github.com/Infisical/infisical-merge/packages/pam/session"
@@ -59,7 +64,9 @@ const (
 	ActorTypeUser     ActorType = "user"
 )
 
-const heartbeatInterval = 3 * time.Minute
+const heartbeatInterval = diagnostics.HeartbeatInterval
+
+var errRelayConnectionClosed = errors.New("the relay closed the connection")
 
 // Kept off the heartbeat because that handler probes back through the relay and writes to the
 // platform's database, which is far too costly at this cadence.
@@ -178,6 +185,8 @@ type Gateway struct {
 	pkcs11Module     Pkcs11Module
 	pkcs11BodyBudget *semaphore.Weighted
 
+	diagnostics *diagnostics.Tracker
+
 	activeChannels       atomic.Int64
 	directActiveChannels atomic.Int64
 	// Bumped per relay connection, so a handler cannot release a count it did not acquire.
@@ -220,6 +229,7 @@ func NewGateway(config *GatewayConfig) (*Gateway, error) {
 	}
 
 	return &Gateway{
+		diagnostics:           diagnostics.NewTracker(),
 		httpClient:            httpClient,
 		config:                config,
 		relayName:             config.RelayName,
@@ -518,52 +528,62 @@ func (g *Gateway) startMetricsReport(ctx context.Context) {
 	}()
 }
 
-func (g *Gateway) registerHeartBeat(ctx context.Context, errCh chan error) {
-	sendHeartbeat := func() error {
-		capabilities := map[string]any{
-			// Absence is how the platform spots a gateway too old to honour the setting.
-			CapabilitySessionLogMaskingBuiltInDetection: true,
-		}
-		if g.pkcs11Module != nil {
-			capabilities[CapabilityPkcs11] = true
-			capabilities[CapabilityPkcs11MlDsa] = g.pkcs11Module.SupportsMlDsa()
-			capabilities[CapabilityPkcs11MlDsaContext] = g.pkcs11Module.SupportsMlDsa()
-		}
-		if g.config.IacWorker != nil {
-			// Reported only while the runtime answers, so the platform never offers a gateway that cannot start a run.
-			readyCtx, cancelReady := context.WithTimeout(ctx, 10*time.Second)
-			if err := g.config.IacWorker.Runtime.Ready(readyCtx); err != nil {
-				log.Warn().Err(err).Msg("IaC runs are enabled but the runtime is not ready")
-			} else {
-				capabilities[iac.CapabilityIacRuns] = true
-			}
-			cancelReady()
-		}
-		capabilities[CapabilitySupportedAccountTypes] = pam.GetSupportedResourceTypes()
-		capabilities[CapabilityClickhouseNativeProtocol] = true
-		capabilities[CapabilityAzureBlobRecording] = true
-		capabilities[CapabilityOutputMasking] = true
-		capabilities[CapabilityColumnMasking] = true
-		capabilities[CapabilityMaxRowsReturned] = true
-		capabilities[CapabilityCertificateScan] = true
-		capabilities[CapabilityWindowsCertificateScan] = true
-		capabilities[CapabilityAdcsKerberos] = true
-		// Says this version serves the RPC, not that the gateway runs in a cluster.
-		capabilities[CapabilityKubernetesCertificateScan] = true
-		req := api.GatewayHeartbeatRequest{Capabilities: capabilities}
-		if err := api.CallGatewayHeartBeatV2(g.httpClient, req); err != nil {
-			log.Warn().Msgf("Heartbeat failed: %v", err)
-			select {
-			case errCh <- err:
-			default:
-				log.Warn().Msg("Error channel full, skipping heartbeat error report")
-			}
-			return err
-		} else {
-			log.Info().Msg("Gateway is reachable by Infisical")
-			return nil
-		}
+func (g *Gateway) sendHeartbeat(ctx context.Context, errCh chan error) error {
+	capabilities := map[string]any{
+		// Absence is how the platform spots a gateway too old to honour the setting.
+		CapabilitySessionLogMaskingBuiltInDetection: true,
 	}
+	if g.pkcs11Module != nil {
+		capabilities[CapabilityPkcs11] = true
+		capabilities[CapabilityPkcs11MlDsa] = g.pkcs11Module.SupportsMlDsa()
+		capabilities[CapabilityPkcs11MlDsaContext] = g.pkcs11Module.SupportsMlDsa()
+	}
+	if g.config.IacWorker != nil {
+		// Reported only while the runtime answers, so the platform never offers a gateway that cannot start a run.
+		readyCtx, cancelReady := context.WithTimeout(ctx, 10*time.Second)
+		if err := g.config.IacWorker.Runtime.Ready(readyCtx); err != nil {
+			log.Warn().Err(err).Msg("IaC runs are enabled but the runtime is not ready")
+		} else {
+			capabilities[iac.CapabilityIacRuns] = true
+		}
+		cancelReady()
+	}
+	capabilities[CapabilitySupportedAccountTypes] = pam.GetSupportedResourceTypes()
+	capabilities[CapabilityClickhouseNativeProtocol] = true
+	capabilities[CapabilityAzureBlobRecording] = true
+	capabilities[CapabilityOutputMasking] = true
+	capabilities[CapabilityColumnMasking] = true
+	capabilities[CapabilityMaxRowsReturned] = true
+	capabilities[CapabilityCertificateScan] = true
+	capabilities[CapabilityWindowsCertificateScan] = true
+	capabilities[CapabilityAdcsKerberos] = true
+	// Says this version serves the RPC, not that the gateway runs in a cluster.
+	capabilities[CapabilityKubernetesCertificateScan] = true
+	req := api.GatewayHeartbeatRequest{Capabilities: capabilities}
+	if err := api.CallGatewayHeartBeatV2(g.httpClient, req); err != nil {
+		g.recordAPIResult(err)
+		var apiErr *api.APIError
+		if errors.As(err, &apiErr) {
+			g.diagnostics.RecordHeartbeat(apiErr.StatusCode, apiErr.ErrorMessage)
+		} else {
+			g.diagnostics.RecordHeartbeat(0, err.Error())
+		}
+		log.Warn().Msgf("Heartbeat failed: %v", err)
+		select {
+		case errCh <- err:
+		default:
+			log.Warn().Msg("Error channel full, skipping heartbeat error report")
+		}
+		return err
+	}
+	g.diagnostics.RecordConnected(diagnostics.TransportAPI)
+	g.diagnostics.RecordHeartbeat(http.StatusOK, "")
+	log.Info().Msg("Gateway is reachable by Infisical")
+	return nil
+}
+
+func (g *Gateway) registerHeartBeat(ctx context.Context, errCh chan error) {
+	sendHeartbeat := func() error { return g.sendHeartbeat(ctx, errCh) }
 
 	go func() {
 		defer func() {
@@ -800,6 +820,16 @@ func (g *Gateway) tryRelayFailover() {
 	g.setRelayName(newRelay)
 }
 
+// recordAPIResult counts any HTTP response as the API being reachable: only a failure to get one means it is down.
+func (g *Gateway) recordAPIResult(err error) {
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode > 0 {
+		g.diagnostics.RecordConnected(diagnostics.TransportAPI)
+		return
+	}
+	g.diagnostics.RecordDisconnected(diagnostics.TransportAPI, err)
+}
+
 func (g *Gateway) startHeartbeatOnce(ctx context.Context, errCh chan error) {
 	g.heartbeatMu.Lock()
 	defer g.heartbeatMu.Unlock()
@@ -911,11 +941,14 @@ func (g *Gateway) connectWithRetry(ctx context.Context, errCh chan error) error 
 		relayHost := g.certs().RelayHost
 		if relayHost == "" {
 			// Dialing ":port" would reach this machine rather than a relay.
-			return fmt.Errorf("gateway has no relay host to connect to")
+			err := fmt.Errorf("gateway has no relay host to connect to")
+			g.diagnostics.RecordDisconnected(diagnostics.TransportRelay, err)
+			return err
 		}
 		relayLog(g.hasDirectListener()).Msgf("Connecting to relay server %s on %s:%d... (attempt %d/%d)", g.getRelayName(), relayHost, g.config.SSHPort, attempt, maxAttempts)
 		client, err := ssh.Dial("tcp", fmt.Sprintf("%s:%d", relayHost, g.config.SSHPort), sshConfig)
 		if err != nil {
+			g.diagnostics.RecordDisconnected(diagnostics.TransportRelay, err)
 			relayLog(g.hasDirectListener()).Msgf("SSH connection attempt %d/%d failed: %v", attempt, maxAttempts, err)
 			if attempt < maxAttempts {
 				retryDelay := time.Duration(attempt) * 2 * time.Second
@@ -926,6 +959,7 @@ func (g *Gateway) connectWithRetry(ctx context.Context, errCh chan error) error 
 			return fmt.Errorf("failed to connect to SSH server after %d attempts: %v", maxAttempts, err)
 		}
 
+		g.diagnostics.RecordConnected(diagnostics.TransportRelay)
 		g.startHeartbeatOnce(ctx, errCh)
 
 		g.notifyOnce.Do(func() {
@@ -933,7 +967,15 @@ func (g *Gateway) connectWithRetry(ctx context.Context, errCh chan error) error 
 		})
 
 		log.Info().Msgf("Relay connection established for gateway")
-		return g.handleConnection(client)
+		connErr := g.handleConnection(client)
+		if g.diagnostics.IsConnected(diagnostics.TransportRelay) {
+			recorded := connErr
+			if recorded == nil && g.ctx.Err() == nil {
+				recorded = errRelayConnectionClosed
+			}
+			g.diagnostics.RecordDisconnected(diagnostics.TransportRelay, recorded)
+		}
+		return connErr
 	}
 
 	return fmt.Errorf("unexpected end of retry loop")
@@ -945,7 +987,9 @@ func (g *Gateway) handleConnection(client *ssh.Client) error {
 	g.isConnected = true
 	g.mu.Unlock()
 
+	done := make(chan struct{})
 	defer func() {
+		close(done)
 		g.mu.Lock()
 		g.sshClient = nil
 		g.isConnected = false
@@ -979,10 +1023,18 @@ func (g *Gateway) handleConnection(client *ssh.Client) error {
 			select {
 			case <-ticker.C:
 				if err := util.SSHKeepalive(client, 15*time.Second); err != nil {
+					select {
+					case <-done:
+						return
+					default:
+					}
+					g.diagnostics.RecordDisconnected(diagnostics.TransportRelay, fmt.Errorf("relay stopped answering keepalives: %w", err))
 					log.Warn().Err(err).Msg("Relay SSH keepalive failed, closing connection")
 					client.Close()
 					return
 				}
+			case <-done:
+				return
 			case <-g.ctx.Done():
 				return
 			}
@@ -1025,8 +1077,10 @@ func (g *Gateway) registerGateway() error {
 		})
 	}
 	if err != nil {
-		return fmt.Errorf("failed to register gateway: %v", err)
+		g.recordAPIResult(err)
+		return fmt.Errorf("failed to register gateway: %w", err)
 	}
+	g.diagnostics.RecordConnected(diagnostics.TransportAPI)
 
 	if util.IsDevelopmentMode() && certResp.RelayHost == "host.docker.internal" {
 		certResp.RelayHost = "127.0.0.1"
@@ -1666,4 +1720,51 @@ func nextProtosForGateway(pkcs11Loaded bool) []string {
 		base = append(base, "infisical-pkcs11")
 	}
 	return base
+}
+
+// DiagnosticsStatus is what the local diagnostics socket serves. It lists only non-secret configuration.
+func (g *Gateway) DiagnosticsStatus() diagnostics.StatusResponse {
+	info := diagnostics.GatewayInfo{
+		Name:             g.config.Name,
+		Domain:           config.INFISICAL_URL,
+		RelayName:        g.getRelayName(),
+		RelaySSHPort:     g.config.SSHPort,
+		ListenAddress:    g.config.ListenAddress,
+		BindAddress:      g.config.BindAddress,
+		DirectListening:  g.directListening.Load(),
+		Pkcs11ModulePath: g.config.Pkcs11ModulePath,
+		CLIVersion:       util.CLI_VERSION,
+	}
+	if certs := g.certs(); certs != nil {
+		info.ID = certs.GatewayID
+		info.RelayHost = certs.RelayHost
+		if block, _ := pem.Decode([]byte(certs.PKI.ServerCertificate)); block != nil {
+			if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
+				notAfter := cert.NotAfter.UTC()
+				info.ServerCertificateNotAfter = &notAfter
+			}
+		}
+		if certs.SSH.ClientCertificate != "" {
+			if key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(certs.SSH.ClientCertificate)); err == nil {
+				if cert, ok := key.(*ssh.Certificate); ok && cert.ValidBefore != ssh.CertTimeInfinity {
+					validBefore := time.Unix(int64(cert.ValidBefore), 0).UTC()
+					info.RelaySSHCertificateNotAfter = &validBefore
+				}
+			}
+		}
+	}
+	var memory runtime.MemStats
+	runtime.ReadMemStats(&memory)
+	g.pamSessionsMu.Lock()
+	pamSessions := len(g.pamSessions)
+	g.pamSessionsMu.Unlock()
+	resources := &diagnostics.Resources{
+		MemoryBytes:       memory.Sys,
+		HeapBytes:         memory.HeapAlloc,
+		Goroutines:        runtime.NumGoroutine(),
+		RelayConnections:  g.activeChannels.Load(),
+		DirectConnections: g.directActiveChannels.Load(),
+		PAMSessions:       pamSessions,
+	}
+	return diagnostics.StatusResponse{Gateway: info, Status: g.diagnostics.Snapshot(), HeartbeatAcceptedAt: g.diagnostics.HeartbeatAcceptedAt(), LastHeartbeat: g.diagnostics.LastHeartbeat(), Resources: resources}
 }

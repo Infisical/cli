@@ -18,6 +18,7 @@ This file provides guidance to coding agents working in this repository.
 - **`packages/models/`**: config file and CLI models.
 - Product packages: `agent`, `agentproxy`, `agentvault`, `airlock` `gateway-v2`, `iac`, `relay`, `pam`, `kmip`, `sandbox`, `telemetry`.
 - **`packages/iac/`**: Infrastructure Management runs on a gateway started with `--iac-runtime`. `worker.go` claims jobs with the gateway's token and starts one container per job through the `Runtime` interface (`docker.go` is the only implementation; add an orchestrator by implementing it). `exec.go` is the hidden `infisical iac exec` that runs inside the container with only the job's token. The gateway's own credential, the Docker socket and host paths never enter a run. Every run starts with the gateway's `ResourceLimits` (`--iac-memory`, `--iac-cpus`) and a size-capped log, because a run executes repository code on a host other runs share; a new runtime must apply them too. A new runtime must also hand the job token over at `JobTokenPath` (never in the environment, which stays readable at `/proc/1/environ`), keep it where `Runtime.Token` can read it back after a restart but the run cannot, start `iac exec` as the container's first process (it makes itself undumpable and kills every other process after each engine command, before it reads the plan), and keep runs from the cloud metadata address the way `firewall.go` does for Docker, or refuse runs unless `--iac-allow-metadata-access` is set. Never remove a rule that blocks the address: every run on the network it names is covered, whichever gateway started it, so a gateway that allows the address runs on a network of its own (`MetadataRunNetwork`) instead.
+- **`packages/gateway-v2/diagnostics/`**: the running gateway's local status socket, its rotated log file, the `gateway doctor` checks, log scrubbing and the `gateway diagnostics` bundle.
 
 ## Cross-cutting patterns
 
@@ -36,6 +37,10 @@ Short commands use `Telemetry.CaptureEvent`, which flushes before exiting. Use `
 **Default to no comments.** One earns its place only by explaining *why*: a non-obvious constraint, a workaround, an ordering dependency, or logic that looks wrong until you know the reason.
 
 Never write: narration restating the next line; section headers inside a function; change history; references to plans, tickets, PRs, or reviewers; docstrings restating the signature; commented-out code.
+
+### Gateway logs
+
+Gateway logs go into support bundles, and `ScrubLogLine` hides values by field name. When you log something sensitive, use a key it already hides (`query`, `command`, `password`, `token`, ...) or add yours to its lists. Pass any new status or bundle field through `Scrub`.
 
 ### Agent Vault proxy
 

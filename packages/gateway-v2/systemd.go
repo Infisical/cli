@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/Infisical/infisical-merge/packages/util"
 	"github.com/rs/zerolog/log"
@@ -374,4 +375,24 @@ func UninstallLegacyGatewaySystemdService() error {
 		return fmt.Errorf("legacy gateway service found but has no gateway name in config")
 	}
 	return UninstallGatewaySystemdService(legacy.gatewayName)
+}
+
+// LoadConfiguredDomain reads a gateway's domain under every key an install method has written it as.
+func LoadConfiguredDomain(name string) string {
+	var paths []string
+	if path, err := gatewayConfPath(name); err == nil {
+		paths = append(paths, path)
+	}
+	if legacy := detectLegacyService(); legacy.exists && legacy.gatewayName == name {
+		paths = append(paths, legacyConfigPath)
+	}
+	keys := append([]string{INFISICAL_GATEWAY_DOMAIN_KEY}, util.DomainEnvNames...)
+	for _, path := range paths {
+		for _, key := range keys {
+			if value, _ := readKeyFromConfFile(path, key); strings.TrimSpace(value) != "" {
+				return strings.TrimSpace(value)
+			}
+		}
+	}
+	return ""
 }

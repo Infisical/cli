@@ -82,6 +82,7 @@ func GetInfisicalCustomHeadersMap() (map[string]string, error) {
 	headers := map[string]string{}
 
 	pos := 0
+	entry := 0
 	for pos < len(customHeaders) {
 		for pos < len(customHeaders) && unicode.IsSpace(rune(customHeaders[pos])) {
 			pos++
@@ -91,13 +92,15 @@ func GetInfisicalCustomHeadersMap() (map[string]string, error) {
 			break
 		}
 
+		entry++
 		keyStart := pos
 		for pos < len(customHeaders) && customHeaders[pos] != '=' && !unicode.IsSpace(rune(customHeaders[pos])) {
 			pos++
 		}
 
 		if pos >= len(customHeaders) || customHeaders[pos] != '=' {
-			return nil, fmt.Errorf("invalid custom header format. Expected \"headerKey1=value1 headerKey2=value2 ....\" but got %v", customHeaders)
+			// The text here can be part of a credential, such as the token in an unquoted "Authorization=Bearer token".
+			return nil, fmt.Errorf("INFISICAL_CUSTOM_HEADERS is invalid: entry %d is not a key=value pair. Expected \"headerKey1=value1 headerKey2=value2 ....\", with quotes around a value that has spaces", entry)
 		}
 
 		key := customHeaders[keyStart:pos]
