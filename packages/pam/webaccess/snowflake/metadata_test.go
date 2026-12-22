@@ -81,7 +81,7 @@ func TestMetadataReadsConvertedRows(t *testing.T) {
 	columns := mustColumns(t, `[{"name":"column_name","type":"text"},{"name":"key_sequence","type":"fixed","scale":0}]`)
 	var rows []*webaccess.Row
 	for _, raw := range []string{`["b","2"]`, `["a","1"]`} {
-		row, _, err := valueConverter{}.buildRow(columns, json.RawMessage(raw))
+		row, _, err := valueConverter{}.buildRow(rowShape(columns), columns, json.RawMessage(raw))
 		require.NoError(t, err)
 		rows = append(rows, row)
 	}

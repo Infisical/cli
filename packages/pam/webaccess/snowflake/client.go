@@ -281,6 +281,7 @@ type rowSink struct {
 	values    valueConverter
 	limit     rowLimit
 	columns   []column
+	shape     *webaccess.RowShape
 	kept      []*webaccess.Row
 	held      int
 	truncated bool
@@ -294,7 +295,10 @@ func (s *rowSink) UnmarshalJSON(raw []byte) error {
 		s.truncated = true
 		return nil
 	}
-	row, extra, err := s.values.buildRow(s.columns, raw)
+	if s.shape == nil {
+		s.shape = rowShape(s.columns)
+	}
+	row, extra, err := s.values.buildRow(s.shape, s.columns, raw)
 	if err != nil {
 		return err
 	}

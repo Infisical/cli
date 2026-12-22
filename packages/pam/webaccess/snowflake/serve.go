@@ -313,12 +313,20 @@ func (c *restClient) execute(ctx context.Context, sql string, binds ...string) (
 	return executed.rows, nil
 }
 
-func (vc valueConverter) buildRow(columns []column, raw json.RawMessage) (*webaccess.Row, int, error) {
+func rowShape(columns []column) *webaccess.RowShape {
+	names := make([]string, len(columns))
+	for i, col := range columns {
+		names[i] = col.Name
+	}
+	return webaccess.NewRowShape(names)
+}
+
+func (vc valueConverter) buildRow(shape *webaccess.RowShape, columns []column, raw json.RawMessage) (*webaccess.Row, int, error) {
 	var cells []any
 	if err := json.Unmarshal(raw, &cells); err != nil {
 		return nil, 0, errUnreadableQueryResponse
 	}
-	row := webaccess.NewRow(len(columns))
+	values := make([]any, len(columns))
 	extra := 0
 	for i, col := range columns {
 		var cell any
@@ -326,8 +334,8 @@ func (vc valueConverter) buildRow(columns []column, raw json.RawMessage) (*webac
 			cell = cells[i]
 		}
 		value, counted := vc.convert(col, cell)
-		row.Set(col.Name, value)
+		values[i] = value
 		extra += counted
 	}
-	return row, extra, nil
+	return shape.Row(values), extra, nil
 }

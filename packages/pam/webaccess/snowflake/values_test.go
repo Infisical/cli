@@ -30,7 +30,7 @@ func mustColumns(t *testing.T, raw string) []column {
 func TestValuesMatchWhatTheNodeDriverProduced(t *testing.T) {
 	columns := mustColumns(t, goldenColumns)
 	for _, golden := range goldenRows {
-		row, _, err := valueConverter{}.buildRow(columns, json.RawMessage(golden.raw))
+		row, _, err := valueConverter{}.buildRow(rowShape(columns), columns, json.RawMessage(golden.raw))
 		require.NoError(t, err)
 		encoded, err := row.MarshalJSON()
 		require.NoError(t, err)
@@ -40,7 +40,7 @@ func TestValuesMatchWhatTheNodeDriverProduced(t *testing.T) {
 
 func TestDuplicateColumnNamesKeepTheFirstPlaceAndTheLastValue(t *testing.T) {
 	columns := mustColumns(t, `[{"name":"A","type":"text"},{"name":"B","type":"text"},{"name":"A","type":"fixed","scale":0}]`)
-	row, _, err := valueConverter{}.buildRow(columns, json.RawMessage(`["x","y","3"]`))
+	row, _, err := valueConverter{}.buildRow(rowShape(columns), columns, json.RawMessage(`["x","y","3"]`))
 	require.NoError(t, err)
 	encoded, err := row.MarshalJSON()
 	require.NoError(t, err)
@@ -98,11 +98,11 @@ func TestUnparseableValuesAreSentAsTheyCame(t *testing.T) {
 // The platform counted a DATE at the length the driver serialized it, before cutting it to the date.
 func TestDateBytesAreCountedAtTheDriversLength(t *testing.T) {
 	columns := mustColumns(t, `[{"name":"D","type":"date"}]`)
-	row, extra, err := valueConverter{}.buildRow(columns, json.RawMessage(`["19723"]`))
+	row, extra, err := valueConverter{}.buildRow(rowShape(columns), columns, json.RawMessage(`["19723"]`))
 	require.NoError(t, err)
 	require.Equal(t, len(`{"D":"2024-01-01T00:00:00Z"}`), webaccess.RowBytes(row)+extra)
 
-	_, extra, err = valueConverter{}.buildRow(columns, json.RawMessage(`[null]`))
+	_, extra, err = valueConverter{}.buildRow(rowShape(columns), columns, json.RawMessage(`[null]`))
 	require.NoError(t, err)
 	require.Zero(t, extra)
 }

@@ -37,6 +37,7 @@ type resultShape struct {
 	keys    []string
 	// keyColumns[i] is the column whose value keys[i] takes: the last one of that name, as a later assignment wins
 	keyColumns []int
+	rowShape   *webaccess.RowShape
 }
 
 func newResultShape(fields []*gomysql.Field) *resultShape {
@@ -56,6 +57,7 @@ func newResultShape(fields []*gomysql.Field) *resultShape {
 	for i, key := range shape.keys {
 		shape.keyColumns[i] = last[key]
 	}
+	shape.rowShape = webaccess.NewRowShape(shape.keys)
 	return shape
 }
 
@@ -68,12 +70,12 @@ func (s *resultShape) fields() []webaccess.Field {
 }
 
 func (s *resultShape) row(values []gomysql.FieldValue) *webaccess.Row {
-	row := webaccess.NewRow(len(s.keys))
-	for i, key := range s.keys {
+	cells := make([]any, len(s.keys))
+	for i := range s.keys {
 		idx := s.keyColumns[i]
-		row.Set(key, convertValue(s.columns[idx], values[idx]))
+		cells[i] = convertValue(s.columns[idx], values[idx])
 	}
-	return row
+	return s.rowShape.Row(cells)
 }
 
 // jsKeyOrder orders keys as a JavaScript object enumerates them: array indexes first, ascending, then the rest in

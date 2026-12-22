@@ -61,33 +61,26 @@ func toCellValue(value any) any {
 	}
 }
 
-// newJSRow builds a row as Object.fromEntries would, so array index keys such as "1" lead.
-func newJSRow(keys []string, values map[string]any) *webaccess.Row {
-	ordered := jsKeyOrder(keys)
-	row := webaccess.NewRow(len(ordered))
-	for _, key := range ordered {
-		row.Set(key, values[key])
-	}
-	return row
-}
-
+// toRowObjects builds rows as Object.fromEntries would, so array index keys such as "1" lead.
 func toRowObjects(fieldNames []string, data []any) []*webaccess.Row {
+	ordered := jsKeyOrder(fieldNames)
+	columnOf := make(map[string]int, len(fieldNames))
+	for index, name := range fieldNames {
+		columnOf[name] = index
+	}
+	shape := webaccess.NewRowShape(ordered)
 	rows := make([]*webaccess.Row, 0, len(data))
 	for _, item := range data {
 		positional, _ := item.([]any)
-		keys := make([]string, 0, len(fieldNames))
-		values := make(map[string]any, len(fieldNames))
-		for index, name := range fieldNames {
+		cells := make([]any, len(ordered))
+		for i, key := range ordered {
 			var value any
-			if index < len(positional) {
+			if index := columnOf[key]; index < len(positional) {
 				value = positional[index]
 			}
-			if _, seen := values[name]; !seen {
-				keys = append(keys, name)
-			}
-			values[name] = toCellValue(value)
+			cells[i] = toCellValue(value)
 		}
-		rows = append(rows, newJSRow(keys, values))
+		rows = append(rows, shape.Row(cells))
 	}
 	return rows
 }
@@ -181,11 +174,12 @@ func parseStatementBody(body string, summary any) (*statementResult, error) {
 				rows = append(rows, webaccess.NewRow(0))
 				continue
 			}
-			values := make(map[string]any, len(rowObj.keys))
-			for _, key := range rowObj.keys {
-				values[key] = toCellValue(rowObj.values[key])
+			ordered := rowObj.orderedKeys()
+			cells := make([]any, len(ordered))
+			for i, key := range ordered {
+				cells[i] = toCellValue(rowObj.values[key])
 			}
-			rows = append(rows, newJSRow(rowObj.keys, values))
+			rows = append(rows, webaccess.NewRowShape(ordered).Row(cells))
 		}
 	} else {
 		rows = toRowObjects(fieldNames, kept)

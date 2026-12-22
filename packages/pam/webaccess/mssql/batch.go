@@ -60,6 +60,7 @@ type batchConn interface {
 
 type resultSet struct {
 	names       []string
+	shape       *webaccess.RowShape
 	typeNames   []string
 	scales      []int
 	rows        []*webaccess.Row
@@ -110,6 +111,7 @@ func (b *batchState) columnMetadata(cols []*column) {
 		rs.scales[i] = col.scale
 	}
 	rs.names = uniqueColumnNames(names)
+	rs.shape = webaccess.NewRowShape(rs.names)
 	b.current = rs
 }
 
@@ -139,7 +141,7 @@ func (b *batchState) row(values []any, oversized bool) {
 		b.stopAtLimit(limitBytes)
 		return
 	}
-	row := webaccess.NewRow(len(values))
+	cells := make([]any, len(rs.names))
 	for i, v := range values {
 		if i >= len(rs.names) {
 			break
@@ -148,8 +150,9 @@ func (b *batchState) row(values []any, oversized bool) {
 			rs.lossySeen[rs.names[i]] = true
 			rs.lossy = append(rs.lossy, rs.names[i])
 		}
-		row.Set(rs.names[i], formatValue(v, rs.typeNames[i], rs.scales[i]))
+		cells[i] = formatValue(v, rs.typeNames[i], rs.scales[i])
 	}
+	row := rs.shape.Row(cells)
 	rs.bytes += webaccess.RowBytes(row)
 	if rs.bytes > webaccess.MaxResultBytes {
 		b.stopAtLimit(limitBytes)

@@ -415,6 +415,7 @@ func (c *connection) runStatement(ctx context.Context, statement string, out *we
 	}
 
 	var descriptions []pgconn.FieldDescription
+	var shape *webaccess.RowShape
 	var fields []webaccess.Field
 	var rows []*webaccess.Row
 	var tag string
@@ -431,10 +432,13 @@ func (c *connection) runStatement(ctx context.Context, statement string, out *we
 		case *pgproto3.RowDescription:
 			descriptions = make([]pgconn.FieldDescription, len(m.Fields))
 			fields = make([]webaccess.Field, len(m.Fields))
+			names := make([]string, len(m.Fields))
 			for i, field := range m.Fields {
 				descriptions[i] = pgconn.FieldDescription{Name: string(field.Name), DataTypeOID: field.DataTypeOID}
 				fields[i] = webaccess.Field{Name: descriptions[i].Name}
+				names[i] = descriptions[i].Name
 			}
+			shape = webaccess.NewRowShape(names)
 		case *pgproto3.DataRow:
 			received++
 			// Rows past the cap in a batch already asked for are still read off the connection, and dropped
@@ -442,7 +446,7 @@ func (c *connection) runStatement(ctx context.Context, statement string, out *we
 				truncated = true
 				continue
 			}
-			row := toRow(descriptions, m.Values)
+			row := toRow(shape, descriptions, m.Values)
 			bytes += webaccess.RowBytes(row)
 			if bytes > webaccess.MaxResultBytes {
 				truncated = true
@@ -546,24 +550,23 @@ func (c *connection) abandon() {
 
 // toRow keeps the server's text for every value, as the platform did: only booleans are spelled out, and a
 // bytea stays in its \x hex form.
-func toRow(descriptions []pgconn.FieldDescription, values [][]byte) *webaccess.Row {
-	row := webaccess.NewRow(len(descriptions))
+func toRow(shape *webaccess.RowShape, descriptions []pgconn.FieldDescription, values [][]byte) *webaccess.Row {
+	cells := make([]any, len(descriptions))
 	for i, description := range descriptions {
 		value := values[i]
 		switch {
 		case value == nil:
-			row.Set(description.Name, nil)
 		case description.DataTypeOID == boolOID:
 			if string(value) == "t" {
-				row.Set(description.Name, "true")
+				cells[i] = "true"
 			} else {
-				row.Set(description.Name, "false")
+				cells[i] = "false"
 			}
 		default:
-			row.Set(description.Name, string(value))
+			cells[i] = string(value)
 		}
 	}
-	return row
+	return shape.Row(cells)
 }
 
 // splitStatements splits a script into the statements to run one at a time, and refuses one it cannot split
