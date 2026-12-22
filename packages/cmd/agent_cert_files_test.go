@@ -332,7 +332,7 @@ func TestCheckCertificateRequestStatusByID_FillsMissingChain(t *testing.T) {
 			}
 
 			tm := &AgentManager{accessToken: "test-token"}
-			status, response, err := tm.checkCertificateRequestStatusByID(cert, "req-1")
+			response, err := tm.checkCertificateRequestStatusByID(cert, "req-1")
 			assert.Equal(t, tc.wantBodyCalls, bodyCalls.Load())
 			if tc.wantErr {
 				require.Error(t, err)
@@ -340,10 +340,12 @@ func TestCheckCertificateRequestStatusByID_FillsMissingChain(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, "issued", status)
-			assert.Equal(t, tc.wantChain, response.Certificate.CertificateChain)
+			assert.Equal(t, api.CertificateRequestStatusIssued, response.Status)
+			certData, ok := response.IssuedCertificateData()
+			require.True(t, ok)
+			assert.Equal(t, tc.wantChain, certData.CertificateChain)
 
-			require.NoError(t, tm.WriteCertificateFiles(cert, response))
+			require.NoError(t, tm.WriteCertificateFiles(cert, &api.CertificateResponse{Certificate: &certData}))
 			content, err := os.ReadFile(cert.FileConfig.Certificate.Path)
 			require.NoError(t, err)
 			wantBlocks := 1

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Infisical/infisical-merge/packages/api"
@@ -34,8 +35,9 @@ var (
 	certPostQuantumAlgorithms = []string{"ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "SLH-DSA-SHA2-128f", "SLH-DSA-SHA2-128s",
 		"SLH-DSA-SHA2-192f", "SLH-DSA-SHA2-192s", "SLH-DSA-SHA2-256f", "SLH-DSA-SHA2-256s", "SLH-DSA-SHAKE-128f",
 		"SLH-DSA-SHAKE-128s", "SLH-DSA-SHAKE-192f", "SLH-DSA-SHAKE-192s", "SLH-DSA-SHAKE-256f", "SLH-DSA-SHAKE-256s"}
-	certKeyAlgorithms = slices.Concat([]string{"RSA_2048", "RSA_3072", "RSA_4096", "EC_prime256v1", "EC_secp384r1",
-		"EC_secp521r1"}, certPostQuantumAlgorithms)
+	certClassicalKeyAlgorithms = []string{"RSA_2048", "RSA_3072", "RSA_4096", "EC_prime256v1", "EC_secp384r1",
+		"EC_secp521r1"}
+	certKeyAlgorithms       = slices.Concat(certClassicalKeyAlgorithms, certPostQuantumAlgorithms)
 	certSignatureAlgorithms = slices.Concat([]string{"RSA-SHA256", "RSA-SHA384", "RSA-SHA512", "ECDSA-SHA256",
 		"ECDSA-SHA384", "ECDSA-SHA512"}, certPostQuantumAlgorithms)
 	certStatuses = []string{string(api.CertificateStatusActive), string(api.CertificateStatusExpired),
@@ -546,45 +548,57 @@ type certRequestInput struct {
 	RemoveRoot bool
 }
 
-// readCSRFile reads --csr and returns only its certificate signing request, re-encoded, so nothing
-// else in the file (such as the private key the CSR was made with) is ever sent.
 func readCSRFile(path string) (string, *util.CLIError) {
-	unreadable := func(err error) *util.CLIError {
+	block, err := readCSROnly(path)
+	if err != nil {
+		return "", errInvalidFlag("csr", quotedPath(path)+" "+err.Error())
+	}
+	return string(pem.EncodeToMemory(block)), nil
+}
+
+// readCSROnly reads a CSR file and returns only its certificate signing request block, so nothing
+// else in the file (such as the private key the CSR was made with) is ever sent. An error says what
+// is wrong with the file, and the caller names the file.
+func readCSROnly(path string) (*pem.Block, error) {
+	unreadable := func(err error) error {
 		cause := err
 		if unwrapped := errors.Unwrap(err); unwrapped != nil {
 			cause = unwrapped
 		}
-		return errInvalidFlag("csr", fmt.Sprintf("%s can't be read (%s)", quotedPath(path), util.SanitizeDisplay(cause.Error())))
+		return fmt.Errorf("can't be read (%s)", util.SanitizeDisplay(cause.Error()))
 	}
-	// A FIFO or device could block the read before anything is checked.
-	info, err := os.Stat(path)
+	// Opening a FIFO would block until a writer appears, and the agent reads this file again while it
+	// holds its lock, so the open doesn't block and the type is checked on the file it opened.
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return "", unreadable(err)
-	}
-	if !info.Mode().IsRegular() {
-		return "", errInvalidFlag("csr", fmt.Sprintf("%s isn't a regular file", quotedPath(path)))
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return "", unreadable(err)
+		return nil, unreadable(err)
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, unreadable(err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("isn't a regular file")
+	}
 	contents, err := io.ReadAll(io.LimitReader(file, certCSRMaxBytes+1))
 	if err != nil {
-		return "", unreadable(err)
+		return nil, unreadable(err)
 	}
 	if len(contents) > certCSRMaxBytes {
-		return "", errInvalidFlag("csr", fmt.Sprintf("%s is larger than a certificate signing request can be (128 KiB)", quotedPath(path)))
+		return nil, errors.New("is larger than a certificate signing request can be (128 KiB)")
 	}
 	trimmed := bytes.TrimSpace(contents)
 	block, rest := pem.Decode(trimmed)
 	if block == nil || (block.Type != "CERTIFICATE REQUEST" && block.Type != "NEW CERTIFICATE REQUEST") {
-		return "", errInvalidFlag("csr", fmt.Sprintf("%s isn't a PEM certificate signing request", quotedPath(path)))
+		return nil, errors.New("isn't a PEM certificate signing request")
 	}
-	if !bytes.HasPrefix(trimmed, []byte("-----BEGIN")) || len(bytes.TrimSpace(rest)) > 0 {
-		return "", errInvalidFlag("csr", fmt.Sprintf("%s holds more than a certificate signing request: pass a file with only the CSR, so nothing else, such as a private key, is sent", quotedPath(path)))
+	// pem.Decode skips text, and a damaged block, before the block it returns, so the file must start
+	// with its block and hold no other begin line. A begin marker inside a header line isn't one.
+	if !bytes.HasPrefix(trimmed, []byte("-----BEGIN")) || bytes.Contains(trimmed, []byte("\n-----BEGIN")) || len(bytes.TrimSpace(rest)) > 0 {
+		return nil, errors.New("holds more than a certificate signing request: pass a file with only the CSR, so nothing else, such as a private key, is sent")
 	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: block.Type, Bytes: block.Bytes})), nil
+	return &pem.Block{Type: block.Type, Bytes: block.Bytes}, nil
 }
 
 // readCertRequestInput reads and checks the attribute flags and --csr, before anything is sent.

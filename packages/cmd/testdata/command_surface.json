@@ -404,11 +404,20 @@
     "token": "|string|"
   },
   "infisical gateway": {},
+  "infisical gateway diagnostics": {
+    "output-file": "|string|",
+    "relay-host": "|string|"
+  },
+  "infisical gateway doctor": {
+    "output": "o|string|text",
+    "relay-host": "|string|"
+  },
   "infisical gateway start": {
     "auth-method": "|string|",
     "bind": "|string|",
     "client-id": "|string|",
     "client-secret": "|string|",
+    "diagnostics-log-max-size": "|int|25",
     "domain": "|string|",
     "enroll-method": "|string|",
     "gateway-id": "|string|",

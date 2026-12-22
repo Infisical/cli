@@ -69,7 +69,13 @@ func HandleError(err error, messages ...string) {
 	PrintErrorAndExit(1, err, messages...)
 }
 
+// Set by a long-running command that keeps its own log, so the error it exits with is in that log too.
+var BeforeErrorExit func(err error, messages []string)
+
 func PrintErrorAndExit(exitCode int, err error, messages ...string) {
+	if BeforeErrorExit != nil {
+		BeforeErrorExit(err, messages)
+	}
 	// A CLIError that reaches here instead of exitWithError still prints its next step.
 	var cliErr *CLIError
 	if errors.As(err, &cliErr) {
@@ -117,6 +123,9 @@ func PrintSuccessMessageStderr(message string) {
 }
 
 func PrintErrorMessageAndExit(messages ...string) {
+	if BeforeErrorExit != nil {
+		BeforeErrorExit(nil, messages)
+	}
 	if len(messages) > 0 {
 		for _, message := range messages {
 			PrintlnStderr(message)
