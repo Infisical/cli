@@ -55,7 +55,6 @@ func addKmsCommonFlags(cmd *cobra.Command, outputDescription string) {
 	addProductCommonFlags(cmd, outputDescription)
 }
 
-// kmsKeyProjectHelp is the --project-id help of a command that takes one key.
 const kmsKeyProjectHelp = "ID of the KMS project, required to pass a key by its name (defaults to " + kmsProjectIDEnv + "). A key ID passed with this flag is refused when the key isn't in this project, which takes permission to read the key"
 
 func addKmsProjectFlag(cmd *cobra.Command, help string) {
