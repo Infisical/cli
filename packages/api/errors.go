@@ -19,6 +19,10 @@ func (e *GenericRequestError) Error() string {
 	return fmt.Sprintf("%s: Unable to complete api request [err=%v]", e.operation, e.err)
 }
 
+func (e *GenericRequestError) Unwrap() error {
+	return e.err
+}
+
 func NewGenericRequestError(operation string, err error) *GenericRequestError {
 	return &GenericRequestError{err: err, operation: operation}
 }

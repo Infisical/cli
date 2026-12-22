@@ -18,12 +18,14 @@ import (
 	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/Infisical/infisical-merge/packages/config"
 	gatewayv2 "github.com/Infisical/infisical-merge/packages/gateway-v2"
+	"github.com/Infisical/infisical-merge/packages/gateway-v2/diagnostics"
 	"github.com/Infisical/infisical-merge/packages/pam/session"
 	"github.com/Infisical/infisical-merge/packages/util"
 	"github.com/go-resty/resty/v2"
 	infisicalSdk "github.com/infisical/go-sdk"
 	"github.com/pkg/errors"
 	"github.com/posthog/posthog-go"
+	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 )
@@ -120,6 +122,21 @@ var gatewayStartCmd = &cobra.Command{
 		return gatewayv2.MaybeExecPkcs11Launcher(pkcs11ModulePath, os.Args)
 	},
 	Run: func(cmd *cobra.Command, args []string) {
+		logBuffer := diagnostics.NewLogBuffer(diagnostics.DefaultLogBufferLines)
+		teeLogs(logBuffer)
+		util.BeforeErrorExit = func(err error, messages []string) {
+			exitLogger := zerolog.New(logBuffer)
+			event := exitLogger.Error().Timestamp()
+			if err != nil {
+				event = event.Err(err)
+			}
+			message := strings.Join(messages, "; ")
+			if message == "" {
+				message = "The gateway exited with an error"
+			}
+			event.Msg(message)
+		}
+
 		enrollMethod, _ := cmd.Flags().GetString("enroll-method")
 		// Fall back to env var for systemd-managed runs where flags aren't set.
 		if enrollMethod == "" {
@@ -146,6 +163,22 @@ var gatewayStartCmd = &cobra.Command{
 		}
 		if gatewayName == "" {
 			util.HandleError(errors.New("gateway name is required (provide as positional argument)"))
+		}
+
+		logFileMaxSize, _ := cmd.Flags().GetInt("diagnostics-log-max-size")
+		if envValue := strings.TrimSpace(os.Getenv(gatewayv2.DIAGNOSTICS_LOG_MAX_SIZE_ENV_NAME)); envValue != "" && !cmd.Flags().Changed("diagnostics-log-max-size") {
+			if size, err := strconv.Atoi(envValue); err == nil && size >= 0 {
+				logFileMaxSize = size
+			} else {
+				log.Warn().Msgf("Ignoring %s=%q: it must be a whole number of MB, 0 or more", gatewayv2.DIAGNOSTICS_LOG_MAX_SIZE_ENV_NAME, envValue)
+			}
+		}
+		if logFilePath, err := logBuffer.PersistTo(gatewayName, logFileMaxSize); err != nil && logFilePath != "" {
+			log.Warn().Err(err).Msgf("Unable to write %s for infisical gateway diagnostics; the gateway keeps trying", logFilePath)
+		} else if err != nil {
+			log.Warn().Err(err).Msg("Unable to keep a log file for infisical gateway diagnostics; it will only see this gateway's logs while it runs")
+		} else if logFilePath != "" {
+			log.Debug().Msgf("Keeping recent logs for infisical gateway diagnostics in %s", logFilePath)
 		}
 
 		if flagDomain, _ := cmd.Flags().GetString("domain"); flagDomain != "" {
@@ -468,6 +501,8 @@ var gatewayStartCmd = &cobra.Command{
 		ctx, cancelCmd := context.WithCancel(cmd.Context())
 		defer cancelCmd()
 
+		go diagnostics.ServeSocket(ctx, gatewayName, gatewayInstance.DiagnosticsStatus, logBuffer)
+
 		go func() {
 			<-sigCh
 			log.Info().Msg("Received shutdown signal, shutting down gateway...")
@@ -776,6 +811,7 @@ func init() {
 	gatewayStartCmd.Flags().String("iac-cli-binary", "", "path to a Linux build of the Infisical CLI to copy into infrastructure runs. Required when the gateway runs on macOS or Windows, where its own binary cannot run in a Linux container")
 	gatewayStartCmd.Flags().String("iac-api-url", "", "address infrastructure runs use to reach the Infisical API, when it differs from the gateway's (e.g. https://infisical.internal/api)")
 	gatewayStartCmd.Flags().String("listen-address", "", "stable host:port advertised for direct gateway connections")
+	gatewayStartCmd.Flags().Int("diagnostics-log-max-size", diagnostics.DefaultLogFileMaxSizeMB, "size in MB at which the log file read by infisical gateway diagnostics rotates; one rotated file is kept, and 0 turns the file off")
 	gatewayStartCmd.Flags().String("bind", "", "local host:port to bind for a direct gateway (defaults to all interfaces on the configured direct port)")
 
 	// Systemd install command flags
