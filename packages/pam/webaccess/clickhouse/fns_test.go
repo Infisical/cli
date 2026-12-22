@@ -3,8 +3,10 @@ package clickhouse
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Infisical/infisical-merge/packages/pam/webaccess"
 	"github.com/stretchr/testify/assert"
@@ -311,6 +313,110 @@ func TestParseServerErrorMatchesTheClientRegex(t *testing.T) {
 		assert.Equal(t, *tc.want, parsed{got.message, got.code, got.errType}, tc.body)
 		assert.Equal(t, tc.want.errType+" (code "+tc.want.code+")", got.detail())
 	}
+}
+
+func TestParseServerErrorMatchesBacktracking(t *testing.T) {
+	tokens := []string{"Code: 1. ", "Error: 42 ", "Code: ", "Code: x", "7", "DB::Exception: ", "Exception: ", "Exception:", "msg ", "(", ")", "(B)", "(ABC)", "(A_1)", "(SOME_ERROR)", " ZZZ", "AB", "x", "\n", "(version 1.2)"}
+	random := rand.New(rand.NewSource(1))
+	noise := func(b *strings.Builder) {
+		for range random.Intn(5) {
+			b.WriteString(tokens[random.Intn(len(tokens))])
+		}
+	}
+	for i := range 40000 {
+		var b strings.Builder
+		noise(&b)
+		if i%2 == 0 {
+			// Shaped like an error, so most of these match somewhere
+			b.WriteString(tokens[random.Intn(2)])
+			noise(&b)
+			b.WriteString("Exception: ")
+			noise(&b)
+			b.WriteString(tokens[11+random.Intn(4)])
+			noise(&b)
+		}
+		body := b.String()
+		assert.Equal(t, parseServerErrorByBacktracking(body), parseServerError(body), "%q", body)
+	}
+}
+
+func TestParseServerErrorIsLinear(t *testing.T) {
+	body := strings.Repeat("Code: 1 Exception: (", maxErrorBodyBytes/20)
+	start := time.Now()
+	got := parseServerError(body)
+	assert.False(t, got.parsed)
+	assert.Less(t, time.Since(start), 5*time.Second)
+
+	body = strings.Repeat("Code: 1 Exception: ", maxErrorBodyBytes/19) + "(SOME_ERROR)"
+	got = parseServerError(body)
+	assert.Equal(t, "1", got.code)
+	assert.Equal(t, "SOME_ERROR", got.errType)
+}
+
+// parseServerErrorByBacktracking is the regular expression run step by step, as a reference for parseServerError.
+func parseServerErrorByBacktracking(body string) *serverError {
+	lastUpperRun := -1
+	for r := len(body) - 3; r >= 0; r-- {
+		if isUpper(body[r]) && isUpper(body[r+1]) && isUpper(body[r+2]) {
+			lastUpperRun = r
+			break
+		}
+	}
+
+	typeAt := func(p int) (string, bool) {
+		if lastUpperRun < p+1 {
+			return "", false
+		}
+		q := p
+		for q < len(body) && isTypeChar(body[q]) {
+			q++
+		}
+		if q == p || q >= len(body) || body[q] != ')' {
+			return "", false
+		}
+		return body[p:q], true
+	}
+
+	const exception = "Exception: "
+	for i := 0; i < len(body); i++ {
+		var after int
+		switch {
+		case strings.HasPrefix(body[i:], "Code: "):
+			after = i + len("Code: ")
+		case strings.HasPrefix(body[i:], "Error: "):
+			after = i + len("Error: ")
+		default:
+			continue
+		}
+		digitsEnd := after
+		for digitsEnd < len(body) && isDigit(body[digitsEnd]) {
+			digitsEnd++
+		}
+		if digitsEnd == after {
+			continue
+		}
+		code := body[after:digitsEnd]
+
+		// Both quantifiers are greedy, so the last "Exception: " and then the last "(TYPE)" that fit win
+		for searchEnd := len(body); searchEnd > digitsEnd; {
+			e := strings.LastIndex(body[digitsEnd:searchEnd], exception)
+			if e == -1 {
+				break
+			}
+			e += digitsEnd
+			messageStart := e + len(exception)
+			for k := len(body) - 1; k >= messageStart+1; k-- {
+				if body[k] != '(' {
+					continue
+				}
+				if errType, ok := typeAt(k + 1); ok {
+					return &serverError{message: body[messageStart:k], code: code, errType: errType, parsed: true}
+				}
+			}
+			searchEnd = e + len(exception) - 1
+		}
+	}
+	return &serverError{message: body}
 }
 
 func TestFormatParam(t *testing.T) {

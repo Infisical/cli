@@ -69,6 +69,10 @@ func isTypeChar(c byte) bool {
 // parseServerError reads an error body the way the platform's ClickHouse client did, with the regular expression
 // /(Code|Error): (?<code>\d+).*Exception: (?<message>.+)\((?<type>(?=.+[A-Z]{3})[A-Z0-9_]+?)\)/s, whose lookahead
 // RE2 cannot express. A body it does not match becomes the message whole.
+//
+// Backtracking would try every "Exception: " after every code against every "(", which takes seconds on a body that
+// repeats them. Where the "(TYPE)" can sit depends on neither, so it is found once: the greedy message ends at the last
+// one, the greedy ".*" takes the last "Exception: " before it, and the first code is the only one that can reach that.
 func parseServerError(body string) *serverError {
 	lastUpperRun := -1
 	for r := len(body) - 3; r >= 0; r-- {
@@ -92,8 +96,27 @@ func parseServerError(body string) *serverError {
 		return body[p:q], true
 	}
 
+	typeOpen, errType := -1, ""
+	for k := len(body) - 1; k >= 1; k-- {
+		if body[k] != '(' {
+			continue
+		}
+		if t, ok := typeAt(k + 1); ok {
+			typeOpen, errType = k, t
+			break
+		}
+	}
+	if typeOpen == -1 {
+		return &serverError{message: body}
+	}
+
 	const exception = "Exception: "
-	for i := 0; i < len(body); i++ {
+	exceptionAt := strings.LastIndex(body[:typeOpen-1], exception)
+	if exceptionAt == -1 {
+		return &serverError{message: body}
+	}
+
+	for i := 0; i < exceptionAt; i++ {
 		var after int
 		switch {
 		case strings.HasPrefix(body[i:], "Code: "):
@@ -110,26 +133,10 @@ func parseServerError(body string) *serverError {
 		if digitsEnd == after {
 			continue
 		}
-		code := body[after:digitsEnd]
-
-		// Both quantifiers are greedy, so the last "Exception: " and then the last "(TYPE)" that fit win
-		for searchEnd := len(body); searchEnd > digitsEnd; {
-			e := strings.LastIndex(body[digitsEnd:searchEnd], exception)
-			if e == -1 {
-				break
-			}
-			e += digitsEnd
-			messageStart := e + len(exception)
-			for k := len(body) - 1; k >= messageStart+1; k-- {
-				if body[k] != '(' {
-					continue
-				}
-				if errType, ok := typeAt(k + 1); ok {
-					return &serverError{message: body[messageStart:k], code: code, errType: errType, parsed: true}
-				}
-			}
-			searchEnd = e + len(exception) - 1
+		if digitsEnd > exceptionAt {
+			break
 		}
+		return &serverError{message: body[exceptionAt+len(exception) : typeOpen], code: body[after:digitsEnd], errType: errType, parsed: true}
 	}
 	return &serverError{message: body}
 }
