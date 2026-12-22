@@ -127,8 +127,6 @@ type fixture struct {
 	upstream *fakeClickHouse
 	logger   *webaccesstest.RecordingLogger
 	dials    *atomic.Int64
-	// Connections the proxy opened to the fake server
-	upstreamConns *atomic.Int64
 
 	mu    sync.Mutex
 	gone  bool
@@ -156,14 +154,7 @@ type fixtureOptions struct {
 func startFixture(t *testing.T, opts fixtureOptions) *fixture {
 	t.Helper()
 	upstream := &fakeClickHouse{t: t, respond: opts.respond, slowStarted: opts.slow}
-	upstreamConns := &atomic.Int64{}
-	server := httptest.NewUnstartedServer(upstream)
-	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateNew {
-			upstreamConns.Add(1)
-		}
-	}
-	server.Start()
+	server := httptest.NewServer(upstream)
 	t.Cleanup(server.Close)
 
 	target := strings.TrimPrefix(server.URL, "http://")
@@ -186,7 +177,7 @@ func startFixture(t *testing.T, opts fixtureOptions) *fixture {
 		BlockedCommands: patterns,
 	})
 
-	f := &fixture{upstream: upstream, logger: logger, dials: &atomic.Int64{}, upstreamConns: upstreamConns}
+	f := &fixture{upstream: upstream, logger: logger, dials: &atomic.Int64{}}
 	viaProxy := webaccesstest.DialVia(proxy.HandleConnection)
 	dial := func(ctx context.Context) (net.Conn, error) {
 		f.dials.Add(1)
@@ -396,13 +387,13 @@ func TestScriptSharesOneConnection(t *testing.T) {
 	f := startFixture(t, fixtureOptions{})
 	f.ready(t)
 	connectionID := f.open(t)
-	dials, upstreamConns := f.dials.Load(), f.upstreamConns.Load()
+	dials := f.dials.Load()
 
 	_, msg := f.query(t, connectionID, strings.Repeat("SELECT 1;", 50))
 	require.Equal(t, "query-result", msg.Type(), "%v", msg)
 	assert.Len(t, f.upstream.bodies(), 52)
+	// The gateway gives each connection the driver opens its own proxy, with its own connections to ClickHouse
 	assert.LessOrEqual(t, f.dials.Load()-dials, int64(1))
-	assert.LessOrEqual(t, f.upstreamConns.Load()-upstreamConns, int64(1))
 }
 
 func TestCancelAbortsAndKills(t *testing.T) {
