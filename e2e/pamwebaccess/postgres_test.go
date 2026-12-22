@@ -516,13 +516,14 @@ func TestPostgresWebAccess(t *testing.T) {
 		require.NoError(t, err)
 		setup := startPostgresSession(t, target, "postgres", "")
 		setupConn, _ := setup.open(t)
+		password := uuid.NewString()
 		setup.mustQuery(t, setupConn, `CREATE SCHEMA ai_listed;
 			CREATE TABLE ai_listed.people (id int PRIMARY KEY, ssn text);
-			CREATE ROLE ai_listed_reader LOGIN PASSWORD 'ai-listed-reader-pass';
+			CREATE ROLE ai_listed_reader LOGIN PASSWORD '`+password+`';
 			GRANT USAGE ON SCHEMA ai_listed TO ai_listed_reader;
 			GRANT SELECT ON ALL TABLES IN SCHEMA ai_listed TO ai_listed_reader`)
 
-		reader := pgTarget{addr: target.addr, username: "ai_listed_reader", password: "ai-listed-reader-pass", database: target.database}
+		reader := pgTarget{addr: target.addr, username: "ai_listed_reader", password: password, database: target.database}
 		s := startPostgresSession(t, reader, "postgres", "", func(c *handlers.PostgresProxyConfig) { c.ColumnRules = rules })
 		require.Contains(t, listTables(t, s.Harness, "ai_listed", 10_000), tableRef("ai_listed", "people"))
 		require.Equal(t, []any{
