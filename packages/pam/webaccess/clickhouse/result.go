@@ -11,6 +11,10 @@ import (
 
 const maxRows = webaccess.MaxRows
 
+// A body is capped at MaxResultBytes as read, but JSON such as [{},{}] takes over thirty times its size once parsed,
+// so the parse is capped too, low enough that a few tabs at the cap fit in the shared worker together
+const maxParsedResultBytes = 4 * webaccess.MaxResultBytes
+
 var errUndisplayableFormat = errors.New("This statement returned a format the explorer can't display as a grid. Remove the FORMAT clause, or use the CLI to read the output as it is.")
 
 func resultTooLargeError(maxBytes int) error {
@@ -137,7 +141,10 @@ func parseStatementBody(body string, summary any) (*statementResult, error) {
 		return &statementResult{rows: []*webaccess.Row{}, fields: []webaccess.Field{}, rowCount: writtenRows(summary)}, nil
 	}
 
-	parsed, err := parseJS(body)
+	parsed, err := parseJSWithin(body, maxParsedResultBytes)
+	if errors.Is(err, errJSONTooLarge) {
+		return nil, resultTooLargeError(webaccess.MaxResultBytes)
+	}
 	if err != nil {
 		return nil, errUndisplayableFormat
 	}

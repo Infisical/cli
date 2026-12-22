@@ -232,6 +232,23 @@ func TestParseRejectsWhatJSONParseRejects(t *testing.T) {
 	}
 }
 
+func TestResultParseIsBounded(t *testing.T) {
+	maps := `{"meta":[{"name":"m","type":"Array(Map(String, String))"}],"data":[[[` + strings.Repeat("{},", 1<<20) + `{}]]]}`
+	_, err := parseStatementBody(maps, nil)
+	assert.EqualError(t, err, resultTooLargeError(webaccess.MaxResultBytes).Error())
+
+	text := `{"meta":[{"name":"s","type":"String"}],"data":[["` + strings.Repeat("x", webaccess.MaxResultBytes-100) + `"]]}`
+	result, err := parseStatementBody(text, nil)
+	require.NoError(t, err)
+	assert.Len(t, result.rows, 1)
+
+	row := "[" + strings.Repeat(`{"key":"value"},`, 49) + `{"key":"value"}]`
+	wide := `{"meta":[],"data":[` + strings.Repeat(row+",", webaccess.MaxRows-1) + row + `]}`
+	result, err = parseStatementBody(wide, nil)
+	require.NoError(t, err)
+	assert.Len(t, result.rows, webaccess.MaxRows)
+}
+
 func TestParseDepthIsBounded(t *testing.T) {
 	_, err := parseJS(strings.Repeat("[", maxJSONDepth+1) + strings.Repeat("]", maxJSONDepth+1))
 	assert.Error(t, err)

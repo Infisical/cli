@@ -24,11 +24,14 @@ func newJSObject() *jsObject {
 	return &jsObject{values: map[string]any{}}
 }
 
-func (o *jsObject) set(key string, value any) {
-	if _, exists := o.values[key]; !exists {
+// set reports whether key is new to the object.
+func (o *jsObject) set(key string, value any) bool {
+	_, exists := o.values[key]
+	if !exists {
 		o.keys = append(o.keys, key)
 	}
 	o.values[key] = value
+	return !exists
 }
 
 // orderedKeys puts array index keys first in ascending order, then the rest in insertion order.
@@ -73,20 +76,43 @@ func arrayIndex(key string) (uint64, bool) {
 	return value, true
 }
 
-var errJSONSyntax = errors.New("invalid JSON")
+var (
+	errJSONSyntax   = errors.New("invalid JSON")
+	errJSONTooLarge = errors.New("JSON too large once parsed")
+)
 
 const maxJSONDepth = 10000
+
+// About what the Go runtime allocates for each parsed value, measured, so a parse can be held to a budget. A string
+// value's bytes count even when it shares the text.
+const (
+	parsedSlotBytes       = 16
+	parsedBoxBytes        = 8
+	parsedStringBytes     = 16
+	parsedArrayBytes      = 24
+	parsedObjectBytes     = 80
+	parsedKeyBytes        = 48
+	parsedKeysPerMapGroup = 7
+	parsedMapGroupBytes   = 264
+)
 
 type jsonParser struct {
 	s     string
 	pos   int
 	depth int
+	held  int
+	limit int
 }
 
 // parseJS parses text as JSON.parse does. Numbers become float64, with -0 and out of range values already in the
 // form JSON.stringify writes them (0 and null).
 func parseJS(text string) (any, error) {
-	p := &jsonParser{s: text}
+	return parseJSWithin(text, math.MaxInt)
+}
+
+// parseJSWithin is parseJS that stops with errJSONTooLarge once the parsed values would hold more than limit bytes.
+func parseJSWithin(text string, limit int) (any, error) {
+	p := &jsonParser{s: text, limit: limit}
 	p.skipSpace()
 	value, err := p.value()
 	if err != nil {
@@ -120,7 +146,11 @@ func (p *jsonParser) value() (any, error) {
 	case c == '[':
 		return p.array()
 	case c == '"':
-		return p.str()
+		s, err := p.str()
+		if err != nil {
+			return nil, err
+		}
+		return s, p.hold(parsedSlotBytes + parsedStringBytes + len(s))
 	case c == 't':
 		return p.literal("true", true)
 	case c == 'f':
@@ -139,7 +169,15 @@ func (p *jsonParser) literal(word string, value any) (any, error) {
 		return nil, errJSONSyntax
 	}
 	p.pos += len(word)
-	return value, nil
+	return value, p.hold(parsedSlotBytes)
+}
+
+func (p *jsonParser) hold(bytes int) error {
+	p.held += bytes
+	if p.held > p.limit {
+		return errJSONTooLarge
+	}
+	return nil
 }
 
 func (p *jsonParser) enter() error {
@@ -155,6 +193,9 @@ func (p *jsonParser) object() (any, error) {
 		return nil, err
 	}
 	defer func() { p.depth-- }()
+	if err := p.hold(parsedSlotBytes + parsedObjectBytes); err != nil {
+		return nil, err
+	}
 	p.pos++
 	obj := newJSObject()
 	p.skipSpace()
@@ -181,7 +222,15 @@ func (p *jsonParser) object() (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		obj.set(key, value)
+		if obj.set(key, value) {
+			added := parsedKeyBytes
+			if len(obj.keys)%parsedKeysPerMapGroup == 1 {
+				added += parsedMapGroupBytes
+			}
+			if err := p.hold(added); err != nil {
+				return nil, err
+			}
+		}
 		p.skipSpace()
 		if p.pos >= len(p.s) {
 			return nil, errJSONSyntax
@@ -203,6 +252,9 @@ func (p *jsonParser) array() (any, error) {
 		return nil, err
 	}
 	defer func() { p.depth-- }()
+	if err := p.hold(parsedSlotBytes + parsedArrayBytes); err != nil {
+		return nil, err
+	}
 	p.pos++
 	out := []any{}
 	p.skipSpace()
@@ -277,7 +329,7 @@ func (p *jsonParser) number() (any, error) {
 			return nil, errJSONSyntax
 		}
 	}
-	return jsNumber(p.s[start:p.pos]), nil
+	return jsNumber(p.s[start:p.pos]), p.hold(parsedSlotBytes + parsedBoxBytes)
 }
 
 // jsNumber converts a JSON number as JSON.parse does, then into what JSON.stringify would write for it.

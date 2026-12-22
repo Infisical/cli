@@ -111,6 +111,8 @@ func (f *fakeClickHouse) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, `{"meta":[{"name":"y","type":"String"},{"name":"y","type":"String"}],"data":[["two","dup"]],"rows":1}`)
 	case body == "HUGE":
 		writeJSON(w, `{"meta":[{"name":"s","type":"String"}],"data":[["`+strings.Repeat("x", webaccess.MaxResultBytes)+`"]]}`)
+	case body == "MAPS":
+		writeJSON(w, `{"meta":[{"name":"m","type":"Array(Map(String, String))"}],"data":[[[`+strings.Repeat("{},", 1<<20)+`{}]]]}`)
 	case strings.HasPrefix(body, "--") && !strings.Contains(body, "\n"):
 		w.WriteHeader(http.StatusOK)
 	case body == "TABSEPARATED":
@@ -343,6 +345,10 @@ func TestFormatClauseAndOversizedResults(t *testing.T) {
 	assert.NotContains(t, msg, "detail")
 
 	_, msg = f.query(t, connectionID, "HUGE")
+	require.Equal(t, "error", msg.Type())
+	assert.Equal(t, resultTooLargeError(webaccess.MaxResultBytes).Error(), msg.String("error"))
+
+	_, msg = f.query(t, connectionID, "MAPS")
 	require.Equal(t, "error", msg.Type())
 	assert.Equal(t, resultTooLargeError(webaccess.MaxResultBytes).Error(), msg.String("error"))
 }
