@@ -139,3 +139,20 @@ func TestRelayWritesRepliesAndPushesWhole(t *testing.T) {
 		require.ElementsMatch(t, []string{"+PONG\r\n", push}, got)
 	}
 }
+
+// A RESP2 pubsub message is an array that starts with "message", and so is a list that holds that word first
+func TestRelayTellsPubSubMessagesFromReplies(t *testing.T) {
+	e := startRelay(t)
+	lrange := "*4\r\n$6\r\nLRANGE\r\n$1\r\nk\r\n$1\r\n0\r\n$2\r\n-1\r\n"
+	list := "*2\r\n$7\r\nmessage\r\n$5\r\nhello\r\n"
+	e.command(t, lrange, list)
+	e.command(t, "*1\r\n$4\r\nPING\r\n", "+PONG\r\n")
+
+	e.command(t, "*2\r\n$9\r\nSUBSCRIBE\r\n$4\r\nnews\r\n", "*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n")
+	message := "*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n"
+	send(t, e.server, message)
+	expect(t, e.client, message)
+	e.command(t, "*2\r\n$11\r\nUNSUBSCRIBE\r\n$4\r\nnews\r\n", "*3\r\n$11\r\nunsubscribe\r\n$4\r\nnews\r\n:0\r\n")
+
+	e.command(t, lrange, list)
+}

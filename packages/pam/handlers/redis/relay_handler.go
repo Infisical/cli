@@ -54,6 +54,8 @@ func (h *RelayHandler) Handle(ctx context.Context) error {
 	defer cancel()
 
 	monitorMode := atomic.Bool{}
+	// A RESP2 connection only gets pubsub messages, which are plain arrays, while it is subscribed
+	subscribed := atomic.Bool{}
 	serverReplyCh := make(chan serverReply, 1)
 
 	go func(ch chan<- serverReply) {
@@ -93,21 +95,20 @@ func (h *RelayHandler) Handle(ctx context.Context) error {
 					h.writeLogEntry(LogTypeMonitor, nil, v)
 					continue
 				}
-			} else if (v.Type == resp3.TypeArray && len(v.Elems) > 0 && strings.ToLower(v.Elems[0].Str) == "message") ||
-				(v.Type == resp3.TypePush) {
+			} else if isPubSubConfirmation(v) {
 				// pubsub in resp2/resp3 mode will send a push as the confirmation instead of return anything,
 				// we need to treat that as a cmd reply otherwise the main loop will wait forever for the
-				// server reply to forward
-				if !isPubSubConfirmation(v) {
-					err = h.clientToSelfConn.WriteValue(v, true)
-					if err != nil {
-						log.Error().Err(err).Msg("Error forwarding push messages to the client")
-						ch <- serverReply{nil, err}
-						return
-					}
-					h.writeLogEntry(LogTypePush, nil, v)
-					continue
+				// server reply to forward. Its count says whether the connection is still subscribed.
+				subscribed.Store(len(v.Elems) > 2 && v.Elems[2].Type == resp3.TypeNumber && v.Elems[2].Integer > 0)
+			} else if v.Type == resp3.TypePush || (subscribed.Load() && isPubSubMessage(v)) {
+				err = h.clientToSelfConn.WriteValue(v, true)
+				if err != nil {
+					log.Error().Err(err).Msg("Error forwarding push messages to the client")
+					ch <- serverReply{nil, err}
+					return
 				}
+				h.writeLogEntry(LogTypePush, nil, v)
+				continue
 			}
 			select {
 			case ch <- serverReply{v, nil}:
@@ -190,6 +191,7 @@ func (h *RelayHandler) Handle(ctx context.Context) error {
 				if cmdStr == "reset" && reply.value.Str == "OK" {
 					// the connection is reset, and we have exited monitor mode as well
 					monitorMode.Store(false)
+					subscribed.Store(false)
 					// TODO: with reset cmd, should we send out AUTH again automatically to the server?
 				}
 			}
@@ -239,6 +241,17 @@ func valueToJson(value interface{}) (string, error) {
 		return "", err
 	}
 	return string(data), nil
+}
+
+func isPubSubMessage(value *resp3.Value) bool {
+	if value.Type != resp3.TypeArray || len(value.Elems) < 1 {
+		return false
+	}
+	switch strings.ToLower(value.Elems[0].Str) {
+	case "message", "pmessage", "smessage":
+		return true
+	}
+	return false
 }
 
 func isPubSubConfirmation(value *resp3.Value) bool {
