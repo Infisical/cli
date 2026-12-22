@@ -29,6 +29,19 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # For the test that runs a browser session through the gateway's own resource proxy
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
 
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -45,9 +58,11 @@ jobs:
       - name: Race-check the PAM gateway packages
         run: go test -race -count=1 ./packages/gateway-v2/... ./packages/pam/...
       - name: Test the PAM web access worker's sandbox
+        env:
+          PAM_WEB_ACCESS_TEST_POSTGRES: 127.0.0.1:5432
         run: |
           go build -o "$RUNNER_TEMP/infisical" .
-          INFISICAL_CLI_EXECUTABLE="$RUNNER_TEMP/infisical" go test -count=1 -v -run 'Sandbox|SnowflakeWebAccess' ./packages/pam/webaccess/worker/ ./packages/pam/handlers/snowflake/
+          INFISICAL_CLI_EXECUTABLE="$RUNNER_TEMP/infisical" go test -count=1 -v -run 'Sandbox|SnowflakeWebAccess|ServeWebAccessThroughTheResourceProxy' ./packages/pam/webaccess/worker/ ./packages/pam/handlers/snowflake/ ./packages/pam/
       - name: Race-check telemetry
         run: |
           go test -race -count=1 ./packages/telemetry/
