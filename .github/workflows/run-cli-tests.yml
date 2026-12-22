@@ -43,7 +43,7 @@ jobs:
           go test -race -count=1 ./packages/agentvault/ ./packages/api/
           go test -race -count=1 -run 'AgentVault|ValidateProxyAddr|TrimProxyScheme|NonBlankDrops|OnlyThePinnedCertificate' ./packages/cmd/
       - name: Race-check the PAM gateway packages
-        run: go test -race -count=1 ./packages/gateway-v2/... ./packages/pam/handlers/clickhouse/ ./packages/pam/webaccess/...
+        run: go test -race -count=1 ./packages/gateway-v2/... ./packages/pam/...
       - name: Test the PAM web access worker's sandbox
         run: |
           go build -o "$RUNNER_TEMP/infisical" .
