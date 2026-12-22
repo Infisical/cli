@@ -130,37 +130,58 @@ func tokenizeRedisInput(input string) []string {
 	return tokens
 }
 
-// formatRedisReply prints a reply the way redis-cli does.
-func formatRedisReply(reply any, indent int) string {
-	prefix := strings.Repeat(" ", indent)
+// formatRedisReply prints a reply the way redis-cli does, and stops once it has written more than limit bytes:
+// each line of a nested reply repeats the indent of every level above it, so a deeply nested reply can print to
+// many times its size.
+func formatRedisReply(reply any, limit int) string {
+	f := replyFormatter{limit: limit}
+	f.write(reply, 0)
+	return f.b.String()
+}
 
+type replyFormatter struct {
+	b     strings.Builder
+	limit int
+}
+
+// write prints reply with the lines after its first indented by indent; the caller has written the first line's.
+func (f *replyFormatter) write(reply any, indent int) {
 	switch v := reply.(type) {
 	case nil:
-		return prefix + "(nil)"
+		f.b.WriteString("(nil)")
 	case float64:
-		return prefix + "(integer) " + jsNumberString(v)
+		f.b.WriteString("(integer) " + jsNumberString(v))
 	case int:
-		return prefix + "(integer) " + strconv.Itoa(v)
+		f.b.WriteString("(integer) " + strconv.Itoa(v))
 	case int64:
-		return prefix + "(integer) " + strconv.FormatInt(v, 10)
+		f.b.WriteString("(integer) " + strconv.FormatInt(v, 10))
 	case string:
-		return prefix + `"` + escapeRedisString(v) + `"`
+		f.b.WriteString(`"` + escapeRedisString(v) + `"`)
 	case []byte:
-		return prefix + `"` + escapeRedisString(decodeUTF8(v)) + `"`
+		f.b.WriteString(`"` + escapeRedisString(decodeUTF8(v)) + `"`)
 	case replyError:
-		return prefix + "(error) " + escapeTerminalControlBytes(v.message)
+		f.b.WriteString("(error) " + escapeTerminalControlBytes(v.message))
 	case []any:
 		if len(v) == 0 {
-			return prefix + "(empty array)"
+			f.b.WriteString("(empty array)")
+			return
 		}
-		lines := make([]string, len(v))
 		for i, item := range v {
-			lines[i] = prefix + strconv.Itoa(i+1) + ") " + strings.TrimLeft(formatRedisReply(item, indent+3), " ")
+			if f.b.Len() > f.limit {
+				return
+			}
+			if i > 0 {
+				f.b.WriteByte('\n')
+				for range indent {
+					f.b.WriteByte(' ')
+				}
+			}
+			f.b.WriteString(strconv.Itoa(i+1) + ") ")
+			f.write(item, indent+3)
 		}
-		return strings.Join(lines, "\n")
+	default:
+		f.b.WriteString(`"` + fmt.Sprint(reply) + `"`)
 	}
-
-	return prefix + `"` + fmt.Sprint(reply) + `"`
 }
 
 // jsNumberString prints a float the way JavaScript's String(number) does for the integers a reply can hold.

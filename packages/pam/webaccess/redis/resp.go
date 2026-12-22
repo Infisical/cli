@@ -23,6 +23,14 @@ var (
 // A reply's nesting is bounded so a hostile server cannot exhaust the stack while it is parsed or printed.
 const maxReplyDepth = 1000
 
+// Only the first maxKeptElements elements of a reply are kept, and the rest read and dropped. Every element after
+// the first prints at least three characters, so those kept always print past what the browser is shown, and
+// keeping every element of a reply made of tiny ones would take many times the reply's size.
+const maxKeptElements = maxReplyBytes
+
+// droppedReply stands in for an element past maxKeptElements.
+type droppedReply struct{}
+
 // replyBudget caps the bytes read from the server for one command. It counts everything received after the
 // command was sent, the way the platform counted socket chunks, and drops the connection once it runs out, so
 // a reply is never held in full however large the server makes it.
@@ -77,6 +85,8 @@ func (br *budgetReader) Read(p []byte) (int, error) {
 type respReader struct {
 	r      *bufio.Reader
 	budget *replyBudget
+	// The elements of the reply being read so far
+	elements int
 }
 
 func newRESPReader(r io.Reader, budget *replyBudget) *respReader {
@@ -131,6 +141,20 @@ func (rr *respReader) readReply(depth int) (any, error) {
 	if depth > maxReplyDepth {
 		return nil, fmt.Errorf("%w: reply nested too deeply", errProtocol)
 	}
+	if depth == 0 {
+		rr.elements = 0
+	}
+	rr.elements++
+	keep := rr.elements <= maxKeptElements
+	reply, err := rr.readElement(depth, keep)
+	if err != nil || keep {
+		return reply, err
+	}
+	return droppedReply{}, nil
+}
+
+// readElement reads the element readReply is at, allocating for it only if it is kept.
+func (rr *respReader) readElement(depth int, keep bool) (any, error) {
 	line, err := rr.readLine()
 	if err != nil {
 		return nil, err
@@ -160,6 +184,12 @@ func (rr *respReader) readReply(depth int) (any, error) {
 			rr.budget.exceeded.Store(true)
 			return nil, errReplyTooLarge
 		}
+		if !keep {
+			if _, err := rr.r.Discard(int(length)); err != nil {
+				return nil, err
+			}
+			return nil, rr.readCRLF()
+		}
 		buf := make([]byte, length+2)
 		if _, err := io.ReadFull(rr.r, buf); err != nil {
 			return nil, err
@@ -181,17 +211,37 @@ func (rr *respReader) readReply(depth int) (any, error) {
 			rr.budget.exceeded.Store(true)
 			return nil, errReplyTooLarge
 		}
-		elems := make([]any, 0, min(count, 1024))
+		var elems []any
+		if keep {
+			elems = make([]any, 0, min(count, 1024))
+		}
 		for i := int64(0); i < count; i++ {
 			elem, err := rr.readReply(depth + 1)
 			if err != nil {
 				return nil, err
 			}
-			elems = append(elems, elem)
+			if _, dropped := elem.(droppedReply); !dropped {
+				elems = append(elems, elem)
+			}
 		}
 		return elems, nil
 	}
 	return nil, fmt.Errorf("%w: got %q as reply type byte", errProtocol, line[0])
+}
+
+func (rr *respReader) readCRLF() error {
+	cr, err := rr.r.ReadByte()
+	if err != nil {
+		return err
+	}
+	lf, err := rr.r.ReadByte()
+	if err != nil {
+		return err
+	}
+	if cr != '\r' || lf != '\n' {
+		return fmt.Errorf("%w: bulk string not terminated by CRLF", errProtocol)
+	}
+	return nil
 }
 
 func writeCommand(w io.Writer, args []string) error {

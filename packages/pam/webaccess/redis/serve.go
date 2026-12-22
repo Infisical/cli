@@ -275,7 +275,8 @@ func executeCommand(ctx context.Context, conn *redisConn, input string) (string,
 		return fmt.Sprintf("(error) %s\n", escapeTerminalControlBytes(replyErr.message)), stepContinue
 	}
 
-	formatted := formatRedisReply(reply, 0)
+	// A UTF-16 unit takes at most three bytes of UTF-8, so this holds more units than are shown
+	formatted := formatRedisReply(reply, 3*maxReplyBytes)
 	if truncated, cut := truncateUTF16(formatted, maxReplyBytes); cut {
 		return fmt.Sprintf("%s\n(reply truncated at %dKB)\n", truncated, maxReplyBytes/1024), stepContinue
 	}

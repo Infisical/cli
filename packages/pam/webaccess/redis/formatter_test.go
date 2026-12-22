@@ -1,6 +1,9 @@
 package redis
 
 import (
+	"math"
+	"math/rand"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -94,13 +97,13 @@ func TestFormatRedisReply(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, formatRedisReply(tc.reply, 0))
+			assert.Equal(t, tc.want, formatRedisReply(tc.reply, math.MaxInt))
 		})
 	}
 }
 
 func TestFormatRedisReplyNestedArrays(t *testing.T) {
-	result := formatRedisReply([]any{[]any{"a", "b"}, []any{"c"}}, 0)
+	result := formatRedisReply([]any{[]any{"a", "b"}, []any{"c"}}, math.MaxInt)
 	assert.Contains(t, result, `1) 1) "a"`)
 	assert.Contains(t, result, `   2) "b"`)
 	assert.Contains(t, result, `2) 1) "c"`)
@@ -108,7 +111,7 @@ func TestFormatRedisReplyNestedArrays(t *testing.T) {
 }
 
 func TestFormatRedisReplyDeeplyNested(t *testing.T) {
-	result := formatRedisReply([]any{[]any{"id", []any{"f", "v"}}}, 0)
+	result := formatRedisReply([]any{[]any{"id", []any{"f", "v"}}}, math.MaxInt)
 	assert.Equal(t, "1) 1) \"id\"\n   2) 1) \"f\"\n      2) \"v\"", result)
 }
 
@@ -117,7 +120,7 @@ func TestFormatRedisReplyIndentDoesNotFollowWideIndexes(t *testing.T) {
 	for i := range items {
 		items[i] = []any{"a", "b"}
 	}
-	lines := strings.Split(formatRedisReply(items, 0), "\n")
+	lines := strings.Split(formatRedisReply(items, math.MaxInt), "\n")
 	assert.Equal(t, `10) 1) "a"`, lines[18])
 	assert.Equal(t, `   2) "b"`, lines[19])
 }
@@ -127,7 +130,7 @@ func TestRoundTrip(t *testing.T) {
 		tokens := tokenizeRedisInput(`SET k "a\nb"`)
 		require.Len(t, tokens, 3)
 		assert.Equal(t, "a\nb", tokens[2])
-		assert.Equal(t, "\"a\nb\"", formatRedisReply(tokens[2], 0))
+		assert.Equal(t, "\"a\nb\"", formatRedisReply(tokens[2], math.MaxInt))
 	})
 
 	t.Run("translates \\t and \\xHH on input", func(t *testing.T) {
@@ -174,4 +177,73 @@ func TestJSTrim(t *testing.T) {
 	assert.Equal(t, "PING", jsTrim(" \t\n\r\v\f\u00a0\ufeff\u2003PING\u3000\u2028 "))
 	// NEL is whitespace to Go but not to JavaScript
 	assert.Equal(t, "\u0085PING", jsTrim("\u0085PING"))
+}
+
+// printedInFull is how a reply printed before formatRedisReply took a limit: every line of every level built,
+// then joined.
+func printedInFull(reply any, indent int) string {
+	items, ok := reply.([]any)
+	if !ok || len(items) == 0 {
+		return strings.Repeat(" ", indent) + formatRedisReply(reply, math.MaxInt)
+	}
+	lines := make([]string, len(items))
+	for i, item := range items {
+		lines[i] = strings.Repeat(" ", indent) + strconv.Itoa(i+1) + ") " + strings.TrimLeft(printedInFull(item, indent+3), " ")
+	}
+	return strings.Join(lines, "\n")
+}
+
+func randomReply(r *rand.Rand, depth int) any {
+	if depth > 0 && r.Intn(3) == 0 {
+		items := make([]any, r.Intn(12))
+		for i := range items {
+			items[i] = randomReply(r, depth-1)
+		}
+		return items
+	}
+	switch r.Intn(5) {
+	case 0:
+		return nil
+	case 1:
+		return float64(r.Intn(100000))
+	case 2:
+		return replyError{message: "ERR wrong"}
+	default:
+		words := []string{"a", "héllo", "日本", "😀", "\x01", `"`, "\n"}
+		var b strings.Builder
+		for range r.Intn(8) {
+			b.WriteString(words[r.Intn(len(words))])
+		}
+		return []byte(b.String())
+	}
+}
+
+func TestFormatRedisReplyStopsPastItsLimit(t *testing.T) {
+	t.Run("what the browser is shown doesn't change", func(t *testing.T) {
+		r := rand.New(rand.NewSource(1))
+		for range 2000 {
+			reply := randomReply(r, 6)
+			full := printedInFull(reply, 0)
+			for _, shown := range []int{1, 7, 40, 300} {
+				want, wantCut := truncateUTF16(full, shown)
+				got, gotCut := truncateUTF16(formatRedisReply(reply, 3*shown), shown)
+				require.Equal(t, want, got)
+				require.Equal(t, wantCut, gotCut)
+			}
+		}
+	})
+
+	t.Run("a deeply nested reply prints only what can be shown", func(t *testing.T) {
+		leaves := make([]any, 1_000_000)
+		for i := range leaves {
+			leaves[i] = float64(1)
+		}
+		var reply any = leaves
+		for range 600 {
+			reply = []any{reply}
+		}
+		formatted := formatRedisReply(reply, 3*maxReplyBytes)
+		require.Less(t, len(formatted), 4*maxReplyBytes)
+		require.True(t, strings.HasPrefix(formatted, strings.Repeat("1) ", 601)+"(integer) 1\n"+strings.Repeat(" ", 1800)+"2) (integer) 1"))
+	})
 }
