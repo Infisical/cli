@@ -173,7 +173,9 @@ var gatewayStartCmd = &cobra.Command{
 				log.Warn().Msgf("Ignoring %s=%q: it must be a whole number of MB, 0 or more", gatewayv2.DIAGNOSTICS_LOG_MAX_SIZE_ENV_NAME, envValue)
 			}
 		}
-		if logFilePath, err := logBuffer.PersistTo(gatewayName, logFileMaxSize); err != nil {
+		if logFilePath, err := logBuffer.PersistTo(gatewayName, logFileMaxSize); err != nil && logFilePath != "" {
+			log.Warn().Err(err).Msgf("Unable to write %s for infisical gateway diagnostics; the gateway keeps trying", logFilePath)
+		} else if err != nil {
 			log.Warn().Err(err).Msg("Unable to keep a log file for infisical gateway diagnostics; it will only see this gateway's logs while it runs")
 		} else if logFilePath != "" {
 			log.Debug().Msgf("Keeping recent logs for infisical gateway diagnostics in %s", logFilePath)

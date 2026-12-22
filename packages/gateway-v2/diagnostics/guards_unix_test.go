@@ -142,3 +142,22 @@ func TestMakePrivateDirRefusesAPlantedParentInSharedTemp(t *testing.T) {
 		t.Fatalf("parent should be created private, got %v %v", info.Mode(), err)
 	}
 }
+
+func TestMakePrivateDirKeepsAReadableDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "log")
+	oldBase := shortSocketBase
+	shortSocketBase = t.TempDir()
+	t.Cleanup(func() { shortSocketBase = oldBase })
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := makePrivateDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Stat(dir); info.Mode().Perm() != 0o755 {
+		t.Fatalf("a folder log shippers can read should stay readable, mode = %v", info.Mode().Perm())
+	}
+}

@@ -1,6 +1,7 @@
 package diagnostics
 
 import (
+	"net/http"
 	"sync"
 	"time"
 )
@@ -13,6 +14,19 @@ const (
 )
 
 const maxErrorMessageLength = 500
+
+const (
+	HeartbeatInterval = 3 * time.Minute
+	// Two missed heartbeats, plus the time a slow one takes.
+	heartbeatFreshFor = 2*HeartbeatInterval + time.Minute
+)
+
+// StatusCode is 0 when Infisical sent no response.
+type HeartbeatResult struct {
+	StatusCode int       `json:"statusCode"`
+	Message    string    `json:"message,omitempty"`
+	At         time.Time `json:"at"`
+}
 
 type TransportError struct {
 	Kind    FailureKind `json:"kind"`
@@ -61,6 +75,7 @@ type Tracker struct {
 	deployMode DeployMode
 	probeError *TransportError
 	acceptedAt *time.Time
+	heartbeat  *HeartbeatResult
 	transports map[Transport]*TransportState
 }
 
@@ -109,16 +124,30 @@ func (t *Tracker) IsConnected(transport Transport) bool {
 	return ok && s.Connected
 }
 
-func (t *Tracker) RecordInfisicalProbe(message string) {
+func (t *Tracker) RecordHeartbeat(statusCode int, message string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if message == "" {
+	now := time.Now().UTC()
+	message = truncate(Scrub(message))
+	t.heartbeat = &HeartbeatResult{StatusCode: statusCode, Message: message, At: now}
+	switch statusCode {
+	case http.StatusOK:
 		t.probeError = nil
-		now := time.Now().UTC()
 		t.acceptedAt = &now
-		return
+	case http.StatusBadRequest:
+		// A 400 is Infisical failing to connect back to the gateway through its transports.
+		t.probeError = &TransportError{Kind: FailureKindUnknown, Message: message, At: now}
 	}
-	t.probeError = &TransportError{Kind: FailureKindUnknown, Message: truncate(Scrub(message)), At: time.Now().UTC()}
+}
+
+func (t *Tracker) LastHeartbeat() *HeartbeatResult {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.heartbeat == nil {
+		return nil
+	}
+	result := *t.heartbeat
+	return &result
 }
 
 func (t *Tracker) HeartbeatAcceptedAt() *time.Time {

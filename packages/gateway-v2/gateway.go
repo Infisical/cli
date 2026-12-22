@@ -64,7 +64,7 @@ const (
 	ActorTypeUser     ActorType = "user"
 )
 
-const heartbeatInterval = 3 * time.Minute
+const heartbeatInterval = diagnostics.HeartbeatInterval
 
 var errRelayConnectionClosed = errors.New("the relay closed the connection")
 
@@ -563,9 +563,10 @@ func (g *Gateway) sendHeartbeat(ctx context.Context, errCh chan error) error {
 	if err := api.CallGatewayHeartBeatV2(g.httpClient, req); err != nil {
 		g.recordAPIResult(err)
 		var apiErr *api.APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest {
-			// A 400 is Infisical failing to connect back to the gateway through its transports.
-			g.diagnostics.RecordInfisicalProbe(apiErr.ErrorMessage)
+		if errors.As(err, &apiErr) {
+			g.diagnostics.RecordHeartbeat(apiErr.StatusCode, apiErr.ErrorMessage)
+		} else {
+			g.diagnostics.RecordHeartbeat(0, err.Error())
 		}
 		log.Warn().Msgf("Heartbeat failed: %v", err)
 		select {
@@ -576,7 +577,7 @@ func (g *Gateway) sendHeartbeat(ctx context.Context, errCh chan error) error {
 		return err
 	}
 	g.diagnostics.RecordConnected(diagnostics.TransportAPI)
-	g.diagnostics.RecordInfisicalProbe("")
+	g.diagnostics.RecordHeartbeat(http.StatusOK, "")
 	log.Info().Msg("Gateway is reachable by Infisical")
 	return nil
 }
@@ -1765,5 +1766,5 @@ func (g *Gateway) DiagnosticsStatus() diagnostics.StatusResponse {
 		DirectConnections: g.directActiveChannels.Load(),
 		PAMSessions:       pamSessions,
 	}
-	return diagnostics.StatusResponse{Gateway: info, Status: g.diagnostics.Snapshot(), HeartbeatAcceptedAt: g.diagnostics.HeartbeatAcceptedAt(), Resources: resources}
+	return diagnostics.StatusResponse{Gateway: info, Status: g.diagnostics.Snapshot(), HeartbeatAcceptedAt: g.diagnostics.HeartbeatAcceptedAt(), LastHeartbeat: g.diagnostics.LastHeartbeat(), Resources: resources}
 }

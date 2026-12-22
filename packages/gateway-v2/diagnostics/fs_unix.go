@@ -24,7 +24,7 @@ func makePrivateDir(dir string) error {
 		if err := os.Mkdir(d, 0o700); err != nil && !os.IsExist(err) {
 			return err
 		}
-		if info, err := os.Lstat(d); err == nil && info.IsDir() && info.Mode().Perm()&0o077 != 0 {
+		if info, err := os.Lstat(d); err == nil && info.IsDir() && info.Mode().Perm()&0o022 != 0 {
 			if owner, ok := ownerOf(info); ok && owner == os.Geteuid() {
 				_ = os.Chmod(d, 0o700)
 			}

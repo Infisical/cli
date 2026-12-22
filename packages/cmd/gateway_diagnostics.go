@@ -143,17 +143,22 @@ Run it on the gateway's host, or inside its container.`,
 	},
 }
 
-// The log file comes first: it also holds the lines from before a restart and those of a gateway that has stopped.
+// The file also holds the lines from before a restart; the running gateway has any the file missed, such as on a full disk.
 func collectGatewayLogs(gatewayName string, running *diagnostics.StatusResponse) ([]byte, string, string) {
-	if running != nil && running.LogFileError != "" {
-		return liveGatewayLogs(running, fmt.Sprintf("the running gateway stopped writing its log file: %s", running.LogFileError))
-	}
 	files, findErr := diagnostics.FindLogFiles(gatewayName)
 	reason := ""
 	if findErr == nil {
 		logs, err := diagnostics.ReadLogFiles(files)
 		if err == nil {
-			return logs, strings.Join(files, " and "), ""
+			source := strings.Join(files, " and ")
+			if running != nil {
+				live, _, _ := liveGatewayLogs(running, "")
+				merged, added := diagnostics.MergeLiveLogLines(logs, live)
+				if added > 0 {
+					return merged, source + " and the running gateway", ""
+				}
+			}
+			return logs, source, ""
 		}
 		reason = fmt.Sprintf("unable to read %s: %v", strings.Join(files, " and "), err)
 	}

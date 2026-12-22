@@ -114,37 +114,31 @@ func (b *LogBuffer) PersistTo(gatewayName string, maxSizeMB int) (string, error)
 		return "", err
 	}
 	if err := b.attachFile(&lumberjack.Logger{Filename: path, MaxSize: maxSizeMB, MaxBackups: 1}); err != nil {
-		return "", err
+		return path, err
 	}
 	return path, nil
 }
 
+// Attaches the file even when this first write fails, so a disk that is full at start only delays it.
 func (b *LogBuffer) attachFile(w io.Writer) error {
+	b.fileMu.Lock()
+	defer b.fileMu.Unlock()
+
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	var earlier bytes.Buffer
 	for _, line := range b.linesLocked() {
 		if scrubbed, ok := ScrubLogLine(line); ok {
 			earlier.Write(append(scrubbed, '\n'))
 		}
 	}
-	if _, err := w.Write(earlier.Bytes()); err != nil {
-		return err
-	}
 	b.file = w
-	b.fileErr = ""
-	return nil
+	b.mu.Unlock()
+
+	_, err := w.Write(earlier.Bytes())
+	b.recordFileResult(err)
+	return err
 }
 
-func writeScrubbedLine(w io.Writer, line []byte) error {
-	if scrubbed, ok := ScrubLogLine(line); ok {
-		_, err := w.Write(append(scrubbed, '\n'))
-		return err
-	}
-	return nil
-}
-
-// Diagnostics reads the live logs instead while this is set, since the file stopped at an older line.
 func (b *LogBuffer) FileError() string {
 	if b == nil {
 		return ""
@@ -268,6 +262,75 @@ func ReadLogFiles(paths []string) ([]byte, error) {
 		}
 	}
 	return out.Bytes(), nil
+}
+
+// Adds the live lines the file is missing, each after the live line it followed. Both inputs hold scrubbed lines, oldest first.
+func MergeLiveLogLines(file, live []byte) ([]byte, int) {
+	liveLines := splitLogLines(live)
+	fileLines := splitLogLines(file)
+	inLive := make(map[string]bool, len(liveLines))
+	for _, line := range liveLines {
+		inLive[string(line)] = true
+	}
+	positions := map[string][]int{}
+	for i, line := range fileLines {
+		if inLive[string(line)] {
+			positions[string(line)] = append(positions[string(line)], i)
+		}
+	}
+
+	missing := map[int][][]byte{}
+	var beforeFirstMatch [][]byte
+	last, added := -1, 0
+	for _, line := range liveLines {
+		candidates := positions[string(line)]
+		for len(candidates) > 0 && candidates[0] <= last {
+			candidates = candidates[1:]
+		}
+		if len(candidates) > 0 {
+			if last == -1 && len(beforeFirstMatch) > 0 {
+				missing[candidates[0]-1] = beforeFirstMatch
+				beforeFirstMatch = nil
+			}
+			last = candidates[0]
+			positions[string(line)] = candidates[1:]
+			continue
+		}
+		added++
+		if last == -1 {
+			beforeFirstMatch = append(beforeFirstMatch, line)
+		} else {
+			missing[last] = append(missing[last], line)
+		}
+	}
+	if added == 0 {
+		return file, 0
+	}
+
+	var out bytes.Buffer
+	write := func(lines [][]byte) {
+		for _, line := range lines {
+			out.Write(line)
+			out.WriteByte('\n')
+		}
+	}
+	write(missing[-1])
+	for i, line := range fileLines {
+		write([][]byte{line})
+		write(missing[i])
+	}
+	write(beforeFirstMatch)
+	return out.Bytes(), added
+}
+
+func splitLogLines(raw []byte) [][]byte {
+	var lines [][]byte
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) > 0 {
+			lines = append(lines, line)
+		}
+	}
+	return lines
 }
 
 const (

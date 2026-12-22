@@ -40,7 +40,7 @@ Never write: narration restating the next line; section headers inside a functio
 
 ### Gateway logs
 
-Gateway logs go into support bundles, and `ScrubLogLine` hides values by field name. When you log something sensitive, use a key it already hides (`query`, `command`, `password`, `token`, ...) or add yours to its lists.
+Gateway logs go into support bundles, and `ScrubLogLine` hides values by field name. When you log something sensitive, use a key it already hides (`query`, `command`, `password`, `token`, ...) or add yours to its lists. Pass any new status or bundle field through `Scrub`.
 
 ### Agent Vault proxy
 

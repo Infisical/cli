@@ -22,6 +22,7 @@ type LogBuffer struct {
 	next    int
 	full    bool
 	file    io.Writer
+	fileMu  sync.Mutex
 	fileErr string
 }
 
@@ -46,9 +47,7 @@ func (b *LogBuffer) Write(p []byte) (int, error) {
 	b.mu.Unlock()
 
 	if file != nil {
-		if err := writeScrubbedLine(file, copied); err != nil {
-			b.stopFile(file, err)
-		}
+		b.writeToFile(file, copied)
 	}
 
 	return len(p), nil
@@ -62,19 +61,39 @@ func (b *LogBuffer) appendLocked(line []byte) {
 	}
 }
 
-// Logging the failure through zerolog would write to the same file again, so the notice goes only into the buffer.
-func (b *LogBuffer) stopFile(file io.Writer, err error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.file != file {
+func (b *LogBuffer) writeToFile(file io.Writer, line []byte) {
+	scrubbed, ok := ScrubLogLine(line)
+	if !ok {
 		return
 	}
-	b.file = nil
+	b.fileMu.Lock()
+	defer b.fileMu.Unlock()
+	entry := append(scrubbed, '\n')
+	if b.FileError() != "" {
+		// A write that failed on a full disk can leave part of a line behind.
+		entry = append([]byte{'\n'}, entry...)
+	}
+	_, err := file.Write(entry)
+	b.recordFileResult(err)
+}
+
+// Logging the failure through zerolog would write to the same file again, so the notice goes only into the buffer.
+func (b *LogBuffer) recordFileResult(err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err == nil {
+		b.fileErr = ""
+		return
+	}
+	firstFailure := b.fileErr == ""
 	b.fileErr = err.Error()
+	if !firstFailure {
+		return
+	}
 	notice, _ := json.Marshal(map[string]string{
 		"level":   "warn",
 		"time":    time.Now().UTC().Format(time.RFC3339),
-		"message": "Stopped writing the diagnostics log file",
+		"message": "Unable to write the diagnostics log file",
 		"error":   b.fileErr,
 	})
 	b.appendLocked(notice)

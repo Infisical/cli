@@ -419,9 +419,11 @@ func TestScrubStripsQueriesFromURLsInText(t *testing.T) {
 
 func TestBundleScrubsEveryFile(t *testing.T) {
 	at := time.Now().UTC()
-	secrets := []string{"gwe_statuslasterror", "gwe_probeerror", "hunter2", "sig-in-url", "gwe_doctordetail", "apiuserpass"}
+	secrets := []string{"gwe_statuslasterror", "gwe_probeerror", "hunter2", "sig-in-url", "gwe_doctordetail", "apiuserpass", "gwe_logfileerror", "gwe_heartbeat"}
 	running := &StatusResponse{
-		Gateway: GatewayInfo{Name: "gw", Domain: "https://user:apiuserpass@infisical.example.com/api?token=sig-in-url"},
+		LogFileError:  "open failed: token=gwe_logfileerror",
+		LastHeartbeat: &HeartbeatResult{StatusCode: 401, Message: "bad token gwe_heartbeat", At: at},
+		Gateway:       GatewayInfo{Name: "gw", Domain: "https://user:apiuserpass@infisical.example.com/api?token=sig-in-url"},
 		Status: Status{
 			Transports: map[Transport]TransportState{
 				TransportRelay: {LastError: &TransportError{Kind: FailureKindUnknown, Message: "enroll failed for gwe_statuslasterror", At: at}},

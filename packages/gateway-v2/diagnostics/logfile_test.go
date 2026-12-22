@@ -3,6 +3,7 @@
 package diagnostics
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -194,43 +195,85 @@ func TestSudoSearchesTheCallersTempLogDir(t *testing.T) {
 	t.Fatalf("logDirs under sudo should include %s, got %v", want, logDirsFor(0, rootLogDir))
 }
 
-type failAfter struct {
-	writes int
-	ok     int
+type flakyFile struct {
+	bytes.Buffer
+	full bool
 }
 
-func (f *failAfter) Write(p []byte) (int, error) {
-	f.writes++
-	if f.writes > f.ok {
-		return 0, errors.New("no space left on device")
+func (f *flakyFile) Write(p []byte) (int, error) {
+	if f.full {
+		n, _ := f.Buffer.Write(p[:len(p)/2])
+		return n, errors.New("no space left on device")
 	}
-	return len(p), nil
+	return f.Buffer.Write(p)
 }
 
-func TestLogFileWriteFailureIsReported(t *testing.T) {
-	b := NewLogBuffer(10)
-	if err := b.attachFile(&failAfter{ok: 0}); err == nil {
+func TestLogFileRecoversFromAFailedWrite(t *testing.T) {
+	b := NewLogBuffer(20)
+	file := &flakyFile{full: true}
+	_, _ = b.Write([]byte(`{"message":"before start"}`))
+	if err := b.attachFile(file); err == nil || b.FileError() == "" {
 		t.Fatal("a log file that can't be written at start should be reported")
 	}
 
-	file := &failAfter{ok: 1}
-	if err := b.attachFile(file); err != nil {
-		t.Fatal(err)
+	file.full = false
+	_, _ = b.Write([]byte(`{"message":"first"}`))
+	if b.FileError() != "" {
+		t.Fatalf("a successful write should clear the error, got %q", b.FileError())
 	}
-	_, _ = b.Write([]byte(`{"level":"info","message":"first"}`))
+	file.full = true
+	_, _ = b.Write([]byte(`{"message":"lost one"}`))
+	_, _ = b.Write([]byte(`{"message":"lost two"}`))
 	if b.FileError() == "" {
 		t.Fatal("a failed write should be recorded")
 	}
-	_, _ = b.Write([]byte(`{"level":"info","message":"second"}`))
-	if file.writes != 2 {
-		t.Fatalf("the gateway should stop writing to a failed log file, got %d writes", file.writes)
+	file.full = false
+	_, _ = b.Write([]byte(`{"message":"second"}`))
+	if b.FileError() != "" {
+		t.Fatal("the gateway should write again once the disk has space")
 	}
-	var lines []string
-	for _, line := range b.Lines() {
-		lines = append(lines, string(line))
+
+	for _, want := range []string{`{"message":"first"}`, `{"message":"second"}`} {
+		if !strings.Contains("\n"+file.String(), "\n"+want+"\n") {
+			t.Fatalf("%s should be on a line of its own, got %s", want, file.String())
+		}
 	}
-	all := strings.Join(lines, "\n")
-	if !strings.Contains(all, "Stopped writing the diagnostics log file") || !strings.Contains(all, "second") {
-		t.Fatalf("the live logs should say the file stopped and keep later lines, got %s", all)
+
+	live := bytes.Join(b.Lines(), []byte("\n"))
+	if got := strings.Count(string(live), "Unable to write the diagnostics log file"); got != 2 {
+		t.Fatalf("each outage should be noted once in the live logs, got %d", got)
+	}
+	merged, _ := MergeLiveLogLines(file.Bytes(), live)
+	at := -1
+	for _, want := range []string{"before start", "first", "lost one", "lost two", "second"} {
+		next := strings.Index(string(merged), `{"message":"`+want+`"}`)
+		if next <= at {
+			t.Fatalf("%q is missing or out of order in %s", want, merged)
+		}
+		at = next
+	}
+}
+
+func TestMergeLiveLogLines(t *testing.T) {
+	cases := []struct {
+		name, file, live, want string
+		added                  int
+	}{
+		{"nothing missing", "a\nb\nc\n", "b\nc\n", "a\nb\nc\n", 0},
+		{"a gap in the middle", "a\nb\ne\n", "b\nc\nd\ne\n", "a\nb\nc\nd\ne\n", 2},
+		{"missing before the first shared line", "old\nc\n", "a\nb\nc\n", "old\na\nb\nc\n", 2},
+		{"missing at the end", "a\nb\n", "b\nc\n", "a\nb\nc\n", 1},
+		{"no shared line", "old\n", "a\nb\n", "old\na\nb\n", 2},
+		{"repeated lines", "a\na\nb\n", "a\na\na\nb\n", "a\na\na\nb\n", 1},
+		{"an empty file", "", "a\n", "a\n", 1},
+		{"no live lines", "a\n", "", "a\n", 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, added := MergeLiveLogLines([]byte(tc.file), []byte(tc.live))
+			if string(got) != tc.want || added != tc.added {
+				t.Fatalf("got %q with %d added, want %q with %d", got, added, tc.want, tc.added)
+			}
+		})
 	}
 }

@@ -147,7 +147,7 @@ func RunDoctor(ctx context.Context, in DoctorInput) (report DoctorReport) {
 	}
 
 	if in.Running != nil {
-		add(checkRunningTransport("gateway_api", "Gateway to Infisical", in.Running.Status.Transports[TransportAPI], hopGatewayToInfisical))
+		add(checkGatewayAPI(in.Running))
 		add(checkInfisicalProbe(in.Running))
 	}
 
@@ -496,6 +496,28 @@ func checkRunningTransport(id, name string, state TransportState, hop hop) Check
 	return c
 }
 
+func checkGatewayAPI(running *StatusResponse) Check {
+	c := checkRunningTransport("gateway_api", "Gateway to Infisical", running.Status.Transports[TransportAPI], hopGatewayToInfisical)
+	last := running.LastHeartbeat
+	// A 400 means Infisical knows the gateway but couldn't connect back, which the Infisical to gateway check reports.
+	if c.Result != CheckPass || last == nil || last.StatusCode < 400 || last.StatusCode == http.StatusBadRequest {
+		return c
+	}
+	c.Detail = fmt.Sprintf("Infisical answered, but rejected the gateway's heartbeat at %s with status %d", last.At.Format(time.RFC3339), last.StatusCode)
+	if last.Message != "" {
+		c.Detail += ": " + last.Message
+	}
+	switch last.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
+		c.Result = CheckFail
+		c.Hint = "The gateway was deleted or its identity was revoked. Check that it still exists in Infisical, then enroll it again."
+	default:
+		c.Result = CheckWarn
+		c.Hint = "The gateway keeps retrying. If this continues, check the Infisical instance's status and logs."
+	}
+	return c
+}
+
 func checkInfisicalProbe(running *StatusResponse) Check {
 	c := Check{ID: "infisical_to_gateway", Name: "Infisical to gateway"}
 	probeErr := running.Status.InfisicalProbeError
@@ -509,6 +531,10 @@ func checkInfisicalProbe(running *StatusResponse) Check {
 		} else {
 			c.Hint += " Check the Gateway to relay result, and that Infisical can reach the relay."
 		}
+	case running.HeartbeatAcceptedAt != nil && time.Since(*running.HeartbeatAcceptedAt) > heartbeatFreshFor:
+		c.Result = CheckWarn
+		c.Detail = fmt.Sprintf("Infisical last accepted the gateway's heartbeat at %s, too long ago to tell whether it can still connect back.", running.HeartbeatAcceptedAt.Format(time.RFC3339))
+		c.Hint = "Check the Gateway to Infisical result."
 	case running.HeartbeatAcceptedAt != nil:
 		c.Result = CheckPass
 		c.Detail = fmt.Sprintf("Infisical accepted the gateway's heartbeat at %s, so it could connect back.", running.HeartbeatAcceptedAt.Format(time.RFC3339))

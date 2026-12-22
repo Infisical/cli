@@ -43,7 +43,13 @@ func WriteBundle(w io.Writer, in BundleInput) (BundleSummary, error) {
 		status := *in.Running
 		status.Gateway.Pkcs11ModulePath = Scrub(status.Gateway.Pkcs11ModulePath)
 		status.Gateway.Domain = Scrub(status.Gateway.Domain)
+		status.LogFileError = Scrub(status.LogFileError)
 		status.Status = status.Status.Scrubbed()
+		if status.LastHeartbeat != nil {
+			heartbeat := *status.LastHeartbeat
+			heartbeat.Message = Scrub(heartbeat.Message)
+			status.LastHeartbeat = &heartbeat
+		}
 		files = append(files, jsonFile("status.json", status))
 	}
 

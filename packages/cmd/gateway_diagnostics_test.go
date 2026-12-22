@@ -1,10 +1,13 @@
 package cmd
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Infisical/infisical-merge/packages/gateway-v2/diagnostics"
 )
@@ -52,22 +55,41 @@ func TestValidateRelayHost(t *testing.T) {
 	}
 }
 
-func TestCollectGatewayLogsSkipsAStoppedLogFile(t *testing.T) {
-	home := t.TempDir()
+func TestCollectGatewayLogsMergesTheFileAndTheRunningGateway(t *testing.T) {
+	// A short HOME keeps the socket path under the Unix limit.
+	home, err := os.MkdirTemp("/tmp", "gwlogs")
+	if err != nil {
+		t.Skip("no /tmp on this host")
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
 	t.Setenv("HOME", home)
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
+		t.Skip("needs a per-user socket folder")
+	}
 	dir := filepath.Join(home, ".infisical", "logs")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "gateway-gw-stale.jsonl"), []byte(`{"level":"info","message":"old"}`+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "gateway-gw-stale.jsonl"), []byte(`{"message":"old"}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+
 	running := &diagnostics.StatusResponse{Gateway: diagnostics.GatewayInfo{Name: "gw-stale"}, LogFileError: "no space left on device"}
-	_, source, reason := collectGatewayLogs("gw-stale", running)
-	if strings.Contains(source, "gateway-gw-stale.jsonl") {
-		t.Fatal("a log file the gateway stopped writing should not be used")
+	buffer := diagnostics.NewLogBuffer(10)
+	_, _ = buffer.Write([]byte(`{"message":"live"}`))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go diagnostics.ServeSocket(ctx, "gw-stale", func() diagnostics.StatusResponse { return *running }, buffer)
+
+	want := `{"message":"old"}` + "\n" + `{"message":"live"}` + "\n"
+	var logs []byte
+	var source string
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if logs, source, _ = collectGatewayLogs("gw-stale", running); string(logs) == want {
+			break
+		}
 	}
-	if !strings.Contains(reason, "stopped writing its log file") {
-		t.Fatalf("the reason should say the log file stopped, got %q", reason)
+	if string(logs) != want || !strings.HasSuffix(source, "and the running gateway") {
+		t.Fatalf("got %q from %q", logs, source)
 	}
 }

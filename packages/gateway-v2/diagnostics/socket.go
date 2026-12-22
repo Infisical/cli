@@ -47,11 +47,12 @@ type GatewayInfo struct {
 }
 
 type StatusResponse struct {
-	Gateway             GatewayInfo `json:"gateway"`
-	Status              Status      `json:"status"`
-	HeartbeatAcceptedAt *time.Time  `json:"heartbeatAcceptedAt,omitempty"`
-	Resources           *Resources  `json:"resources,omitempty"`
-	LogFileError        string      `json:"logFileError,omitempty"`
+	Gateway             GatewayInfo      `json:"gateway"`
+	Status              Status           `json:"status"`
+	HeartbeatAcceptedAt *time.Time       `json:"heartbeatAcceptedAt,omitempty"`
+	LastHeartbeat       *HeartbeatResult `json:"lastHeartbeat,omitempty"`
+	Resources           *Resources       `json:"resources,omitempty"`
+	LogFileError        string           `json:"logFileError,omitempty"`
 }
 
 type Resources struct {
