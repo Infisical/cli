@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -40,6 +41,9 @@ func lockFilesystemAndRestart() error {
 	if err := dropCapabilities(); err != nil {
 		return err
 	}
+	if err := closeInheritedFiles(); err != nil {
+		return err
+	}
 	// The syscall filter already keeps the worker away from files, so Landlock only adds a second layer where the
 	// kernel has it
 	_ = lockFilesystem()
@@ -59,6 +63,21 @@ func dropCapabilities() error {
 	var none [2]unix.CapUserData
 	if err := unix.Capset(&header, &none[0]); err != nil {
 		return fmt.Errorf("failed to drop the worker's capabilities: %w", err)
+	}
+	return nil
+}
+
+// closeInheritedFiles has to run before Landlock hides /proc. The exec that follows closes every descriptor the
+// worker opened itself.
+func closeInheritedFiles() error {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return fmt.Errorf("failed to list the worker's open files: %w", err)
+	}
+	for _, entry := range entries {
+		if fd, err := strconv.Atoi(entry.Name()); err == nil {
+			closeIfInherited(fd)
+		}
 	}
 	return nil
 }

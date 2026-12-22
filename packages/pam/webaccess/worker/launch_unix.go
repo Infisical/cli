@@ -11,7 +11,7 @@ import (
 const fallbackProbeFile = "/etc/passwd"
 
 // startCommand starts the worker with fresh pipes for its standard streams. The gateway owns its ends, so they
-// stay readable after the worker exits, and the worker inherits nothing else.
+// stay readable after the worker exits.
 func startCommand(cmd *exec.Cmd) (*child, error) {
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {

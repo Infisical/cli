@@ -71,6 +71,14 @@ func runSandboxChild() int {
 		_, err := os.ReadFile(file)
 		return err
 	})
+	try("read a file the gateway left open", func() error {
+		fd, err := strconv.Atoi(os.Getenv(sandboxInheritedFileEnv))
+		if err != nil {
+			return err
+		}
+		_, err = unix.Read(fd, make([]byte, 1))
+		return err
+	})
 	try("read the gateway's memory", func() error {
 		_, err := os.ReadFile("/proc/" + strconv.Itoa(gateway) + "/environ")
 		return err
@@ -183,8 +191,11 @@ func TestLinuxSandboxBlocksWhatADriverMustNotDo(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "gateway.conf")
 	require.NoError(t, os.WriteFile(file, []byte("token"), 0o600))
 
+	inherited := openWithoutCloseOnExec(t, file)
+
 	cmd := exec.Command("/proc/self/exe", "-test.run=^$")
-	cmd.Env = append(os.Environ(), sandboxChildEnv+"=1", sandboxFileEnv+"="+file)
+	cmd.Env = append(os.Environ(), sandboxChildEnv+"=1", sandboxFileEnv+"="+file,
+		sandboxInheritedFileEnv+"="+strconv.Itoa(inherited))
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	require.NoError(t, err, "the sandboxed child failed: %s", out)
@@ -206,6 +217,8 @@ func TestLinuxSandboxBlocksWhatADriverMustNotDo(t *testing.T) {
 	} {
 		assert.Contains(t, report.Results[attempt], "operation not permitted", attempt)
 	}
+
+	assert.Contains(t, report.Results["read a file the gateway left open"], "bad file descriptor")
 
 	info, err := os.Stat(file)
 	require.NoError(t, err, "the gateway's file is gone")

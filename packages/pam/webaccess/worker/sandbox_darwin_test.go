@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -42,10 +43,15 @@ func procInfo(call, pid, flavor int) error {
 	return nil
 }
 
-// runSandboxChild tries what a compromised driver would. Unlike on Linux, the worker doesn't sandbox itself:
-// sandbox-exec applied the worker's profile before this binary started.
+// runSandboxChild tries what a compromised driver would. sandbox-exec applied the worker's profile before this binary
+// started, so entering the sandbox only closes what the worker inherited.
 func runSandboxChild() int {
 	report := sandboxChildReport{Results: map[string]string{}}
+	if err := enterSandbox(); err != nil {
+		report.Error = err.Error()
+		_ = json.NewEncoder(os.Stdout).Encode(report)
+		return 1
+	}
 	try := func(name string, attempt func() error) {
 		if err := attempt(); err != nil {
 			report.Results[name] = err.Error()
@@ -78,6 +84,14 @@ func runSandboxChild() int {
 	})
 	try("read a file", func() error {
 		_, err := os.ReadFile("/etc/hosts")
+		return err
+	})
+	try("read a file the gateway left open", func() error {
+		fd, err := strconv.Atoi(os.Getenv(sandboxInheritedFileEnv))
+		if err != nil {
+			return err
+		}
+		_, err = unix.Read(fd, make([]byte, 1))
 		return err
 	})
 	try("check that a file exists", func() error {
@@ -179,10 +193,15 @@ func TestDarwinSandboxBlocksWhatADriverMustNotDo(t *testing.T) {
 		}()
 	}
 
+	inheritedFile := filepath.Join(t.TempDir(), "gateway.conf")
+	require.NoError(t, os.WriteFile(inheritedFile, []byte("token"), 0o600))
+	inherited := openWithoutCloseOnExec(t, inheritedFile)
+
 	c, err := launch(exe, []string{
 		sandboxChildEnv + "=1",
 		sandboxChildTCPEnv + "=" + tcp.Addr().String(),
 		sandboxChildUnixEnv + "=" + unixSocket.Addr().String(),
+		sandboxInheritedFileEnv + "=" + strconv.Itoa(inherited),
 	}, 0)
 	require.NoError(t, err)
 	_ = c.stdin.Close()
@@ -207,6 +226,7 @@ func TestDarwinSandboxBlocksWhatADriverMustNotDo(t *testing.T) {
 	} {
 		assert.Contains(t, report.Results[attempt], "operation not permitted", attempt)
 	}
+	assert.Contains(t, report.Results["read a file the gateway left open"], "bad file descriptor")
 	assert.NotEqual(t, "allowed", report.Results["resolve a hostname"])
 	assert.False(t, reached.Load(), "a connection from the sandbox reached the gateway")
 }
