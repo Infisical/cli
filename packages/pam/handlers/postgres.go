@@ -869,6 +869,13 @@ func (p *PostgresProxy) trackClientMessage(msg pgproto3.FrontendMessage) {
 		p.activePortal = m.Portal
 		p.mutex.Unlock()
 
+	case *pgproto3.Close:
+		// A client reading a portal in batches, like the Data Explorer, can close it before the statement completes,
+		// and no CommandComplete would then record the statement
+		if m.ObjectType == 'P' {
+			p.recordClosedPortal(m.Name)
+		}
+
 	case *pgproto3.Terminate:
 		log.Debug().Str("sessionID", p.config.SessionID).Msg("← CLIENT Terminate")
 		return // Don't track terminate messages
@@ -1011,6 +1018,29 @@ func (p *PostgresProxy) matchAndRecordResponseWithData(preferredType string, res
 			log.Error().Err(err).Str("sessionID", p.config.SessionID).Msg("Failed to write request-response pair to file")
 		}
 		delete(p.pendingRequests, matchedKey)
+	}
+}
+
+func (p *PostgresProxy) recordClosedPortal(portal string) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	key := fmt.Sprintf("portal-%s", portal)
+	req, exists := p.pendingRequests[key]
+	if !exists {
+		return
+	}
+	delete(p.pendingRequests, key)
+	if p.activePortal == portal {
+		p.activePortal = ""
+	}
+	pair := session.RequestResponsePair{
+		Timestamp: req.Timestamp,
+		Input:     req.Request,
+		Output:    "Closed before all rows were read",
+	}
+	if err := p.writePairToFile(pair); err != nil {
+		log.Error().Err(err).Str("sessionID", p.config.SessionID).Msg("Failed to write request-response pair to file")
 	}
 }
 

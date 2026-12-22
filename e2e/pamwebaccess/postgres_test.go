@@ -339,6 +339,18 @@ func TestPostgresWebAccess(t *testing.T) {
 		require.Equal(t, false, msg["isTruncated"])
 	})
 
+	t.Run("a huge result returns its first rows without running the statement to its end", func(t *testing.T) {
+		s := startPostgresSession(t, target, "postgres", "")
+		conn, _ := s.open(t)
+		started := time.Now()
+		msg := s.mustQuery(t, conn, "SELECT generate_series(1, 20000000) AS g, repeat('x', 1000) AS pad")
+		require.Len(t, pgRowsOf(msg), 1000)
+		require.Equal(t, true, msg["isTruncated"])
+		require.Equal(t, float64(1000), msg["rowCount"])
+		require.Less(t, time.Since(started), 10*time.Second)
+		require.Equal(t, false, s.mustQuery(t, conn, "SELECT 1")["transactionOpen"])
+	})
+
 	t.Run("results are capped at 16 MB", func(t *testing.T) {
 		s := startPostgresSession(t, target, "postgres", "")
 		conn, _ := s.open(t)
@@ -478,6 +490,10 @@ func TestPostgresWebAccess(t *testing.T) {
 		msg := s.mustQuery(t, conn, "SELECT generate_series(1, 5) AS n")
 		require.Len(t, pgRowsOf(msg), 2)
 		require.Equal(t, []any{"Infisical: returned 2 of 5 rows (Max Rows Returned)"}, msg["messages"])
+
+		msg = s.mustQuery(t, conn, "SELECT generate_series(1, 20000000) AS n")
+		require.Len(t, pgRowsOf(msg), 2)
+		require.Equal(t, []any{"Infisical: returned 2 rows and held back the rest (Max Rows Returned)"}, msg["messages"])
 
 		msg = s.mustQuery(t, conn, `DO $$ BEGIN RAISE NOTICE 'Infisical: returned 2 of 5 rows (Max Rows Returned) and a value'; END $$`)
 		_, hasMessages := msg["messages"]
@@ -673,10 +689,15 @@ func TestPostgresWebAccess(t *testing.T) {
 		conn, _ := s.open(t)
 		s.mustQuery(t, conn, "SELECT 'recorded-marker' AS m")
 		s.mustQuery(t, conn, "SELECT 'first-of-two'; SELECT 'second-of-two'")
+		// Its rows are read in batches and the rest left unread, so the statement never completes
+		s.mustQuery(t, conn, "SELECT 'truncated-marker' AS m, generate_series(1, 5000) AS g")
+		s.mustQuery(t, conn, "SELECT 'after-truncated' AS m")
 		require.Eventually(t, func() bool {
 			inputs := strings.Join(s.recording.Inputs(), "\n")
 			return strings.Contains(inputs, "SELECT 'recorded-marker' AS m") &&
-				strings.Contains(inputs, "SELECT 'first-of-two'") && strings.Contains(inputs, "SELECT 'second-of-two'")
+				strings.Contains(inputs, "SELECT 'first-of-two'") && strings.Contains(inputs, "SELECT 'second-of-two'") &&
+				strings.Contains(inputs, "SELECT 'truncated-marker' AS m, generate_series(1, 5000) AS g") &&
+				strings.Contains(inputs, "SELECT 'after-truncated' AS m")
 		}, stepTimeout, 100*time.Millisecond)
 	})
 }
@@ -702,6 +723,20 @@ func TestPostgresWebAccessCockroachDB(t *testing.T) {
 		require.Equal(t, "error", msg.Type())
 		require.Contains(t, msg.String("error"), "syntax error")
 		require.Equal(t, []map[string]any{{"count": "1"}}, pgRowsOf(s.mustQuery(t, conn, "SELECT count(*) FROM kv")))
+	})
+
+	t.Run("rows are read in batches and capped at 1000", func(t *testing.T) {
+		msg := s.mustQuery(t, conn, "SELECT generate_series(1, 5000) AS g")
+		require.Len(t, pgRowsOf(msg), 1000)
+		require.Equal(t, true, msg["isTruncated"])
+		msg = s.mustQuery(t, conn, "SELECT generate_series(1, 15) AS g")
+		require.Len(t, pgRowsOf(msg), 15)
+		require.Equal(t, false, msg["isTruncated"])
+
+		msg = s.mustQuery(t, conn, "CREATE TABLE batch_kv (id INT PRIMARY KEY); INSERT INTO batch_kv SELECT generate_series(1, 30) RETURNING id")
+		require.Len(t, pgRowsOf(msg), 30)
+		require.Equal(t, "INSERT", msg["command"])
+		require.Equal(t, []map[string]any{{"count": "30"}}, pgRowsOf(s.mustQuery(t, conn, "SELECT count(*) FROM batch_kv")))
 	})
 
 	t.Run("booleans and transactions", func(t *testing.T) {

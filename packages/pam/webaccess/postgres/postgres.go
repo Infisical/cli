@@ -11,6 +11,7 @@ import (
 
 	"github.com/Infisical/infisical-merge/packages/pam/webaccess"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/rs/zerolog/log"
 )
 
@@ -23,6 +24,12 @@ const (
 	maxNotices            = 50
 	cockroachdbAccount    = "cockroachdb"
 	splitDisagreementText = "Infisical couldn't split this script into statements. Run its statements one at a time."
+)
+
+// The rows of a statement are read in batches of these sizes, as the platform's cursor read them.
+const (
+	firstBatchRows = 10
+	maxBatchRows   = 250
 )
 
 // Serve runs a PostgreSQL or CockroachDB data explorer session.
@@ -385,7 +392,9 @@ func (c *connection) query(ctx context.Context, sql string) (*webaccess.QueryRes
 	return result, nil
 }
 
-// runStatement runs one statement and leaves its result in out, which keeps only the last statement's.
+// runStatement runs one statement and leaves its result in out, which keeps only the last statement's. Its rows
+// are read through a portal in batches, as the platform's cursor read them, so a statement with a huge result
+// stops once enough of it has been read rather than running to its end.
 func (c *connection) runStatement(ctx context.Context, statement string, out *webaccess.QueryResult) error {
 	statement = strings.TrimSpace(statement)
 	if isCopyFromStdin(statement, c.standardStrings()) {
@@ -393,52 +402,146 @@ func (c *connection) runStatement(ctx context.Context, statement string, out *we
 		_, err := c.pg.CopyFrom(ctx, noCopySource{}, statement)
 		return err
 	}
-	multi := c.pg.Exec(ctx, statement)
-	for multi.NextResult() {
-		reader := multi.ResultReader()
-		descriptions := reader.FieldDescriptions()
-		fields := make([]webaccess.Field, len(descriptions))
-		for i, description := range descriptions {
-			fields[i] = webaccess.Field{Name: description.Name}
-		}
 
-		var rows []*webaccess.Row
-		bytes := 0
-		truncated := false
-		for reader.NextRow() {
-			// Rows past the cap are still read off the connection, so the statement completes, and dropped
+	fe := c.pg.Frontend()
+	batch := firstBatchRows
+	fe.Send(&pgproto3.Parse{Query: statement})
+	fe.Send(&pgproto3.Bind{})
+	fe.Send(&pgproto3.Describe{ObjectType: 'P'})
+	fe.Send(&pgproto3.Execute{MaxRows: uint32(batch)})
+	fe.Send(&pgproto3.Flush{})
+	if err := c.flush(); err != nil {
+		return err
+	}
+
+	var descriptions []pgconn.FieldDescription
+	var fields []webaccess.Field
+	var rows []*webaccess.Row
+	var tag string
+	var failure error
+	bytes, received := 0, 0
+	truncated, synced := false, false
+	for {
+		msg, err := c.pg.ReceiveMessage(ctx)
+		if err != nil {
+			c.abandon()
+			return err
+		}
+		switch m := msg.(type) {
+		case *pgproto3.RowDescription:
+			descriptions = make([]pgconn.FieldDescription, len(m.Fields))
+			fields = make([]webaccess.Field, len(m.Fields))
+			for i, field := range m.Fields {
+				descriptions[i] = pgconn.FieldDescription{Name: string(field.Name), DataTypeOID: field.DataTypeOID}
+				fields[i] = webaccess.Field{Name: descriptions[i].Name}
+			}
+		case *pgproto3.DataRow:
+			received++
+			// Rows past the cap in a batch already asked for are still read off the connection, and dropped
 			if truncated || len(rows) == webaccess.MaxRows {
 				truncated = true
 				continue
 			}
-			row := toRow(descriptions, reader.Values())
+			row := toRow(descriptions, m.Values)
 			bytes += webaccess.RowBytes(row)
 			if bytes > webaccess.MaxResultBytes {
 				truncated = true
 				continue
 			}
 			rows = append(rows, row)
-		}
-		tag, err := reader.Close()
-		if err != nil {
-			_ = multi.Close()
-			return err
-		}
-
-		tagText := tag.String()
-		out.Rows = rows
-		out.Fields = fields
-		out.Command = commandOf(tagText)
-		out.IsTruncated = truncated
-		// Postgres reports the rows of the last fetch only, so count what was read when rows came back
-		if len(fields) > 0 {
-			count := int64(len(rows))
-			out.RowCount = &count
-		} else {
-			out.RowCount = rowCountOf(tagText)
+		case *pgproto3.PortalSuspended:
+			// A batch shorter than asked for means the gateway held the rest back under Max Rows Returned, and says
+			// so in a notice
+			if truncated || received < batch {
+				fe.Send(&pgproto3.Close{ObjectType: 'P'})
+				fe.Send(&pgproto3.Sync{})
+				synced = true
+			} else {
+				// Grows instead of guessing from earlier rows, since the first rows can be much narrower or wider
+				// than the rest, and stops one past the cap so a longer result shows as truncated
+				batch = min(batch*2, maxBatchRows, webaccess.MaxRows+1-len(rows))
+				received = 0
+				fe.Send(&pgproto3.Execute{MaxRows: uint32(batch)})
+				fe.Send(&pgproto3.Flush{})
+			}
+			if err := c.flush(); err != nil {
+				return err
+			}
+		case *pgproto3.CommandComplete:
+			tag = string(m.CommandTag)
+			if err := c.sync(&synced); err != nil {
+				return err
+			}
+		case *pgproto3.EmptyQueryResponse:
+			if err := c.sync(&synced); err != nil {
+				return err
+			}
+		case *pgproto3.CopyInResponse:
+			// A COPY FROM STDIN the check above didn't recognize
+			fe.Send(&pgproto3.CopyFail{Message: "No source stream defined"})
+			if err := c.flush(); err != nil {
+				return err
+			}
+		case *pgproto3.ErrorResponse:
+			// One can also come after CommandComplete, from a deferred constraint checked at commit
+			if failure == nil {
+				failure = pgconn.ErrorResponseToPgError(m)
+			}
+			if err := c.sync(&synced); err != nil {
+				return err
+			}
+		case *pgproto3.ReadyForQuery:
+			if !synced {
+				continue
+			}
+			if failure != nil {
+				return failure
+			}
+			out.Rows = rows
+			out.Fields = fields
+			out.Command = commandOf(tag)
+			out.IsTruncated = truncated
+			// A portal closed early has no command tag, so count what was read when rows came back
+			if len(fields) > 0 {
+				count := int64(len(rows))
+				out.RowCount = &count
+			} else {
+				out.RowCount = rowCountOf(tag)
+			}
+			return nil
 		}
 	}
-	return multi.Close()
+}
+
+// sync ends the statement's exchange, once.
+func (c *connection) sync(synced *bool) error {
+	if *synced {
+		return nil
+	}
+	*synced = true
+	c.pg.Frontend().Send(&pgproto3.Sync{})
+	return c.flush()
+}
+
+func (c *connection) flush() error {
+	if err := c.pg.Frontend().Flush(); err != nil {
+		c.abandon()
+		return err
+	}
+	return nil
+}
+
+// abandon closes a connection whose exchange with the server broke off partway, as pgconn does when one of its
+// own calls fails: the rest of the reply couldn't be told from the next one, and the server is asked to stop the
+// statement, which would otherwise run on.
+func (c *connection) abandon() {
+	if c.pg.IsClosed() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cancelTimeout)
+	defer cancel()
+	_ = c.pg.CancelRequest(ctx)
+	closeQuietly(c.pg)
 }
 
 // toRow keeps the server's text for every value, as the platform did: only booleans are spelled out, and a
