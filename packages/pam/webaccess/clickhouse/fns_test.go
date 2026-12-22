@@ -169,6 +169,34 @@ func TestParseStatementBody(t *testing.T) {
 		assert.Equal(t, int64(maxRows+1), *result.rowCount)
 		assert.True(t, result.isTruncated)
 	})
+	t.Run("stops at the result size, which a wide result's column names reach long before its body does", func(t *testing.T) {
+		names := make([]string, 400)
+		for i := range names {
+			names[i] = fmt.Sprintf("c%03d_%s", i, strings.Repeat("x", 176))
+		}
+		data := make([][]any, maxRows)
+		for i := range data {
+			data[i] = make([]any, len(names))
+			for j := range data[i] {
+				data[i][j] = i
+			}
+		}
+		body := compactBody(names, data)
+		require.Less(t, len(body), webaccess.MaxResultBytes/8)
+		result, err := parseStatementBody(body, nil)
+		require.NoError(t, err)
+		assert.True(t, result.isTruncated)
+		require.NotEmpty(t, result.rows)
+		assert.Less(t, len(result.rows), maxRows)
+		size := 0
+		for i, row := range result.rows {
+			size += webaccess.RowBytes(row)
+			first, _ := row.Get(names[0])
+			assert.Equal(t, float64(i), first)
+		}
+		assert.LessOrEqual(t, size, webaccess.MaxResultBytes)
+		assert.Equal(t, int64(maxRows), *result.rowCount)
+	})
 
 	t.Run("output the grid cannot lay out fails with a reason", func(t *testing.T) {
 		_, err := parseStatementBody("1\tone\n2\ttwo\n", nil)

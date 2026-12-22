@@ -184,13 +184,27 @@ func parseStatementBody(body string, summary any) (*statementResult, error) {
 	} else {
 		rows = toRowObjects(fieldNames, kept)
 	}
+	rows, cut := keepWithinResultBytes(rows)
 
 	fields := make([]webaccess.Field, len(fieldNames))
 	for i, name := range fieldNames {
 		fields[i] = webaccess.Field{Name: name}
 	}
 	rowCount := int64(len(data))
-	return &statementResult{rows: rows, fields: fields, rowCount: &rowCount, isTruncated: isTruncated}, nil
+	return &statementResult{rows: rows, fields: fields, rowCount: &rowCount, isTruncated: isTruncated || cut}, nil
+}
+
+// Every row repeats each column's name, so a wide result's rows can grow far past the body they came from. They stop
+// at the size the other dialects' results stop at, which a message to the browser can carry.
+func keepWithinResultBytes(rows []*webaccess.Row) ([]*webaccess.Row, bool) {
+	size := 0
+	for i, row := range rows {
+		size += webaccess.RowBytes(row)
+		if size > webaccess.MaxResultBytes {
+			return rows[:i], true
+		}
+	}
+	return rows, false
 }
 
 func firstOf(items []any) any {
