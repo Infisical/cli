@@ -56,7 +56,7 @@ func addKmsCommonFlags(cmd *cobra.Command, outputDescription string) {
 }
 
 // kmsKeyProjectHelp is the --project-id help of a command that takes one key.
-const kmsKeyProjectHelp = "ID of the KMS project, required to pass a key by its name. A key ID passed with this flag is refused when the key isn't in this project"
+const kmsKeyProjectHelp = "ID of the KMS project, required to pass a key by its name (defaults to " + kmsProjectIDEnv + "). A key ID passed with this flag is refused when the key isn't in this project, which takes permission to read the key"
 
 func addKmsProjectFlag(cmd *cobra.Command, help string) {
 	cmd.Flags().String("project-id", "", fmt.Sprintf("%s. Defaults to %s", help, kmsProjectIDEnv))
@@ -125,97 +125,89 @@ func kmsProjectIDFrom(value, source string) (string, *util.CLIError) {
 // sent, so a value pasted by mistake, such as a token, never reaches a request URL.
 var kmsKeyName = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
 
-// resolveKmsKey finds the key a command acts on: by ID with no project needed, or by name in the
-// project from resolveKmsProjectID.
-func resolveKmsKey(cmd *cobra.Command, client *resty.Client, nameOrID string, allowEnv bool) api.KmsKey {
-	key, err := lookupKmsKey(cmd, client, nameOrID, allowEnv)
+// kmsKeyRef is a key argument checked before any input is read or any request is made: a key ID, or
+// a key name with its project. A key ID's ProjectID comes only from --project-id, and asks for the
+// key to be read and checked against that project.
+type kmsKeyRef struct {
+	ID, Name, ProjectID string
+}
+
+// readsKey says the key is read before it is used: it is named by its name, or its ID came with
+// --project-id. A key ID alone is used as it is, so a role that may use or change a key but not read
+// it, such as Cryptographic Operator, can pass its ID.
+func (r kmsKeyRef) readsKey() bool {
+	return r.ID == "" || r.ProjectID != ""
+}
+
+// parseKmsKeyRef is the one place a key argument and its project are checked. Commands call it before
+// reading their input and before building the client, which can already ask Infisical about the
+// organization, so its errors stay true when they say nothing was sent.
+func parseKmsKeyRef(cmd *cobra.Command, arg string, allowEnv bool) kmsKeyRef {
+	arg = strings.TrimSpace(arg)
+	var ref kmsKeyRef
+	var invalid *util.CLIError
+	if id, ok := pkiID(arg); ok {
+		ref.ID = id
+		if cmd.Flags().Changed("project-id") {
+			value, _ := cmd.Flags().GetString("project-id")
+			if value = strings.TrimSpace(value); value == "" {
+				invalid = errKmsEmptyKeyIDProject()
+			} else {
+				ref.ProjectID, invalid = kmsProjectIDFrom(value, "--project-id")
+			}
+		}
+	} else if !kmsKeyName.MatchString(arg) {
+		projectID, _ := resolveKmsProjectID(cmd, allowEnv, true)
+		invalid = errKmsInvalidKey(arg, projectID)
+	} else {
+		ref.Name = arg
+		ref.ProjectID, invalid = resolveKmsProjectID(cmd, allowEnv, true)
+	}
+	if invalid != nil {
+		exitKmsError(cmd, invalid)
+	}
+	return ref
+}
+
+func resolveKmsKey(cmd *cobra.Command, client *resty.Client, ref kmsKeyRef) api.KmsKey {
+	key, err := lookupKmsKey(client, ref)
 	if err != nil {
 		exitKmsError(cmd, err, "Unable to get the key")
 	}
 	return key
 }
 
-// A key passed by its ID together with --project-id is refused when it is in another project, so a
-// stale ID can't act on a key the user didn't mean, such as a production key in a staging cleanup.
-func lookupKmsKey(cmd *cobra.Command, client *resty.Client, nameOrID string, allowEnv bool) (api.KmsKey, error) {
-	nameOrID = strings.TrimSpace(nameOrID)
-	if id, ok := pkiID(nameOrID); ok {
-		projectID, invalid := kmsProjectFlag(cmd, allowEnv)
-		if invalid != nil {
-			return api.KmsKey{}, invalid
-		}
-		key, err := api.CallGetKmsKey(client, id)
-		if err != nil {
-			return key, classifyKmsError(err, func(cause error) *util.CLIError {
-				return errKmsKeyNotFound(id, projectID, cause)
-			})
-		}
-		if projectID != "" && key.ProjectID != projectID {
-			return api.KmsKey{}, errKmsKeyNotFound(id, projectID, nil)
-		}
-		return key, nil
+// A key ID with --project-id is refused when the key is in another project, so a stale ID can't act
+// on a key the user didn't mean, such as a production key in a staging cleanup. A key found by name is
+// checked too, so an answer for another key or project is never used.
+func lookupKmsKey(client *resty.Client, ref kmsKeyRef) (api.KmsKey, error) {
+	keyName := ref.Name
+	var key api.KmsKey
+	var err error
+	if ref.ID != "" {
+		keyName = ref.ID
+		key, err = api.CallGetKmsKey(client, ref.ID)
+	} else {
+		key, err = api.CallGetKmsKeyByName(client, ref.ProjectID, ref.Name)
 	}
-	if !kmsKeyName.MatchString(nameOrID) {
-		projectID, _ := resolveKmsProjectID(cmd, allowEnv, true)
-		return api.KmsKey{}, errKmsInvalidKey(nameOrID, projectID)
-	}
-	projectID, invalid := resolveKmsProjectID(cmd, allowEnv, true)
-	if invalid != nil {
-		return api.KmsKey{}, invalid
-	}
-	key, err := api.CallGetKmsKeyByName(client, projectID, nameOrID)
 	if err != nil {
 		return key, classifyKmsError(err, func(cause error) *util.CLIError {
-			return errKmsKeyNotFound(nameOrID, projectID, cause)
+			return errKmsKeyNotFound(keyName, ref.ProjectID, cause)
 		})
+	}
+	if (ref.ProjectID != "" && key.ProjectID != ref.ProjectID) || (ref.ID == "" && key.Name != ref.Name) {
+		return api.KmsKey{}, errKmsKeyNotFound(keyName, ref.ProjectID, nil)
 	}
 	return key, nil
 }
 
-// checkKmsKeyArg refuses a key that lookupKmsKey would refuse before any request. Commands call it
-// before building the client, which can already ask Infisical about the organization, so these
-// errors stay true when they say nothing was sent.
-func checkKmsKeyArg(cmd *cobra.Command, nameOrID string, allowEnv bool) {
-	nameOrID = strings.TrimSpace(nameOrID)
-	var invalid *util.CLIError
-	if _, ok := pkiID(nameOrID); ok {
-		_, invalid = kmsProjectFlag(cmd, allowEnv)
-	} else if !kmsKeyName.MatchString(nameOrID) {
-		projectID, _ := resolveKmsProjectID(cmd, allowEnv, true)
-		invalid = errKmsInvalidKey(nameOrID, projectID)
-	} else {
-		_, invalid = resolveKmsProjectID(cmd, allowEnv, true)
-	}
-	if invalid != nil {
-		exitKmsError(cmd, invalid)
-	}
-}
-
-// kmsProjectFlag is the project in --project-id, or "" when the flag isn't passed.
-func kmsProjectFlag(cmd *cobra.Command, allowEnv bool) (string, *util.CLIError) {
-	if !cmd.Flags().Changed("project-id") {
-		return "", nil
-	}
-	return resolveKmsProjectID(cmd, allowEnv, true)
-}
-
-// kmsKeyIDOnly returns the key ID to act on without reading the key, so a role that may rotate,
-// update or delete a key but not read it can still do so by ID. ok is false when the key has to be
-// read: it is passed by name, or --project-id was passed and the key must be checked against it.
-func kmsKeyIDOnly(cmd *cobra.Command, nameOrID string) (id string, ok bool) {
-	if cmd.Flags().Changed("project-id") {
-		return "", false
-	}
-	return pkiID(strings.TrimSpace(nameOrID))
-}
-
 // classifyKmsKeyError is classifyKmsError for a call about the key with this ID. It is nil for a nil err.
-func classifyKmsKeyError(err error, keyID string) error {
+func classifyKmsKeyError(err error, keyID, projectID string) error {
 	if err == nil {
 		return nil
 	}
 	return classifyKmsError(err, func(cause error) *util.CLIError {
-		return errKmsKeyNotFound(keyID, "", cause)
+		return errKmsKeyNotFound(keyID, projectID, cause)
 	})
 }
 

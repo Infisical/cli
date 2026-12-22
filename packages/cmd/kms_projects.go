@@ -66,11 +66,13 @@ var kmsProjectSlug = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
 func runKmsProjectsGet(cmd *cobra.Command, args []string) {
 	outputFormat := projectsOutputFormat(cmd)
 	// Checked before the client is built, which can already ask Infisical about the organization.
+	var slugOrID, projectID string
+	var isID bool
 	if len(args) > 0 {
-		if slugOrID := strings.TrimSpace(args[0]); !kmsProjectSlug.MatchString(slugOrID) {
-			if _, ok := pkiID(slugOrID); !ok {
-				exitKmsError(cmd, errKmsProjectSlugNotFound(slugOrID, nil))
-			}
+		slugOrID = strings.TrimSpace(args[0])
+		projectID, isID = pkiID(slugOrID)
+		if !isID && !kmsProjectSlug.MatchString(slugOrID) {
+			exitKmsError(cmd, errKmsProjectSlugNotFound(slugOrID, nil))
 		}
 	}
 	client := secretsManagerHTTPClient(cmd, "use KMS projects")
@@ -95,11 +97,10 @@ func runKmsProjectsGet(cmd *cobra.Command, args []string) {
 		return
 	}
 
-	slugOrID := strings.TrimSpace(args[0])
 	var project api.ProjectDetails
 	var err error
-	if id, ok := pkiID(slugOrID); ok {
-		project, err = api.CallGetProject(client, id)
+	if isID {
+		project, err = api.CallGetProject(client, projectID)
 	} else {
 		var settings api.ProjectSettings
 		settings, err = api.CallGetProjectBySlug(client, slugOrID)

@@ -357,7 +357,8 @@ func TestKmsDataChecksHappenBeforeAnythingIsSent(t *testing.T) {
 		{"output path ending in a separator", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--file", "small", "--output-file", "out/new/"}, "ends in a path separator"},
 		{"output under a link to a missing directory", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--file", "small", "--output-file", "dangling/card.enc"}, "can't be written"},
 		{"a directory as --file", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--file", "outdir"}, "can't be read"},
-		{"key ID with --project-id", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--project-id", testKmsProjectID, "--file", "small"}, "--project-id is only for a key passed by its name"},
+		{"key ID with an empty --project-id", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--project-id", " ", "--file", "small"}, "so the key is checked against that project"},
+		{"bad key before a missing --file", kmsUsageEncryptDecrypt, []string{"encrypt", "Not A Key", "--file", "missing"}, "isn't a key ID or a key name"},
 		{"digest with Ed25519", kmsUsageSignVerify, []string{"sign", testKmsKeyID, "--signing-algorithm", "ED25519", "--digest", "--file", "small"}, "--digest"},
 		{"digest with PSS", kmsUsageSignVerify, []string{"verify", testKmsKeyID, "--signing-algorithm", "RSASSA_PSS_SHA_256", "--digest", "--signature", "c2ln", "--file", "small"}, "--digest"},
 		{"no data on a terminal", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID}, "--file"},
@@ -516,12 +517,12 @@ func TestKmsSignVerifyDigestRequest(t *testing.T) {
 
 func TestKmsMissingRouteIsNotAMissingKey(t *testing.T) {
 	routeMissing := &api.APIError{StatusCode: http.StatusNotFound, Name: "Not Found", ErrorMessage: "Route POST:/api/v1/kms/keys/x/rotate not found"}
-	if err := classifyKmsKeyError(routeMissing, testKmsKeyID); err != error(routeMissing) {
+	if err := classifyKmsKeyError(routeMissing, testKmsKeyID, ""); err != error(routeMissing) {
 		t.Errorf("route missing became %v", err)
 	}
 	keyMissing := &api.APIError{StatusCode: http.StatusNotFound, Name: "NotFound", ErrorMessage: "Key not found"}
 	var cliErr *util.CLIError
-	if err := classifyKmsKeyError(keyMissing, testKmsKeyID); !errors.As(err, &cliErr) || cliErr.Code != errCodeKeyNotFound {
+	if err := classifyKmsKeyError(keyMissing, testKmsKeyID, ""); !errors.As(err, &cliErr) || cliErr.Code != errCodeKeyNotFound {
 		t.Errorf("missing key became %v", err)
 	}
 }
@@ -684,7 +685,8 @@ func TestKmsCreateSendsExportableOnlyWhenPassed(t *testing.T) {
 		fake := &fakeKmsAPI{keepsExportable: true}
 		args := append([]string{"create", "payments", "--algorithm", "aes-256-gcm", "--project-id", testKmsProjectID}, tc.args...)
 		_, _, exited := runKmsKeys(t, fake, nil, kmsJSONArgs(args)...)
-		if exited || fake.bodies["POST "]["isExportable"] != tc.want {
+		value, sent := fake.bodies["POST "]["isExportable"]
+		if exited || sent != (tc.want != nil) || value != tc.want {
 			t.Errorf("%v: exited=%v body=%v", tc.args, exited, fake.bodies["POST "])
 		}
 	}
@@ -824,5 +826,39 @@ func TestKmsKeyChecksHappenBeforeTheClientIsBuilt(t *testing.T) {
 		if !exited || built != 0 || len(fake.requests) != 0 {
 			t.Errorf("%v: exited=%v built=%d requests=%v stderr=%s", args, exited, built, fake.requests, stderr)
 		}
+	}
+}
+
+// A key ID with its project works on data as it does for get: the key is read and checked against the
+// project, and a key in another project is refused before the data is sent.
+func TestKmsDataWithAKeyIDAndItsProject(t *testing.T) {
+	fake := &fakeKmsAPI{}
+	_, _, exited := runKmsKeys(t, fake, func() { writeTestFile(t, "card.txt", []byte("card")) }, kmsJSONArgs([]string{"encrypt", testKmsKeyID, "--project-id", testKmsProjectID, "--file", "card.txt"})...)
+	if exited || !fake.sent("GET /"+testKmsKeyID) || !fake.sent("POST /"+testKmsKeyID+"/encrypt") {
+		t.Errorf("same project: exited=%v requests=%v", exited, fake.requests)
+	}
+	fake = &fakeKmsAPI{}
+	stderr, _, exited := runKmsKeys(t, fake, func() { writeTestFile(t, "card.txt", []byte("card")) }, kmsJSONArgs([]string{"encrypt", testKmsKeyID, "--project-id", testOtherKmsProjectID, "--file", "card.txt"})...)
+	if !exited || errorCode(t, stderr) != errCodeKeyNotFound || fake.sentData() {
+		t.Errorf("other project: exited=%v requests=%v stderr=%s", exited, fake.requests, stderr)
+	}
+}
+
+// A key ID never reads INFISICAL_KMS_PROJECT_ID, so the empty --project-id error must not suggest it:
+// the retry would act on the key without the project check.
+func TestKmsEmptyProjectIDWithAKeyIDKeepsTheCheck(t *testing.T) {
+	fake := &fakeKmsAPI{}
+	stderr, _, exited := runKmsKeys(t, fake, nil, kmsJSONArgs([]string{"rotate", testKmsKeyID, "--project-id", ""})...)
+	if !exited || errorCode(t, stderr) != errCodeInvalidFlagValue || strings.Contains(stderr, kmsProjectIDEnv) || len(fake.requests) != 0 {
+		t.Errorf("exited=%v requests=%v stderr=%s", exited, fake.requests, stderr)
+	}
+}
+
+// A key found by name in another project than the one asked for is never used.
+func TestKmsKeyByNameFromAnotherProjectIsRefused(t *testing.T) {
+	fake := &fakeKmsAPI{}
+	stderr, _, exited := runKmsKeys(t, fake, func() { writeTestFile(t, "card.txt", []byte("card")) }, kmsJSONArgs([]string{"encrypt", "payments", "--project-id", testOtherKmsProjectID, "--file", "card.txt"})...)
+	if !exited || errorCode(t, stderr) != errCodeKeyNotFound || fake.sentData() {
+		t.Errorf("exited=%v requests=%v stderr=%s", exited, fake.requests, stderr)
 	}
 }

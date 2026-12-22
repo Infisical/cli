@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Infisical/infisical-merge/packages/config"
@@ -128,6 +129,15 @@ type KmsVerifyMacResponse struct {
 	MacAlgorithm string `json:"macAlgorithm"`
 }
 
+// kmsChangingOperations change a key, so one that times out may still have been made, and running it
+// again can make it twice, such as a second rotation.
+var kmsChangingOperations = map[string]bool{
+	operationCallCreateKmsKey: true,
+	operationCallUpdateKmsKey: true,
+	operationCallDeleteKmsKey: true,
+	operationCallRotateKmsKey: true,
+}
+
 // kmsRequestTimeout bounds one KMS request, its retries included.
 var kmsRequestTimeout = 2 * time.Minute
 
@@ -155,7 +165,11 @@ func kmsRequest[T any](httpClient *resty.Client, operation, method, endpoint str
 	response, err := request.Execute(method, endpoint)
 	// A dial timeout also matches context.DeadlineExceeded, so only this request's own deadline counts.
 	if err != nil && ctx.Err() == context.DeadlineExceeded {
-		return result, NewGenericRequestError(operation, fmt.Errorf("Infisical didn't answer within %s", kmsRequestTimeout))
+		message := fmt.Sprintf("Infisical didn't answer within %s", kmsRequestTimeout)
+		if kmsChangingOperations[operation] {
+			message += ", so the change may have been made: check the key with infisical kms keys get <key> before you run the command again"
+		}
+		return result, NewGenericRequestError(operation, errors.New(message))
 	}
 	if err != nil {
 		return result, NewGenericRequestError(operation, err)
@@ -168,11 +182,13 @@ func kmsRequest[T any](httpClient *resty.Client, operation, method, endpoint str
 	if !response.IsSuccess() || !resty.IsJSONType(response.Header().Get("Content-Type")) {
 		return result, NewGenericRequestError(operation, errors.New("Infisical didn't answer with JSON, so a proxy may be in the way"))
 	}
+	if len(required) == 0 {
+		return result, nil
+	}
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(response.Body(), &fields)
 	for _, field := range required {
-		// An empty plaintext is a real result: the data encrypted may have been empty.
-		if value, ok := fields[field]; !ok || string(value) == "null" || (string(value) == `""` && field != "plaintext") {
+		if value, ok := fields[field]; !ok || string(value) == "null" || string(value) == `""` {
 			return result, NewGenericRequestError(operation, fmt.Errorf("Infisical's answer has no %s, so a proxy may be in the way", field))
 		}
 	}
@@ -204,7 +220,11 @@ func CallListKmsKeys(httpClient *resty.Client, projectID string, offset, limit i
 
 func CallGetKmsKey(httpClient *resty.Client, keyID string) (KmsKey, error) {
 	result, err := kmsRequest[kmsKeyResponse](httpClient, operationCallGetKmsKey, resty.MethodGet, kmsKeysURL("/%s", keyID), nil, nil, "key")
-	return kmsKeyResult(operationCallGetKmsKey, result, err)
+	key, err := kmsKeyResult(operationCallGetKmsKey, result, err)
+	if err == nil && !strings.EqualFold(key.ID, keyID) {
+		return KmsKey{}, NewGenericRequestError(operationCallGetKmsKey, errors.New("Infisical's answer is for another key, so a proxy may be in the way"))
+	}
+	return key, err
 }
 
 func CallGetKmsKeyByName(httpClient *resty.Client, projectID, name string) (KmsKey, error) {
@@ -250,10 +270,18 @@ func CallKmsEncrypt(httpClient *resty.Client, keyID, plaintext string) (string, 
 
 // CallKmsDecrypt returns the plaintext as base64.
 func CallKmsDecrypt(httpClient *resty.Client, keyID, ciphertext string) (string, error) {
+	// An empty plaintext is a real result, since the data encrypted may have been empty, so plaintext
+	// isn't a required field: only a missing one is refused.
 	result, err := kmsRequest[struct {
-		Plaintext string `json:"plaintext"`
-	}](httpClient, operationCallKmsDecrypt, resty.MethodPost, kmsKeysURL("/%s/decrypt", keyID), map[string]string{"ciphertext": ciphertext}, nil, "plaintext")
-	return result.Plaintext, err
+		Plaintext *string `json:"plaintext"`
+	}](httpClient, operationCallKmsDecrypt, resty.MethodPost, kmsKeysURL("/%s/decrypt", keyID), map[string]string{"ciphertext": ciphertext}, nil)
+	if err != nil {
+		return "", err
+	}
+	if result.Plaintext == nil {
+		return "", NewGenericRequestError(operationCallKmsDecrypt, errors.New("Infisical's answer has no plaintext, so a proxy may be in the way"))
+	}
+	return *result.Plaintext, nil
 }
 
 func CallKmsSign(httpClient *resty.Client, keyID string, request KmsSignRequest) (KmsSignResponse, error) {

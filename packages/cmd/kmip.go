@@ -395,17 +395,17 @@ func runKmipSystemdUninstall(cmd *cobra.Command, args []string) {
 // path its examples show. `kms kmip` has install and uninstall directly under it, as CLI.md sets for
 // a service; the legacy tree keeps them under `systemd`.
 func buildKmipCmd(prefix string, legacy bool) *cobra.Command {
-	// CLI.md wants examples to start with infisical, so the new path's examples leave out sudo and its
-	// help says to run them as root.
-	servicePath, sudo := prefix, ""
+	// CLI.md wants examples to start with infisical, so the new path's examples leave out sudo and
+	// carry a comment line saying to run them as root.
+	servicePath, sudo, asRoot := prefix, "", "# Run as root on Linux\n"
 	if legacy {
-		servicePath, sudo = prefix+" systemd", "sudo "
+		servicePath, sudo, asRoot = prefix+" systemd", "sudo ", ""
 	}
 	kmipCmd := &cobra.Command{
 		Use:   "kmip",
 		Short: "Run and install a KMIP server",
 		Example: prefix + ` start <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>
-` + sudo + servicePath + ` install <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>`,
+` + asRoot + sudo + servicePath + ` install <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>`,
 		DisableFlagsInUseLine: true,
 		Args:                  cobra.NoArgs,
 	}
@@ -446,7 +446,7 @@ sudo ` + prefix + ` systemd uninstall`,
 		Use:                   "install [server-name]",
 		Short:                 "Install and enable systemd service for the KMIP server (requires sudo)",
 		Long:                  "Install and enable systemd service for the KMIP server. Must be run with sudo on Linux.",
-		Example:               sudo + servicePath + " install <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>",
+		Example:               asRoot + sudo + servicePath + " install <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>",
 		DisableFlagsInUseLine: true,
 		Args:                  cobra.MaximumNArgs(1),
 		Run:                   runKmipSystemdInstall,
@@ -466,7 +466,7 @@ sudo ` + prefix + ` systemd uninstall`,
 		Use:                   "uninstall",
 		Short:                 "Uninstall and remove systemd service for the KMIP server (requires sudo)",
 		Long:                  "Uninstall and remove systemd service for the KMIP server. Must be run with sudo on Linux.",
-		Example:               sudo + servicePath + " uninstall",
+		Example:               asRoot + sudo + servicePath + " uninstall",
 		DisableFlagsInUseLine: true,
 		Args:                  cobra.NoArgs,
 		Run:                   runKmipSystemdUninstall,

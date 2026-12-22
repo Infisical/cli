@@ -144,7 +144,7 @@ infisical kms keys update 9b1d2c3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e --enabled=false`,
 	updateCmd.Flags().String("name", "", "New name of the key")
 	updateCmd.Flags().String("description", "", "New description of the key. Pass an empty value to clear it")
 	updateCmd.Flags().Bool("enabled", true, "Turn the key on (--enabled) or off (--enabled=false)")
-	addKmsProjectFlag(updateCmd, kmsKeyProjectHelp)
+	updateCmd.Flags().String("project-id", "", kmsKeyProjectHelp)
 	addKmsCommonFlags(updateCmd, "The output to format the updated key in")
 	keysCmd.AddCommand(updateCmd)
 
@@ -178,7 +178,7 @@ infisical kms keys delete 9b1d2c3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e --yes`,
 		Run:                   runKmsKeysRotate,
 		Annotations:           serviceTokenUnsupported,
 	}
-	addKmsProjectFlag(rotateCmd, kmsKeyProjectHelp)
+	rotateCmd.Flags().String("project-id", "", kmsKeyProjectHelp)
 	addKmsCommonFlags(rotateCmd, "The output to format the rotated key in")
 	keysCmd.AddCommand(rotateCmd)
 
@@ -228,24 +228,24 @@ func runKmsKeysGet(cmd *cobra.Command, args []string) {
 			exitKmsError(cmd, err)
 		}
 	}
-	checkKmsKeyArg(cmd, args[0], true)
+	ref := parseKmsKeyRef(cmd, args[0], true)
 	client := kmsHTTPClient(cmd)
 	// The Cryptographic Operator role may fetch a public key but not read the key, so a file-only
 	// export by ID skips the read.
-	if id, ok := kmsKeyIDOnly(cmd, args[0]); ok && publicKeyFile != "" && outputFormat == "" {
-		writeKmsPublicKey(cmd, client, id, publicKeyFile)
+	if !ref.readsKey() && publicKeyFile != "" && outputFormat == "" {
+		writeKmsPublicKey(cmd, client, ref.ID, ref.ProjectID, publicKeyFile)
 		printProjectsTip(cmd, fmt.Sprintf("Wrote the public key to %s.", quotedPath(publicKeyFile)))
 		captureKmsEvent("keys get", posthog.NewProperties().Set("publicKeyFile", true))
 		return
 	}
-	key := resolveKmsKey(cmd, client, args[0], true)
+	key := resolveKmsKey(cmd, client, ref)
 
 	if publicKeyFile != "" {
 		if key.KeyUsage != kmsUsageSignVerify && key.KeyUsage != kmsUsageEncapsulate {
 			exitKmsError(cmd, &util.CLIError{Code: errCodeInvalidFlagValue,
 				Message: fmt.Sprintf("--output-public-key-file only works with a sign-verify or encapsulate-decapsulate key, and key %s is for %s. No file was written.", quoted(key.Name, "key"), util.SanitizeDisplay(key.KeyUsage))})
 		}
-		writeKmsPublicKey(cmd, client, key.ID, publicKeyFile)
+		writeKmsPublicKey(cmd, client, key.ID, key.ProjectID, publicKeyFile)
 	}
 
 	printKmsKey(cmd, outputFormat, key)
@@ -255,10 +255,10 @@ func runKmsKeysGet(cmd *cobra.Command, args []string) {
 	captureKmsEvent("keys get", posthog.NewProperties().Set("publicKeyFile", publicKeyFile != ""))
 }
 
-func writeKmsPublicKey(cmd *cobra.Command, client *resty.Client, keyID, path string) {
+func writeKmsPublicKey(cmd *cobra.Command, client *resty.Client, keyID, projectID, path string) {
 	publicKey, err := api.CallGetKmsPublicKey(client, keyID)
 	if err != nil {
-		exitKmsError(cmd, classifyKmsKeyError(err, keyID), "Unable to get the public key")
+		exitKmsError(cmd, classifyKmsKeyError(err, keyID, projectID), "Unable to get the public key")
 	}
 	der, err := base64.StdEncoding.DecodeString(publicKey)
 	if err != nil {
@@ -376,12 +376,12 @@ func runKmsKeysUpdate(cmd *cobra.Command, args []string) {
 		exitKmsError(cmd, errNothingToUpdate([]string{"name", "description", "enabled"}))
 	}
 
-	checkKmsKeyArg(cmd, args[0], true)
+	ref := parseKmsKeyRef(cmd, args[0], true)
 	client := kmsHTTPClient(cmd)
-	keyID := kmsKeyIDToChange(cmd, client, args[0])
+	keyID := kmsKeyIDToChange(cmd, client, ref)
 	updated, err := api.CallUpdateKmsKey(client, keyID, request)
 	if err != nil {
-		exitKmsError(cmd, classifyKmsKeyError(err, keyID), "Unable to update the key")
+		exitKmsError(cmd, classifyKmsKeyError(err, keyID, ref.ProjectID), "Unable to update the key")
 	}
 
 	if outputFormat == "" {
@@ -391,27 +391,24 @@ func runKmsKeysUpdate(cmd *cobra.Command, args []string) {
 	captureKmsEvent("keys update", posthog.NewProperties())
 }
 
-// kmsKeyIDToChange is the ID of the key update or rotate acts on: read only when it must be
-// (kmsKeyIDOnly), so a role that may change a key without reading it can pass its ID.
-func kmsKeyIDToChange(cmd *cobra.Command, client *resty.Client, nameOrID string) string {
-	if id, ok := kmsKeyIDOnly(cmd, nameOrID); ok {
-		return id
+// kmsKeyIDToChange is the ID of the key update or rotate acts on, read only when ref.readsKey says so.
+func kmsKeyIDToChange(cmd *cobra.Command, client *resty.Client, ref kmsKeyRef) string {
+	if !ref.readsKey() {
+		return ref.ID
 	}
-	return resolveKmsKey(cmd, client, nameOrID, true).ID
+	return resolveKmsKey(cmd, client, ref).ID
 }
 
 func runKmsKeysDelete(cmd *cobra.Command, args []string) {
 	outputFormat := kmsOutputFormat(cmd)
-	checkKmsKeyArg(cmd, args[0], false)
+	ref := parseKmsKeyRef(cmd, args[0], false)
 	client := kmsHTTPClient(cmd)
 	// The confirmation shows the key's name, so only a delete with --yes skips reading the key.
-	if yes, _ := cmd.Flags().GetBool("yes"); yes {
-		if id, ok := kmsKeyIDOnly(cmd, args[0]); ok {
-			deleteKmsKey(cmd, client, outputFormat, id)
-			return
-		}
+	if yes, _ := cmd.Flags().GetBool("yes"); yes && !ref.readsKey() {
+		deleteKmsKey(cmd, client, outputFormat, ref.ID, ref.ProjectID)
+		return
 	}
-	key := resolveKmsKey(cmd, client, args[0], false)
+	key := resolveKmsKey(cmd, client, ref)
 
 	// A key can have an empty name, and an empty answer must never confirm a delete.
 	expected, label := key.Name, "the key name"
@@ -428,13 +425,13 @@ func runKmsKeysDelete(cmd *cobra.Command, args []string) {
 		exitKmsError(cmd, err)
 	}
 
-	deleteKmsKey(cmd, client, outputFormat, key.ID)
+	deleteKmsKey(cmd, client, outputFormat, key.ID, key.ProjectID)
 }
 
-func deleteKmsKey(cmd *cobra.Command, client *resty.Client, outputFormat, keyID string) {
+func deleteKmsKey(cmd *cobra.Command, client *resty.Client, outputFormat, keyID, projectID string) {
 	deleted, err := api.CallDeleteKmsKey(client, keyID)
 	if err != nil {
-		exitKmsError(cmd, classifyKmsKeyError(err, keyID), "Unable to delete the key")
+		exitKmsError(cmd, classifyKmsKeyError(err, keyID, projectID), "Unable to delete the key")
 	}
 
 	if outputFormat != "" {
@@ -447,12 +444,12 @@ func deleteKmsKey(cmd *cobra.Command, client *resty.Client, outputFormat, keyID 
 
 func runKmsKeysRotate(cmd *cobra.Command, args []string) {
 	outputFormat := kmsOutputFormat(cmd)
-	checkKmsKeyArg(cmd, args[0], true)
+	ref := parseKmsKeyRef(cmd, args[0], true)
 	client := kmsHTTPClient(cmd)
-	keyID := kmsKeyIDToChange(cmd, client, args[0])
+	keyID := kmsKeyIDToChange(cmd, client, ref)
 	rotated, err := api.CallRotateKmsKey(client, keyID)
 	if err != nil {
-		exitKmsError(cmd, classifyKmsKeyError(err, keyID), "Unable to rotate the key")
+		exitKmsError(cmd, classifyKmsKeyError(err, keyID, ref.ProjectID), "Unable to rotate the key")
 	}
 
 	if outputFormat == "" {

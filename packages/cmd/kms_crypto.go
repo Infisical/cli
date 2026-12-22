@@ -162,7 +162,7 @@ func addKmsDataFlags(cmd *cobra.Command, outputHelp string) {
 	if outputHelp != "" {
 		addKmsOutputFileFlags(cmd, "output-file", outputHelp)
 	}
-	addKmsProjectFlag(cmd, "ID of the KMS project, required to pass a key by its name. Refused with a key ID")
+	cmd.Flags().String("project-id", "", kmsKeyProjectHelp)
 	addKmsCommonFlags(cmd, "Print the API result as an object in this format instead of the bare value")
 }
 
@@ -273,24 +273,16 @@ func errKmsSignDataTooLarge(algorithm, verb string) *util.CLIError {
 		Message: fmt.Sprintf("The data is over 1 MB, the most a KMS key can %s in one request: %s. Nothing was sent.", verb, advice)}
 }
 
-// kmsKeyFor finds the key for an operation on data. A key ID is used as it is: the Cryptographic
-// Operator role may use a key without reading it, so the API checks the key's usage instead. That
-// leaves no read to check a --project-id against, so a key ID with --project-id is refused. A key
-// named by its name is read, and refused here when its usage can't do the operation.
-func kmsKeyFor(cmd *cobra.Command, args []string, usage, operation string) (*resty.Client, api.KmsKey, func(error) error) {
-	var key api.KmsKey
-	id, isID := pkiID(strings.TrimSpace(args[0]))
-	if isID && cmd.Flags().Changed("project-id") {
-		exitKmsError(cmd, &util.CLIError{Code: errCodeInvalidFlagValue,
-			Message: "--project-id is only for a key passed by its name: pass the key's ID alone, or its name with --project-id. Nothing was sent."})
-	}
-	checkKmsKeyArg(cmd, args[0], true)
+// kmsKeyFor finds the key for an operation on data. A key ID alone is used as it is: the
+// Cryptographic Operator role may use a key without reading it, so the API checks the key's usage
+// instead. A key named by its name, or an ID with --project-id, is read, checked against its project,
+// and refused here when its usage can't do the operation.
+func kmsKeyFor(cmd *cobra.Command, ref kmsKeyRef, usage, operation string) (*resty.Client, api.KmsKey, func(error) error) {
 	client := kmsHTTPClient(cmd)
-	if isID {
-		key = api.KmsKey{ID: id, Name: id}
-	} else {
+	key := api.KmsKey{ID: ref.ID, Name: ref.ID}
+	if ref.readsKey() {
 		var err error
-		key, err = lookupKmsKey(cmd, client, args[0], true)
+		key, err = lookupKmsKey(client, ref)
 		var cliErr *util.CLIError
 		if errors.As(err, &cliErr) && cliErr.Code == errCodePermissionDenied {
 			cliErr.Message += " A role that can use keys but not read them, such as Cryptographic Operator, needs the key's ID instead of its name, without --project-id."
@@ -303,7 +295,7 @@ func kmsKeyFor(cmd *cobra.Command, args []string, usage, operation string) (*res
 				Message: fmt.Sprintf("Key %s is for %s, so it can't %s: use a %s key. No data was sent.", quoted(key.Name, "key"), util.SanitizeDisplay(key.KeyUsage), operation, usage)})
 		}
 	}
-	return client, key, func(err error) error { return classifyKmsKeyError(err, key.ID) }
+	return client, key, func(err error) error { return classifyKmsKeyError(err, key.ID, key.ProjectID) }
 }
 
 func writeKmsResult(cmd *cobra.Command, outputFile string, contents []byte) {
@@ -320,9 +312,10 @@ func writeKmsResult(cmd *cobra.Command, outputFile string, contents []byte) {
 
 func runKmsEncrypt(cmd *cobra.Command, args []string) {
 	outputFormat := kmsOutputFormat(cmd)
+	ref := parseKmsKeyRef(cmd, args[0], true)
 	outputFile := kmsOutputFile(cmd, outputFormat)
 	data := readKmsInput(cmd, kmsMaxPayloadBytes, errKmsDataTooLarge)
-	client, key, classify := kmsKeyFor(cmd, args, kmsUsageEncryptDecrypt, "encrypt")
+	client, key, classify := kmsKeyFor(cmd, ref, kmsUsageEncryptDecrypt, "encrypt")
 
 	ciphertext, err := api.CallKmsEncrypt(client, key.ID, base64.StdEncoding.EncodeToString(data))
 	if err != nil {
@@ -338,13 +331,14 @@ func runKmsEncrypt(cmd *cobra.Command, args []string) {
 
 func runKmsDecrypt(cmd *cobra.Command, args []string) {
 	outputFormat := kmsOutputFormat(cmd)
+	ref := parseKmsKeyRef(cmd, args[0], true)
 	outputFile := kmsOutputFile(cmd, outputFormat)
 	ciphertext := strings.TrimSpace(string(readKmsInput(cmd, kmsMaxCiphertextBytes, errKmsCiphertextTooLarge)))
 	if ciphertext == "" {
 		exitKmsError(cmd, &util.CLIError{Code: errCodeInvalidFlagValue,
 			Message: "The ciphertext is empty: pass the base64 text that encrypt printed. Nothing was sent."})
 	}
-	client, key, classify := kmsKeyFor(cmd, args, kmsUsageEncryptDecrypt, "decrypt")
+	client, key, classify := kmsKeyFor(cmd, ref, kmsUsageEncryptDecrypt, "decrypt")
 
 	plaintext, err := api.CallKmsDecrypt(client, key.ID, ciphertext)
 	if err != nil {
@@ -364,10 +358,11 @@ func runKmsDecrypt(cmd *cobra.Command, args []string) {
 
 func runKmsSign(cmd *cobra.Command, args []string) {
 	outputFormat := kmsOutputFormat(cmd)
+	ref := parseKmsKeyRef(cmd, args[0], true)
 	algorithm, digest := kmsSigning(cmd)
 	outputFile := kmsOutputFile(cmd, outputFormat)
 	data := readKmsInput(cmd, kmsMaxPayloadBytes, func() *util.CLIError { return errKmsSignDataTooLarge(algorithm, "sign") })
-	client, key, classify := kmsKeyFor(cmd, args, kmsUsageSignVerify, "sign")
+	client, key, classify := kmsKeyFor(cmd, ref, kmsUsageSignVerify, "sign")
 
 	result, err := api.CallKmsSign(client, key.ID, api.KmsSignRequest{
 		Data:             base64.StdEncoding.EncodeToString(data),
@@ -395,10 +390,11 @@ func kmsRequiredFlag(cmd *cobra.Command, flag, value string) string {
 
 func runKmsVerify(cmd *cobra.Command, args []string) {
 	outputFormat := kmsOutputFormat(cmd)
+	ref := parseKmsKeyRef(cmd, args[0], true)
 	algorithm, digest := kmsSigning(cmd)
 	signature := kmsRequiredFlag(cmd, "signature", "the signature to check, as base64")
 	data := readKmsInput(cmd, kmsMaxPayloadBytes, func() *util.CLIError { return errKmsSignDataTooLarge(algorithm, "verify") })
-	client, key, classify := kmsKeyFor(cmd, args, kmsUsageSignVerify, "verify")
+	client, key, classify := kmsKeyFor(cmd, ref, kmsUsageSignVerify, "verify")
 
 	result, err := api.CallKmsVerify(client, key.ID, api.KmsVerifyRequest{
 		Data:             base64.StdEncoding.EncodeToString(data),
@@ -415,9 +411,10 @@ func runKmsVerify(cmd *cobra.Command, args []string) {
 
 func runKmsGenerateMac(cmd *cobra.Command, args []string) {
 	outputFormat := kmsOutputFormat(cmd)
+	ref := parseKmsKeyRef(cmd, args[0], true)
 	outputFile := kmsOutputFile(cmd, outputFormat)
 	data := readKmsInput(cmd, kmsMaxPayloadBytes, errKmsDataTooLarge)
-	client, key, classify := kmsKeyFor(cmd, args, kmsUsageMac, "generate a MAC")
+	client, key, classify := kmsKeyFor(cmd, ref, kmsUsageMac, "generate a MAC")
 
 	result, err := api.CallKmsGenerateMac(client, key.ID, base64.StdEncoding.EncodeToString(data))
 	if err != nil {
@@ -433,9 +430,10 @@ func runKmsGenerateMac(cmd *cobra.Command, args []string) {
 
 func runKmsVerifyMac(cmd *cobra.Command, args []string) {
 	outputFormat := kmsOutputFormat(cmd)
+	ref := parseKmsKeyRef(cmd, args[0], true)
 	mac := kmsRequiredFlag(cmd, "mac", "the MAC to check, as base64")
 	data := readKmsInput(cmd, kmsMaxPayloadBytes, errKmsDataTooLarge)
-	client, key, classify := kmsKeyFor(cmd, args, kmsUsageMac, "verify a MAC")
+	client, key, classify := kmsKeyFor(cmd, ref, kmsUsageMac, "verify a MAC")
 
 	result, err := api.CallKmsVerifyMac(client, key.ID, base64.StdEncoding.EncodeToString(data), mac)
 	if err != nil {

@@ -86,6 +86,14 @@ func errKmsEmptyProjectID(allowEnv bool) *util.CLIError {
 	return &util.CLIError{Code: errCodeInvalidFlagValue, Message: message, Next: kmsProjectNext()}
 }
 
+// errKmsEmptyKeyIDProject never suggests INFISICAL_KMS_PROJECT_ID: a key ID never reads it, so the
+// retry would act on the key without checking its project.
+func errKmsEmptyKeyIDProject() *util.CLIError {
+	return &util.CLIError{Code: errCodeInvalidFlagValue,
+		Message: "--project-id was given but is empty: pass the KMS project's ID in it, so the key is checked against that project.",
+		Next:    kmsProjectNext()}
+}
+
 func errKmsInvalidProjectID(value, source string) *util.CLIError {
 	return &util.CLIError{Code: errCodeInvalidProjectID,
 		Message: fmt.Sprintf("%s from %s is not a project ID: pass the ID of a KMS project, not its name or slug.", quoted(value, "project ID"), source),
