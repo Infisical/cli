@@ -483,15 +483,13 @@ func (c *connection) splitStatements(ctx context.Context, sql string) ([]string,
 		return statements, nil
 	}
 
-	// On a connection of its own, because a failed Parse would abort a transaction the tab has open
-	var parseErr error
-	if err := c.d.withMetadataConnection(ctx, func(pg *pgconn.PgConn, _ *noticeSink) error {
-		_, parseErr = pg.Prepare(ctx, "", sql, nil)
-		return nil
-	}); err != nil {
-		return nil, err
+	// On the tab's own connection, since a role may be allowed only one, and only with no transaction open, since
+	// the failed Parse would abort it. In a transaction the script runs as split, as psql would run it, and a
+	// statement that fails rolls the transaction back.
+	if c.pg.TxStatus() != 'I' {
+		return statements, nil
 	}
-	err := parseErr
+	_, err := c.pg.Prepare(ctx, "", sql, nil)
 	if err == nil {
 		return nil, &webaccess.QueryError{Message: splitDisagreementText}
 	}

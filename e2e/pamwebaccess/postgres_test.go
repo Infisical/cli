@@ -268,6 +268,25 @@ func TestPostgresWebAccess(t *testing.T) {
 		require.Equal(t, []map[string]any{{"total": "5"}}, pgRowsOf(msg))
 	})
 
+	t.Run("a script runs for a role allowed one connection", func(t *testing.T) {
+		setup := startPostgresSession(t, target, "postgres", "")
+		setupConn, _ := setup.open(t)
+		password := uuid.NewString()
+		setup.mustQuery(t, setupConn, `CREATE ROLE single_conn LOGIN CONNECTION LIMIT 1 PASSWORD '`+password+`'`)
+
+		s := startPostgresSession(t, pgTarget{addr: target.addr, username: "single_conn", password: password, database: target.database}, "postgres", "")
+		// The login that checked the account may not have ended yet
+		require.Eventually(t, func() bool {
+			msg := setup.mustQuery(t, setupConn, "SELECT count(*) AS n FROM pg_stat_activity WHERE usename = 'single_conn'")
+			return pgRowsOf(msg)[0]["n"] == "0"
+		}, stepTimeout, 100*time.Millisecond)
+		conn, _ := s.open(t)
+		require.Equal(t, []map[string]any{{"b": "2"}}, pgRowsOf(s.mustQuery(t, conn, "SELECT 1 AS a; SELECT 2 AS b")))
+		msg := s.query(t, conn, "SELECT 1; SELEC 2")
+		require.Equal(t, "error", msg.Type())
+		require.Contains(t, msg.String("error"), "syntax error")
+	})
+
 	t.Run("a semicolon inside parentheses doesn't end the statement", func(t *testing.T) {
 		s := startPostgresSession(t, target, "postgres", "")
 		conn, _ := s.open(t)
