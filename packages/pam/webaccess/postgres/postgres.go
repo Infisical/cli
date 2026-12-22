@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -61,6 +62,13 @@ func (d *dialect) connect(ctx context.Context, timeout time.Duration, withSchema
 	}
 	config.User = username
 	config.Database = database
+	// The proxy ignores the address, but pgconn names it when a login fails
+	if credentials := d.s.Credentials; credentials != nil && credentials.Host != "" {
+		config.Host = credentials.Host
+		if credentials.Port > 0 && credentials.Port <= math.MaxUint16 {
+			config.Port = uint16(credentials.Port)
+		}
+	}
 	config.TLSConfig = nil
 	config.Fallbacks = nil
 	config.ValidateConnect = nil
@@ -96,6 +104,11 @@ func (d *dialect) connect(ctx context.Context, timeout time.Duration, withSchema
 	defer cancel()
 	pg, err := pgconn.ConnectConfig(connectCtx, config)
 	if err != nil {
+		// Only the server's reason, as the platform showed it, rather than pgconn's account of the attempt
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) {
+			return nil, nil, toQueryError(pgErr, false)
+		}
 		return nil, nil, err
 	}
 	servedMu.Lock()

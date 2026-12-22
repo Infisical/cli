@@ -155,6 +155,44 @@ func TestPostgresWebAccess(t *testing.T) {
 		require.Equal(t, "Connected to orders-db (orders) as infisical\n\n", h.Expect("ready", stepTimeout).String("data"))
 	})
 
+	t.Run("a failed login shows the server's message", func(t *testing.T) {
+		h := workertest.Start(t, webaccesstest.Config{
+			Init: webaccess.Init{ResourceName: "orders-db", AccountType: "postgres"},
+			Credentials: &session.PAMCredentials{
+				Username: target.username, Database: target.database, Host: "orders.internal", Port: 6543,
+			},
+			ResourceType: session.ResourceTypePostgres,
+			Handler:      postgres.Serve,
+			Proxy: func(ctx context.Context, conn net.Conn) error {
+				return handlers.NewPostgresProxy(handlers.PostgresProxyConfig{
+					TargetAddr: target.addr, InjectUsername: target.username, InjectPassword: "not-the-password",
+					InjectDatabase: target.database, TLSConfig: &tls.Config{}, SessionLogger: &webaccesstest.RecordingLogger{},
+				}).HandleConnection(ctx, conn)
+			},
+		})
+		msg := h.Expect(webaccess.TerminalOutput, stepTimeout)
+		require.Equal(t, "Failed to connect: password authentication failed for user \"infisical\"\n", msg.String("data"))
+		requireSetupFailed(t, h)
+	})
+
+	t.Run("a login the gateway ends names the account's host", func(t *testing.T) {
+		h := workertest.Start(t, webaccesstest.Config{
+			Init: webaccess.Init{ResourceName: "orders-db", AccountType: "postgres"},
+			Credentials: &session.PAMCredentials{
+				Username: target.username, Database: target.database, Host: "orders.internal", Port: 6543,
+			},
+			ResourceType: session.ResourceTypePostgres,
+			Handler:      postgres.Serve,
+			Proxy: func(_ context.Context, conn net.Conn) error {
+				return conn.Close()
+			},
+		})
+		msg := h.Expect(webaccess.TerminalOutput, stepTimeout)
+		require.Contains(t, msg.String("data"), "orders.internal:6543")
+		require.NotContains(t, msg.String("data"), "localhost")
+		requireSetupFailed(t, h)
+	})
+
 	t.Run("values keep the server's text, booleans spelled out", func(t *testing.T) {
 		s := startPostgresSession(t, target, "postgres", "")
 		conn, _ := s.open(t)

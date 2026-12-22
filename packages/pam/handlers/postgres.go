@@ -580,6 +580,10 @@ func (p *PostgresProxy) handleSASLAuthenticationAsProxy(clientBackend *pgproto3.
 
 	case *pgproto3.ErrorResponse:
 		log.Error().Str("sessionID", p.config.SessionID).Str("error", finalMsg.Message).Msg("← SERVER: SCRAM authentication failed")
+		clientBackend.Send(finalMsg)
+		if err := clientBackend.Flush(); err != nil {
+			return fmt.Errorf("failed to send error to client: %w", err)
+		}
 		return fmt.Errorf("SCRAM authentication failed: %s", finalMsg.Message)
 
 	default:
