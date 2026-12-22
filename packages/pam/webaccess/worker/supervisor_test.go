@@ -494,6 +494,62 @@ func TestIdleWorkerStopsAndStartsAgainForTheNextSession(t *testing.T) {
 	assert.True(t, s.Available())
 }
 
+// stuckWriter stands in for the pipe to a worker that stopped reading it, once stuck is set.
+type stuckWriter struct {
+	io.WriteCloser
+	stuck  *atomic.Bool
+	killed <-chan struct{}
+}
+
+func (w stuckWriter) Write(b []byte) (int, error) {
+	if w.stuck.Load() {
+		<-w.killed
+		return 0, io.ErrClosedPipe
+	}
+	return w.WriteCloser.Write(b)
+}
+
+func TestWorkerThatStopsAnsweringIsRestarted(t *testing.T) {
+	s, w := newInProcessSupervisor(t)
+	s.livenessInterval = 50 * time.Millisecond
+	s.livenessTimeout = 200 * time.Millisecond
+	var stuck atomic.Bool
+	s.launch = func(exe string, env []string, memoryLimit uint64) (*child, error) {
+		c, err := w.launch(exe, env, memoryLimit)
+		if err != nil {
+			return nil, err
+		}
+		killed := make(chan struct{})
+		var once sync.Once
+		kill := c.kill
+		c.kill = func() error {
+			once.Do(func() { close(killed) })
+			return kill()
+		}
+		c.stdin = stuckWriter{WriteCloser: c.stdin, stuck: &stuck, killed: killed}
+		return c, nil
+	}
+
+	resource := newEchoResource()
+	h := startEchoSession(t, s, resource)
+	h.Expect(webaccess.TerminalReady, wait)
+
+	// One that answers is left alone
+	time.Sleep(10 * s.livenessInterval)
+	h.SendRaw([]byte("still here"))
+	assert.Equal(t, "STILL HERE", h.Expect(webaccess.TerminalOutput, wait).String("data"))
+
+	stuck.Store(true)
+	_ = h.WaitClosed(wait)
+	stuck.Store(false)
+
+	next := startEchoSession(t, s, resource)
+	next.Expect(webaccess.TerminalReady, wait)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	assert.Equal(t, 2, w.started)
+}
+
 func TestUnknownResourceTypeFailsTheSession(t *testing.T) {
 	s, _ := newInProcessSupervisor(t)
 	h := webaccesstest.Start(t, webaccesstest.Config{

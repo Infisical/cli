@@ -88,6 +88,10 @@ func handleStream(mux *yamux.Session, stream *yamux.Stream) {
 		}
 	case h.Kind == kindSession && h.Session != nil:
 		runSession(mux, stream, *h.Session)
+	case h.Kind == kindPing:
+		if err := writeJSONFrame(stream, struct{}{}); err != nil {
+			log.Debug().Err(err).Msg("Failed to answer the gateway's liveness check")
+		}
 	default:
 		log.Debug().Str("kind", h.Kind).Msg("Ignoring a PAM web access stream of an unknown kind")
 	}

@@ -37,6 +37,9 @@ const (
 	connsDrainTimeout = 5 * time.Second
 	// An idle worker holds tens of MB, and starting one takes well under a second
 	defaultIdleTimeout = 5 * time.Minute
+	// How often the gateway checks that its worker still answers, and how long an answer may take
+	defaultLivenessInterval = 15 * time.Second
+	defaultLivenessTimeout  = 10 * time.Second
 )
 
 type Options struct {
@@ -64,9 +67,11 @@ type SessionConfig struct {
 type Supervisor struct {
 	opts Options
 	// Replaced by tests that run the worker in-process, where nothing is sandboxed
-	launch       func(exe string, env []string, memoryLimit uint64) (*child, error)
-	checkSandbox bool
-	idleTimeout  time.Duration
+	launch           func(exe string, env []string, memoryLimit uint64) (*child, error)
+	checkSandbox     bool
+	idleTimeout      time.Duration
+	livenessInterval time.Duration
+	livenessTimeout  time.Duration
 
 	mu        sync.Mutex
 	current   *process
@@ -85,11 +90,13 @@ type Supervisor struct {
 
 func NewSupervisor(opts Options) *Supervisor {
 	return &Supervisor{
-		opts:         opts,
-		launch:       launch,
-		checkSandbox: true,
-		idleTimeout:  defaultIdleTimeout,
-		channels:     map[string]*channel{},
+		opts:             opts,
+		launch:           launch,
+		checkSandbox:     true,
+		idleTimeout:      defaultIdleTimeout,
+		livenessInterval: defaultLivenessInterval,
+		livenessTimeout:  defaultLivenessTimeout,
+		channels:         map[string]*channel{},
 	}
 }
 
@@ -205,10 +212,11 @@ func (s *Supervisor) armIdleTimerLocked() {
 
 func (p *process) stop() {
 	p.stopping.Store(true)
+	// Killed first: closing the mux waits for a write to the worker in progress, which a stuck worker may never read
+	_ = p.child.kill()
 	if p.mux != nil {
 		_ = p.mux.Close()
 	}
-	_ = p.child.kill()
 }
 
 // Serve runs one browser session in the worker, relaying its frames over the tunnel, and returns when either side
@@ -410,6 +418,7 @@ func (s *Supervisor) start() (*process, error) {
 	p.markStarted()
 
 	go s.acceptDials(p)
+	go watchLiveness(p, s.livenessInterval, s.livenessTimeout)
 	if c.rss != nil {
 		go watchMemory(p, limit)
 	}
@@ -510,6 +519,54 @@ func (s *Supervisor) serveDial(stream *yamux.Stream) {
 
 	if err := ch.serve(ch.ctx, resourceConn{stream}); err != nil {
 		log.Debug().Err(err).Msg("PAM web access resource connection ended")
+	}
+}
+
+// watchLiveness restarts a worker that stops answering. Until then the gateway would keep advertising browser
+// sessions that the worker never starts, where a worker that exits is restarted, or found unable to start, at once.
+func watchLiveness(p *process, interval, timeout time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.exited:
+			return
+		case <-ticker.C:
+		}
+		err := p.ping(timeout)
+		if err == nil || !p.running() {
+			continue
+		}
+		log.Warn().Err(err).Msg("PAM web access worker stopped answering; restarting it, which ends its browser sessions")
+		p.stop()
+		return
+	}
+}
+
+// ping asks the worker for an answer on a new stream, as a session does. Opening one can wait on a write the worker
+// isn't reading, which no stream deadline covers, so the whole exchange is timed.
+func (p *process) ping(timeout time.Duration) error {
+	answered := make(chan error, 1)
+	go func() {
+		stream, err := p.mux.OpenStream()
+		if err != nil {
+			answered <- err
+			return
+		}
+		defer stream.Close()
+		_ = stream.SetDeadline(time.Now().Add(timeout))
+		if err := writeJSONFrame(stream, header{Kind: kindPing}); err != nil {
+			answered <- err
+			return
+		}
+		var answer struct{}
+		answered <- readJSONFrame(stream, &answer)
+	}()
+	select {
+	case err := <-answered:
+		return err
+	case <-time.After(timeout):
+		return fmt.Errorf("no answer within %s", timeout)
 	}
 }
 

@@ -58,6 +58,16 @@ func TestSandboxedWorkerRunsARedisSession(t *testing.T) {
 	assert.Equal(t, string(webaccess.SessionEndUserQuit), h.Expect(webaccess.TerminalSessionEnd, wait).String("reason"))
 }
 
+func TestSandboxedWorkerAnswersTheLivenessCheck(t *testing.T) {
+	s := NewSupervisor(Options{Executable: cliExecutable(t)})
+	t.Cleanup(s.Close)
+	s.mu.Lock()
+	p, err := s.ensureLocked()
+	s.mu.Unlock()
+	require.NoError(t, err)
+	require.NoError(t, p.ping(wait))
+}
+
 func TestSandboxedWorkerOverItsMemoryLimitIsRestarted(t *testing.T) {
 	s := NewSupervisor(Options{Executable: cliExecutable(t), MemoryLimit: 4 << 20})
 	t.Cleanup(s.Close)

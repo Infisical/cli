@@ -31,6 +31,8 @@ const (
 	kindHello   = "hello"
 	kindSession = "session"
 	kindDial    = "dial"
+	// The gateway's liveness check, answered with an empty frame
+	kindPing = "ping"
 )
 
 // Every stream starts with one header frame that says what the stream is for.
@@ -140,8 +142,8 @@ func muxConfig() *yamux.Config {
 	// driver keeps going as it would over TCP.
 	cfg.MaxStreamWindowSize = 2 << 20
 	cfg.LogOutput = io.Discard
-	// Both ends are processes on one machine, so a ping only proves the worker is not stuck. One that is gets
-	// killed by the gateway's watchdogs instead.
+	// Both ends are processes on one machine, so a keepalive could only show the worker is stuck. The gateway's
+	// liveness check does that through the path a new session takes, which a keepalive doesn't.
 	cfg.EnableKeepAlive = false
 	return cfg
 }
