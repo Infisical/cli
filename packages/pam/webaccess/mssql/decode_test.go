@@ -73,4 +73,15 @@ func TestDecodeValues(t *testing.T) {
 		utf8 := parseCollation([]byte{0x09, 0x04, 0xD0, 0x04, 0x00})
 		assert.Equal(t, "é", utf8.decode([]byte{0xC3, 0xA9}))
 	})
+
+	t.Run("varchar decodes the characters Windows adds to a double-byte code page as tedious did", func(t *testing.T) {
+		japanese := parseCollation([]byte{0x11, 0x04, 0xD0, 0x00, 0x00})
+		assert.Equal(t, "日本\uE000ｱ\uE03E\uE03F\uE0BB\uE69B\uE69C\uE757",
+			japanese.decode([]byte{0x93, 0xFA, 0x96, 0x7B, 0xF0, 0x40, 0xB1, 0xF0, 0x7E, 0xF0, 0x80, 0xF0, 0xFC, 0xF8, 0xFC, 0xF9, 0x40, 0xF9, 0xFC}))
+		assert.Equal(t, "\u212B@", japanese.decode([]byte{0x81, 0xF0, 0x40}), "a user-defined lead byte that trails another character")
+		assert.Equal(t, "\uFFFD", japanese.decode([]byte{0xF0}))
+
+		big5 := parseCollation([]byte{0x04, 0x04, 0xD0, 0x00, 0x00})
+		assert.Equal(t, "中▓中", big5.decode([]byte{0xA4, 0xA4, 0xF9, 0xFE, 0xA4, 0xA4}))
+	})
 }

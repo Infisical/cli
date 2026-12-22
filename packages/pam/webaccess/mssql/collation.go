@@ -1,6 +1,8 @@
 package mssql
 
 import (
+	"strings"
+
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/japanese"
@@ -56,11 +58,42 @@ var encodingByCodepage = map[int]encoding.Encoding{
 	1258: charmap.Windows1258,
 }
 
+// windowsChars are the characters Windows, and so tedious's iconv-lite, read differently in a double-byte code page
+// from Go's decoder, which follows the WHATWG Encoding Standard.
+type windowsChars struct {
+	isLead func(c byte) bool
+	char   func(lead, trail byte) (rune, bool)
+}
+
+var windowsCharsByCodepage = map[int]*windowsChars{
+	// The user-defined area, where Japanese databases keep gaiji, is the Private Use Area
+	932: {
+		isLead: func(c byte) bool { return (0x81 <= c && c <= 0x9F) || (0xE0 <= c && c <= 0xFC) },
+		char: func(lead, trail byte) (rune, bool) {
+			if lead < 0xF0 || lead > 0xF9 || trail < 0x40 || trail == 0x7F || trail > 0xFC {
+				return 0, false
+			}
+			offset := rune(trail) - 0x40
+			if trail > 0x7F {
+				offset--
+			}
+			return 0xE000 + rune(lead-0xF0)*188 + offset, true
+		},
+	},
+	950: {
+		isLead: func(c byte) bool { return 0x81 <= c && c <= 0xFE },
+		char: func(lead, trail byte) (rune, bool) {
+			return 0x2593, lead == 0xF9 && trail == 0xFE
+		},
+	},
+}
+
 const collationFlagUTF8 = 1 << 6
 
 // collation is the decoder for a column's character data; nil means UTF-8, tedious's fallback.
 type collation struct {
-	enc encoding.Encoding
+	enc     encoding.Encoding
+	windows *windowsChars
 }
 
 func parseCollation(b []byte) collation {
@@ -76,16 +109,53 @@ func parseCollation(b []byte) collation {
 	} else {
 		codepage = codepageByLanguageID[lcid&0xFFFF]
 	}
-	return collation{enc: encodingByCodepage[codepage]}
+	return collation{enc: encodingByCodepage[codepage], windows: windowsCharsByCodepage[codepage]}
 }
 
 func (c collation) decode(b []byte) string {
 	if c.enc == nil {
 		return decodeUTF8(b)
 	}
+	if c.windows != nil {
+		return c.decodeWithWindowsChars(b)
+	}
 	out, err := c.enc.NewDecoder().Bytes(b)
 	if err != nil {
 		return decodeUTF8(b)
 	}
 	return string(out)
+}
+
+// decodeWithWindowsChars decodes the bytes between Windows' characters with enc. It steps over characters as enc's
+// decoder does, where a lead byte takes the next byte too unless that is below 0x40 or 0x7F, so each run starts on a
+// character.
+func (c collation) decodeWithWindowsChars(b []byte) string {
+	var out strings.Builder
+	run := 0
+	flush := func(end int) bool {
+		decoded, err := c.enc.NewDecoder().Bytes(b[run:end])
+		if err != nil {
+			return false
+		}
+		out.Write(decoded)
+		return true
+	}
+	for i := 0; i < len(b); {
+		if !c.windows.isLead(b[i]) || i+1 == len(b) || b[i+1] < 0x40 || b[i+1] == 0x7F {
+			i++
+			continue
+		}
+		if r, ok := c.windows.char(b[i], b[i+1]); ok {
+			if !flush(i) {
+				return decodeUTF8(b)
+			}
+			out.WriteRune(r)
+			run = i + 2
+		}
+		i += 2
+	}
+	if !flush(len(b)) {
+		return decodeUTF8(b)
+	}
+	return out.String()
 }
