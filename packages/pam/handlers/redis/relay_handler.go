@@ -66,7 +66,7 @@ func (h *RelayHandler) Handle(ctx context.Context) error {
 				ch <- serverReply{nil, err}
 				return
 			}
-			v, _, err := h.selfToServerConn.Reader().ReadValue()
+			v, err := h.selfToServerConn.ReadValue()
 			if err != nil {
 				if errors.Is(err, os.ErrDeadlineExceeded) {
 					continue
@@ -125,7 +125,7 @@ func (h *RelayHandler) Handle(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		value, _, err := h.clientToSelfConn.Reader().ReadValue()
+		value, err := h.clientToSelfConn.ReadValue()
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
 				continue

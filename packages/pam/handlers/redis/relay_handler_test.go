@@ -40,3 +40,84 @@ func TestRelayEndsWhenCancelledWhileACommandAwaitsItsReply(t *testing.T) {
 		t.Fatal("the relay kept waiting for a reply after its context ended")
 	}
 }
+
+type relayEnds struct {
+	client, server *bufio.ReadWriter
+	clientConn     net.Conn
+	handled        chan error
+}
+
+// startRelay runs the relay between a client and a server the test plays.
+func startRelay(t *testing.T) *relayEnds {
+	t.Helper()
+	client, clientSide := net.Pipe()
+	server, serverSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		client.Close()
+		server.Close()
+	})
+	for _, conn := range []net.Conn{client, server} {
+		require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+	}
+	ends := &relayEnds{
+		client:     bufio.NewReadWriter(bufio.NewReader(client), bufio.NewWriter(client)),
+		server:     bufio.NewReadWriter(bufio.NewReader(server), bufio.NewWriter(server)),
+		clientConn: client,
+		handled:    make(chan error, 1),
+	}
+	go func() {
+		ends.handled <- NewRelayHandler(NewRedisConn(clientSide), NewRedisConn(serverSide), &webaccesstest.RecordingLogger{}).Handle(ctx)
+	}()
+	return ends
+}
+
+func send(t *testing.T, w *bufio.ReadWriter, data string) {
+	t.Helper()
+	_, err := w.WriteString(data)
+	require.NoError(t, err)
+	require.NoError(t, w.Flush())
+}
+
+func expect(t *testing.T, r *bufio.ReadWriter, data string) {
+	t.Helper()
+	got := make([]byte, len(data))
+	_, err := io.ReadFull(r, got)
+	require.NoError(t, err)
+	require.Equal(t, data, string(got))
+}
+
+func (e *relayEnds) command(t *testing.T, command, reply string) {
+	t.Helper()
+	send(t, e.client, command)
+	expect(t, e.server, command)
+	send(t, e.server, reply)
+	expect(t, e.client, reply)
+}
+
+func (e *relayEnds) ended(t *testing.T) error {
+	t.Helper()
+	select {
+	case err := <-e.handled:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relay is still running")
+		return nil
+	}
+}
+
+func TestRelayEndsOnAValueTooLongToHold(t *testing.T) {
+	t.Run("from the server", func(t *testing.T) {
+		e := startRelay(t)
+		send(t, e.client, "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")
+		expect(t, e.server, "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")
+		send(t, e.server, "$9223372036854775807\r\n")
+		require.ErrorIs(t, e.ended(t), errValueTooLarge)
+	})
+	t.Run("from the client", func(t *testing.T) {
+		e := startRelay(t)
+		send(t, e.client, "*1\r\n$9223372036854775807\r\n")
+		require.ErrorIs(t, e.ended(t), errValueTooLarge)
+	})
+}
