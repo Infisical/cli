@@ -29,24 +29,31 @@ func launch(exe string, env []string, _ uint64) (*child, error) {
 		return nil, err
 	}
 	pid := c.pid
-	c.rss = func() (uint64, error) { return residentMemory(pid) }
+	c.rss = func() (uint64, error) { return privateMemory(pid) }
 	return c, nil
 }
 
-func residentMemory(pid int) (uint64, error) {
+// privateMemory is the memory a process holds itself: what is resident less the pages it shares. For the worker
+// those are mostly the gateway binary's code, around 50 MB that the gateway has loaded already, which would leave
+// an idle worker at a small container's limit.
+func privateMemory(pid int) (uint64, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", pid))
 	if err != nil {
 		return 0, err
 	}
 	fields := strings.Fields(string(data))
-	if len(fields) < 2 {
+	if len(fields) < 3 {
 		return 0, fmt.Errorf("unexpected statm: %q", data)
 	}
-	pages, err := strconv.ParseUint(fields[1], 10, 64)
+	resident, err := strconv.ParseUint(fields[1], 10, 64)
 	if err != nil {
 		return 0, err
 	}
-	return pages * uint64(os.Getpagesize()), nil
+	shared, err := strconv.ParseUint(fields[2], 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	return (resident - min(shared, resident)) * uint64(os.Getpagesize()), nil
 }
 
 // A value this large means no limit was set

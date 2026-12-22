@@ -653,7 +653,7 @@ type child struct {
 	stderr io.ReadCloser
 	kill   func() error
 	wait   func() error
-	// Resident memory, for the watchdog; nil where the operating system enforces the limit itself
+	// The memory the watchdog holds to the limit; nil where the operating system enforces the limit itself
 	rss func() (uint64, error)
 }
 
