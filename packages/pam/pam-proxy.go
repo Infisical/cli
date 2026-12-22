@@ -32,6 +32,7 @@ import (
 	"github.com/Infisical/infisical-merge/packages/pam/handlers/ssh"
 	"github.com/Infisical/infisical-merge/packages/pam/session"
 	"github.com/Infisical/infisical-merge/packages/pam/session/masking"
+	"github.com/Infisical/infisical-merge/packages/pam/webaccess"
 	"github.com/Infisical/infisical-merge/packages/pam/webaccess/worker"
 	"github.com/Infisical/infisical-merge/packages/util"
 	"github.com/go-resty/resty/v2"
@@ -206,6 +207,24 @@ func awsCredentialsError(err error) error {
 	return err
 }
 
+// webAccessSetupError is what the browser shows for a session the gateway couldn't prepare. Infisical's own errors name
+// the gateway's request to it, so the browser only gets the reason Infisical gave for refusing the session, which it
+// answers with 400 or 404.
+func webAccessSetupError(err error) error {
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.ErrorMessage != "" && (apiErr.StatusCode == http.StatusBadRequest || apiErr.StatusCode == http.StatusNotFound) {
+			return errors.New(apiErr.ErrorMessage)
+		}
+		return errors.New("the gateway couldn't get the session from Infisical")
+	}
+	var requestErr *api.GenericRequestError
+	if errors.As(err, &requestErr) {
+		return errors.New("the gateway couldn't reach Infisical")
+	}
+	return err
+}
+
 // compilePolicyPatterns compiles regex pattern strings, logging warnings for any that fail.
 func compilePolicyPatterns(patterns []string, sessionID string, ruleType string) []*regexp.Regexp {
 	if len(patterns) == 0 {
@@ -239,7 +258,18 @@ const (
 )
 
 // HandlePAMProxy handles a PAM session connection.
-func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMConfig, httpClient *resty.Client, mode ProxyMode) error {
+func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMConfig, httpClient *resty.Client, mode ProxyMode) (err error) {
+	// Once serveWebAccess has the session it tells the browser why it fails, but before then the browser would only
+	// see the tunnel close
+	handedToWebAccess := false
+	if mode == ProxyModeWebAccess {
+		defer func() {
+			if err != nil && !handedToWebAccess {
+				_ = webaccess.WriteSetupFailure(conn, webAccessSetupError(err))
+			}
+		}()
+	}
+
 	credentialExpiryTime := pamConfig.ExpiryTime
 	if pamConfig.ResourceType == session.ResourceTypeGcpServiceAccount ||
 		pamConfig.ResourceType == session.ResourceTypeAzureCli {
@@ -404,6 +434,7 @@ func HandlePAMProxy(ctx context.Context, conn *tls.Conn, pamConfig *GatewayPAMCo
 	}
 
 	if mode == ProxyModeWebAccess {
+		handedToWebAccess = true
 		return serveWebAccess(ctx, conn, resource)
 	}
 

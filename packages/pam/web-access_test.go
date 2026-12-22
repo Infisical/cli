@@ -2,19 +2,30 @@ package pam
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"io"
+	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/Infisical/infisical-merge/packages/config"
 	"github.com/Infisical/infisical-merge/packages/pam/session"
 	"github.com/Infisical/infisical-merge/packages/pam/webaccess"
 	"github.com/Infisical/infisical-merge/packages/pam/webaccess/webaccesstest"
 	"github.com/Infisical/infisical-merge/packages/pam/webaccess/worker"
+	"github.com/go-resty/resty/v2"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
@@ -90,6 +101,102 @@ func TestServeWebAccessThroughTheResourceProxy(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the session did not end after quit")
 	}
+}
+
+// Before the worker has the session, a failure would only close the tunnel, which the browser can't explain
+func TestHandlePAMProxyTellsTheBrowserWhyTheSessionCouldNotStart(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		answer func(w http.ResponseWriter, r *http.Request)
+		reason string
+	}{
+		{
+			name: "Infisical refuses the session",
+			answer: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"message":"Session not found","statusCode":404}`)
+			},
+			reason: "Session not found",
+		},
+		{
+			name: "Infisical fails",
+			answer: func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, `{"message":"Something went wrong","statusCode":500}`)
+			},
+			reason: "the gateway couldn't get the session from Infisical",
+		},
+		{
+			name: "a policy can't be applied",
+			answer: func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/pam-session-key") {
+					_, _ = io.WriteString(w, "0123456789abcdef0123456789abcdef")
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"credentials":{"host":"db.internal","port":5432},"policyRules":{"output-masking":{"patterns":["("]}}}`)
+			},
+			reason: "output masking pattern 1 does not compile",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			infisical := httptest.NewServer(http.HandlerFunc(tc.answer))
+			t.Cleanup(infisical.Close)
+			previousURL := config.INFISICAL_URL
+			config.INFISICAL_URL = infisical.URL
+			t.Cleanup(func() { config.INFISICAL_URL = previousURL })
+			credentials := session.NewCredentialsManager(resty.New())
+			t.Cleanup(credentials.Shutdown)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			gatewaySide, platformSide := tlsPipe(t)
+			done := make(chan error, 1)
+			go func() {
+				err := HandlePAMProxy(ctx, gatewaySide, &GatewayPAMConfig{
+					SessionId:          "00000000-0000-4000-8000-0000000000ab",
+					ResourceType:       session.ResourceTypePostgres,
+					ExpiryTime:         time.Now().Add(time.Hour),
+					CredentialsManager: credentials,
+				}, resty.New(), ProxyModeWebAccess)
+				// As the gateway does once the handler returns
+				_ = gatewaySide.Close()
+				done <- err
+			}()
+
+			_ = platformSide.SetDeadline(time.Now().Add(10 * time.Second))
+			frame, err := webaccess.ReadFrame(platformSide, webaccess.MaxOutboundFrameBytes)
+			require.NoError(t, err)
+			require.JSONEq(t, `{"type":"output","data":"Failed to connect: `+tc.reason+`\n","prompt":""}`, string(frame))
+			require.Error(t, <-done)
+		})
+	}
+}
+
+// tlsPipe is a TLS connection as the gateway gets one from the platform, and the platform's end of it.
+func tlsPipe(t *testing.T) (*tls.Conn, *tls.Conn) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	platformEnd, err := net.Dial("tcp", listener.Addr().String())
+	require.NoError(t, err)
+	gatewayEnd, err := listener.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = gatewayEnd.Close()
+		_ = platformEnd.Close()
+	})
+	gateway := tls.Server(gatewayEnd, &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}})
+	platform := tls.Client(platformEnd, &tls.Config{InsecureSkipVerify: true})
+	return gateway, platform
 }
 
 // strictLogger refuses writes once closed, as the gateway's encrypted session logger does.
