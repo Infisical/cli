@@ -211,7 +211,7 @@ func (d *dialect) Open(ctx context.Context, onTerminated func(reason string)) (w
 	if err != nil {
 		return nil, err
 	}
-	c := &connection{d: d, pg: pg, notices: notices, closed: make(chan struct{})}
+	c := &connection{d: d, pg: pg, served: served, notices: notices, closed: make(chan struct{})}
 	if done := webaccess.ConnDone(served); done != nil {
 		d.s.Go(func() {
 			select {
@@ -227,12 +227,39 @@ func (d *dialect) Open(ctx context.Context, onTerminated func(reason string)) (w
 }
 
 type connection struct {
-	d       *dialect
-	pg      *pgconn.PgConn
+	d  *dialect
+	pg *pgconn.PgConn
+	// The connection to the gateway's proxy under pg
+	served  net.Conn
 	notices *noticeSink
 
+	// pg can't be used from two goroutines at once, so a Close that arrives while a call is using it only shuts
+	// served, which ends the call, and the call closes pg as it returns
+	mu        sync.Mutex
+	busy      bool
 	closeOnce sync.Once
 	closed    chan struct{}
+}
+
+// use runs fn, which uses pg, unless the tab is closing.
+func (c *connection) use(fn func() error) error {
+	c.mu.Lock()
+	if c.isClosing() {
+		c.mu.Unlock()
+		return &webaccess.QueryError{Message: "Connection closed"}
+	}
+	c.busy = true
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.busy = false
+		closing := c.isClosing()
+		c.mu.Unlock()
+		if closing {
+			closeQuietly(c.pg)
+		}
+	}()
+	return fn()
 }
 
 func (c *connection) isClosing() bool {
@@ -251,8 +278,15 @@ func (c *connection) NativeID() *int64 {
 
 func (c *connection) Close() {
 	c.closeOnce.Do(func() {
+		c.mu.Lock()
 		close(c.closed)
-		closeQuietly(c.pg)
+		busy := c.busy
+		c.mu.Unlock()
+		if !busy {
+			closeQuietly(c.pg)
+		} else if c.served != nil {
+			_ = c.served.Close()
+		}
 	})
 }
 
@@ -282,14 +316,29 @@ func (c *connection) failed(ctx context.Context, err error) error {
 }
 
 func (c *connection) TableDetail(ctx context.Context, schema, table string) (*webaccess.TableDetailResult, error) {
-	detail, err := tableDetail(ctx, c.pg, c.notices, schema, table)
-	if err != nil {
-		return nil, c.failed(ctx, err)
-	}
-	return &webaccess.TableDetailResult{TransactionOpen: c.transactionOpen(), Data: detail}, nil
+	var result *webaccess.TableDetailResult
+	err := c.use(func() error {
+		detail, err := tableDetail(ctx, c.pg, c.notices, schema, table)
+		if err != nil {
+			return c.failed(ctx, err)
+		}
+		result = &webaccess.TableDetailResult{TransactionOpen: c.transactionOpen(), Data: detail}
+		return nil
+	})
+	return result, err
 }
 
 func (c *connection) Query(ctx context.Context, sql string) (*webaccess.QueryResult, error) {
+	var result *webaccess.QueryResult
+	err := c.use(func() error {
+		var err error
+		result, err = c.query(ctx, sql)
+		return err
+	})
+	return result, err
+}
+
+func (c *connection) query(ctx context.Context, sql string) (*webaccess.QueryResult, error) {
 	start := time.Now()
 	// Only the gateway's row limit notice: column masking doesn't apply to notice text, so a routine's RAISE NOTICE
 	// could carry a masked value

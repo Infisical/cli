@@ -557,6 +557,23 @@ func TestPostgresWebAccess(t *testing.T) {
 		}, stepTimeout, 200*time.Millisecond)
 	})
 
+	t.Run("close-connection during a statement ends the backend", func(t *testing.T) {
+		s := startPostgresSession(t, target, "postgres", "")
+		watcher, _ := s.open(t)
+		conn, pid := s.open(t)
+		s.Send(map[string]any{"type": "query", "id": uuid.NewString(), "connectionId": conn, "sql": "SELECT pg_sleep(5)"})
+		require.Eventually(t, func() bool {
+			msg := s.mustQuery(t, watcher, fmt.Sprintf("SELECT count(*) AS n FROM pg_stat_activity WHERE pid = %d AND state = 'active'", pid))
+			return pgRowsOf(msg)[0]["n"] == "1"
+		}, stepTimeout, 100*time.Millisecond)
+		s.Send(map[string]any{"type": "close-connection", "connectionId": conn})
+		require.Eventually(t, func() bool {
+			msg := s.mustQuery(t, watcher, fmt.Sprintf("SELECT count(*) AS n FROM pg_stat_activity WHERE pid = %d", pid))
+			return pgRowsOf(msg)[0]["n"] == "0"
+		}, stepTimeout, 200*time.Millisecond)
+		s.mustQuery(t, watcher, "SELECT 1")
+	})
+
 	t.Run("quitting ends the session and every backend", func(t *testing.T) {
 		watcher := startPostgresSession(t, target, "postgres", "")
 		watchConn, _ := watcher.open(t)
