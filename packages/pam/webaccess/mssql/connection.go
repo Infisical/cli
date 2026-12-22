@@ -16,6 +16,9 @@ const (
 	metadataConnectTimeout = 10 * time.Second
 )
 
+// metadataRequestTimeout ends a metadata statement the server doesn't answer, as tedious's requestTimeout did
+var metadataRequestTimeout = requestTimeout
+
 // rowCollector keeps every row of a request, keyed by column name, as tedious's row events were.
 type rowCollector struct {
 	cols []*column
@@ -43,9 +46,9 @@ func queryRows(conn *tdsConn, sql string, params ...[2]string) ([]map[string]any
 	collector := &rowCollector{}
 	var err error
 	if len(params) > 0 {
-		err = conn.execSQL(sql, params, collector, listeners{}, requestTimeout)
+		err = conn.execSQL(sql, params, collector, listeners{}, metadataRequestTimeout)
 	} else {
-		err = conn.execBatch(sql, collector, listeners{})
+		err = conn.execBatch(sql, collector, listeners{}, metadataRequestTimeout)
 	}
 	if err != nil {
 		return nil, err

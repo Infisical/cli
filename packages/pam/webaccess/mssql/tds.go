@@ -223,7 +223,7 @@ func connect(ctx context.Context, opts connectOptions) (*tdsConn, error) {
 
 	err = c.login(opts)
 	if err == nil {
-		err = c.execBatch(initialSQL(), nil, listeners{})
+		err = c.execBatch(initialSQL(), nil, listeners{}, 0)
 	}
 	timer.Stop()
 	if err != nil {
@@ -400,9 +400,9 @@ func ucs2(s string) []byte {
 }
 
 // execBatch runs a SQL batch, as tedious's execSqlBatch did.
-func (c *tdsConn) execBatch(sql string, h requestHandler, l listeners) error {
+func (c *tdsConn) execBatch(sql string, h requestHandler, l listeners, timeout time.Duration) error {
 	payload := append(c.allHeaders(), ucs2(sql)...)
-	return c.exec(packetSQLBatch, payload, h, l, 0)
+	return c.exec(packetSQLBatch, payload, h, l, timeout)
 }
 
 // execSQL runs a statement with nvarchar parameters through sp_executesql, as tedious's execSql did.

@@ -193,6 +193,41 @@ func TestServe(t *testing.T) {
 		require.Error(t, h.WaitClosed(step))
 	})
 
+	t.Run("a check the server never answers fails the session's setup", func(t *testing.T) {
+		shortenMetadataTimeout(t)
+		server := &fakeServer{respond: func(sql string, _ *fakeServerConn) []byte {
+			if sql == "SELECT 1 AS ok" {
+				return nil
+			}
+			return doneToken(tokenDone, 0, nil)
+		}}
+		h := webaccesstest.Start(t, webaccesstest.Config{
+			ResourceType: session.ResourceTypeMssql,
+			Init:         webaccess.Init{ResourceName: "orders-db"},
+			Dial:         server.dial,
+			Handler:      Serve,
+		})
+		out := h.Expect(webaccess.TerminalOutput, step)
+		assert.Equal(t, "Failed to connect: Timeout: Request failed to complete in 200ms\n", out.String("data"))
+		require.Error(t, h.WaitClosed(step))
+	})
+
+	t.Run("a schema list the server never answers times out", func(t *testing.T) {
+		shortenMetadataTimeout(t)
+		server := &fakeServer{respond: func(sql string, _ *fakeServerConn) []byte {
+			if strings.Contains(sql, "sys.schemas") {
+				return nil
+			}
+			return doneToken(tokenDone, 0, nil)
+		}}
+		h := startSession(t, server)
+		id := uuid.NewString()
+		h.Send(map[string]any{"type": "get-schemas", "id": id})
+		failed := h.Expect("error", step)
+		assert.Equal(t, id, failed.String("id"))
+		assert.Equal(t, "Timeout: Request failed to complete in 200ms", failed.String("error"))
+	})
+
 	t.Run("lists schemas and tables on their own connections", func(t *testing.T) {
 		server := &fakeServer{respond: func(sql string, _ *fakeServerConn) []byte {
 			if strings.Contains(sql, "sys.schemas") {
@@ -222,6 +257,12 @@ func TestServe(t *testing.T) {
 		assert.Contains(t, rpc, "@schema nvarchar(5)")
 		assert.Contains(t, rpc, "sales")
 	})
+}
+
+func shortenMetadataTimeout(t *testing.T) {
+	previous := metadataRequestTimeout
+	metadataRequestTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { metadataRequestTimeout = previous })
 }
 
 func nvarcharColumns(names ...string) []byte {

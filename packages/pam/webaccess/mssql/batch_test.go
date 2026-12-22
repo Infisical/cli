@@ -36,7 +36,7 @@ func newFakeConn(scripts ...func(req *fakeRequest)) *fakeConn {
 	return &fakeConn{scripts: scripts}
 }
 
-func (c *fakeConn) execBatch(sql string, h requestHandler, l listeners) error {
+func (c *fakeConn) execBatch(sql string, h requestHandler, l listeners, _ time.Duration) error {
 	req := &fakeRequest{conn: c, h: h, l: l, result: make(chan error, 1)}
 	c.mu.Lock()
 	script := func(r *fakeRequest) { r.callback(nil) }

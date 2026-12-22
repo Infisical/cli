@@ -54,7 +54,7 @@ type batchRun struct {
 
 // batchConn is the part of a connection the batch runner uses.
 type batchConn interface {
-	execBatch(sql string, h requestHandler, l listeners) error
+	execBatch(sql string, h requestHandler, l listeners, timeout time.Duration) error
 	Cancel()
 }
 
@@ -196,7 +196,8 @@ func runBatch(conn batchConn, sql string, previous batchOutcome, timeout time.Du
 		timedOut.Store(true)
 		conn.Cancel()
 	})
-	err := conn.execBatch(sql, b, l)
+	// The timer bounds the whole batch, where a request's own timeout would stop at the first reply
+	err := conn.execBatch(sql, b, l, 0)
 	timer.Stop()
 
 	// After the cancel the request reports the cancel or an earlier server error, which runScript has collected
