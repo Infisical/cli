@@ -192,7 +192,8 @@ func openTab(ctx context.Context, s *webaccess.Session, onTerminated func(reason
 		onTerminated: onTerminated,
 		stop:         make(chan struct{}),
 	}
-	go tc.watch(webaccess.ConnDone(raw))
+	done := webaccess.ConnDone(raw)
+	s.Go(func() { tc.watch(done) })
 	return tc, nil
 }
 
@@ -281,7 +282,7 @@ func (tc *tabConn) fail(message, code string, fatal bool) *webaccess.QueryError 
 	if fatal {
 		// A broken connection can leave the driver mid-reply, so nothing more is sent on it
 		tc.raw.Close()
-		go tc.terminate()
+		tc.session.Go(tc.terminate)
 	}
 	_, _ = executePrepared(tc.conn, "ROLLBACK")
 	tc.refreshTransactionState()

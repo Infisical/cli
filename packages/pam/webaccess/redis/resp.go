@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Infisical/infisical-merge/packages/pam/webaccess"
 )
 
 var (
@@ -251,8 +253,8 @@ func newRedisConn(conn net.Conn, maxWireBytes int64) *redisConn {
 		done:    make(chan struct{}),
 		stop:    make(chan struct{}),
 	}
-	go c.readLoop()
-	go c.writeLoop()
+	webaccess.Go(c.Close, c.readLoop)
+	webaccess.Go(c.Close, c.writeLoop)
 	return c
 }
 

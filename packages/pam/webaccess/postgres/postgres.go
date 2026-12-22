@@ -213,7 +213,7 @@ func (d *dialect) Open(ctx context.Context, onTerminated func(reason string)) (w
 	}
 	c := &connection{d: d, pg: pg, notices: notices, closed: make(chan struct{})}
 	if done := webaccess.ConnDone(served); done != nil {
-		go func() {
+		d.s.Go(func() {
 			select {
 			case <-done:
 				if !c.isClosing() {
@@ -221,7 +221,7 @@ func (d *dialect) Open(ctx context.Context, onTerminated func(reason string)) (w
 				}
 			case <-c.closed:
 			}
-		}()
+		})
 	}
 	return c, nil
 }

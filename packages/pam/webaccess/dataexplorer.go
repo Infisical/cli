@@ -163,12 +163,12 @@ func ServeDataExplorer(ctx context.Context, s *Session, dialect Dialect) error {
 	}
 
 	e.wg.Add(1)
-	go func() {
+	s.Go(func() {
 		defer e.wg.Done()
 		for job := range e.metadata {
 			job()
 		}
-	}()
+	})
 
 	defer e.shutdown()
 
@@ -232,7 +232,7 @@ func (e *explorer) handle(msg *explorerClientMessage) (quit bool) {
 		if t == nil || t.isDisposed() {
 			return false
 		}
-		go t.conn.Cancel()
+		e.s.Go(t.conn.Cancel)
 	case ExplorerGetSchemas:
 		e.queueMetadata(msg.ID, func(ctx context.Context) (any, error) {
 			schemas, err := e.dialect.FetchSchemas(ctx)
@@ -358,10 +358,10 @@ func (e *explorer) openTab(requestID string) {
 	e.mu.Unlock()
 
 	e.wg.Add(1)
-	go func() {
+	e.s.Go(func() {
 		defer e.wg.Done()
 		e.connectTab(requestID, connectionID)
-	}()
+	})
 }
 
 func (e *explorer) connectTab(requestID, connectionID string) {
@@ -447,10 +447,10 @@ func (e *explorer) connectTab(requestID, connectionID string) {
 	}
 
 	e.wg.Add(1)
-	go func() {
+	e.s.Go(func() {
 		defer e.wg.Done()
 		e.runTab(t)
-	}()
+	})
 }
 
 func (e *explorer) runTab(t *tab) {

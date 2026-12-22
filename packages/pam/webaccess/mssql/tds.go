@@ -15,6 +15,7 @@ import (
 	"unicode/utf16"
 
 	tds "github.com/Infisical/infisical-merge/packages/pam/handlers/mssql"
+	"github.com/Infisical/infisical-merge/packages/pam/webaccess"
 )
 
 // A small TDS client, written instead of using a database/sql driver because the data explorer needs what tedious
@@ -210,7 +211,7 @@ func connect(ctx context.Context, opts connectOptions) (*tdsConn, error) {
 		readerDone: make(chan struct{}),
 		packetSize: defaultPacketSize,
 	}
-	go c.readLoop()
+	webaccess.Go(c.Close, c.readLoop)
 
 	var timedOut atomic.Bool
 	timer := time.AfterFunc(opts.timeout, func() {
@@ -265,10 +266,10 @@ func (c *tdsConn) Close() {
 		return
 	}
 	_ = c.nc.Close()
-	go func() {
+	webaccess.Go(nil, func() {
 		for range c.packets {
 		}
-	}()
+	})
 }
 
 func (c *tdsConn) InTransaction() bool {

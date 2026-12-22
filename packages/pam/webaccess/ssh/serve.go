@@ -46,15 +46,15 @@ func Serve(ctx context.Context, s *webaccess.Session) error {
 	log.Info().Str("sessionId", s.SessionID).Msg("SSH web access session shell opened")
 
 	ended := make(chan struct{})
-	go func() {
+	s.Go(func() {
 		var pumps sync.WaitGroup
 		pumps.Add(2)
-		go pumpOutput(s, shell.stdout, &pumps)
-		go pumpOutput(s, shell.stderr, &pumps)
+		s.Go(func() { pumpOutput(s, shell.stdout, &pumps) })
+		s.Go(func() { pumpOutput(s, shell.stderr, &pumps) })
 		pumps.Wait()
 		_ = shell.session.Wait()
 		close(ended)
-	}()
+	})
 
 	for {
 		select {

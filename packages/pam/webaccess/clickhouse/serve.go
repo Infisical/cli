@@ -279,7 +279,7 @@ func (c *connection) cancelRunningStatement() {
 	if queryID == "" {
 		return
 	}
-	go func() {
+	webaccess.Go(nil, func() {
 		ctx, cancel := context.WithTimeout(context.Background(), killTimeout)
 		defer cancel()
 		killer := c.dialect.oneShot()
@@ -287,7 +287,7 @@ func (c *connection) cancelRunningStatement() {
 		if err := killer.command(ctx, "KILL QUERY WHERE query_id = {queryId:String}", []queryParam{{"queryId", queryID}}); err != nil {
 			log.Debug().Err(err).Str("sessionId", c.dialect.sessionID).Msg("Failed to kill a ClickHouse query")
 		}
-	}()
+	})
 }
 
 func (c *connection) Cancel() {

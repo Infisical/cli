@@ -157,7 +157,7 @@ func (d *dialect) Open(ctx context.Context, onTerminated func(reason string)) (w
 		conn.terminateOnce.Do(func() { onTerminated(reason) })
 	}
 	if conn.lost != nil {
-		go conn.watch()
+		d.s.Go(conn.watch)
 	}
 	return conn, nil
 }

@@ -48,7 +48,7 @@ func NewServedConn(client net.Conn) *ServedConn {
 		deadlineChanged: make(chan struct{}),
 		closed:          make(chan struct{}),
 	}
-	go c.fill()
+	Go(func() { _ = c.Close() }, c.fill)
 	return c
 }
 
@@ -175,13 +175,13 @@ func PipeDial(sessionCtx context.Context, serve func(ctx context.Context, conn n
 		}
 		client, server := net.Pipe()
 		conn := NewServedConn(client)
-		go func() {
+		Go(func() { _ = server.Close() }, func() {
 			defer conn.markDone()
 			defer server.Close()
 			if err := serve(sessionCtx, server); err != nil && onServeError != nil {
 				onServeError(err)
 			}
-		}()
+		})
 		return conn, nil
 	}
 }

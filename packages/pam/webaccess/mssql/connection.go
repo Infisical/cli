@@ -72,10 +72,10 @@ func openTab(ctx context.Context, opts connectOptions, onTerminated func(reason 
 		return nil, err
 	}
 	t := &tab{conn: conn, onTerminated: onTerminated}
-	go func() {
+	webaccess.Go(nil, func() {
 		<-conn.Dead()
 		t.ended()
-	}()
+	})
 	return t, nil
 }
 

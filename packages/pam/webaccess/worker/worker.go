@@ -68,7 +68,7 @@ func serve(conn io.ReadWriteCloser) error {
 		if err != nil {
 			return err
 		}
-		go handleStream(mux, stream)
+		webaccess.Go(func() { _ = stream.Close() }, func() { handleStream(mux, stream) })
 	}
 }
 

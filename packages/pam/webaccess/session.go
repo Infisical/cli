@@ -37,7 +37,8 @@ type Session struct {
 	// Frames from the browser, closed when the platform closes the tunnel
 	Inbound <-chan []byte
 
-	out *FrameWriter
+	out    *FrameWriter
+	cancel context.CancelFunc
 }
 
 type Handler func(ctx context.Context, s *Session) error
@@ -81,7 +82,7 @@ func Serve(ctx context.Context, conn net.Conn, cfg ServeConfig) error {
 	defer cancel()
 
 	inbound := make(chan []byte, 64)
-	go func() {
+	Go(cancel, func() {
 		defer close(inbound)
 		// The platform closing the tunnel ends the session, so everything the handler started stops with it
 		defer cancel()
@@ -99,7 +100,7 @@ func Serve(ctx context.Context, conn net.Conn, cfg ServeConfig) error {
 				return
 			}
 		}
-	}()
+	})
 
 	s := &Session{
 		Init:            init,
@@ -111,6 +112,7 @@ func Serve(ctx context.Context, conn net.Conn, cfg ServeConfig) error {
 		Dial:            cfg.Dial,
 		Inbound:         inbound,
 		out:             NewFrameWriter(conn),
+		cancel:          cancel,
 	}
 
 	// Closing the tunnel unblocks a handler stuck writing to a platform that stopped reading
@@ -119,7 +121,13 @@ func Serve(ctx context.Context, conn net.Conn, cfg ServeConfig) error {
 		conn.Close()
 	}()
 
+	defer Recover(cancel)
 	return handler(ctx, s)
+}
+
+// Go runs fn on a goroutine of its own that ends this session, rather than the worker, if a driver panics in it.
+func (s *Session) Go(fn func()) {
+	Go(s.cancel, fn)
 }
 
 // Send writes one message to the browser.
