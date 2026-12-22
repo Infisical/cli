@@ -121,3 +121,21 @@ func TestRelayEndsOnAValueTooLongToHold(t *testing.T) {
 		require.ErrorIs(t, e.ended(t), errValueTooLarge)
 	})
 }
+
+// The relay writes a reply and a push that follows it from two goroutines
+func TestRelayWritesRepliesAndPushesWhole(t *testing.T) {
+	e := startRelay(t)
+	push := ">3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n"
+	for range 200 {
+		send(t, e.client, "*1\r\n$4\r\nPING\r\n")
+		expect(t, e.server, "*1\r\n$4\r\nPING\r\n")
+		send(t, e.server, "+PONG\r\n"+push)
+		var got []string
+		for range 2 {
+			v, err := readValue(e.client.Reader)
+			require.NoError(t, err)
+			got = append(got, v.ToRESP3String())
+		}
+		require.ElementsMatch(t, []string{"+PONG\r\n", push}, got)
+	}
+}
