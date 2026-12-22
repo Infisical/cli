@@ -226,6 +226,24 @@ func TestMySQLWebAccess(t *testing.T) {
 		require.Equal(t, map[string]any{"columns": []any{}, "primaryKeys": []any{}, "foreignKeys": []any{}}, missing["data"])
 	})
 
+	t.Run("the platform's AI reads tables and their columns", func(t *testing.T) {
+		s := startMySQLSession(t, target)
+		require.Equal(t, []any{
+			tableRef("shop", "customer_emails"), tableRef("shop", "customers"), tableRef("shop", "loaded"),
+			tableRef("shop", "orders"), tableRef("shop", "types"),
+		}, listTables(t, s.Harness, "shop", 10_000))
+		require.Equal(t, []any{tableRef("shop", "customer_emails"), tableRef("shop", "customers")}, listTables(t, s.Harness, "elsewhere", 2))
+
+		require.Equal(t, []any{
+			columnRef("shop", "customers", "id", "int"),
+			columnRef("shop", "customers", "email", "varchar(255)"),
+			columnRef("shop", "orders", "id", "bigint"),
+			columnRef("shop", "orders", "line", "int"),
+			columnRef("shop", "orders", "customer_id", "int"),
+		}, listColumns(t, s.Harness, 10_000, [2]string{"shop", "orders"}, [2]string{"shop", "customers"}, [2]string{"shop", "x' OR '1'='1"}))
+		require.Equal(t, []any{columnRef("shop", "orders", "id", "bigint")}, listColumns(t, s.Harness, 1, [2]string{"shop", "orders"}))
+	})
+
 	t.Run("value encodings", func(t *testing.T) {
 		s := startMySQLSession(t, target)
 		connectionID, _ := s.open(t)

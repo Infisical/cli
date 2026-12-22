@@ -75,6 +75,36 @@ func (d *dialect) FetchTables(ctx context.Context, schema string) ([]webaccess.T
 	return out, err
 }
 
+func (d *dialect) FetchTableList(ctx context.Context, schema string, limit int) ([]webaccess.TableRef, error) {
+	var out []webaccess.TableRef
+	err := d.withConnection(ctx, func(conn *tdsConn) error {
+		rows, err := queryRows(conn, tableListQuery(limit), [2]string{"schema", schema})
+		for _, row := range rows {
+			out = append(out, webaccess.TableRef{SchemaName: stringValue(row["schemaName"]), TableName: stringValue(row["tableName"])})
+		}
+		return err
+	})
+	return out, err
+}
+
+func (d *dialect) FetchColumnsForTables(ctx context.Context, tables []webaccess.TableRef, limit int) ([]webaccess.SchemaColumn, error) {
+	var out []webaccess.SchemaColumn
+	err := d.withConnection(ctx, func(conn *tdsConn) error {
+		query, params := columnsForTablesQuery(tables, limit)
+		rows, err := queryRows(conn, query, params...)
+		for _, row := range rows {
+			out = append(out, webaccess.SchemaColumn{
+				SchemaName: stringValue(row["schemaName"]),
+				TableName:  stringValue(row["tableName"]),
+				Name:       stringValue(row["name"]),
+				Type:       stringValue(row["type"]),
+			})
+		}
+		return err
+	})
+	return out, err
+}
+
 func (d *dialect) Open(ctx context.Context, onTerminated func(reason string)) (webaccess.Connection, error) {
 	t, err := openTab(ctx, d.opts, onTerminated)
 	if err != nil {

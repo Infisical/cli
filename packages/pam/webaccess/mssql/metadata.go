@@ -1,6 +1,11 @@
 package mssql
 
-import "github.com/Infisical/infisical-merge/packages/pam/webaccess"
+import (
+	"fmt"
+	"strings"
+
+	"github.com/Infisical/infisical-merge/packages/pam/webaccess"
+)
 
 const objectIDExpr = "OBJECT_ID(QUOTENAME(@schema) + '.' + QUOTENAME(@table))"
 
@@ -22,6 +27,32 @@ const tablesQuery = `
       AND o.is_ms_shipped = 0
     ORDER BY o.name
   `
+
+func tableListQuery(limit int) string {
+	return fmt.Sprintf(`
+    SELECT TOP (%d) TABLE_SCHEMA AS schemaName, TABLE_NAME AS tableName
+    FROM INFORMATION_SCHEMA.TABLES
+    WHERE TABLE_SCHEMA NOT IN ('sys', 'INFORMATION_SCHEMA')
+    ORDER BY CASE WHEN TABLE_SCHEMA = @schema THEN 0 ELSE 1 END, TABLE_SCHEMA, TABLE_NAME
+  `, limit)
+}
+
+// columnsForTablesQuery names each table's schema and name @s<i> and @t<i>, in the order the platform declared them.
+func columnsForTablesQuery(tables []webaccess.TableRef, limit int) (string, [][2]string) {
+	conditions := make([]string, len(tables))
+	params := make([][2]string, 0, 2*len(tables))
+	for i, table := range tables {
+		conditions[i] = fmt.Sprintf("(TABLE_SCHEMA = @s%d AND TABLE_NAME = @t%d)", i, i)
+		params = append(params, [2]string{fmt.Sprintf("s%d", i), table.SchemaName}, [2]string{fmt.Sprintf("t%d", i), table.TableName})
+	}
+	return fmt.Sprintf(`
+    SELECT TOP (%d)
+      TABLE_SCHEMA AS schemaName, TABLE_NAME AS tableName, COLUMN_NAME AS name, DATA_TYPE AS type
+    FROM INFORMATION_SCHEMA.COLUMNS
+    WHERE %s
+    ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION
+  `, limit, strings.Join(conditions, " OR ")), params
+}
 
 // Alias types resolve to their base type; identity, computed, rowversion and temporal period columns are ALWAYS;
 // hidden and column-set sparse columns are skipped.

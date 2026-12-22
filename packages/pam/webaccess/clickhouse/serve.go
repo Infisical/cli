@@ -62,7 +62,7 @@ func (d *dialect) FetchSchemas(ctx context.Context) ([]webaccess.SchemaInfo, err
 func (d *dialect) FetchTables(ctx context.Context, schema string) ([]webaccess.TableInfo, error) {
 	c := d.oneShot()
 	defer c.close()
-	rows, err := c.queryJSON(ctx, tablesQuery, []param{{"schema", schema}})
+	rows, err := c.queryJSON(ctx, tablesQuery, []queryParam{{"schema", schema}})
 	if err != nil {
 		return nil, err
 	}
@@ -71,6 +71,43 @@ func (d *dialect) FetchTables(ctx context.Context, schema string) ([]webaccess.T
 		tables = append(tables, webaccess.TableInfo{Name: stringField(row, "name"), TableType: stringField(row, "tableType")})
 	}
 	return tables, nil
+}
+
+func (d *dialect) FetchTableList(ctx context.Context, schema string, limit int) ([]webaccess.TableRef, error) {
+	c := d.oneShot()
+	defer c.close()
+	rows, err := c.queryJSON(ctx, tableListQuery, []queryParam{{"schema", schema}, {"limit", limit}})
+	if err != nil {
+		return nil, err
+	}
+	tables := make([]webaccess.TableRef, 0, len(rows))
+	for _, row := range rows {
+		tables = append(tables, webaccess.TableRef{SchemaName: stringField(row, "schemaName"), TableName: stringField(row, "tableName")})
+	}
+	return tables, nil
+}
+
+func (d *dialect) FetchColumnsForTables(ctx context.Context, tables []webaccess.TableRef, limit int) ([]webaccess.SchemaColumn, error) {
+	schemas, names := make([]string, len(tables)), make([]string, len(tables))
+	for i, table := range tables {
+		schemas[i], names[i] = table.SchemaName, table.TableName
+	}
+	c := d.oneShot()
+	defer c.close()
+	rows, err := c.queryJSON(ctx, columnsForTablesQuery, []queryParam{{"schemas", schemas}, {"tables", names}, {"limit", limit}})
+	if err != nil {
+		return nil, err
+	}
+	columns := make([]webaccess.SchemaColumn, 0, len(rows))
+	for _, row := range rows {
+		columns = append(columns, webaccess.SchemaColumn{
+			SchemaName: stringField(row, "schemaName"),
+			TableName:  stringField(row, "tableName"),
+			Name:       stringField(row, "name"),
+			Type:       stringField(row, "type"),
+		})
+	}
+	return columns, nil
 }
 
 func (d *dialect) MetadataError(err error) *webaccess.QueryError {
@@ -139,7 +176,7 @@ func (c *connection) TableDetail(ctx context.Context, schema, table string) (*we
 	if err := c.begin(); err != nil {
 		return nil, err
 	}
-	data, err := c.client.queryJSON(ctx, columnsQuery, []param{{"schema", schema}, {"table", table}})
+	data, err := c.client.queryJSON(ctx, columnsQuery, []queryParam{{"schema", schema}, {"table", table}})
 	if err != nil {
 		return nil, c.fail(err)
 	}
@@ -247,7 +284,7 @@ func (c *connection) cancelRunningStatement() {
 		defer cancel()
 		killer := c.dialect.oneShot()
 		defer killer.close()
-		if err := killer.command(ctx, "KILL QUERY WHERE query_id = {queryId:String}", []param{{"queryId", queryID}}); err != nil {
+		if err := killer.command(ctx, "KILL QUERY WHERE query_id = {queryId:String}", []queryParam{{"queryId", queryID}}); err != nil {
 			log.Debug().Err(err).Str("sessionId", c.dialect.sessionID).Msg("Failed to kill a ClickHouse query")
 		}
 	}()

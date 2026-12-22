@@ -3,10 +3,12 @@ package clickhouse
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +28,12 @@ const (
 type param struct {
 	name  string
 	value string
+}
+
+// queryParam is a statement parameter: a string, an int or a []string
+type queryParam struct {
+	name  string
+	value any
 }
 
 // client speaks ClickHouse's HTTP interface the way the platform's @clickhouse/client did: one POST per statement,
@@ -94,10 +102,26 @@ func formatParam(value string) string {
 	return b.String()
 }
 
-func (c *client) searchParams(queryID string, queryParams, settings []param) string {
+// formatQueryParam formats a value as @clickhouse/client's formatQueryParams does
+func formatQueryParam(value any) string {
+	switch v := value.(type) {
+	case int:
+		return strconv.Itoa(v)
+	case []string:
+		quoted := make([]string, len(v))
+		for i, item := range v {
+			quoted[i] = "'" + formatParam(item) + "'"
+		}
+		return "[" + strings.Join(quoted, ",") + "]"
+	default:
+		return formatParam(fmt.Sprint(v))
+	}
+}
+
+func (c *client) searchParams(queryID string, queryParams []queryParam, settings []param) string {
 	entries := []param{{"query_id", queryID}}
 	for _, p := range queryParams {
-		entries = append(entries, param{"param_" + p.name, formatParam(p.value)})
+		entries = append(entries, param{"param_" + p.name, formatQueryParam(p.value)})
 	}
 	entries = append(entries, settings...)
 	if c.database != "default" {
@@ -115,7 +139,7 @@ func (c *client) searchParams(queryID string, queryParams, settings []param) str
 
 // post sends one statement and returns the response of a successful one. A failure ClickHouse answered is a
 // *serverError; one that got no answer is a *transportError.
-func (c *client) post(ctx context.Context, body, queryID string, queryParams, settings []param) (*http.Response, error) {
+func (c *client) post(ctx context.Context, body, queryID string, queryParams []queryParam, settings []param) (*http.Response, error) {
 	target := "http://localhost/?" + c.searchParams(queryID, queryParams, settings)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader(body))
 	if err != nil {
@@ -161,7 +185,7 @@ var (
 
 // queryJSON is @clickhouse/client's query() with format JSON: the statement gets a FORMAT clause and the rows
 // come back as objects.
-func (c *client) queryJSON(ctx context.Context, query string, queryParams []param) ([]*jsObject, error) {
+func (c *client) queryJSON(ctx context.Context, query string, queryParams []queryParam) ([]*jsObject, error) {
 	body := removeTrailingSemicolons(jsTrim(query)) + " \nFORMAT JSON"
 	resp, err := c.post(ctx, body, uuid.NewString(), queryParams, nil)
 	if err != nil {
@@ -195,7 +219,7 @@ func (c *client) queryJSON(ctx context.Context, query string, queryParams []para
 }
 
 // command is @clickhouse/client's command(): the statement as sent, the response drained and dropped.
-func (c *client) command(ctx context.Context, query string, queryParams []param) error {
+func (c *client) command(ctx context.Context, query string, queryParams []queryParam) error {
 	resp, err := c.post(ctx, query, uuid.NewString(), queryParams, nil)
 	if err != nil {
 		return err

@@ -17,6 +17,9 @@ const (
 	ExplorerOpenConnection  = "open-connection"
 	ExplorerCloseConnection = "close-connection"
 	ExplorerActivity        = "activity"
+	// The platform writes SQL with the organization's AI model, and reads what it needs about the database with these
+	ExplorerGetTableList        = "get-table-list"
+	ExplorerGetColumnsForTables = "get-columns-for-tables"
 
 	ExplorerSchemas              = "schemas"
 	ExplorerTables               = "tables"
@@ -26,19 +29,26 @@ const (
 	ExplorerConnectionOpened     = "connection-opened"
 	ExplorerConnectionOpenFailed = "connection-open-failed"
 	ExplorerConnectionClosed     = "connection-closed"
+	ExplorerTableList            = "table-list"
+	ExplorerColumnsForTables     = "columns-for-tables"
 )
 
 // The web app limits a statement to 50K characters, counted as JavaScript counts them (UTF-16 code units).
 const maxQueryChars = 50 * 1024
 
+// A request for the columns of more tables than this is refused: SQL Server takes at most 2,100 parameters.
+const maxColumnTables = 500
+
 type explorerClientMessage struct {
-	Type         string  `json:"type"`
-	ID           string  `json:"id"`
-	ConnectionID string  `json:"connectionId"`
-	Schema       *string `json:"schema"`
-	Table        *string `json:"table"`
-	SQL          *string `json:"sql"`
-	Data         *string `json:"data"`
+	Type         string     `json:"type"`
+	ID           string     `json:"id"`
+	ConnectionID string     `json:"connectionId"`
+	Schema       *string    `json:"schema"`
+	Table        *string    `json:"table"`
+	SQL          *string    `json:"sql"`
+	Data         *string    `json:"data"`
+	Limit        *int       `json:"limit"`
+	Tables       []TableRef `json:"tables"`
 }
 
 // parseExplorerMessage accepts what the platform's schema accepted and drops everything else, as it did.
@@ -67,6 +77,11 @@ func parseExplorerMessage(raw []byte) (*explorerClientMessage, bool) {
 		return &msg, isUUID(msg.ConnectionID)
 	case ExplorerActivity:
 		return &msg, true
+	case ExplorerGetTableList:
+		return &msg, isUUID(msg.ID) && msg.Schema != nil && msg.Limit != nil && *msg.Limit > 0
+	case ExplorerGetColumnsForTables:
+		return &msg, isUUID(msg.ID) && msg.Limit != nil && *msg.Limit > 0 &&
+			len(msg.Tables) > 0 && len(msg.Tables) <= maxColumnTables
 	default:
 		return nil, false
 	}
@@ -79,6 +94,18 @@ type SchemaInfo struct {
 type TableInfo struct {
 	Name      string `json:"name"`
 	TableType string `json:"tableType"`
+}
+
+type TableRef struct {
+	SchemaName string `json:"schemaName"`
+	TableName  string `json:"tableName"`
+}
+
+type SchemaColumn struct {
+	SchemaName string `json:"schemaName"`
+	TableName  string `json:"tableName"`
+	Name       string `json:"name"`
+	Type       string `json:"type"`
 }
 
 type Column struct {
@@ -138,6 +165,18 @@ type tablesMessage struct {
 	Type string      `json:"type"`
 	ID   string      `json:"id"`
 	Data []TableInfo `json:"data"`
+}
+
+type tableListMessage struct {
+	Type string     `json:"type"`
+	ID   string     `json:"id"`
+	Data []TableRef `json:"data"`
+}
+
+type columnsForTablesMessage struct {
+	Type string         `json:"type"`
+	ID   string         `json:"id"`
+	Data []SchemaColumn `json:"data"`
 }
 
 type tableDetailMessage struct {

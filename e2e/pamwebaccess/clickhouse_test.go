@@ -285,6 +285,30 @@ func TestClickHouseWebAccess(t *testing.T) {
 		assert.Equal(t, "Table not found or no metadata available", s.Expect("error", stepTimeout).String("error"))
 	})
 
+	t.Run("the platform's AI reads every database's tables, the browsed one first, and their columns", func(t *testing.T) {
+		server.mustExec(t, "CREATE DATABASE IF NOT EXISTS ai_b")
+		server.mustExec(t, "CREATE TABLE IF NOT EXISTS ai_b.`it's\\\\here` (id UInt8, label LowCardinality(String)) ENGINE = Memory")
+		s := startClickHouseWASession(t, server)
+
+		tables := listTables(t, s.Harness, "ai_b", 10_000)
+		require.Equal(t, tableRef("ai_b", `it's\here`), tables[0])
+		require.Contains(t, tables, tableRef("analytics", "events"))
+		schemas := schemasOf(tables)
+		require.NotContains(t, schemas, "system")
+		require.NotContains(t, schemas, "information_schema")
+		require.NotContains(t, schemas, "INFORMATION_SCHEMA")
+		require.Equal(t, []any{tableRef("ai_b", `it's\here`)}, listTables(t, s.Harness, "ai_b", 1))
+
+		require.Equal(t, []any{
+			columnRef("ai_b", `it's\here`, "id", "UInt8"),
+			columnRef("ai_b", `it's\here`, "label", "LowCardinality(String)"),
+			columnRef("analytics", "events", "id", "UInt64"),
+			columnRef("analytics", "events", "tenant", "String"),
+			columnRef("analytics", "events", "note", "Nullable(String)"),
+		}, listColumns(t, s.Harness, 10_000, [2]string{"analytics", "events"}, [2]string{"ai_b", `it's\here`}))
+		require.Equal(t, []any{columnRef("analytics", "events", "id", "UInt64")}, listColumns(t, s.Harness, 1, [2]string{"analytics", "events"}))
+	})
+
 	t.Run("value encodings", func(t *testing.T) {
 		s := startClickHouseWASession(t, server)
 		connectionID := s.open(t)

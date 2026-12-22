@@ -18,6 +18,8 @@ const (
 
 	maxConnectionsPerSession = 20
 	maxPendingPerConnection  = 256
+	// The most tables or columns the platform is sent for its AI, which asks for 10,000 tables at most
+	maxListedRows = 10_000
 )
 
 // QueryError is what a dialect returns for a statement that failed, worded for the person who ran it.
@@ -58,9 +60,13 @@ type Dialect interface {
 	Verify(ctx context.Context) error
 	FetchSchemas(ctx context.Context) ([]SchemaInfo, error)
 	FetchTables(ctx context.Context, schema string) ([]TableInfo, error)
+	// FetchTableList lists up to limit tables of every schema, schema's first, with the statement the platform ran
+	FetchTableList(ctx context.Context, schema string, limit int) ([]TableRef, error)
+	// FetchColumnsForTables lists up to limit columns of tables, by schema, table and position
+	FetchColumnsForTables(ctx context.Context, tables []TableRef, limit int) ([]SchemaColumn, error)
 	// Open connects a tab. onTerminated is called at most once, if the connection ends without Close.
 	Open(ctx context.Context, onTerminated func(reason string)) (Connection, error)
-	// MetadataError words a FetchSchemas or FetchTables failure
+	// MetadataError words the failure of a Fetch method
 	MetadataError(err error) *QueryError
 }
 
@@ -250,6 +256,30 @@ func (e *explorer) handle(msg *explorerClientMessage) (quit bool) {
 			}
 			return tablesMessage{Type: ExplorerTables, ID: msg.ID, Data: tables}, nil
 		}, "Failed to fetch tables")
+	case ExplorerGetTableList:
+		schema, limit := *msg.Schema, min(*msg.Limit, maxListedRows)
+		e.queueMetadata(msg.ID, func(ctx context.Context) (any, error) {
+			tables, err := e.dialect.FetchTableList(ctx, schema, limit)
+			if err != nil {
+				return nil, err
+			}
+			if tables == nil {
+				tables = []TableRef{}
+			}
+			return tableListMessage{Type: ExplorerTableList, ID: msg.ID, Data: tables[:min(len(tables), limit)]}, nil
+		}, "Failed to fetch tables")
+	case ExplorerGetColumnsForTables:
+		tables, limit := msg.Tables, min(*msg.Limit, maxListedRows)
+		e.queueMetadata(msg.ID, func(ctx context.Context) (any, error) {
+			columns, err := e.dialect.FetchColumnsForTables(ctx, tables, limit)
+			if err != nil {
+				return nil, err
+			}
+			if columns == nil {
+				columns = []SchemaColumn{}
+			}
+			return columnsForTablesMessage{Type: ExplorerColumnsForTables, ID: msg.ID, Data: columns[:min(len(columns), limit)]}, nil
+		}, "Failed to fetch columns")
 	case ExplorerGetTableDetail, ExplorerQuery:
 		t := e.findTab(msg.ConnectionID)
 		if t == nil || !e.enqueue(t, msg) {

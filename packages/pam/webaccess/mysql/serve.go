@@ -58,6 +58,43 @@ func (d *dialect) FetchTables(ctx context.Context, schema string) ([]webaccess.T
 	})
 }
 
+func (d *dialect) FetchTableList(ctx context.Context, schema string, limit int) ([]webaccess.TableRef, error) {
+	return withOneShot(ctx, d.session, func(conn *client.Conn) ([]webaccess.TableRef, error) {
+		result, err := executePrepared(conn, tableListSQL(limit), schema)
+		if err != nil {
+			return nil, err
+		}
+		tables := make([]webaccess.TableRef, len(result.Values))
+		for i := range result.Values {
+			tables[i] = webaccess.TableRef{SchemaName: stringColumn(result, i, "schemaName"), TableName: stringColumn(result, i, "tableName")}
+		}
+		return tables, nil
+	})
+}
+
+func (d *dialect) FetchColumnsForTables(ctx context.Context, tables []webaccess.TableRef, limit int) ([]webaccess.SchemaColumn, error) {
+	return withOneShot(ctx, d.session, func(conn *client.Conn) ([]webaccess.SchemaColumn, error) {
+		args := make([]any, 0, 2*len(tables))
+		for _, table := range tables {
+			args = append(args, table.SchemaName, table.TableName)
+		}
+		result, err := executePrepared(conn, columnsForTablesSQL(len(tables), limit), args...)
+		if err != nil {
+			return nil, err
+		}
+		columns := make([]webaccess.SchemaColumn, len(result.Values))
+		for i := range result.Values {
+			columns[i] = webaccess.SchemaColumn{
+				SchemaName: stringColumn(result, i, "schemaName"),
+				TableName:  stringColumn(result, i, "tableName"),
+				Name:       stringColumn(result, i, "name"),
+				Type:       stringColumn(result, i, "type"),
+			}
+		}
+		return columns, nil
+	})
+}
+
 func (d *dialect) Open(ctx context.Context, onTerminated func(reason string)) (webaccess.Connection, error) {
 	tc, err := openTab(ctx, d.session, onTerminated)
 	if err != nil {

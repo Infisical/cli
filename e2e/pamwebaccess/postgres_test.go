@@ -463,6 +463,74 @@ func TestPostgresWebAccess(t *testing.T) {
 		require.NotEqual(t, "someone@example.com", row["email"])
 	})
 
+	t.Run("the platform's AI reads every schema's tables, the browsed one first, and their columns", func(t *testing.T) {
+		s := startPostgresSession(t, target, "postgres", "")
+		conn, _ := s.open(t)
+		s.mustQuery(t, conn, `CREATE SCHEMA ai_a; CREATE SCHEMA ai_b;
+			CREATE TABLE ai_a.accounts (id int PRIMARY KEY, email text);
+			CREATE TABLE ai_b.invoices (id bigint, "total ""due""" numeric(10,2), account_id int);
+			CREATE TABLE ai_b."we""ird\name" (flag boolean);
+			CREATE VIEW ai_b.big_invoices AS SELECT id FROM ai_b.invoices`)
+
+		tables := listTables(t, s.Harness, "ai_b", 10_000)
+		require.Equal(t, []any{tableRef("ai_b", "big_invoices"), tableRef("ai_b", "invoices"), tableRef("ai_b", `we"ird\name`)}, tables[:3])
+		require.Contains(t, tables, tableRef("ai_a", "accounts"))
+		schemas := schemasOf(tables)
+		require.Equal(t, "ai_b", schemas[0])
+		require.IsIncreasing(t, schemas[1:])
+		require.NotContains(t, schemas, "pg_catalog")
+		require.NotContains(t, schemas, "information_schema")
+		require.Equal(t, []any{tableRef("ai_b", "big_invoices")}, listTables(t, s.Harness, "ai_b", 1))
+
+		require.Equal(t, []any{
+			columnRef("ai_a", "accounts", "id", "int4"),
+			columnRef("ai_a", "accounts", "email", "text"),
+			columnRef("ai_b", "invoices", "id", "int8"),
+			columnRef("ai_b", "invoices", `total "due"`, "numeric"),
+			columnRef("ai_b", "invoices", "account_id", "int4"),
+			columnRef("ai_b", `we"ird\name`, "flag", "bool"),
+		}, listColumns(t, s.Harness, 10_000, [2]string{"ai_b", "invoices"}, [2]string{"ai_b", `we"ird\name`},
+			[2]string{"ai_a", "accounts"}, [2]string{"ai_a", "missing"}))
+		require.Equal(t, []any{columnRef("ai_a", "accounts", "id", "int4")}, listColumns(t, s.Harness, 1, [2]string{"ai_a", "accounts"}))
+	})
+
+	t.Run("under Max Rows Returned the platform's AI still reads every table and column", func(t *testing.T) {
+		s := startPostgresSession(t, target, "postgres", "", func(c *handlers.PostgresProxyConfig) { c.MaxRows = 2 })
+		conn, _ := s.open(t)
+		s.mustQuery(t, conn, `CREATE SCHEMA ai_capped;
+			CREATE TABLE ai_capped.t1 (id int); CREATE TABLE ai_capped.t2 (id int); CREATE TABLE ai_capped.t3 (id int);
+			CREATE TABLE ai_capped.wide (a int, b int, c int, d int, e int)`)
+
+		require.Equal(t, []any{
+			tableRef("ai_capped", "t1"), tableRef("ai_capped", "t2"), tableRef("ai_capped", "t3"), tableRef("ai_capped", "wide"),
+		}, listTables(t, s.Harness, "ai_capped", 10_000)[:4])
+		var names []string
+		for _, column := range listColumns(t, s.Harness, 10_000, [2]string{"ai_capped", "wide"}) {
+			names = append(names, column.(map[string]any)["name"].(string))
+		}
+		require.Equal(t, []string{"a", "b", "c", "d", "e"}, names)
+	})
+
+	t.Run("an account that shows only listed columns still gives the platform's AI table and column names", func(t *testing.T) {
+		rules, err := masking.NewColumnRules(masking.ColumnModeShowOnlyListed, nil)
+		require.NoError(t, err)
+		setup := startPostgresSession(t, target, "postgres", "")
+		setupConn, _ := setup.open(t)
+		setup.mustQuery(t, setupConn, `CREATE SCHEMA ai_listed;
+			CREATE TABLE ai_listed.people (id int PRIMARY KEY, ssn text);
+			CREATE ROLE ai_listed_reader LOGIN PASSWORD 'ai-listed-reader-pass';
+			GRANT USAGE ON SCHEMA ai_listed TO ai_listed_reader;
+			GRANT SELECT ON ALL TABLES IN SCHEMA ai_listed TO ai_listed_reader`)
+
+		reader := pgTarget{addr: target.addr, username: "ai_listed_reader", password: "ai-listed-reader-pass", database: target.database}
+		s := startPostgresSession(t, reader, "postgres", "", func(c *handlers.PostgresProxyConfig) { c.ColumnRules = rules })
+		require.Contains(t, listTables(t, s.Harness, "ai_listed", 10_000), tableRef("ai_listed", "people"))
+		require.Equal(t, []any{
+			columnRef("ai_listed", "people", "id", "int4"),
+			columnRef("ai_listed", "people", "ssn", "text"),
+		}, listColumns(t, s.Harness, 10_000, [2]string{"ai_listed", "people"}))
+	})
+
 	t.Run("a backend terminated on the server closes the tab", func(t *testing.T) {
 		s := startPostgresSession(t, target, "postgres", "")
 		victim, pid := s.open(t)
@@ -577,6 +645,25 @@ func TestPostgresWebAccessCockroachDB(t *testing.T) {
 
 		s.Send(map[string]any{"type": "get-tables", "id": id, "schema": "public"})
 		require.Contains(t, s.Expect("tables", stepTimeout)["data"], map[string]any{"name": "children", "tableType": "table"})
+	})
+
+	t.Run("the platform's AI reads CockroachDB's tables and columns", func(t *testing.T) {
+		s.mustQuery(t, conn, `CREATE SCHEMA IF NOT EXISTS ai_crdb;
+			CREATE TABLE IF NOT EXISTS ai_crdb.items (id INT PRIMARY KEY, label STRING, price DECIMAL(10,2))`)
+
+		tables := listTables(t, s.Harness, "ai_crdb", 10_000)
+		require.Equal(t, tableRef("ai_crdb", "items"), tables[0])
+		schemas := schemasOf(tables)
+		require.NotContains(t, schemas, "crdb_internal")
+		require.NotContains(t, schemas, "pg_extension")
+		require.NotContains(t, schemas, "pg_catalog")
+		require.NotContains(t, schemas, "information_schema")
+
+		require.Equal(t, []any{
+			columnRef("ai_crdb", "items", "id", "int8"),
+			columnRef("ai_crdb", "items", "label", "text"),
+			columnRef("ai_crdb", "items", "price", "numeric"),
+		}, listColumns(t, s.Harness, 10_000, [2]string{"ai_crdb", "items"}))
 	})
 
 	t.Run("cancel uses the protocol-level cancel", func(t *testing.T) {

@@ -155,6 +155,40 @@ func (d *dialect) FetchTables(ctx context.Context, schema string) ([]webaccess.T
 	return tables, err
 }
 
+func (d *dialect) FetchTableList(ctx context.Context, schema string, limit int) ([]webaccess.TableRef, error) {
+	var tables []webaccess.TableRef
+	err := d.withMetadataConnection(ctx, func(pg *pgconn.PgConn, notices *noticeSink) error {
+		rows, err := queryAllRows(ctx, pg, notices, tableListQuery, tableListParams(schema, limit), tableListOrder)
+		if err != nil {
+			return err
+		}
+		tables = make([]webaccess.TableRef, 0, len(rows))
+		for _, row := range rows {
+			tables = append(tables, webaccess.TableRef{SchemaName: string(row[0]), TableName: string(row[1])})
+		}
+		return nil
+	})
+	return tables, err
+}
+
+func (d *dialect) FetchColumnsForTables(ctx context.Context, tables []webaccess.TableRef, limit int) ([]webaccess.SchemaColumn, error) {
+	var columns []webaccess.SchemaColumn
+	err := d.withMetadataConnection(ctx, func(pg *pgconn.PgConn, notices *noticeSink) error {
+		rows, err := queryAllRows(ctx, pg, notices, columnsForTablesQuery, columnsForTablesParams(tables, limit), columnsForTablesOrder)
+		if err != nil {
+			return err
+		}
+		columns = make([]webaccess.SchemaColumn, 0, len(rows))
+		for _, row := range rows {
+			columns = append(columns, webaccess.SchemaColumn{
+				SchemaName: string(row[0]), TableName: string(row[1]), Name: string(row[2]), Type: string(row[3]),
+			})
+		}
+		return nil
+	})
+	return columns, err
+}
+
 func (d *dialect) MetadataError(err error) *webaccess.QueryError {
 	return toQueryError(err, false)
 }

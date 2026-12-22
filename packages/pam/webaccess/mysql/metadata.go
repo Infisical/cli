@@ -1,5 +1,10 @@
 package mysql
 
+import (
+	"fmt"
+	"strings"
+)
+
 // The platform's metadata statements, kept verbatim so the session recording shows the same SQL.
 const (
 	schemasSQL = `
@@ -86,3 +91,23 @@ const (
     ) AS result
   `
 )
+
+func tableListSQL(limit int) string {
+	return fmt.Sprintf(`
+    SELECT TABLE_SCHEMA AS schemaName, TABLE_NAME AS tableName
+    FROM information_schema.TABLES
+    WHERE TABLE_SCHEMA NOT IN ('information_schema', 'mysql', 'performance_schema', 'sys')
+    ORDER BY TABLE_SCHEMA <> ?, TABLE_SCHEMA, TABLE_NAME
+    LIMIT %d
+  `, limit)
+}
+
+func columnsForTablesSQL(tables, limit int) string {
+	return fmt.Sprintf(`
+    SELECT TABLE_SCHEMA AS schemaName, TABLE_NAME AS tableName, COLUMN_NAME AS name, COLUMN_TYPE AS type
+    FROM information_schema.COLUMNS
+    WHERE (TABLE_SCHEMA, TABLE_NAME) IN (%s)
+    ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION
+    LIMIT %d
+  `, strings.TrimSuffix(strings.Repeat("(?, ?), ", tables), ", "), limit)
+}

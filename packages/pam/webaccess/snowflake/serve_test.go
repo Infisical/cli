@@ -439,7 +439,7 @@ func TestTableDetailForAnUnknownTable(t *testing.T) {
 	}
 }
 
-var pageQuery = regexp.MustCompile(`(?s)^SELECT \* FROM \((.*)\) ORDER BY "(\w+)" LIMIT (\d+) OFFSET (\d+)$`)
+var pageQuery = regexp.MustCompile(`(?s)^SELECT \* FROM \((.*)\) ORDER BY (.+) LIMIT (\d+) OFFSET (\d+)$`)
 
 // cappedResults answers the way the gateway's proxy does under Max Rows Returned: every result stops at maxRows,
 // and a page of a metadata query is served from the rows of the query it wraps.
@@ -505,6 +505,56 @@ func TestUnderMaxRowsReturnedTheExplorerStillListsEverySchemaTableAndColumn(t *t
 	}
 	require.Equal(t, []any{"C1", "C2", "C3", "C4"}, columns)
 	require.Contains(t, proxy.statements(), `SELECT * FROM (`+columnsQuery+`) ORDER BY "position" LIMIT 2 OFFSET 2`)
+}
+
+func TestThePlatformsAIReadsEveryTableAndItsColumnsUnderMaxRowsReturned(t *testing.T) {
+	proxy := newFakeProxy(t, cappedResults(2, func(sql string) fakeResult {
+		switch {
+		case strings.Contains(sql, `AS "rank"`):
+			return fakeResult{
+				rowtype: []map[string]any{textColumn("schemaName"), textColumn("tableName"), {"name": "rank", "type": "fixed", "scale": 0}},
+				rowset:  [][]any{{"SALES", "ORDERS", "0"}, {"SALES", "USERS", "0"}, {"AUDIT", `it"s`, "1"}},
+			}
+		case strings.Contains(sql, "PARSE_JSON(?)"):
+			return fakeResult{
+				rowtype: []map[string]any{textColumn("schemaName"), textColumn("tableName"), textColumn("name"), textColumn("type"), {"name": "position", "type": "fixed", "scale": 0}},
+				rowset:  [][]any{{"AUDIT", `it"s`, "AT", "TIMESTAMP_NTZ", "1"}, {"SALES", "ORDERS", "ID", "NUMBER", "1"}, {"SALES", "ORDERS", "NOTE", "TEXT", "2"}},
+			}
+		}
+		return defaultResults(sql)
+	}))
+	h := startFakeCapped(t, proxy, 2)
+	h.Expect("ready", step)
+
+	h.Send(map[string]any{"type": "get-table-list", "id": uuid.NewString(), "schema": "SALES", "limit": 10_000})
+	require.Equal(t, []any{
+		map[string]any{"schemaName": "SALES", "tableName": "ORDERS"},
+		map[string]any{"schemaName": "SALES", "tableName": "USERS"},
+		map[string]any{"schemaName": "AUDIT", "tableName": `it"s`},
+	}, h.Expect("table-list", step)["data"])
+
+	h.Send(map[string]any{"type": "get-columns-for-tables", "id": uuid.NewString(), "limit": 5_000, "tables": []any{
+		map[string]any{"schemaName": "SALES", "tableName": "ORDERS"},
+		map[string]any{"schemaName": "AUDIT", "tableName": `it"s`},
+	}})
+	require.Equal(t, []any{
+		map[string]any{"schemaName": "AUDIT", "tableName": `it"s`, "name": "AT", "type": "TIMESTAMP_NTZ"},
+		map[string]any{"schemaName": "SALES", "tableName": "ORDERS", "name": "ID", "type": "NUMBER"},
+		map[string]any{"schemaName": "SALES", "tableName": "ORDERS", "name": "NOTE", "type": "TEXT"},
+	}, h.Expect("columns-for-tables", step)["data"])
+
+	bindings := map[string]string{}
+	for _, request := range proxy.recorded() {
+		if request.sqlText != "" {
+			bindings[request.sqlText] = string(request.bindings)
+		}
+	}
+	tableList := tableListQuery(10_000)
+	require.JSONEq(t, `{"1":{"type":"TEXT","value":"SALES"}}`, bindings[tableList])
+	require.JSONEq(t, `{"1":{"type":"TEXT","value":"SALES"}}`, bindings[`SELECT * FROM (`+tableList+`) ORDER BY "rank", "schemaName", "tableName" LIMIT 2 OFFSET 2`])
+	columns := columnsForTablesQuery(5_000)
+	require.JSONEq(t, `{"1":{"type":"TEXT","value":"[[\"SALES\",\"ORDERS\"],[\"AUDIT\",\"it\\\"s\"]]"}}`, bindings[columns])
+	require.Contains(t, bindings, `SELECT * FROM (`+columns+`) ORDER BY "schemaName", "tableName", "position" LIMIT 2 OFFSET 2`)
 }
 
 func TestATableWhoseKeyMaxRowsReturnedMayHaveCutIsReadOnly(t *testing.T) {

@@ -24,9 +24,11 @@ type fakeDialect struct {
 	openErr     error
 	openDelay   time.Duration
 	schemasErr  error
+	columnsErr  error
 	opened      atomic.Int32
 	mu          sync.Mutex
 	connections []*fakeConnection
+	listLimits  []int
 
 	// Ends each connection with this reason as the explorer reads its native ID, just after opening it
 	endsAsOpened string
@@ -50,6 +52,35 @@ func (d *fakeDialect) FetchTables(_ context.Context, schema string) ([]webaccess
 		return nil, nil
 	}
 	return []webaccess.TableInfo{{Name: "users", TableType: "table"}}, nil
+}
+
+func (d *fakeDialect) FetchTableList(_ context.Context, schema string, limit int) ([]webaccess.TableRef, error) {
+	d.mu.Lock()
+	d.listLimits = append(d.listLimits, limit)
+	d.mu.Unlock()
+	if schema == "empty" {
+		return nil, nil
+	}
+	return []webaccess.TableRef{{SchemaName: schema, TableName: "users"}, {SchemaName: "audit", TableName: "events"}}, nil
+}
+
+func (d *fakeDialect) FetchColumnsForTables(_ context.Context, tables []webaccess.TableRef, limit int) ([]webaccess.SchemaColumn, error) {
+	if d.columnsErr != nil {
+		return nil, d.columnsErr
+	}
+	var columns []webaccess.SchemaColumn
+	for _, table := range tables {
+		for _, name := range []string{"id", "email"} {
+			columns = append(columns, webaccess.SchemaColumn{SchemaName: table.SchemaName, TableName: table.TableName, Name: name, Type: "text"})
+		}
+	}
+	return columns[:min(len(columns), limit)], nil
+}
+
+func (d *fakeDialect) lastListLimit() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.listLimits[len(d.listLimits)-1]
 }
 
 func (d *fakeDialect) Open(ctx context.Context, onTerminated func(string)) (webaccess.Connection, error) {
@@ -287,6 +318,58 @@ func TestDataExplorerMetadata(t *testing.T) {
 	require.Equal(t, map[string]any{"type": "error", "id": id, "error": "permission denied for schema", "detail": "metadata detail"}, map[string]any(msg))
 }
 
+func TestDataExplorerListsTablesAndColumnsForThePlatform(t *testing.T) {
+	dialect := &fakeDialect{}
+	h := startExplorer(t, dialect)
+	h.Expect("ready", wait)
+
+	id := uuid.NewString()
+	h.Send(map[string]any{"type": "get-table-list", "id": id, "schema": "public", "limit": 10_000})
+	msg := h.Expect("table-list", wait)
+	require.Equal(t, id, msg.String("id"))
+	require.Equal(t, []any{
+		map[string]any{"schemaName": "public", "tableName": "users"},
+		map[string]any{"schemaName": "audit", "tableName": "events"},
+	}, msg["data"])
+	require.Equal(t, 10_000, dialect.lastListLimit())
+
+	h.Send(map[string]any{"type": "get-table-list", "id": id, "schema": "public", "limit": 1})
+	require.Equal(t, []any{map[string]any{"schemaName": "public", "tableName": "users"}}, h.Expect("table-list", wait)["data"])
+
+	h.Send(map[string]any{"type": "get-table-list", "id": id, "schema": "public", "limit": 1_000_000})
+	h.Expect("table-list", wait)
+	require.Equal(t, 10_000, dialect.lastListLimit())
+
+	h.Send(map[string]any{"type": "get-table-list", "id": id, "schema": "empty", "limit": 10})
+	require.Equal(t, []any{}, h.Expect("table-list", wait)["data"])
+
+	h.Send(map[string]any{
+		"type": "get-columns-for-tables", "id": id, "limit": 3,
+		"tables": []any{map[string]any{"schemaName": "public", "tableName": "users"}, map[string]any{"schemaName": "audit", "tableName": "events"}},
+	})
+	msg = h.Expect("columns-for-tables", wait)
+	require.Equal(t, id, msg.String("id"))
+	require.Equal(t, []any{
+		map[string]any{"schemaName": "public", "tableName": "users", "name": "id", "type": "text"},
+		map[string]any{"schemaName": "public", "tableName": "users", "name": "email", "type": "text"},
+		map[string]any{"schemaName": "audit", "tableName": "events", "name": "id", "type": "text"},
+	}, msg["data"])
+
+	most := make([]any, 500)
+	for i := range most {
+		most[i] = map[string]any{"schemaName": "public", "tableName": fmt.Sprintf("t%d", i)}
+	}
+	h.Send(map[string]any{"type": "get-columns-for-tables", "id": id, "limit": 10_000, "tables": most})
+	require.Len(t, h.Expect("columns-for-tables", wait)["data"], 1000)
+
+	dialect.columnsErr = errors.New("permission denied for table users")
+	h.Send(map[string]any{
+		"type": "get-columns-for-tables", "id": id, "limit": 3,
+		"tables": []any{map[string]any{"schemaName": "public", "tableName": "users"}},
+	})
+	require.Equal(t, map[string]any{"type": "error", "id": id, "error": "permission denied for table users", "detail": "metadata detail"}, map[string]any(h.Expect("error", wait)))
+}
+
 func TestDataExplorerMetadataDoesNotWaitForATab(t *testing.T) {
 	dialect := &fakeDialect{}
 	h := startExplorer(t, dialect)
@@ -449,6 +532,15 @@ func TestDataExplorerIgnoresInvalidMessages(t *testing.T) {
 		`{"type":"control"}`,
 		`{"type":"control","data":"reset"}`,
 		`{"type":"activity"}`,
+		`{"type":"get-table-list","id":"` + uuid.NewString() + `","limit":10}`,
+		`{"type":"get-table-list","id":"` + uuid.NewString() + `","schema":"public"}`,
+		`{"type":"get-table-list","id":"` + uuid.NewString() + `","schema":"public","limit":0}`,
+		`{"type":"get-table-list","id":"` + uuid.NewString() + `","schema":"public","limit":1.5}`,
+		`{"type":"get-columns-for-tables","id":"` + uuid.NewString() + `","limit":10}`,
+		`{"type":"get-columns-for-tables","id":"` + uuid.NewString() + `","limit":10,"tables":[]}`,
+		`{"type":"get-columns-for-tables","id":"` + uuid.NewString() + `","tables":[{"schemaName":"public","tableName":"users"}]}`,
+		`{"type":"get-columns-for-tables","id":"` + uuid.NewString() + `","limit":10,"tables":[` +
+			strings.TrimSuffix(strings.Repeat(`{"schemaName":"public","tableName":"users"},`, 501), ",") + `]}`,
 	} {
 		h.SendRaw([]byte(raw))
 	}

@@ -300,9 +300,16 @@ func TestFormatParam(t *testing.T) {
 	assert.Equal(t, `a\tb\nc\rd\'e\\f`, formatParam("a\tb\nc\rd'e\\f"))
 }
 
+func TestFormatQueryParamMatchesTheJSClient(t *testing.T) {
+	assert.Equal(t, `it\'s`, formatQueryParam("it's"))
+	assert.Equal(t, "10000", formatQueryParam(10000))
+	assert.Equal(t, `['it\'s','a\tb','c\\d']`, formatQueryParam([]string{"it's", "a\tb", `c\d`}))
+	assert.Equal(t, "[]", formatQueryParam([]string{}))
+}
+
 func TestSearchParamsOrder(t *testing.T) {
 	c := newClient(nil, "analytics", "sess-1")
-	got := c.searchParams("qid", []param{{"schema", "it's"}}, []param{{"default_format", "JSONCompact"}})
+	got := c.searchParams("qid", []queryParam{{"schema", "it's"}}, []param{{"default_format", "JSONCompact"}})
 	assert.Equal(t, "query_id=qid&param_schema=it%5C%27s&default_format=JSONCompact&database=analytics&session_id=sess-1", got)
 
 	// The client leaves the database out when it is the default

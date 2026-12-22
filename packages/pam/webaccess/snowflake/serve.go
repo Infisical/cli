@@ -88,6 +88,50 @@ func (d *dialect) FetchTables(ctx context.Context, schema string) ([]webaccess.T
 	return tables, err
 }
 
+func (d *dialect) FetchTableList(ctx context.Context, schema string, limit int) ([]webaccess.TableRef, error) {
+	var tables []webaccess.TableRef
+	err := d.oneShot(ctx, func(c *restClient) error {
+		rows, err := executeAll(ctx, c, tableListQuery(limit), []string{schema}, tableListOrder, d.s.MaxRowsReturned)
+		if err != nil {
+			return err
+		}
+		tables = make([]webaccess.TableRef, 0, len(rows))
+		for _, row := range rows {
+			schemaName, _ := row.Get("schemaName")
+			tableName, _ := row.Get("tableName")
+			tables = append(tables, webaccess.TableRef{SchemaName: jsString(schemaName), TableName: jsString(tableName)})
+		}
+		return nil
+	})
+	return tables, err
+}
+
+func (d *dialect) FetchColumnsForTables(ctx context.Context, tables []webaccess.TableRef, limit int) ([]webaccess.SchemaColumn, error) {
+	bind, err := tablePairsBind(tables)
+	if err != nil {
+		return nil, err
+	}
+	var columns []webaccess.SchemaColumn
+	err = d.oneShot(ctx, func(c *restClient) error {
+		rows, err := executeAll(ctx, c, columnsForTablesQuery(limit), []string{bind}, columnsForTablesOrder, d.s.MaxRowsReturned)
+		if err != nil {
+			return err
+		}
+		columns = make([]webaccess.SchemaColumn, 0, len(rows))
+		for _, row := range rows {
+			schemaName, _ := row.Get("schemaName")
+			tableName, _ := row.Get("tableName")
+			name, _ := row.Get("name")
+			columnType, _ := row.Get("type")
+			columns = append(columns, webaccess.SchemaColumn{
+				SchemaName: jsString(schemaName), TableName: jsString(tableName), Name: jsString(name), Type: jsString(columnType),
+			})
+		}
+		return nil
+	})
+	return columns, err
+}
+
 func (d *dialect) MetadataError(err error) *webaccess.QueryError {
 	var failure *sfError
 	if errors.As(err, &failure) {

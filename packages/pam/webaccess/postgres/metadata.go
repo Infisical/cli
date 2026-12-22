@@ -35,6 +35,34 @@ const tablesQuery = `
     ORDER BY c.relname
   `
 
+const tableListQuery = `
+    SELECT n.nspname AS "schemaName", c.relname AS "tableName"
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r', 'v', 'm', 'f', 'p')
+      AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast', 'crdb_internal', 'pg_extension')
+      AND n.nspname NOT LIKE 'pg_temp_%'
+      AND n.nspname NOT LIKE 'pg_toast_temp_%'
+    ORDER BY n.nspname <> $1, n.nspname, c.relname
+    LIMIT $2
+  `
+
+const tableListOrder = `"schemaName" <> $1, "schemaName", "tableName"`
+
+const columnsForTablesQuery = `
+    SELECT n.nspname AS "schemaName", c.relname AS "tableName", a.attname AS name, t.typname AS type, a.attnum
+    FROM pg_catalog.pg_attribute a
+    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+    WHERE (n.nspname, c.relname) IN (SELECT unnest($1::text[]), unnest($2::text[]))
+      AND a.attnum > 0 AND NOT a.attisdropped
+    ORDER BY n.nspname, c.relname, a.attnum
+    LIMIT $3
+  `
+
+const columnsForTablesOrder = `"schemaName", "tableName", attnum`
+
 const tableColumnsQuery = `
     SELECT a.attrelid, a.attnum, a.attname, a.attndims, a.attnotnull, a.attidentity,
       t.typname, t.typlen, bt.typname AS elemtypname
@@ -134,6 +162,35 @@ func readRows(ctx context.Context, pg *pgconn.PgConn, query string, params [][]b
 		return nil, result.Err
 	}
 	return result.Rows, nil
+}
+
+// textArray is a text[] parameter as node-postgres wrote one
+func textArray(values []string) []byte {
+	escape := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, value := range values {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('"')
+		b.WriteString(escape.Replace(value))
+		b.WriteByte('"')
+	}
+	b.WriteByte('}')
+	return []byte(b.String())
+}
+
+func tableListParams(schema string, limit int) [][]byte {
+	return [][]byte{[]byte(schema), []byte(strconv.Itoa(limit))}
+}
+
+func columnsForTablesParams(tables []webaccess.TableRef, limit int) [][]byte {
+	schemas, names := make([]string, len(tables)), make([]string, len(tables))
+	for i, table := range tables {
+		schemas[i], names[i] = table.SchemaName, table.TableName
+	}
+	return [][]byte{textArray(schemas), textArray(names), []byte(strconv.Itoa(limit))}
 }
 
 var tableTypes = map[string]string{

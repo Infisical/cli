@@ -1,7 +1,9 @@
 package snowflake
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sort"
@@ -31,6 +33,49 @@ const columnsQuery = `SELECT
   FROM INFORMATION_SCHEMA.COLUMNS
   WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
   ORDER BY ORDINAL_POSITION`
+
+const tableListOrder = `"rank", "schemaName", "tableName"`
+
+func tableListQuery(limit int) string {
+	return fmt.Sprintf(`SELECT
+    TABLE_SCHEMA AS "schemaName",
+    TABLE_NAME AS "tableName",
+    IFF(TABLE_SCHEMA = ?, 0, 1) AS "rank"
+  FROM INFORMATION_SCHEMA.TABLES
+  WHERE TABLE_SCHEMA <> 'INFORMATION_SCHEMA'
+  ORDER BY %s
+  LIMIT %d`, tableListOrder, limit)
+}
+
+const columnsForTablesOrder = `"schemaName", "tableName", "position"`
+
+func columnsForTablesQuery(limit int) string {
+	return fmt.Sprintf(`SELECT
+    TABLE_SCHEMA AS "schemaName",
+    TABLE_NAME AS "tableName",
+    COLUMN_NAME AS "name",
+    DATA_TYPE AS "type",
+    ORDINAL_POSITION AS "position"
+  FROM INFORMATION_SCHEMA.COLUMNS
+  WHERE ARRAY_CONTAINS(ARRAY_CONSTRUCT(TABLE_SCHEMA, TABLE_NAME)::VARIANT, PARSE_JSON(?))
+  ORDER BY %s
+  LIMIT %d`, columnsForTablesOrder, limit)
+}
+
+// tablePairsBind is the tables as the JSON array of [schema, table] pairs the query parses
+func tablePairsBind(tables []webaccess.TableRef) (string, error) {
+	pairs := make([][2]string, len(tables))
+	for i, table := range tables {
+		pairs[i] = [2]string{table.SchemaName, table.TableName}
+	}
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(pairs); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(b.String(), "\n"), nil
+}
 
 const maxMetadataRows = 10_000
 

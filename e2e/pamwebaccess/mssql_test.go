@@ -379,6 +379,34 @@ func TestMSSQLWebAccess(t *testing.T) {
 		assert.Len(t, still["data"], 3)
 	})
 
+	t.Run("the platform's AI reads every schema's tables, the browsed one first, and their columns", func(t *testing.T) {
+		s := startMSSQLSession(t, target, mssqlDatabase)
+		conn := s.open(t)
+		s.ok(t, conn, "CREATE SCHEMA ai_a")
+		s.ok(t, conn, "CREATE SCHEMA ai_b")
+		s.ok(t, conn, "CREATE TABLE ai_a.accounts (id int PRIMARY KEY, email nvarchar(100))")
+		s.ok(t, conn, "CREATE TABLE ai_b.invoices (id bigint, total decimal(10,2), [it's] bit)")
+		s.ok(t, conn, "CREATE VIEW ai_b.big_invoices AS SELECT id FROM ai_b.invoices")
+
+		tables := listTables(t, s.Harness, "ai_b", 10_000)
+		require.Equal(t, []any{tableRef("ai_b", "big_invoices"), tableRef("ai_b", "invoices")}, tables[:2])
+		require.Contains(t, tables, tableRef("ai_a", "accounts"))
+		schemas := schemasOf(tables)
+		require.NotContains(t, schemas, "sys")
+		require.NotContains(t, schemas, "INFORMATION_SCHEMA")
+		require.Equal(t, []any{tableRef("ai_b", "big_invoices")}, listTables(t, s.Harness, "ai_b", 1))
+
+		require.Equal(t, []any{
+			columnRef("ai_a", "accounts", "id", "int"),
+			columnRef("ai_a", "accounts", "email", "nvarchar"),
+			columnRef("ai_b", "invoices", "id", "bigint"),
+			columnRef("ai_b", "invoices", "total", "decimal"),
+			columnRef("ai_b", "invoices", "it's", "bit"),
+		}, listColumns(t, s.Harness, 10_000, [2]string{"ai_b", "invoices"}, [2]string{"ai_a", "accounts"},
+			[2]string{"ai_a", "x'; DROP TABLE ai_a.accounts; --"}))
+		require.Equal(t, []any{columnRef("ai_a", "accounts", "id", "int")}, listColumns(t, s.Harness, 1, [2]string{"ai_a", "accounts"}))
+	})
+
 	t.Run("connections", func(t *testing.T) {
 		s := startMSSQLSession(t, target, mssqlDatabase)
 		victim := s.open(t)
