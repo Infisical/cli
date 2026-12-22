@@ -312,6 +312,12 @@ func (c *connection) Cancel() {
 	}
 }
 
+// standardStrings reports the server's standard_conforming_strings. A server that doesn't report it is taken to
+// have it on, as PostgreSQL has by default since 9.1.
+func (c *connection) standardStrings() bool {
+	return c.pg.ParameterStatus("standard_conforming_strings") != "off"
+}
+
 func (c *connection) transactionOpen() bool {
 	return c.pg.TxStatus() != 'I'
 }
@@ -382,7 +388,7 @@ func (c *connection) query(ctx context.Context, sql string) (*webaccess.QueryRes
 // runStatement runs one statement and leaves its result in out, which keeps only the last statement's.
 func (c *connection) runStatement(ctx context.Context, statement string, out *webaccess.QueryResult) error {
 	statement = strings.TrimSpace(statement)
-	if isCopyFromStdin(statement) {
+	if isCopyFromStdin(statement, c.standardStrings()) {
 		// The browser has no file to send, so the copy is refused the way node-postgres refused it
 		_, err := c.pg.CopyFrom(ctx, noCopySource{}, statement)
 		return err
@@ -462,7 +468,7 @@ func toRow(descriptions []pgconn.FieldDescription, values [][]byte) *webaccess.R
 // several statements fails with a syntax error that carries no position, without analysing or running any of
 // it, while a real syntax error carries the position of the mistake. CockroachDB parses it with SHOW SYNTAX.
 func (c *connection) splitStatements(ctx context.Context, sql string) ([]string, error) {
-	statements := splitStatementsLexically(sql)
+	statements := splitStatementsLexically(sql, c.standardStrings())
 	if len(statements) <= 1 {
 		return statements, nil
 	}

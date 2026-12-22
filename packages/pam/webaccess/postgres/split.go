@@ -24,12 +24,13 @@ func buildSearchPathStartupOption(schema string) string {
 	return b.String()
 }
 
-func isIdentifierByte(ch byte) bool {
-	return ch == '_' || ch == '$' || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
-}
-
+// Bytes of a multibyte character are letters to PostgreSQL's lexer, as they are to psql's.
 func isIdentifierStart(ch byte) bool {
 	return ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch >= 0x80
+}
+
+func isIdentifierByte(ch byte) bool {
+	return isIdentifierStart(ch) || ch == '$' || (ch >= '0' && ch <= '9')
 }
 
 func isWhitespace(ch byte) bool {
@@ -82,25 +83,28 @@ func dollarQuoteTag(sql string, pos int) string {
 	}
 	i := pos + 1
 	if i < len(sql) && sql[i] != '$' {
-		if !(sql[i] == '_' || (sql[i] >= 'a' && sql[i] <= 'z') || (sql[i] >= 'A' && sql[i] <= 'Z')) {
+		if !isIdentifierStart(sql[i]) {
 			return ""
 		}
-		for i < len(sql) && (sql[i] == '_' || (sql[i] >= '0' && sql[i] <= '9') || (sql[i] >= 'a' && sql[i] <= 'z') || (sql[i] >= 'A' && sql[i] <= 'Z')) {
+		for i < len(sql) && sql[i] != '$' && isIdentifierByte(sql[i]) {
 			i++
 		}
 	}
-	if i < len(sql) && sql[i] == '$' && i+1-pos <= 65 {
+	if i < len(sql) && sql[i] == '$' {
 		return sql[pos : i+1]
 	}
 	return ""
 }
 
-func skipToken(sql string, pos int) int {
+// skipToken returns where the token at pos ends. standardStrings is the server's standard_conforming_strings:
+// off makes a backslash escape the next character in every quoted string, not just an escape string.
+func skipToken(sql string, pos int, standardStrings bool) int {
 	ch := sql[pos]
 	switch {
 	case ch == '\'':
 		// E'' strings and CockroachDB's b'' byte strings take backslash escapes
-		isEscapeString := pos >= 1 && strings.ContainsRune("eEbB", rune(sql[pos-1])) && (pos < 2 || !isIdentifierByte(sql[pos-2]))
+		isEscapeString := !standardStrings ||
+			pos >= 1 && strings.ContainsRune("eEbB", rune(sql[pos-1])) && (pos < 2 || !isIdentifierByte(sql[pos-2]))
 		return skipQuoted(sql, pos, '\'', isEscapeString)
 	case ch == '"':
 		return skipQuoted(sql, pos, '"', false)
@@ -116,25 +120,25 @@ func skipToken(sql string, pos int) int {
 	return pos + 1
 }
 
-// splitStatementsLexically splits at semicolons outside quotes and comments. Inside the SQL-standard body of
-// CREATE FUNCTION or CREATE PROCEDURE (BEGIN ATOMIC ... END), semicolons separate the body's statements and
-// don't end the command, which psql handles the same way.
-func splitStatementsLexically(sql string) []string {
+// splitStatementsLexically splits a script at the semicolons psql would end a statement at: outside quotes,
+// comments and parentheses, and outside the SQL-standard body of CREATE FUNCTION or CREATE PROCEDURE (BEGIN
+// ATOMIC ... END), where semicolons separate the body's statements. It follows psql's lexer, including the way
+// it finds such a body.
+func splitStatementsLexically(sql string, standardStrings bool) []string {
 	var statements []string
 	start := 0
 	hasCode := false
 	var words []string
-	beginDepth := 0
+	parenDepth, beginDepth := 0, 0
 	pos := 0
 	for pos <= len(sql) {
-		if pos == len(sql) || (sql[pos] == ';' && beginDepth == 0) {
+		if pos == len(sql) || (sql[pos] == ';' && parenDepth == 0 && beginDepth == 0) {
 			if hasCode {
 				statements = append(statements, strings.TrimSpace(sql[start:pos]))
 			}
 			start = pos + 1
 			hasCode = false
 			words = words[:0]
-			beginDepth = 0
 			pos++
 			continue
 		}
@@ -148,9 +152,19 @@ func splitStatementsLexically(sql string) []string {
 			}
 		case strings.HasPrefix(sql[pos:], "/*"):
 			pos = skipBlockComment(sql, pos)
+		case sql[pos] == '(':
+			hasCode = true
+			parenDepth++
+			pos++
+		case sql[pos] == ')':
+			hasCode = true
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			pos++
 		case isIdentifierStart(sql[pos]) && (pos == 0 || !isIdentifierByte(sql[pos-1])):
 			end := pos
-			for end < len(sql) && (isIdentifierByte(sql[end]) || sql[end] >= 0x80) {
+			for end < len(sql) && isIdentifierByte(sql[end]) {
 				end++
 			}
 			hasCode = true
@@ -158,10 +172,15 @@ func splitStatementsLexically(sql string) []string {
 			if len(words) < 4 {
 				words = append(words, word)
 			}
-			if isRoutineDefinition(words) {
+			if parenDepth == 0 && isRoutineDefinition(words) {
 				switch word {
-				case "begin", "case":
+				case "begin":
 					beginDepth++
+				case "case":
+					// A CASE ends with END too, which only matters inside a body
+					if beginDepth > 0 {
+						beginDepth++
+					}
 				case "end":
 					if beginDepth > 0 {
 						beginDepth--
@@ -171,7 +190,7 @@ func splitStatementsLexically(sql string) []string {
 			pos = end
 		default:
 			hasCode = hasCode || !isWhitespace(sql[pos])
-			pos = skipToken(sql, pos)
+			pos = skipToken(sql, pos, standardStrings)
 		}
 	}
 	return statements
@@ -221,8 +240,8 @@ var commandTagPattern = regexp.MustCompile(`^([A-Za-z]+)(?: (\d+))?(?: (\d+))?`)
 
 // isCopyFromStdin reports whether a statement is COPY ... FROM STDIN, reading only words outside quotes and
 // comments.
-func isCopyFromStdin(statement string) bool {
-	words := wordsOf(statement)
+func isCopyFromStdin(statement string, standardStrings bool) bool {
+	words := wordsOf(statement, standardStrings)
 	if len(words) == 0 || words[0] != "copy" {
 		return false
 	}
@@ -234,7 +253,7 @@ func isCopyFromStdin(statement string) bool {
 	return false
 }
 
-func wordsOf(sql string) []string {
+func wordsOf(sql string, standardStrings bool) []string {
 	var words []string
 	pos := 0
 	for pos < len(sql) {
@@ -249,13 +268,13 @@ func wordsOf(sql string) []string {
 			pos = skipBlockComment(sql, pos)
 		case isIdentifierStart(sql[pos]) && (pos == 0 || !isIdentifierByte(sql[pos-1])):
 			end := pos
-			for end < len(sql) && (isIdentifierByte(sql[end]) || sql[end] >= 0x80) {
+			for end < len(sql) && isIdentifierByte(sql[end]) {
 				end++
 			}
 			words = append(words, strings.ToLower(sql[pos:end]))
 			pos = end
 		default:
-			pos = skipToken(sql, pos)
+			pos = skipToken(sql, pos, standardStrings)
 		}
 	}
 	return words

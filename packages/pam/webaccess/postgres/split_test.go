@@ -68,12 +68,35 @@ func TestSplitStatementsLexically(t *testing.T) {
 		},
 		{"still splits a transaction block", "BEGIN; INSERT INTO t VALUES (1); END; SELECT 1", []string{"BEGIN", "INSERT INTO t VALUES (1)", "END", "SELECT 1"}},
 		{"ignores BEGIN inside a dollar-quoted body", "CREATE FUNCTION f() RETURNS void AS $$ BEGIN END $$ LANGUAGE plpgsql; SELECT 1", []string{"CREATE FUNCTION f() RETURNS void AS $$ BEGIN END $$ LANGUAGE plpgsql", "SELECT 1"}},
+		{
+			"keeps semicolons inside parentheses",
+			"INSERT INTO t VALUES (1); CREATE RULE r AS ON INSERT TO t DO ALSO (SELECT 1; SELECT 2); SELECT 3",
+			[]string{"INSERT INTO t VALUES (1)", "CREATE RULE r AS ON INSERT TO t DO ALSO (SELECT 1; SELECT 2)", "SELECT 3"},
+		},
+		{"still splits after a closing parenthesis with no opening one", "SELECT 1); SELECT 2", []string{"SELECT 1)", "SELECT 2"}},
+		{"treats an unclosed parenthesis as running to the end", "SELECT (1; SELECT 2", []string{"SELECT (1; SELECT 2"}},
+		{
+			"doesn't read a parameter named begin as a function body",
+			"CREATE FUNCTION f(begin int) RETURNS int LANGUAGE sql AS 'SELECT 1'; SELECT 2",
+			[]string{"CREATE FUNCTION f(begin int) RETURNS int LANGUAGE sql AS 'SELECT 1'", "SELECT 2"},
+		},
+		{"reads a dollar quote whose tag isn't ASCII", "SELECT $é$;$é$; SELECT 2", []string{"SELECT $é$;$é$", "SELECT 2"}},
+		{
+			"reads a dollar quote with a long tag",
+			"SELECT $" + strings.Repeat("t", 80) + "$;$" + strings.Repeat("t", 80) + "$; SELECT 2",
+			[]string{"SELECT $" + strings.Repeat("t", 80) + "$;$" + strings.Repeat("t", 80) + "$", "SELECT 2"},
+		},
+		{"reads a backslash in a plain string as text", `SELECT 'C:\'; SELECT 2`, []string{`SELECT 'C:\'`, "SELECT 2"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, splitStatementsLexically(tc.script))
+			require.Equal(t, tc.want, splitStatementsLexically(tc.script, true))
 		})
 	}
+
+	t.Run("with standard_conforming_strings off, a backslash escapes a quote in a plain string", func(t *testing.T) {
+		require.Equal(t, []string{`SELECT 'it\'s;'`, "SELECT 2"}, splitStatementsLexically(`SELECT 'it\'s;'; SELECT 2`, false))
+	})
 }
 
 func TestCommandTags(t *testing.T) {

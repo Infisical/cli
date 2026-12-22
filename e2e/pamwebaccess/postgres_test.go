@@ -268,6 +268,16 @@ func TestPostgresWebAccess(t *testing.T) {
 		require.Equal(t, []map[string]any{{"total": "5"}}, pgRowsOf(msg))
 	})
 
+	t.Run("a semicolon inside parentheses doesn't end the statement", func(t *testing.T) {
+		s := startPostgresSession(t, target, "postgres", "")
+		conn, _ := s.open(t)
+		s.mustQuery(t, conn, "CREATE TABLE rule_src (v int); CREATE TABLE rule_log (v int)")
+		s.mustQuery(t, conn, "INSERT INTO rule_src VALUES (1); "+
+			"CREATE RULE rule_copy AS ON INSERT TO rule_src DO ALSO (INSERT INTO rule_log VALUES (NEW.v); INSERT INTO rule_log VALUES (NEW.v * 10))")
+		s.mustQuery(t, conn, "INSERT INTO rule_src VALUES (2)")
+		require.Equal(t, []map[string]any{{"v": "2"}, {"v": "20"}}, pgRowsOf(s.mustQuery(t, conn, "SELECT v FROM rule_log ORDER BY v")))
+	})
+
 	t.Run("an error reports the server's detail and hint", func(t *testing.T) {
 		s := startPostgresSession(t, target, "postgres", "")
 		conn, _ := s.open(t)
