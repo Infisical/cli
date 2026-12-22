@@ -118,7 +118,8 @@ With `-o json`, the same error is JSON on stderr:
 | `folder_not_found` | `folders get`, `update` or `delete` on a folder that doesn't exist at `--path` |
 | `folder_exists` | `folders create` (or `update --name`) with a name another folder at `--path` has. Nothing is written |
 | `nothing_to_update` | `update` called without any change flags |
-| `key_not_found` | A `kms keys` command names a key, by ID or by name in a project, that doesn't exist or that the caller can't access. Suggests `kms keys get` for the project when it knows the project |
+| `key_not_found` | A `kms keys` command names a key, by ID or by name in a project, that doesn't exist or that the caller can't access, or, for `get`, `update`, `rotate` and `delete`, a key ID with `--project-id` that is in another project (the commands on data refuse a key ID with `--project-id` as `invalid_flag_value`). Suggests `kms keys get` for the project when it knows the project |
+| `exportable_not_supported` | `kms keys create --exportable=false` ran against an Infisical that ignores the setting, so the key it created can be exported. Suggests `kms keys delete` for that key |
 | `signature_invalid` | `kms keys verify` or `verify-mac` checked a signature or MAC that doesn't match the data. The result still prints on stdout with `-o` |
 | `application_not_found` | A `cert-manager` command names an application, by name or ID, that doesn't exist or that the caller can't access |
 | `profile_not_found` | `cert-manager certificates issue` or `get --certificate-profile` names a profile that isn't attached to the application. The message lists the ones you can use |

@@ -5,19 +5,24 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/Infisical/infisical-merge/packages/util"
+	"github.com/go-resty/resty/v2"
+	"github.com/spf13/cobra"
 )
 
 const (
@@ -39,7 +44,12 @@ func kmsConstructedErrors() []*util.CLIError {
 		errKmsKeyNotFound("payments", testKmsProjectID, cause),
 		errKmsKeyNotFound(testKmsKeyID, "", cause),
 		errKmsSignatureInvalid("signature", "payments"),
-		errKmsInvalidKey("Not A Key"),
+		errKmsInvalidKey("Not A Key", ""),
+		errKmsInvalidKey("Not A Key", "6f1c2a3e-8d4b-4f7a-9c2e-1b3d5f7a9c2e"),
+		errKmsProjectSlugNotFound("payments", nil),
+		errKmsExportableNotSupported(api.KmsKey{ID: testKmsKeyID, Name: "payments"}),
+		errKmsOutputFileAppeared("output-file", "card.enc", true),
+		errKmsOutputFileAppeared("output-file", "card.enc", false),
 		errKmsDataTooLarge(),
 		errKmsCiphertextTooLarge(),
 		errKmsSignDataTooLarge("ECDSA_SHA_256", "sign"),
@@ -58,6 +68,10 @@ type fakeKmsAPI struct {
 	invalid   bool
 	// legacy answers as a server from before algorithm was added: encryptionAlgorithm only.
 	legacy bool
+	// keepsExportable answers as a server that stores isExportable.
+	keepsExportable bool
+	// unnamed answers with a key whose name is empty.
+	unnamed bool
 
 	mu       sync.Mutex
 	requests []string
@@ -74,6 +88,9 @@ func (f *fakeKmsAPI) serve(t *testing.T) {
 	key := func() map[string]any {
 		k := map[string]any{"id": testKmsKeyID, "name": "payments", "keyUsage": f.usage, "algorithm": f.algorithm,
 			"version": 1, "projectId": testKmsProjectID}
+		if f.unnamed {
+			k["name"] = ""
+		}
 		if f.legacy {
 			delete(k, "algorithm")
 			k["encryptionAlgorithm"] = f.algorithm
@@ -104,6 +121,12 @@ func (f *fakeKmsAPI) serve(t *testing.T) {
 				created["encryptionAlgorithm"] = body["encryptionAlgorithm"]
 			} else {
 				created["algorithm"] = body["algorithm"]
+			}
+			if f.keepsExportable {
+				created["isExportable"] = true
+				if value, ok := body["isExportable"]; ok {
+					created["isExportable"] = value
+				}
 			}
 			reply(map[string]any{"key": created})
 		case "PATCH /" + testKmsKeyID, "DELETE /" + testKmsKeyID, "POST /" + testKmsKeyID + "/rotate":
@@ -330,7 +353,11 @@ func TestKmsDataChecksHappenBeforeAnythingIsSent(t *testing.T) {
 		{"Ed25519 over 1 MB", kmsUsageSignVerify, []string{"sign", testKmsKeyID, "--signing-algorithm", "ED25519", "--file", "big"}, "ED25519 can't work on a hash"},
 		{"decrypt over 2 MB", kmsUsageEncryptDecrypt, []string{"decrypt", testKmsKeyID, "--file", "huge"}, "over 2 MB"},
 		{"broken link with --force", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--file", "small", "--output-file", "dangling", "--force"}, "--output-file"},
-		{"directory with --force", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--file", "small", "--output-file", "outdir", "--force"}, "isn't a regular file"},
+		{"directory with --force", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--file", "small", "--output-file", "outdir", "--force"}, "is a directory"},
+		{"output path ending in a separator", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--file", "small", "--output-file", "out/new/"}, "ends in a path separator"},
+		{"output under a link to a missing directory", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--file", "small", "--output-file", "dangling/card.enc"}, "can't be written"},
+		{"a directory as --file", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--file", "outdir"}, "can't be read"},
+		{"key ID with --project-id", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID, "--project-id", testKmsProjectID, "--file", "small"}, "--project-id is only for a key passed by its name"},
 		{"digest with Ed25519", kmsUsageSignVerify, []string{"sign", testKmsKeyID, "--signing-algorithm", "ED25519", "--digest", "--file", "small"}, "--digest"},
 		{"digest with PSS", kmsUsageSignVerify, []string{"verify", testKmsKeyID, "--signing-algorithm", "RSASSA_PSS_SHA_256", "--digest", "--signature", "c2ln", "--file", "small"}, "--digest"},
 		{"no data on a terminal", kmsUsageEncryptDecrypt, []string{"encrypt", testKmsKeyID}, "--file"},
@@ -348,7 +375,7 @@ func TestKmsDataChecksHappenBeforeAnythingIsSent(t *testing.T) {
 				fakeTerminal(t, true, "", errors.New("must not prompt"))
 			}
 		}, kmsJSONArgs(tc.args)...)
-		if linkErr != nil && tc.name == "broken link with --force" {
+		if linkErr != nil && (tc.name == "broken link with --force" || tc.name == "output under a link to a missing directory") {
 			continue
 		}
 		local := tc.name != "wrong key usage"
@@ -401,71 +428,47 @@ func TestKmsGenerateMac(t *testing.T) {
 }
 
 func TestKmsProjectsGetRefusesAnotherProductsProject(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"project":{"id":"`+testKmsProjectID+`","name":"app","slug":"app","type":"secret-manager"}}`)
-	}))
-	t.Cleanup(server.Close)
-	withMockInfisicalURL(t, server.URL+"/api")
-	stderr, _, exited := runUnderSecretsManager(t, buildKmsProjectsCmd, "projects", "get", testKmsProjectID, "-o", "json")
+	(&fakeProjectsAPI{}).serve(t)
+	stderr, _, exited := runUnderSecretsManager(t, buildKmsProjectsCmd, "projects", "get", testProjectID, "-o", "json")
 	if !exited || errorCode(t, stderr) != errCodeProjectTypeNotSupported || !strings.Contains(stderr, "infisical kms projects get") {
 		t.Errorf("exited=%v stderr=%s", exited, stderr)
 	}
 }
 
 func TestKmsProjectsGetAndCreate(t *testing.T) {
-	var requests []string
-	var created map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests = append(requests, r.Method+" "+r.URL.RequestURI())
-		w.Header().Set("Content-Type", "application/json")
-		project := `{"id":"` + testKmsProjectID + `","name":"payments","slug":"payments-x1","type":"kms"}`
-		switch {
-		case r.Method == "POST":
-			_ = json.NewDecoder(r.Body).Decode(&created)
-			_, _ = io.WriteString(w, `{"project":`+project+`}`)
-		case r.URL.Path == "/api/v1/projects":
-			_, _ = io.WriteString(w, `{"projects":[`+project+`]}`)
-		case strings.HasPrefix(r.URL.Path, "/api/v1/projects/slug/"):
-			_, _ = io.WriteString(w, project)
-		default:
-			_, _ = io.WriteString(w, `{"project":`+project+`}`)
-		}
-	}))
-	t.Cleanup(server.Close)
-	withMockInfisicalURL(t, server.URL+"/api")
-
 	for _, tc := range []struct {
 		args    []string
 		request string
 	}{
-		{[]string{"get"}, "GET /api/v1/projects?type=kms"},
-		{[]string{"get", "payments-x1"}, "GET /api/v1/projects/slug/payments-x1"},
-		{[]string{"get", testKmsProjectID}, "GET /api/v1/projects/" + testKmsProjectID},
-		{[]string{"create", "payments"}, "POST /api/v1/projects"},
+		{[]string{"get"}, "GET /v1/projects?type=kms"},
+		{[]string{"get", "payments-api"}, "GET /v1/projects/slug/payments-api"},
+		{[]string{"get", testProjectID}, "GET /v1/projects/" + testProjectID},
+		{[]string{"create", "payments"}, "POST /v1/projects"},
 	} {
-		requests, created = nil, nil
+		fake := &fakeProjectsAPI{projectType: kmsProjectType}
+		fake.serve(t)
 		_, stdout, exited := runUnderSecretsManager(t, buildKmsProjectsCmd, append(append([]string{"projects"}, tc.args...), "-o", "json")...)
-		if exited || !strings.Contains(stdout, testKmsProjectID) || len(requests) != 1 || requests[0] != tc.request {
-			t.Errorf("%v: exited=%v requests=%v stdout=%s", tc.args, exited, requests, stdout)
+		if exited || !strings.Contains(stdout, testProjectID) || len(fake.requests) != 1 || fake.requests[0] != tc.request {
+			t.Errorf("%v: exited=%v requests=%v stdout=%s", tc.args, exited, fake.requests, stdout)
 		}
-	}
-	if created["projectName"] != "payments" || created["type"] != "kms" {
-		t.Errorf("create body: %v", created)
+		if tc.args[0] == "create" {
+			var created map[string]any
+			if len(fake.posts) != 1 || json.Unmarshal([]byte(fake.posts[0]), &created) != nil || created["projectName"] != "payments" || created["type"] != "kms" {
+				t.Errorf("create body: %v", fake.posts)
+			}
+		}
 	}
 }
 
 // A slug goes into the request URL, and a connection error repeats the URL, so a pasted token never
 // gets that far.
 func TestKmsProjectsGetRefusesAnArgumentThatIsNotASlug(t *testing.T) {
-	var requests int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests++ }))
-	t.Cleanup(server.Close)
-	withMockInfisicalURL(t, server.URL+"/api")
+	fake := &fakeProjectsAPI{projectType: kmsProjectType}
+	fake.serve(t)
 	token := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl"
 	stderr, _, exited := runUnderSecretsManager(t, buildKmsProjectsCmd, "projects", "get", token, "-o", "json")
-	if !exited || errorCode(t, stderr) != errCodeProjectNotFound || strings.Contains(stderr, token) || requests != 0 {
-		t.Errorf("exited=%v requests=%d stderr=%s", exited, requests, stderr)
+	if !exited || errorCode(t, stderr) != errCodeProjectNotFound || strings.Contains(stderr, token) || len(fake.requests) != 0 {
+		t.Errorf("exited=%v requests=%v stderr=%s", exited, fake.requests, stderr)
 	}
 }
 
@@ -611,6 +614,215 @@ func TestKmsDoesNotLogInWhenStdoutIsSaved(t *testing.T) {
 		cmd, _, err := RootCmd.Find(path)
 		if err != nil || kmsStdoutIsSaved(cmd) {
 			t.Errorf("%v: err=%v, a login there doesn't write into KMS output", path, err)
+		}
+	}
+}
+
+const testOtherKmsProjectID = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+
+// A stale key ID with --project-id must not reach a key in another project, such as a production
+// key deleted by a staging cleanup.
+func TestKmsKeyIDInAnotherProjectIsRefused(t *testing.T) {
+	for _, args := range [][]string{
+		{"delete", testKmsKeyID, "--project-id", testOtherKmsProjectID, "--yes"},
+		{"rotate", testKmsKeyID, "--project-id", testOtherKmsProjectID},
+		{"update", testKmsKeyID, "--enabled=false", "--project-id", testOtherKmsProjectID},
+		{"get", testKmsKeyID, "--project-id", testOtherKmsProjectID},
+	} {
+		fake := &fakeKmsAPI{}
+		stderr, _, exited := runKmsKeys(t, fake, nil, kmsJSONArgs(args)...)
+		if !exited || errorCode(t, stderr) != errCodeKeyNotFound || len(fake.requests) != 1 || fake.requests[0] != "GET /"+testKmsKeyID {
+			t.Errorf("%v: exited=%v requests=%v stderr=%s", args, exited, fake.requests, stderr)
+		}
+	}
+	fake := &fakeKmsAPI{}
+	_, _, exited := runKmsKeys(t, fake, nil, kmsJSONArgs([]string{"rotate", testKmsKeyID, "--project-id", testKmsProjectID})...)
+	if exited || !fake.sent("POST /"+testKmsKeyID+"/rotate") {
+		t.Errorf("same project: exited=%v requests=%v", exited, fake.requests)
+	}
+}
+
+// A role that may change a key but not read it can still change it by ID.
+func TestKmsChangesByIDSkipTheKeyRead(t *testing.T) {
+	for _, tc := range []struct {
+		args    []string
+		request string
+	}{
+		{[]string{"rotate", testKmsKeyID}, "POST /" + testKmsKeyID + "/rotate"},
+		{[]string{"update", testKmsKeyID, "--enabled=false"}, "PATCH /" + testKmsKeyID},
+		{[]string{"delete", testKmsKeyID, "--yes"}, "DELETE /" + testKmsKeyID},
+	} {
+		fake := &fakeKmsAPI{}
+		_, _, exited := runKmsKeys(t, fake, nil, kmsJSONArgs(tc.args)...)
+		if exited || len(fake.requests) != 1 || fake.requests[0] != tc.request {
+			t.Errorf("%v: exited=%v requests=%v", tc.args, exited, fake.requests)
+		}
+	}
+}
+
+// The Cryptographic Operator role may fetch a public key without reading the key.
+func TestKmsPublicKeyExportByIDSkipsTheKeyRead(t *testing.T) {
+	fake := &fakeKmsAPI{usage: kmsUsageSignVerify}
+	path := t.TempDir() + "/signing.pub.pem"
+	_, _, exited := runKmsKeys(t, fake, nil, "get", testKmsKeyID, "--output-public-key-file", path)
+	if exited || len(fake.requests) != 1 || fake.requests[0] != "GET /"+testKmsKeyID+"/public-key" {
+		t.Errorf("exited=%v requests=%v", exited, fake.requests)
+	}
+	if contents, err := os.ReadFile(path); err != nil || !strings.HasPrefix(string(contents), "-----BEGIN PUBLIC KEY-----") {
+		t.Errorf("file: %q, %v", contents, err)
+	}
+}
+
+func TestKmsCreateSendsExportableOnlyWhenPassed(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want any
+	}{
+		{nil, nil},
+		{[]string{"--exportable=false"}, false},
+	} {
+		fake := &fakeKmsAPI{keepsExportable: true}
+		args := append([]string{"create", "payments", "--algorithm", "aes-256-gcm", "--project-id", testKmsProjectID}, tc.args...)
+		_, _, exited := runKmsKeys(t, fake, nil, kmsJSONArgs(args)...)
+		if exited || fake.bodies["POST "]["isExportable"] != tc.want {
+			t.Errorf("%v: exited=%v body=%v", tc.args, exited, fake.bodies["POST "])
+		}
+	}
+}
+
+// A server that ignores isExportable creates an exportable key, which must not read as a success.
+func TestKmsCreateRefusesAServerThatIgnoresExportable(t *testing.T) {
+	fake := &fakeKmsAPI{}
+	stderr, _, exited := runKmsKeys(t, fake, nil, kmsJSONArgs([]string{"create", "payments", "--algorithm", "aes-256-gcm", "--project-id", testKmsProjectID, "--exportable=false"})...)
+	if !exited || errorCode(t, stderr) != errCodeExportableNotSupported || !strings.Contains(stderr, "keys delete "+testKmsKeyID) {
+		t.Errorf("exited=%v stderr=%s", exited, stderr)
+	}
+}
+
+func TestKmsProjectCreatePermissionNamesAnOrganizationAdmin(t *testing.T) {
+	(&fakeProjectsAPI{projectType: kmsProjectType, denyCreate: true}).serve(t)
+	stderr, _, exited := runUnderSecretsManager(t, buildKmsProjectsCmd, "projects", "create", "payments", "-o", "json")
+	if !exited || errorCode(t, stderr) != errCodePermissionDenied || !strings.Contains(stderr, "organization") {
+		t.Errorf("exited=%v stderr=%s", exited, stderr)
+	}
+}
+
+// A project's keys come in pages of kmsListPageSize, and the list asks for each page until it has
+// totalCount keys; an empty project lists nothing without failing.
+func TestKmsKeysGetListsEveryPage(t *testing.T) {
+	for _, total := range []int{0, kmsListPageSize + 1} {
+		var offsets []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+			offsets = append(offsets, r.URL.Query().Get("projectId")+"@"+r.URL.Query().Get("offset"))
+			keys := []any{}
+			for i := offset; i < total && i < offset+kmsListPageSize; i++ {
+				keys = append(keys, map[string]any{"id": fmt.Sprintf("key-%d", i), "name": fmt.Sprintf("k%d", i), "projectId": testKmsProjectID})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys, "totalCount": total})
+		}))
+		t.Cleanup(server.Close)
+		withMockInfisicalURL(t, server.URL+"/api")
+		_, stdout, exited := runUnderSecretsManagerAfter(t, func() { t.Setenv(kmsProjectIDEnv, "") }, buildKmsKeysCmd, "keys", "get", "--project-id", testKmsProjectID, "-o", "json")
+		var listed []map[string]any
+		wantOffsets := []string{testKmsProjectID + "@0"}
+		if total > kmsListPageSize {
+			wantOffsets = append(wantOffsets, testKmsProjectID+"@"+strconv.Itoa(kmsListPageSize))
+		}
+		if exited || json.Unmarshal([]byte(stdout), &listed) != nil || len(listed) != total || !slices.Equal(offsets, wantOffsets) {
+			t.Errorf("total %d: exited=%v listed=%d offsets=%v stdout=%.200s", total, exited, len(listed), offsets, stdout)
+		}
+	}
+}
+
+// The API sends an encapsulate-decapsulate key's public key as it does a sign-verify key's.
+func TestKmsPublicKeyFileWorksForAnEncapsulationKey(t *testing.T) {
+	fake := &fakeKmsAPI{usage: kmsUsageEncapsulate, algorithm: "ML_KEM_768"}
+	_, _, exited := runKmsKeys(t, fake, func() { t.Setenv(kmsProjectIDEnv, testKmsProjectID) }, "get", "payments", "--output-public-key-file", "kem.pub.pem", "-o", "json")
+	if _, err := os.Stat("kem.pub.pem"); exited || err != nil {
+		t.Errorf("exited=%v err=%v requests=%v", exited, err, fake.requests)
+	}
+}
+
+// A proxy that answers 200 without a project ID must not read as a created project. That failure is
+// a plain error, which exits the process, so it runs in a child test process: before the check, the
+// command exited 0.
+func TestKmsProjectsCreateRefusesAnAnswerWithoutAProjectID(t *testing.T) {
+	if os.Getenv("KMS_PROJECT_WITHOUT_ID") != "" {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"project":{}}`)
+		}))
+		t.Cleanup(server.Close)
+		withMockInfisicalURL(t, server.URL+"/api")
+		runUnderSecretsManager(t, buildKmsProjectsCmd, "projects", "create", "payments")
+		return
+	}
+	child := exec.Command(os.Args[0], "-test.run=^TestKmsProjectsCreateRefusesAnAnswerWithoutAProjectID$")
+	child.Env = append(os.Environ(), "KMS_PROJECT_WITHOUT_ID=1")
+	err := child.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Errorf("exit = %v, want exit status 1", err)
+	}
+}
+
+func TestKmsSignDataTooLargeKeepsAPSSKey(t *testing.T) {
+	message := errKmsSignDataTooLarge("RSASSA_PSS_SHA_384", "sign").Message
+	if !strings.Contains(message, "RSASSA_PKCS1_V1_5_SHA_384") || strings.Contains(message, "ECDSA") {
+		t.Errorf("PSS: %s", message)
+	}
+	if message := errKmsSignDataTooLarge("ED25519", "sign").Message; !strings.Contains(message, "RSA or ECC key") {
+		t.Errorf("Ed25519: %s", message)
+	}
+}
+
+// --force only matters for a file that exists: a new file under a missing directory is created.
+func TestKmsForceWritesANewFileUnderAMissingDirectory(t *testing.T) {
+	fake := &fakeKmsAPI{}
+	path := t.TempDir() + "/new/card.enc"
+	stderr, _, exited := runKmsKeys(t, fake, func() { writeTestFile(t, "data", []byte("data")) }, "encrypt", testKmsKeyID, "--file", "data", "--output-file", path, "--force")
+	if contents, err := os.ReadFile(path); exited || err != nil || string(contents) != "Y2lwaGVy\n" {
+		t.Errorf("exited=%v stderr=%s file=%q %v", exited, stderr, contents, err)
+	}
+}
+
+// Enter on its own must never confirm the delete of a key whose name is empty.
+func TestKmsDeleteOfAnUnnamedKeyAsksForItsID(t *testing.T) {
+	fake := &fakeKmsAPI{unnamed: true}
+	_, _, exited := runKmsKeys(t, fake, func() { fakeTerminal(t, true, "", nil) }, "delete", testKmsKeyID)
+	if !exited || fake.sent("DELETE ") {
+		t.Errorf("exited=%v requests=%v", exited, fake.requests)
+	}
+	fake = &fakeKmsAPI{unnamed: true}
+	_, _, exited = runKmsKeys(t, fake, func() { fakeTerminal(t, true, testKmsKeyID, nil) }, "delete", testKmsKeyID)
+	if exited || !fake.sent("DELETE /"+testKmsKeyID) {
+		t.Errorf("typed the ID: exited=%v requests=%v", exited, fake.requests)
+	}
+}
+
+// Building the client can already ask Infisical about the organization, so a key or project that
+// can't be used is refused before it.
+func TestKmsKeyChecksHappenBeforeTheClientIsBuilt(t *testing.T) {
+	built := 0
+	oldClient := kmsHTTPClient
+	kmsHTTPClient = func(cmd *cobra.Command) *resty.Client { built++; return oldClient(cmd) }
+	t.Cleanup(func() { kmsHTTPClient = oldClient })
+	for _, args := range [][]string{
+		{"get", "Not A Key"},
+		{"get", "payments"},
+		{"update", "payments", "--description", "x"},
+		{"rotate", "payments"},
+		{"delete", "payments", "--yes"},
+		{"encrypt", "payments", "--file", "card.txt"},
+		{"rotate", testKmsKeyID, "--project-id", "not-a-project"},
+	} {
+		built = 0
+		fake := &fakeKmsAPI{}
+		stderr, _, exited := runKmsKeys(t, fake, func() { writeTestFile(t, "card.txt", []byte("card")) }, kmsJSONArgs(args)...)
+		if !exited || built != 0 || len(fake.requests) != 0 {
+			t.Errorf("%v: exited=%v built=%d requests=%v stderr=%s", args, exited, built, fake.requests, stderr)
 		}
 	}
 }

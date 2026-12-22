@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 
@@ -85,275 +84,20 @@ func (f certOutputFiles) destinations() []certOutputFile {
 	return files
 }
 
-func isSeparatorRune(r rune) bool { return r < 128 && os.IsPathSeparator(uint8(r)) }
-
-// splitPath splits off the final name as text: filepath.Dir would apply a ".." before the link in
-// front of it, which the OS doesn't.
-func splitPath(path string) (dir, name string) {
-	i := strings.LastIndexFunc(path, isSeparatorRune)
-	if i < 0 {
-		return ".", path
-	}
-	return path[:i+1], path[i+1:]
-}
-
-// osPath is path as the OS reads it. Windows applies a ".." and a drive-relative path such as
-// C:cert.pem as text before following links, as filepath.Abs does, while splitPath would lose the
-// drive and filepath.EvalSymlinks would follow the link before the "..".
-func osPath(path string) (string, error) {
-	if runtime.GOOS != "windows" {
-		return path, nil
-	}
-	return filepath.Abs(path)
-}
-
-// absolutePath is path from the root. On Unix it starts from the working directory with its links
-// resolved: os.Getwd can return the shell's PWD through a link, and a ".." after it would then step
-// out of the link instead of the directory it leads to.
-func absolutePath(path string) (string, error) {
-	if runtime.GOOS == "windows" {
-		return filepath.Abs(path)
-	}
-	if filepath.IsAbs(path) {
-		return path, nil
-	}
-	wd, err := os.Getwd()
-	if err != nil {
-		return "", err
-	}
-	if wd, err = filepath.EvalSymlinks(wd); err != nil {
-		return "", err
-	}
-	return wd + string(filepath.Separator) + path, nil
-}
-
-// missingPathKey names a destination that doesn't exist yet, for comparing as text: its deepest
-// existing directory with links resolved (on Unix; Windows follows its own), then the missing names
-// as typed. It refuses a link to a missing target, since creating the directories would fail there
-// after the certificate is issued, and a ".." after a missing directory, which it doesn't resolve.
-func missingPathKey(path string) (string, error) {
-	path, err := absolutePath(path)
-	if err != nil {
-		return "", err
-	}
-	volume := filepath.VolumeName(path)
-	current := volume
-	if rest := path[len(volume):]; rest != "" && isSeparatorRune(rune(rest[0])) {
-		current += string(filepath.Separator)
-	}
-	var missing []string
-	for _, part := range strings.FieldsFunc(path[len(volume):], isSeparatorRune) {
-		if len(missing) > 0 {
-			if part == ".." {
-				return "", errors.New(`a ".." in it follows a missing directory`)
-			}
-			if part != "." {
-				missing = append(missing, part)
-			}
-			continue
-		}
-		next := part
-		if current != "" {
-			next = current + part
-			if !isSeparatorRune(rune(current[len(current)-1])) {
-				next = current + string(filepath.Separator) + part
-			}
-		}
-		if _, err := os.Lstat(next); err != nil {
-			if !errors.Is(err, fs.ErrNotExist) {
-				return "", err
-			}
-			missing = append(missing, part)
-			continue
-		}
-		if _, err := os.Stat(next); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return "", errors.New("a link in it leads to a missing file or directory")
-			}
-			return "", err
-		}
-		current = next
-	}
-	if runtime.GOOS != "windows" {
-		if current, err = filepath.EvalSymlinks(current); err != nil {
-			return "", err
-		}
-	}
-	return filepath.Join(append([]string{current}, missing...)...), nil
-}
-
-// destinationIdentity is the existing file path names, or a key for comparing a missing one.
-func destinationIdentity(path string) (info os.FileInfo, key string, err error) {
-	if info, err := os.Stat(path); err == nil || !errors.Is(err, fs.ErrNotExist) {
-		return info, "", err
-	}
-	if _, err := os.Lstat(path); err == nil {
-		return nil, "", errDanglingLink
-	}
-	key, err = missingPathKey(path)
-	return nil, key, err
-}
-
-var errDanglingLink = errors.New("it is a link whose target doesn't exist")
-
-// sameMissingPath compares missing destinations without letter case on macOS and Windows, whose
-// default volumes ignore it.
-func sameMissingPath(a, b string) bool {
-	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
-		return strings.EqualFold(a, b)
-	}
-	return a == b
-}
-
-// sharedDestination returns two destinations that are one file: existing files as the OS identifies
-// them, missing ones by name. It only reads, so a volume that joins names the text comparison keeps
-// apart is caught when writing: by the exclusive create, or by write's check before each forced
-// rename. err names a destination that can't be written.
-func sharedDestination(files []certOutputFile) (file, other certOutputFile, shared bool, err error) {
-	type known struct {
-		file certOutputFile
-		info os.FileInfo
-		key  string
-	}
-	var seen []known
-	for _, current := range files {
-		info, key, idErr := destinationIdentity(current.path)
-		if idErr != nil {
-			return current, certOutputFile{}, false, idErr
-		}
-		for _, k := range seen {
-			// os.SameFile is false on Windows when it can't reopen a path over 260 characters, so one
-			// existing path typed twice is also caught by the path the OS reads. On Unix that is the
-			// path as typed: a cleaned path drops ".." before a directory link is followed, which joins
-			// distinct files.
-			if (info != nil && k.info != nil && (os.SameFile(info, k.info) || sameOSPath(current.path, k.file.path))) || (key != "" && k.key != "" && sameMissingPath(key, k.key)) {
-				return current, k.file, true, nil
-			}
-		}
-		seen = append(seen, known{current, info, key})
-	}
-	return certOutputFile{}, certOutputFile{}, false, nil
-}
-
-func sameOSPath(a, b string) bool {
-	a, errA := osPath(a)
-	b, errB := osPath(b)
-	return errA == nil && errB == nil && a == b
-}
-
-func errUnwritableOutput(file certOutputFile, err error) *util.CLIError {
-	return errInvalidFlag(file.flag, fmt.Sprintf("%s can't be written: %s. Create any missing directory it goes through, point the link at an existing file, or pass the destination directly", quotedPath(file.path), util.SanitizeDisplay(pathErrorReason(err))))
-}
-
 func (f certOutputFiles) checkOverwrite() *util.CLIError {
 	for _, file := range f.destinations() {
-		// A missing path ending in a separator, "." or ".." would otherwise be written as a file named
-		// after the directory.
-		if os.IsPathSeparator(file.path[len(file.path)-1]) {
-			return errInvalidFlag(file.flag, fmt.Sprintf("%s ends in a path separator: pass a file path", quotedPath(file.path)))
-		}
-		if _, name := splitPath(file.path); name == "." || name == ".." {
-			return errInvalidFlag(file.flag, fmt.Sprintf("%s ends in %q, which names a directory: pass a file path", quotedPath(file.path), name))
-		}
-		// Lstat, so a symlink whose target is missing still counts as an existing name.
-		if _, err := os.Lstat(file.path); err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			return errInvalidFlag(file.flag, fmt.Sprintf("%s can't be checked (%s)", quotedPath(file.path), util.SanitizeDisplay(pathErrorReason(err))))
-		}
-		info, err := os.Stat(file.path)
-		// A dangling link, a link loop or an unreadable target would otherwise only fail on the write,
-		// after issuance.
-		if errors.Is(err, fs.ErrNotExist) {
-			return errUnwritableOutput(file, errDanglingLink)
-		}
-		if err != nil {
-			return errUnwritableOutput(file, err)
-		}
-		if info.IsDir() {
-			return errInvalidFlag(file.flag, fmt.Sprintf("%s is a directory: pass a file path", quotedPath(file.path)))
-		}
-		// A pipe or device would block or never end when --force reads it to keep a copy, after the
-		// certificate is already issued.
-		if !info.Mode().IsRegular() {
-			return errInvalidFlag(file.flag, fmt.Sprintf("%s is a device or pipe, not a regular file: pass the path of a regular file, such as cert.pem", quotedPath(file.path)))
-		}
-		if !f.Force {
-			return errOutputFileExists(file.flag, file.path)
+		if err := checkOutputFile(file.flag, file.path, f.Force); err != nil {
+			return err
 		}
 	}
 	file, other, shared, err := sharedDestination(f.destinations())
 	if err != nil {
-		return errUnwritableOutput(file, err)
+		return errUnwritableOutput(file.flag, file.path, err)
 	}
 	if shared {
 		return errFlagsConflict(file.flag, other.flag, "they name the same file")
 	}
 	return nil
-}
-
-// writeNewCertFile reports whether it created the file, so the caller removes it when the write fails.
-func writeNewCertFile(path, contents string) (bool, error) {
-	path, err := osPath(path)
-	if err != nil {
-		return false, err
-	}
-	dir, _ := splitPath(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return false, err
-	}
-	// O_EXCL so a file created since readCertOutputFiles checked the path, or one an earlier output
-	// already created under another spelling, is never overwritten, and a symlink in its final name is
-	// never followed.
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return false, err
-	}
-	_, writeErr := file.WriteString(contents)
-	return true, errors.Join(writeErr, file.Close())
-}
-
-// pathErrorReason is the OS error without the path-bearing fs.PathError or os.LinkError wrapper: a
-// rename's paths are resolved ones the user never typed.
-func pathErrorReason(err error) string {
-	var pathErr *fs.PathError
-	var linkErr *os.LinkError
-	if errors.As(err, &pathErr) {
-		err = pathErr.Err
-	} else if errors.As(err, &linkErr) {
-		err = linkErr.Err
-	}
-	return err.Error()
-}
-
-// forcedTarget is the file a forced write replaces, through every link, so --force updates a linked
-// file (such as certbot's live/ links) instead of replacing the link. Its directory exists by now.
-func forcedTarget(path string) (string, error) {
-	path, err := osPath(path)
-	if err != nil {
-		return "", err
-	}
-	// Windows follows the directory links in a path itself, and filepath.EvalSymlinks fails at a
-	// junction in the middle of one.
-	if runtime.GOOS == "windows" {
-		info, err := os.Lstat(path)
-		if errors.Is(err, fs.ErrNotExist) || err == nil && info.Mode()&os.ModeSymlink == 0 {
-			return path, nil
-		}
-	}
-	if target, err := filepath.EvalSymlinks(path); err == nil || !errors.Is(err, fs.ErrNotExist) {
-		return target, err
-	}
-	if _, err := os.Lstat(path); err == nil {
-		return "", errDanglingLink
-	}
-	dir, name := splitPath(path)
-	target, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(target, name), nil
 }
 
 // recheckDestinations runs before anything is written: a directory link can be repointed, or a
@@ -372,10 +116,6 @@ func (f certOutputFiles) recheckDestinations() error {
 
 func certFileError(file certOutputFile, err error) error {
 	return outputFileError(file.flag, file.path, err)
-}
-
-func outputFileError(flag, path string, err error) error {
-	return fmt.Errorf("unable to write --%s %s: %s", flag, quotedPath(path), util.SanitizeDisplay(pathErrorReason(err)))
 }
 
 type previousCertFile struct {
@@ -422,7 +162,7 @@ func (f certOutputFiles) write(bundle api.CertificateData) (err error) {
 		created := map[string]bool{}
 		for i, file := range f.destinations() {
 			var made bool
-			if made, err = writeNewCertFile(file.path, ensureTrailingNewline(contents[file.flag])); made {
+			if made, err = writeNewFile(file.path, ensureTrailingNewline(contents[file.flag])); made {
 				created[file.flag] = true
 			}
 			if err != nil {
@@ -645,4 +385,34 @@ func suggestedPath(file certOutputFile) string {
 		return file.path
 	}
 	return "<" + file.flag + ">"
+}
+
+// sharedDestination returns two destinations that are one file: existing files as the OS identifies
+// them, missing ones by name. It only reads, so a volume that joins names the text comparison keeps
+// apart is caught when writing: by the exclusive create, or by write's check before each forced
+// rename. err names a destination that can't be written.
+func sharedDestination(files []certOutputFile) (file, other certOutputFile, shared bool, err error) {
+	type known struct {
+		file certOutputFile
+		info os.FileInfo
+		key  string
+	}
+	var seen []known
+	for _, current := range files {
+		info, key, idErr := destinationIdentity(current.path)
+		if idErr != nil {
+			return current, certOutputFile{}, false, idErr
+		}
+		for _, k := range seen {
+			// os.SameFile is false on Windows when it can't reopen a path over 260 characters, so one
+			// existing path typed twice is also caught by the path the OS reads. On Unix that is the
+			// path as typed: a cleaned path drops ".." before a directory link is followed, which joins
+			// distinct files.
+			if (info != nil && k.info != nil && (os.SameFile(info, k.info) || sameOSPath(current.path, k.file.path))) || (key != "" && k.key != "" && sameMissingPath(key, k.key)) {
+				return current, k.file, true, nil
+			}
+		}
+		seen = append(seen, known{current, info, key})
+	}
+	return certOutputFile{}, certOutputFile{}, false, nil
 }

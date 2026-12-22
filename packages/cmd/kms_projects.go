@@ -28,11 +28,13 @@ infisical kms projects create payments`,
 	getCmd := &cobra.Command{
 		Use:   "get [slug-or-id]",
 		Short: "List your KMS projects, or show one",
-		Long: `List the KMS projects you can access, or show one by its slug or ID.
+		Long: `List the KMS projects you can access, or show one by its slug or ID, which the list shows. A project
+created without a slug gets its name with a random suffix.
 
-Pass a project's ID to the keys commands with --project-id, or set INFISICAL_KMS_PROJECT_ID.`,
+Pass a project's ID with --project-id, or set INFISICAL_KMS_PROJECT_ID, to list its keys or to pass a key by
+its name. keys delete by name takes only --project-id.`,
 		Example: `infisical kms projects get
-infisical kms projects get payments -o json`,
+infisical kms projects get 6f1c2a3e-8d4b-4f7a-9c2e-1b3d5f7a9c2e -o json`,
 		DisableFlagsInUseLine: true,
 		Args:                  cobra.MaximumNArgs(1),
 		Run:                   runKmsProjectsGet,
@@ -63,6 +65,14 @@ var kmsProjectSlug = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
 
 func runKmsProjectsGet(cmd *cobra.Command, args []string) {
 	outputFormat := projectsOutputFormat(cmd)
+	// Checked before the client is built, which can already ask Infisical about the organization.
+	if len(args) > 0 {
+		if slugOrID := strings.TrimSpace(args[0]); !kmsProjectSlug.MatchString(slugOrID) {
+			if _, ok := pkiID(slugOrID); !ok {
+				exitKmsError(cmd, errKmsProjectSlugNotFound(slugOrID, nil))
+			}
+		}
+	}
 	client := secretsManagerHTTPClient(cmd, "use KMS projects")
 
 	if len(args) == 0 {
@@ -75,7 +85,7 @@ func runKmsProjectsGet(cmd *cobra.Command, args []string) {
 			if projects == nil {
 				projects = []api.ProjectDetails{}
 			}
-			printFormattedOutput(outputFormat, projects)
+			printKmsFormatted(cmd, outputFormat, projects)
 		case len(projects) == 0:
 			printProjectsTip(cmd, fmt.Sprintf("No KMS projects found in this organization. Create one with [%s projects create <name>%s].", kmsPrefix, instanceFlags(cmd)))
 		default:
@@ -90,8 +100,6 @@ func runKmsProjectsGet(cmd *cobra.Command, args []string) {
 	var err error
 	if id, ok := pkiID(slugOrID); ok {
 		project, err = api.CallGetProject(client, id)
-	} else if !kmsProjectSlug.MatchString(slugOrID) {
-		exitKmsError(cmd, errKmsProjectNotFound(slugOrID, nil))
 	} else {
 		var settings api.ProjectSettings
 		settings, err = api.CallGetProjectBySlug(client, slugOrID)
@@ -99,7 +107,7 @@ func runKmsProjectsGet(cmd *cobra.Command, args []string) {
 	}
 	if err != nil {
 		exitKmsError(cmd, classifyKmsError(err, func(cause error) *util.CLIError {
-			return errKmsProjectNotFound(slugOrID, cause)
+			return errKmsProjectSlugNotFound(slugOrID, cause)
 		}), "Unable to get the project")
 	}
 	if project.Type != kmsProjectType {
@@ -107,7 +115,7 @@ func runKmsProjectsGet(cmd *cobra.Command, args []string) {
 	}
 
 	if outputFormat != "" {
-		printFormattedOutput(outputFormat, project)
+		printKmsFormatted(cmd, outputFormat, project)
 	} else {
 		visualize.PrintAllProjectsDetails([]api.ProjectDetails{project})
 	}
@@ -128,17 +136,20 @@ func runKmsProjectsCreate(cmd *cobra.Command, args []string) {
 		Type:               kmsProjectType,
 	})
 	if err != nil {
-		exitKmsError(cmd, classifyKmsError(err, nil), "Unable to create the project")
+		exitKmsError(cmd, classifyKmsErrorFor(err, nil, kmsOrgAdminTarget), "Unable to create the project")
+	}
+	// A proxy can answer 200 with its own page, which reads as a project with no fields.
+	id, ok := pkiID(project.ID)
+	if !ok {
+		exitKmsError(cmd, fmt.Errorf("Infisical's answer has no project ID, so a proxy may be in the way. Run %s%s to check whether the project was created", kmsProjectsGetCommand, instanceFlags(cmd)))
 	}
 
 	if outputFormat != "" {
-		printFormattedOutput(outputFormat, project)
+		printKmsFormatted(cmd, outputFormat, project)
 	} else {
 		printSuccessNotice(cmd, fmt.Sprintf("Created KMS project %s", util.SanitizeDisplay(project.Name)))
 		visualize.PrintAllProjectsDetails([]api.ProjectDetails{project})
-		if id, ok := pkiID(project.ID); ok {
-			printProjectsTip(cmd, fmt.Sprintf("\nCreate a key in it with [%s keys create <name> --algorithm aes-256-gcm --project-id %s%s].", kmsPrefix, id, instanceFlags(cmd)))
-		}
+		printProjectsTip(cmd, fmt.Sprintf("\nCreate a key in it with [%s keys create <name> --algorithm aes-256-gcm --project-id %s%s].", kmsPrefix, id, instanceFlags(cmd)))
 	}
 	captureKmsEvent("projects create", posthog.NewProperties())
 }

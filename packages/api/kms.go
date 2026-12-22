@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/Infisical/infisical-merge/packages/config"
 	"github.com/go-resty/resty/v2"
@@ -36,10 +38,12 @@ type KmsKey struct {
 	Algorithm   string `json:"algorithm"`
 	Version     int    `json:"version"`
 	IsDisabled  bool   `json:"isDisabled"`
-	ProjectID   string `json:"projectId"`
-	OrgID       string `json:"orgId"`
-	CreatedAt   string `json:"createdAt"`
-	UpdatedAt   string `json:"updatedAt"`
+	// IsExportable is nil from a server that doesn't keep the setting.
+	IsExportable *bool  `json:"isExportable,omitempty"`
+	ProjectID    string `json:"projectId"`
+	OrgID        string `json:"orgId"`
+	CreatedAt    string `json:"createdAt"`
+	UpdatedAt    string `json:"updatedAt"`
 }
 
 // UnmarshalJSON reads the algorithm from encryptionAlgorithm when the server doesn't send algorithm,
@@ -78,6 +82,7 @@ type CreateKmsKeyRequest struct {
 	// Servers from before algorithm was added read only this name, and would otherwise create an
 	// aes-256-gcm key whatever algorithm was asked for.
 	EncryptionAlgorithm string `json:"encryptionAlgorithm"`
+	IsExportable        *bool  `json:"isExportable,omitempty"`
 }
 
 type UpdateKmsKeyRequest struct {
@@ -123,6 +128,9 @@ type KmsVerifyMacResponse struct {
 	MacAlgorithm string `json:"macAlgorithm"`
 }
 
+// kmsRequestTimeout bounds one KMS request, its retries included.
+var kmsRequestTimeout = 2 * time.Minute
+
 func kmsKeysURL(path string, segments ...string) string {
 	escaped := make([]any, len(segments))
 	for i, segment := range segments {
@@ -135,11 +143,20 @@ func kmsKeysURL(path string, segments ...string) string {
 // answer of another shape never reads as an empty result.
 func kmsRequest[T any](httpClient *resty.Client, operation, method, endpoint string, body any, query map[string]string, required ...string) (T, error) {
 	var result T
-	request := httpClient.R().SetResult(&result).SetHeader("User-Agent", USER_AGENT).SetQueryParams(query)
+	// The shared client has no timeout, and its retries only act once an attempt returns, so a server
+	// or proxy that accepts the connection and never answers would hang a deploy step until its runner
+	// kills it.
+	ctx, cancel := context.WithTimeout(context.Background(), kmsRequestTimeout)
+	defer cancel()
+	request := httpClient.R().SetContext(ctx).SetResult(&result).SetHeader("User-Agent", USER_AGENT).SetQueryParams(query)
 	if body != nil {
 		request.SetBody(body)
 	}
 	response, err := request.Execute(method, endpoint)
+	// A dial timeout also matches context.DeadlineExceeded, so only this request's own deadline counts.
+	if err != nil && ctx.Err() == context.DeadlineExceeded {
+		return result, NewGenericRequestError(operation, fmt.Errorf("Infisical didn't answer within %s", kmsRequestTimeout))
+	}
 	if err != nil {
 		return result, NewGenericRequestError(operation, err)
 	}
@@ -154,11 +171,21 @@ func kmsRequest[T any](httpClient *resty.Client, operation, method, endpoint str
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(response.Body(), &fields)
 	for _, field := range required {
-		if value, ok := fields[field]; !ok || string(value) == "null" {
+		// An empty plaintext is a real result: the data encrypted may have been empty.
+		if value, ok := fields[field]; !ok || string(value) == "null" || (string(value) == `""` && field != "plaintext") {
 			return result, NewGenericRequestError(operation, fmt.Errorf("Infisical's answer has no %s, so a proxy may be in the way", field))
 		}
 	}
 	return result, nil
+}
+
+// kmsKeyResult refuses a key without an ID, so an answer of another shape never reads as a key that
+// was created, changed or deleted.
+func kmsKeyResult(operation string, result kmsKeyResponse, err error) (KmsKey, error) {
+	if err == nil && result.Key.ID == "" {
+		return KmsKey{}, NewGenericRequestError(operation, errors.New("Infisical's answer has no key ID, so a proxy may be in the way"))
+	}
+	return result.Key, err
 }
 
 func CallListKmsKeys(httpClient *resty.Client, projectID string, offset, limit int) ([]KmsKey, int, error) {
@@ -166,38 +193,43 @@ func CallListKmsKeys(httpClient *resty.Client, projectID string, offset, limit i
 		"projectId": projectID,
 		"offset":    strconv.Itoa(offset),
 		"limit":     strconv.Itoa(limit),
-	}, "keys")
+	}, "keys", "totalCount")
+	for _, key := range result.Keys {
+		if err == nil && key.ID == "" {
+			return nil, 0, NewGenericRequestError(operationCallListKmsKeys, errors.New("Infisical's answer has a key without an ID, so a proxy may be in the way"))
+		}
+	}
 	return result.Keys, result.TotalCount, err
 }
 
 func CallGetKmsKey(httpClient *resty.Client, keyID string) (KmsKey, error) {
 	result, err := kmsRequest[kmsKeyResponse](httpClient, operationCallGetKmsKey, resty.MethodGet, kmsKeysURL("/%s", keyID), nil, nil, "key")
-	return result.Key, err
+	return kmsKeyResult(operationCallGetKmsKey, result, err)
 }
 
 func CallGetKmsKeyByName(httpClient *resty.Client, projectID, name string) (KmsKey, error) {
 	result, err := kmsRequest[kmsKeyResponse](httpClient, operationCallGetKmsKeyByName, resty.MethodGet, kmsKeysURL("/key-name/%s", name), nil, map[string]string{"projectId": projectID}, "key")
-	return result.Key, err
+	return kmsKeyResult(operationCallGetKmsKeyByName, result, err)
 }
 
 func CallCreateKmsKey(httpClient *resty.Client, request CreateKmsKeyRequest) (KmsKey, error) {
 	result, err := kmsRequest[kmsKeyResponse](httpClient, operationCallCreateKmsKey, resty.MethodPost, kmsKeysURL(""), request, nil, "key")
-	return result.Key, err
+	return kmsKeyResult(operationCallCreateKmsKey, result, err)
 }
 
 func CallUpdateKmsKey(httpClient *resty.Client, keyID string, request UpdateKmsKeyRequest) (KmsKey, error) {
 	result, err := kmsRequest[kmsKeyResponse](httpClient, operationCallUpdateKmsKey, resty.MethodPatch, kmsKeysURL("/%s", keyID), request, nil, "key")
-	return result.Key, err
+	return kmsKeyResult(operationCallUpdateKmsKey, result, err)
 }
 
 func CallDeleteKmsKey(httpClient *resty.Client, keyID string) (KmsKey, error) {
 	result, err := kmsRequest[kmsKeyResponse](httpClient, operationCallDeleteKmsKey, resty.MethodDelete, kmsKeysURL("/%s", keyID), nil, nil, "key")
-	return result.Key, err
+	return kmsKeyResult(operationCallDeleteKmsKey, result, err)
 }
 
 func CallRotateKmsKey(httpClient *resty.Client, keyID string) (KmsKey, error) {
 	result, err := kmsRequest[kmsKeyResponse](httpClient, operationCallRotateKmsKey, resty.MethodPost, kmsKeysURL("/%s/rotate", keyID), nil, nil, "key")
-	return result.Key, err
+	return kmsKeyResult(operationCallRotateKmsKey, result, err)
 }
 
 // CallGetKmsPublicKey returns the key's public key as base64 DER (SubjectPublicKeyInfo).

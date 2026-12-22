@@ -133,6 +133,7 @@ var conventionRoots = [][]string{
 	{"cert-manager", "certificates"},
 	{"kms", "keys"},
 	{"kms", "projects"},
+	{"kms", "kmip"},
 }
 
 func TestCommandConventions(t *testing.T) {

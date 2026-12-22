@@ -10,6 +10,7 @@ import (
 	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/Infisical/infisical-merge/packages/util"
 	"github.com/Infisical/infisical-merge/packages/visualize"
+	"github.com/go-resty/resty/v2"
 	"github.com/posthog/posthog-go"
 	"github.com/spf13/cobra"
 )
@@ -18,6 +19,7 @@ const (
 	kmsUsageEncryptDecrypt = "encrypt-decrypt"
 	kmsUsageSignVerify     = "sign-verify"
 	kmsUsageMac            = "generate-verify-mac"
+	kmsUsageEncapsulate    = "encapsulate-decapsulate"
 )
 
 // kmsKeyAlgorithms is every algorithm the API takes for a new key, with the one usage it allows
@@ -59,7 +61,7 @@ func kmsKeyAlgorithm(value string) (name, usage string, ok bool) {
 	return "", "", false
 }
 
-const kmsKeyArgHelp = `A key is named by its ID, or by its name with --project-id or INFISICAL_KMS_PROJECT_ID.`
+const kmsKeyArgHelp = `Pass the key's ID, or its name together with --project-id or INFISICAL_KMS_PROJECT_ID.`
 
 func buildKmsKeysCmd() *cobra.Command {
 	keysCmd := &cobra.Command{
@@ -84,7 +86,7 @@ infisical kms keys create payments --algorithm aes-256-gcm --project-id 6f1c2a3e
 
 ` + kmsKeyArgHelp + `
 
-With a sign-verify key, --output-public-key-file writes its public key to a file as PEM.`,
+With a sign-verify or encapsulate-decapsulate key, --output-public-key-file writes its public key to a file as PEM.`,
 		Example: `# The keys of a project
 infisical kms keys get --project-id 6f1c2a3e-8d4b-4f7a-9c2e-1b3d5f7a9c2e
 
@@ -98,8 +100,8 @@ infisical kms keys get 9b1d2c3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e --output-public-key-
 		Run:                   runKmsKeysGet,
 		Annotations:           serviceTokenUnsupported,
 	}
-	addKmsProjectFlag(getCmd)
-	addKmsOutputFileFlags(getCmd, "output-public-key-file", "Write the key's public key to this file as PEM. Only for a sign-verify key")
+	addKmsProjectFlag(getCmd, "ID of the KMS project, required to list its keys or to pass a key by its name. A key ID passed with this flag is refused when the key isn't in this project")
+	addKmsOutputFileFlags(getCmd, "output-public-key-file", "Write the key's public key to this file as PEM. Only for a sign-verify or encapsulate-decapsulate key")
 	addKmsCommonFlags(getCmd, "The output to format the keys in")
 	keysCmd.AddCommand(getCmd)
 
@@ -113,7 +115,7 @@ The algorithm sets what the key is for:
   RSA_*, ECC_NIST_*, ED25519, ML_DSA_*        sign and verify
   HMAC_SHA_*                                  generate and verify MACs`,
 		Example: `infisical kms keys create payments --algorithm aes-256-gcm --project-id 6f1c2a3e-8d4b-4f7a-9c2e-1b3d5f7a9c2e
-infisical kms keys create release-signing --algorithm ECC_NIST_P256 --description "Signs release artifacts"`,
+infisical kms keys create release-signing --algorithm ECC_NIST_P256 --description "Signs release artifacts" --project-id 6f1c2a3e-8d4b-4f7a-9c2e-1b3d5f7a9c2e`,
 		DisableFlagsInUseLine: true,
 		Args:                  cobra.ExactArgs(1),
 		Run:                   runKmsKeysCreate,
@@ -121,7 +123,8 @@ infisical kms keys create release-signing --algorithm ECC_NIST_P256 --descriptio
 	}
 	createCmd.Flags().String("algorithm", "", "Algorithm of the key, required: "+strings.Join(kmsKeyAlgorithmNames(), ", "))
 	createCmd.Flags().String("description", "", "Description of the key")
-	addKmsProjectFlag(createCmd)
+	createCmd.Flags().Bool("exportable", true, "Let the key material be exported. Pass --exportable=false for a key whose material never leaves KMS; it can't be changed later")
+	addKmsProjectFlag(createCmd, "ID of the KMS project to create the key in, required")
 	addKmsCommonFlags(createCmd, "The output to format the created key in")
 	keysCmd.AddCommand(createCmd)
 
@@ -141,7 +144,7 @@ infisical kms keys update 9b1d2c3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e --enabled=false`,
 	updateCmd.Flags().String("name", "", "New name of the key")
 	updateCmd.Flags().String("description", "", "New description of the key. Pass an empty value to clear it")
 	updateCmd.Flags().Bool("enabled", true, "Turn the key on (--enabled) or off (--enabled=false)")
-	addKmsProjectFlag(updateCmd)
+	addKmsProjectFlag(updateCmd, kmsKeyProjectHelp)
 	addKmsCommonFlags(updateCmd, "The output to format the updated key in")
 	keysCmd.AddCommand(updateCmd)
 
@@ -150,7 +153,7 @@ infisical kms keys update 9b1d2c3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e --enabled=false`,
 		Short: "Delete a key",
 		Long: `Delete a key permanently. Data it encrypted can't be decrypted any more, and signatures it made can't be verified with it.
 
-A key is named by its ID, or by its name with --project-id. A delete never uses INFISICAL_KMS_PROJECT_ID.`,
+Pass the key's ID, or its name together with --project-id. A delete never uses INFISICAL_KMS_PROJECT_ID.`,
 		Example: `infisical kms keys delete payments --project-id 6f1c2a3e-8d4b-4f7a-9c2e-1b3d5f7a9c2e
 infisical kms keys delete 9b1d2c3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e --yes`,
 		DisableFlagsInUseLine: true,
@@ -158,7 +161,7 @@ infisical kms keys delete 9b1d2c3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e --yes`,
 		Run:                   runKmsKeysDelete,
 		Annotations:           serviceTokenUnsupported,
 	}
-	deleteCmd.Flags().String("project-id", "", "ID of the KMS project, needed when the key is named by its name")
+	deleteCmd.Flags().String("project-id", "", "ID of the KMS project, required to pass the key by its name. A key ID passed with this flag is refused when the key isn't in this project")
 	addConfirmFlags(deleteCmd)
 	addKmsCommonFlags(deleteCmd, "The output to format the deleted key in")
 	keysCmd.AddCommand(deleteCmd)
@@ -175,7 +178,7 @@ infisical kms keys delete 9b1d2c3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e --yes`,
 		Run:                   runKmsKeysRotate,
 		Annotations:           serviceTokenUnsupported,
 	}
-	addKmsProjectFlag(rotateCmd)
+	addKmsProjectFlag(rotateCmd, kmsKeyProjectHelp)
 	addKmsCommonFlags(rotateCmd, "The output to format the rotated key in")
 	keysCmd.AddCommand(rotateCmd)
 
@@ -195,9 +198,9 @@ func kmsKeyRow(key api.KmsKey) []string {
 		util.SanitizeDisplay(key.KeyUsage), strconv.Itoa(key.Version), status}
 }
 
-func printKmsKey(outputFormat string, key api.KmsKey) {
+func printKmsKey(cmd *cobra.Command, outputFormat string, key api.KmsKey) {
 	if outputFormat != "" {
-		printFormattedOutput(outputFormat, key)
+		printKmsFormatted(cmd, outputFormat, key)
 		return
 	}
 	visualize.GenericTable(kmsKeyHeaders, [][]string{kmsKeyRow(key)})
@@ -225,33 +228,46 @@ func runKmsKeysGet(cmd *cobra.Command, args []string) {
 			exitKmsError(cmd, err)
 		}
 	}
+	checkKmsKeyArg(cmd, args[0], true)
 	client := kmsHTTPClient(cmd)
+	// The Cryptographic Operator role may fetch a public key but not read the key, so a file-only
+	// export by ID skips the read.
+	if id, ok := kmsKeyIDOnly(cmd, args[0]); ok && publicKeyFile != "" && outputFormat == "" {
+		writeKmsPublicKey(cmd, client, id, publicKeyFile)
+		printProjectsTip(cmd, fmt.Sprintf("Wrote the public key to %s.", quotedPath(publicKeyFile)))
+		captureKmsEvent("keys get", posthog.NewProperties().Set("publicKeyFile", true))
+		return
+	}
 	key := resolveKmsKey(cmd, client, args[0], true)
 
 	if publicKeyFile != "" {
-		if key.KeyUsage != kmsUsageSignVerify {
+		if key.KeyUsage != kmsUsageSignVerify && key.KeyUsage != kmsUsageEncapsulate {
 			exitKmsError(cmd, &util.CLIError{Code: errCodeInvalidFlagValue,
-				Message: fmt.Sprintf("--output-public-key-file only works with a sign-verify key, and key %s is for %s. No file was written.", quoted(key.Name, "key"), util.SanitizeDisplay(key.KeyUsage))})
+				Message: fmt.Sprintf("--output-public-key-file only works with a sign-verify or encapsulate-decapsulate key, and key %s is for %s. No file was written.", quoted(key.Name, "key"), util.SanitizeDisplay(key.KeyUsage))})
 		}
-		publicKey, err := api.CallGetKmsPublicKey(client, key.ID)
-		if err != nil {
-			exitKmsError(cmd, classifyKmsKeyError(err, key.ID), "Unable to get the public key")
-		}
-		der, err := base64.StdEncoding.DecodeString(publicKey)
-		if err != nil {
-			exitKmsError(cmd, fmt.Errorf("the public key Infisical returned isn't base64: %w", err))
-		}
-		encoded := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
-		if err := writeKmsOutputFile(cmd, "output-public-key-file", publicKeyFile, encoded); err != nil {
-			exitKmsError(cmd, err)
-		}
+		writeKmsPublicKey(cmd, client, key.ID, publicKeyFile)
 	}
 
-	printKmsKey(outputFormat, key)
+	printKmsKey(cmd, outputFormat, key)
 	if publicKeyFile != "" && outputFormat == "" {
 		printProjectsTip(cmd, fmt.Sprintf("Wrote the public key to %s.", quotedPath(publicKeyFile)))
 	}
 	captureKmsEvent("keys get", posthog.NewProperties().Set("publicKeyFile", publicKeyFile != ""))
+}
+
+func writeKmsPublicKey(cmd *cobra.Command, client *resty.Client, keyID, path string) {
+	publicKey, err := api.CallGetKmsPublicKey(client, keyID)
+	if err != nil {
+		exitKmsError(cmd, classifyKmsKeyError(err, keyID), "Unable to get the public key")
+	}
+	der, err := base64.StdEncoding.DecodeString(publicKey)
+	if err != nil {
+		exitKmsError(cmd, fmt.Errorf("the public key Infisical returned isn't base64: %w", err))
+	}
+	encoded := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+	if err := writeKmsOutputFile(cmd, "output-public-key-file", path, encoded); err != nil {
+		exitKmsError(cmd, err)
+	}
 }
 
 func listKmsKeys(cmd *cobra.Command, outputFormat string) {
@@ -274,7 +290,7 @@ func listKmsKeys(cmd *cobra.Command, outputFormat string) {
 		if keys == nil {
 			keys = []api.KmsKey{}
 		}
-		printFormattedOutput(outputFormat, keys)
+		printKmsFormatted(cmd, outputFormat, keys)
 	case len(keys) == 0:
 		printProjectsTip(cmd, fmt.Sprintf("No keys in this project. Create one with [%s keys create <name> --algorithm aes-256-gcm --project-id %s%s].", kmsPrefix, projectID, instanceFlags(cmd)))
 	default:
@@ -306,25 +322,33 @@ func runKmsKeysCreate(cmd *cobra.Command, args []string) {
 	if invalid != nil {
 		exitKmsError(cmd, invalid)
 	}
-
-	key, err := api.CallCreateKmsKey(kmsHTTPClient(cmd), api.CreateKmsKeyRequest{
+	request := api.CreateKmsKeyRequest{
 		ProjectID:           projectID,
 		Name:                name,
 		Description:         strings.TrimSpace(description),
 		KeyUsage:            usage,
 		Algorithm:           algorithm,
 		EncryptionAlgorithm: algorithm,
-	})
+	}
+	if cmd.Flags().Changed("exportable") {
+		exportable, _ := cmd.Flags().GetBool("exportable")
+		request.IsExportable = &exportable
+	}
+
+	key, err := api.CallCreateKmsKey(kmsHTTPClient(cmd), request)
 	if err != nil {
 		exitKmsError(cmd, classifyKmsError(err, func(cause error) *util.CLIError {
 			return errKmsProjectNotFound(projectID, cause)
 		}), "Unable to create the key")
 	}
+	if request.IsExportable != nil && !*request.IsExportable && (key.IsExportable == nil || *key.IsExportable) {
+		exitKmsError(cmd, errKmsExportableNotSupported(key))
+	}
 
 	if outputFormat == "" {
 		printSuccessNotice(cmd, fmt.Sprintf("Created key %s", util.SanitizeDisplay(key.Name)))
 	}
-	printKmsKey(outputFormat, key)
+	printKmsKey(cmd, outputFormat, key)
 	captureKmsEvent("keys create", posthog.NewProperties().Set("algorithm", algorithm))
 }
 
@@ -352,60 +376,88 @@ func runKmsKeysUpdate(cmd *cobra.Command, args []string) {
 		exitKmsError(cmd, errNothingToUpdate([]string{"name", "description", "enabled"}))
 	}
 
+	checkKmsKeyArg(cmd, args[0], true)
 	client := kmsHTTPClient(cmd)
-	key := resolveKmsKey(cmd, client, args[0], true)
-	updated, err := api.CallUpdateKmsKey(client, key.ID, request)
+	keyID := kmsKeyIDToChange(cmd, client, args[0])
+	updated, err := api.CallUpdateKmsKey(client, keyID, request)
 	if err != nil {
-		exitKmsError(cmd, classifyKmsKeyError(err, key.ID), "Unable to update the key")
+		exitKmsError(cmd, classifyKmsKeyError(err, keyID), "Unable to update the key")
 	}
 
 	if outputFormat == "" {
 		printSuccessNotice(cmd, fmt.Sprintf("Updated key %s", util.SanitizeDisplay(updated.Name)))
 	}
-	printKmsKey(outputFormat, updated)
+	printKmsKey(cmd, outputFormat, updated)
 	captureKmsEvent("keys update", posthog.NewProperties())
+}
+
+// kmsKeyIDToChange is the ID of the key update or rotate acts on: read only when it must be
+// (kmsKeyIDOnly), so a role that may change a key without reading it can pass its ID.
+func kmsKeyIDToChange(cmd *cobra.Command, client *resty.Client, nameOrID string) string {
+	if id, ok := kmsKeyIDOnly(cmd, nameOrID); ok {
+		return id
+	}
+	return resolveKmsKey(cmd, client, nameOrID, true).ID
 }
 
 func runKmsKeysDelete(cmd *cobra.Command, args []string) {
 	outputFormat := kmsOutputFormat(cmd)
+	checkKmsKeyArg(cmd, args[0], false)
 	client := kmsHTTPClient(cmd)
+	// The confirmation shows the key's name, so only a delete with --yes skips reading the key.
+	if yes, _ := cmd.Flags().GetBool("yes"); yes {
+		if id, ok := kmsKeyIDOnly(cmd, args[0]); ok {
+			deleteKmsKey(cmd, client, outputFormat, id)
+			return
+		}
+	}
 	key := resolveKmsKey(cmd, client, args[0], false)
 
+	// A key can have an empty name, and an empty answer must never confirm a delete.
+	expected, label := key.Name, "the key name"
+	if strings.TrimSpace(expected) == "" {
+		expected, label = key.ID, "the key ID"
+	}
 	if err := confirmDestructive(cmd, args, destructiveAction{
 		Target:       "key " + quoted(key.Name, "key"),
-		Expected:     key.Name,
-		Label:        "the key name",
+		Expected:     expected,
+		Label:        label,
 		ShowExpected: true,
 		Description:  fmt.Sprintf("key %q (%s) permanently: data it encrypted can't be decrypted any more", key.Name, key.ID),
 	}); err != nil {
 		exitKmsError(cmd, err)
 	}
 
-	deleted, err := api.CallDeleteKmsKey(client, key.ID)
+	deleteKmsKey(cmd, client, outputFormat, key.ID)
+}
+
+func deleteKmsKey(cmd *cobra.Command, client *resty.Client, outputFormat, keyID string) {
+	deleted, err := api.CallDeleteKmsKey(client, keyID)
 	if err != nil {
-		exitKmsError(cmd, classifyKmsKeyError(err, key.ID), "Unable to delete the key")
+		exitKmsError(cmd, classifyKmsKeyError(err, keyID), "Unable to delete the key")
 	}
 
 	if outputFormat != "" {
-		printFormattedOutput(outputFormat, deleted)
+		printKmsFormatted(cmd, outputFormat, deleted)
 	} else {
-		printSuccessNotice(cmd, fmt.Sprintf("Permanently deleted key %s.", util.SanitizeDisplay(key.Name)))
+		printSuccessNotice(cmd, fmt.Sprintf("Permanently deleted key %s.", util.SanitizeDisplay(deleted.Name)))
 	}
 	captureKmsEvent("keys delete", posthog.NewProperties())
 }
 
 func runKmsKeysRotate(cmd *cobra.Command, args []string) {
 	outputFormat := kmsOutputFormat(cmd)
+	checkKmsKeyArg(cmd, args[0], true)
 	client := kmsHTTPClient(cmd)
-	key := resolveKmsKey(cmd, client, args[0], true)
-	rotated, err := api.CallRotateKmsKey(client, key.ID)
+	keyID := kmsKeyIDToChange(cmd, client, args[0])
+	rotated, err := api.CallRotateKmsKey(client, keyID)
 	if err != nil {
-		exitKmsError(cmd, classifyKmsKeyError(err, key.ID), "Unable to rotate the key")
+		exitKmsError(cmd, classifyKmsKeyError(err, keyID), "Unable to rotate the key")
 	}
 
 	if outputFormat == "" {
 		printSuccessNotice(cmd, fmt.Sprintf("Rotated key %s to version %d", util.SanitizeDisplay(rotated.Name), rotated.Version))
 	}
-	printKmsKey(outputFormat, rotated)
+	printKmsKey(cmd, outputFormat, rotated)
 	captureKmsEvent("keys rotate", posthog.NewProperties())
 }

@@ -61,6 +61,7 @@ infisical kms keys encrypt 9b1d2c3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e --file card.json
 		Use:   "decrypt <key>",
 		Short: "Decrypt data that a key encrypted",
 		Long: `Decrypt the base64 ciphertext that encrypt printed, with the key that encrypted it, and write the plaintext as it was.
+With -o, the plaintext field of the result is base64 instead.
 
 The ciphertext comes from --file, or from stdin.
 
@@ -83,13 +84,13 @@ infisical kms keys decrypt 9b1d2c3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e --file card.json
 ` + kmsDataHelp + ` To sign a bigger file, hash it and sign the hash with --digest. --digest works with the
 ECDSA and RSASSA_PKCS1_V1_5 algorithms:
 
-  openssl dgst -sha256 -binary release.tar.gz | infisical kms keys sign release-signing --signing-algorithm ECDSA_SHA_256 --digest
+  openssl dgst -sha256 -binary release.tar.gz | infisical kms keys sign release-signing --signing-algorithm ECDSA_SHA_256 --digest --project-id 6f1c2a3e-8d4b-4f7a-9c2e-1b3d5f7a9c2e
 
 ` + kmsKeyArgHelp,
-		Example: `infisical kms keys sign release-signing --signing-algorithm ECDSA_SHA_256 --file release.tar.gz --output-file release.sig
+		Example: `infisical kms keys sign release-signing --signing-algorithm ECDSA_SHA_256 --file release.tar.gz --output-file release.sig --project-id 6f1c2a3e-8d4b-4f7a-9c2e-1b3d5f7a9c2e
 
 # A big file: sign its SHA-256 hash, written by openssl dgst -sha256 -binary
-infisical kms keys sign release-signing --signing-algorithm ECDSA_SHA_256 --digest --file release.sha256`,
+infisical kms keys sign release-signing --signing-algorithm ECDSA_SHA_256 --digest --file release.sha256 --project-id 6f1c2a3e-8d4b-4f7a-9c2e-1b3d5f7a9c2e`,
 		DisableFlagsInUseLine: true,
 		Args:                  cobra.ExactArgs(1),
 		Run:                   runKmsSign,
@@ -107,7 +108,7 @@ infisical kms keys sign release-signing --signing-algorithm ECDSA_SHA_256 --dige
 ` + kmsDataHelp + ` Pass --digest when the signature was made over a hash.
 
 ` + kmsKeyArgHelp,
-		Example:               `infisical kms keys verify release-signing --signing-algorithm ECDSA_SHA_256 --signature "$(cat release.sig)" --file release.tar.gz`,
+		Example:               `infisical kms keys verify release-signing --signing-algorithm ECDSA_SHA_256 --signature "$(cat release.sig)" --file release.tar.gz --project-id 6f1c2a3e-8d4b-4f7a-9c2e-1b3d5f7a9c2e`,
 		DisableFlagsInUseLine: true,
 		Args:                  cobra.ExactArgs(1),
 		Run:                   runKmsVerify,
@@ -161,7 +162,7 @@ func addKmsDataFlags(cmd *cobra.Command, outputHelp string) {
 	if outputHelp != "" {
 		addKmsOutputFileFlags(cmd, "output-file", outputHelp)
 	}
-	addKmsProjectFlag(cmd)
+	addKmsProjectFlag(cmd, "ID of the KMS project, required to pass a key by its name. Refused with a key ID")
 	addKmsCommonFlags(cmd, "Print the API result as an object in this format instead of the bare value")
 }
 
@@ -229,6 +230,9 @@ func readKmsInput(cmd *cobra.Command, limit int64, tooLarge func() *util.CLIErro
 	}
 	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
 	if err != nil {
+		if path != "" {
+			exitKmsError(cmd, errInvalidFlag("file", fmt.Sprintf("%s can't be read: %s", quotedPath(path), util.SanitizeDisplay(pathErrorReason(err)))))
+		}
 		exitKmsError(cmd, fmt.Errorf("unable to read the data: %w", err))
 	}
 	if int64(len(data)) > limit {
@@ -250,7 +254,10 @@ func errKmsDataTooLarge() *util.CLIError {
 // verb is "sign" or "verify".
 func errKmsSignDataTooLarge(algorithm, verb string) *util.CLIError {
 	if !kmsSigningAlgorithmTakesDigest(algorithm) {
-		advice := "Sign less data, or use an ECDSA or RSASSA_PKCS1_V1_5 key and sign its hash with --digest."
+		advice := "Sign less data, or use an RSA or ECC key, which can sign a file's hash with --digest."
+		if strings.HasPrefix(algorithm, "RSASSA_PSS_") {
+			advice = fmt.Sprintf("Sign less data, or keep this key and sign the file's hash with --digest and %s, if your verifiers accept PKCS#1 v1.5 signatures.", strings.Replace(algorithm, "RSASSA_PSS_", "RSASSA_PKCS1_V1_5_", 1))
+		}
 		if verb == "verify" {
 			advice = "A signature over more data can't be checked with this algorithm."
 		}
@@ -267,19 +274,26 @@ func errKmsSignDataTooLarge(algorithm, verb string) *util.CLIError {
 }
 
 // kmsKeyFor finds the key for an operation on data. A key ID is used as it is: the Cryptographic
-// Operator role may use a key without reading it, so the API checks the key's usage instead. A key
+// Operator role may use a key without reading it, so the API checks the key's usage instead. That
+// leaves no read to check a --project-id against, so a key ID with --project-id is refused. A key
 // named by its name is read, and refused here when its usage can't do the operation.
 func kmsKeyFor(cmd *cobra.Command, args []string, usage, operation string) (*resty.Client, api.KmsKey, func(error) error) {
-	client := kmsHTTPClient(cmd)
 	var key api.KmsKey
-	if id, ok := pkiID(strings.TrimSpace(args[0])); ok {
+	id, isID := pkiID(strings.TrimSpace(args[0]))
+	if isID && cmd.Flags().Changed("project-id") {
+		exitKmsError(cmd, &util.CLIError{Code: errCodeInvalidFlagValue,
+			Message: "--project-id is only for a key passed by its name: pass the key's ID alone, or its name with --project-id. Nothing was sent."})
+	}
+	checkKmsKeyArg(cmd, args[0], true)
+	client := kmsHTTPClient(cmd)
+	if isID {
 		key = api.KmsKey{ID: id, Name: id}
 	} else {
 		var err error
 		key, err = lookupKmsKey(cmd, client, args[0], true)
 		var cliErr *util.CLIError
 		if errors.As(err, &cliErr) && cliErr.Code == errCodePermissionDenied {
-			cliErr.Message += " A role that can use keys but not read them, such as Cryptographic Operator, needs the key's ID instead of its name."
+			cliErr.Message += " A role that can use keys but not read them, such as Cryptographic Operator, needs the key's ID instead of its name, without --project-id."
 		}
 		if err != nil {
 			exitKmsError(cmd, err, "Unable to get the key")
@@ -315,7 +329,7 @@ func runKmsEncrypt(cmd *cobra.Command, args []string) {
 		exitKmsError(cmd, classify(err), "Unable to encrypt the data")
 	}
 	if outputFormat != "" {
-		printFormattedOutput(outputFormat, map[string]string{"ciphertext": ciphertext})
+		printKmsFormatted(cmd, outputFormat, map[string]string{"ciphertext": ciphertext})
 	} else {
 		writeKmsResult(cmd, outputFile, []byte(ciphertext+"\n"))
 	}
@@ -337,7 +351,7 @@ func runKmsDecrypt(cmd *cobra.Command, args []string) {
 		exitKmsError(cmd, classify(err), "Unable to decrypt the data")
 	}
 	if outputFormat != "" {
-		printFormattedOutput(outputFormat, map[string]string{"plaintext": plaintext})
+		printKmsFormatted(cmd, outputFormat, map[string]string{"plaintext": plaintext})
 	} else {
 		decoded, err := base64.StdEncoding.DecodeString(plaintext)
 		if err != nil {
@@ -364,7 +378,7 @@ func runKmsSign(cmd *cobra.Command, args []string) {
 		exitKmsError(cmd, classify(err), "Unable to sign the data")
 	}
 	if outputFormat != "" {
-		printFormattedOutput(outputFormat, result)
+		printKmsFormatted(cmd, outputFormat, result)
 	} else {
 		writeKmsResult(cmd, outputFile, []byte(result.Signature+"\n"))
 	}
@@ -410,7 +424,7 @@ func runKmsGenerateMac(cmd *cobra.Command, args []string) {
 		exitKmsError(cmd, classify(err), "Unable to generate the MAC")
 	}
 	if outputFormat != "" {
-		printFormattedOutput(outputFormat, result)
+		printKmsFormatted(cmd, outputFormat, result)
 	} else {
 		writeKmsResult(cmd, outputFile, []byte(result.Mac+"\n"))
 	}
@@ -435,7 +449,7 @@ func runKmsVerifyMac(cmd *cobra.Command, args []string) {
 // reading stdout gets it, and then exits 1 with signature_invalid on stderr.
 func printKmsCheck[T any](cmd *cobra.Command, outputFormat string, result T, valid bool, what, keyName string) {
 	if outputFormat != "" {
-		printFormattedOutput(outputFormat, result)
+		printKmsFormatted(cmd, outputFormat, result)
 	} else if valid {
 		util.PrintlnStdout(fmt.Sprintf("The %s is valid.", what))
 	}

@@ -128,7 +128,7 @@ infisical cert-manager applications get payments-api -o json`,
 		Run:                   runCertApplicationsGet,
 		Annotations:           serviceTokenUnsupported,
 	}
-	addCertCommonFlags(getCmd, "The output to format the applications in")
+	addProductCommonFlags(getCmd, "The output to format the applications in")
 	applicationsCmd.AddCommand(getCmd)
 
 	return applicationsCmd
@@ -186,7 +186,7 @@ infisical cert-manager certificates issue --application payments-api --common-na
 	addCertWaitFlags(issueCmd, true)
 	addCertFileFlags(issueCmd)
 	issueCmd.Flags().StringArray("metadata", nil, "Metadata to store on the certificate, as key=value (repeatable)")
-	addCertCommonFlags(issueCmd, "The output to format the certificate in")
+	addProductCommonFlags(issueCmd, "The output to format the certificate in")
 	certificatesCmd.AddCommand(issueCmd)
 
 	getCmd := &cobra.Command{
@@ -210,7 +210,7 @@ infisical cert-manager certificates get <certificate-id> --application payments-
 	getCmd.Flags().String("status", "", "List only certificates with this status: "+strings.Join(certStatuses, ", "))
 	getCmd.Flags().String("expires-within", "", "List only certificates that haven't expired and expire within this duration, such as 30d or 12h, up to 36500d")
 	addCertFileFlags(getCmd)
-	addCertCommonFlags(getCmd, "The output to format the certificates in")
+	addProductCommonFlags(getCmd, "The output to format the certificates in")
 	certificatesCmd.AddCommand(getCmd)
 
 	renewCmd := &cobra.Command{
@@ -234,7 +234,7 @@ infisical cert-manager certificates renew <certificate-id> --application payment
 	addCertAttributeFlags(renewCmd)
 	addCertWaitFlags(renewCmd, true)
 	addCertFileFlags(renewCmd)
-	addCertCommonFlags(renewCmd, "The output to format the renewed certificate in")
+	addProductCommonFlags(renewCmd, "The output to format the renewed certificate in")
 	certificatesCmd.AddCommand(renewCmd)
 
 	revokeCmd := &cobra.Command{
@@ -258,7 +258,7 @@ infisical cert-manager certificates revoke <certificate-id> --application paymen
 	revokeCmd.Flags().String("reason", "", "Why the certificate is revoked, required: "+strings.Join(certRevocationReasons(), ", "))
 	addConfirmFlagsFor(revokeCmd, "Revoke")
 	addCertWaitFlags(revokeCmd, true)
-	addCertCommonFlags(revokeCmd, "The output to format the revocation in")
+	addProductCommonFlags(revokeCmd, "The output to format the revocation in")
 	certificatesCmd.AddCommand(revokeCmd)
 
 	requestsCmd := &cobra.Command{
@@ -293,16 +293,11 @@ infisical cert-manager certificates requests get <request-id> --application paym
 	requestsGetCmd.Flags().Bool("remove-roots-from-chain", false, "Leave the root CA certificates out of the chain")
 	addCertWaitFlags(requestsGetCmd, false)
 	addCertFileFlags(requestsGetCmd)
-	addCertCommonFlags(requestsGetCmd, "The output to format the requests in")
+	addProductCommonFlags(requestsGetCmd, "The output to format the requests in")
 	requestsCmd.AddCommand(requestsGetCmd)
 	certificatesCmd.AddCommand(requestsCmd)
 
 	return certificatesCmd
-}
-
-func addCertCommonFlags(cmd *cobra.Command, outputDescription string) {
-	cmd.Flags().String("token", "", "Authenticate with a machine identity access token instead of your login")
-	addProjectsOutputFlag(cmd, outputDescription)
 }
 
 func addCertApplicationFlag(cmd *cobra.Command) {
@@ -385,7 +380,7 @@ func certNotice(cmd *cobra.Command, message string) {
 }
 
 func captureCertEvent(command string, properties posthog.Properties) {
-	Telemetry.CaptureEvent("cli-command:cert-manager "+command, properties.Set("version", util.CLI_VERSION))
+	captureProductEvent("cert-manager", command, properties)
 }
 
 // certApplicationFlag reads --application. There's no environment or .infisical.yaml fallback:

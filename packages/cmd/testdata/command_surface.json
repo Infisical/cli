@@ -488,6 +488,7 @@
   "infisical kms keys create": {
     "algorithm": "|string|",
     "description": "|string|",
+    "exportable": "|bool|true",
     "output": "o|string|",
     "project-id": "|string|",
     "token": "|string|"
@@ -569,6 +570,18 @@
     "token": "|string|"
   },
   "infisical kms kmip": {},
+  "infisical kms kmip install": {
+    "certificate-ttl": "|string|",
+    "domain": "|string|",
+    "enroll-method": "|string|",
+    "hostnames-or-ips": "|string|",
+    "identity-client-id": "|string|",
+    "identity-client-secret": "|string|",
+    "kmip-server-id": "|string|",
+    "listen-address": "|string|",
+    "server-name": "|string|",
+    "token": "|string|"
+  },
   "infisical kms kmip start": {
     "certificate-ttl": "|string|",
     "domain": "|string|",
@@ -582,20 +595,7 @@
     "server-name": "|string|",
     "token": "|string|"
   },
-  "infisical kms kmip systemd": {},
-  "infisical kms kmip systemd install": {
-    "certificate-ttl": "|string|",
-    "domain": "|string|",
-    "enroll-method": "|string|",
-    "hostnames-or-ips": "|string|",
-    "identity-client-id": "|string|",
-    "identity-client-secret": "|string|",
-    "kmip-server-id": "|string|",
-    "listen-address": "|string|",
-    "server-name": "|string|",
-    "token": "|string|"
-  },
-  "infisical kms kmip systemd uninstall": {},
+  "infisical kms kmip uninstall": {},
   "infisical kms projects": {},
   "infisical kms projects create": {
     "description": "|string|",

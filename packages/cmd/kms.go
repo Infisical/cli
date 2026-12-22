@@ -11,7 +11,6 @@ import (
 	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/Infisical/infisical-merge/packages/util"
 	"github.com/go-resty/resty/v2"
-	"github.com/mattn/go-isatty"
 	"github.com/posthog/posthog-go"
 	"github.com/spf13/cobra"
 )
@@ -24,7 +23,7 @@ var kmsCmd = &cobra.Command{
 	Long: `Create and manage KMS keys, use them to encrypt, decrypt, sign, verify and compute MACs, and run a
 KMIP server for clients that speak KMIP.
 
-A key is named by its ID, or by its name with --project-id or INFISICAL_KMS_PROJECT_ID.`,
+Pass a key's ID, or its name together with --project-id or INFISICAL_KMS_PROJECT_ID.`,
 	Example: `infisical kms projects get
 infisical kms keys get --project-id 6f1c2a3e-8d4b-4f7a-9c2e-1b3d5f7a9c2e`,
 	DisableFlagsInUseLine: true,
@@ -34,42 +33,60 @@ infisical kms keys get --project-id 6f1c2a3e-8d4b-4f7a-9c2e-1b3d5f7a9c2e`,
 	},
 }
 
+// kmsKeysCmd and kmsProjectsCmd never start a login when stdout is saved (kmsStdoutIsSaved), and
+// kmsKmipCmd's domain error names only --domain (resolveDomain).
+var kmsKeysCmd, kmsProjectsCmd, kmsKmipCmd *cobra.Command
+
 func init() {
-	kmsCmd.AddCommand(buildKmsKeysCmd())
-	kmsCmd.AddCommand(buildKmsProjectsCmd())
-	kmsCmd.AddCommand(buildKmipCmd(kmsPrefix + " kmip"))
+	kmsKeysCmd = buildKmsKeysCmd()
+	kmsProjectsCmd = buildKmsProjectsCmd()
+	kmsCmd.AddCommand(kmsKeysCmd)
+	kmsCmd.AddCommand(kmsProjectsCmd)
+	kmsKmipCmd = buildKmipCmd(kmsPrefix+" kmip", false)
+	kmsCmd.AddCommand(kmsKmipCmd)
 	RootCmd.AddCommand(kmsCmd)
 
-	legacyKmip := buildKmipCmd("infisical kmip")
+	legacyKmip := buildKmipCmd("infisical kmip", true)
 	legacyKmip.Hidden = true
 	RootCmd.AddCommand(legacyKmip)
 }
 
 func addKmsCommonFlags(cmd *cobra.Command, outputDescription string) {
-	addCertCommonFlags(cmd, outputDescription)
+	addProductCommonFlags(cmd, outputDescription)
 }
 
-func addKmsProjectFlag(cmd *cobra.Command) {
-	cmd.Flags().String("project-id", "", fmt.Sprintf("ID of the KMS project, needed when a key is named by its name. Defaults to %s", kmsProjectIDEnv))
+// kmsKeyProjectHelp is the --project-id help of a command that takes one key.
+const kmsKeyProjectHelp = "ID of the KMS project, required to pass a key by its name. A key ID passed with this flag is refused when the key isn't in this project"
+
+func addKmsProjectFlag(cmd *cobra.Command, help string) {
+	cmd.Flags().String("project-id", "", fmt.Sprintf("%s. Defaults to %s", help, kmsProjectIDEnv))
 }
 
-var stdoutIsTerminal = func() bool {
-	return isatty.IsTerminal(os.Stdout.Fd()) || isatty.IsCygwinTerminal(os.Stdout.Fd())
-}
-
-func kmsHTTPClient(cmd *cobra.Command) *resty.Client {
+// kmsHTTPClient is a variable so tests can see whether a command built the client.
+var kmsHTTPClient = func(cmd *cobra.Command) *resty.Client {
 	return secretsManagerHTTPClient(cmd, "use KMS keys")
 }
 
 // kmsStdoutIsSaved says a KMS command can't log in: the login prints to stdout, so its banner would
 // land in front of the plaintext, ciphertext or signature being saved.
 func kmsStdoutIsSaved(cmd *cobra.Command) bool {
-	product, skipsRepoFile := repoFileDomainSkippedBy(cmd)
-	return skipsRepoFile && product == "KMS" && !stdoutIsTerminal()
+	return (isUnder(cmd, kmsKeysCmd) || isUnder(cmd, kmsProjectsCmd)) && !stdoutIsTerminal()
 }
 
 func captureKmsEvent(command string, properties posthog.Properties) {
-	Telemetry.CaptureEvent("cli-command:kms "+command, properties.Set("version", util.CLI_VERSION))
+	captureProductEvent("kms", command, properties)
+}
+
+// printKmsFormatted is printFormattedOutput that fails the command when stdout can't take the whole
+// result, so a script never reads a cut-off one.
+func printKmsFormatted[T any](cmd *cobra.Command, outputFormat string, value T) {
+	output, err := util.FormatOutput(outputFormat, value, nil)
+	if err != nil {
+		exitKmsError(cmd, err, "Unable to format output")
+	}
+	if _, err := util.GetStdoutWriter().Write([]byte(output)); err != nil {
+		exitKmsError(cmd, fmt.Errorf("unable to write to stdout: %w", err))
+	}
 }
 
 func exitKmsError(cmd *cobra.Command, err error, messages ...string) {
@@ -118,14 +135,29 @@ func resolveKmsKey(cmd *cobra.Command, client *resty.Client, nameOrID string, al
 	return key
 }
 
+// A key passed by its ID together with --project-id is refused when it is in another project, so a
+// stale ID can't act on a key the user didn't mean, such as a production key in a staging cleanup.
 func lookupKmsKey(cmd *cobra.Command, client *resty.Client, nameOrID string, allowEnv bool) (api.KmsKey, error) {
 	nameOrID = strings.TrimSpace(nameOrID)
 	if id, ok := pkiID(nameOrID); ok {
+		projectID, invalid := kmsProjectFlag(cmd, allowEnv)
+		if invalid != nil {
+			return api.KmsKey{}, invalid
+		}
 		key, err := api.CallGetKmsKey(client, id)
-		return key, classifyKmsKeyError(err, id)
+		if err != nil {
+			return key, classifyKmsError(err, func(cause error) *util.CLIError {
+				return errKmsKeyNotFound(id, projectID, cause)
+			})
+		}
+		if projectID != "" && key.ProjectID != projectID {
+			return api.KmsKey{}, errKmsKeyNotFound(id, projectID, nil)
+		}
+		return key, nil
 	}
 	if !kmsKeyName.MatchString(nameOrID) {
-		return api.KmsKey{}, errKmsInvalidKey(nameOrID)
+		projectID, _ := resolveKmsProjectID(cmd, allowEnv, true)
+		return api.KmsKey{}, errKmsInvalidKey(nameOrID, projectID)
 	}
 	projectID, invalid := resolveKmsProjectID(cmd, allowEnv, true)
 	if invalid != nil {
@@ -138,6 +170,43 @@ func lookupKmsKey(cmd *cobra.Command, client *resty.Client, nameOrID string, all
 		})
 	}
 	return key, nil
+}
+
+// checkKmsKeyArg refuses a key that lookupKmsKey would refuse before any request. Commands call it
+// before building the client, which can already ask Infisical about the organization, so these
+// errors stay true when they say nothing was sent.
+func checkKmsKeyArg(cmd *cobra.Command, nameOrID string, allowEnv bool) {
+	nameOrID = strings.TrimSpace(nameOrID)
+	var invalid *util.CLIError
+	if _, ok := pkiID(nameOrID); ok {
+		_, invalid = kmsProjectFlag(cmd, allowEnv)
+	} else if !kmsKeyName.MatchString(nameOrID) {
+		projectID, _ := resolveKmsProjectID(cmd, allowEnv, true)
+		invalid = errKmsInvalidKey(nameOrID, projectID)
+	} else {
+		_, invalid = resolveKmsProjectID(cmd, allowEnv, true)
+	}
+	if invalid != nil {
+		exitKmsError(cmd, invalid)
+	}
+}
+
+// kmsProjectFlag is the project in --project-id, or "" when the flag isn't passed.
+func kmsProjectFlag(cmd *cobra.Command, allowEnv bool) (string, *util.CLIError) {
+	if !cmd.Flags().Changed("project-id") {
+		return "", nil
+	}
+	return resolveKmsProjectID(cmd, allowEnv, true)
+}
+
+// kmsKeyIDOnly returns the key ID to act on without reading the key, so a role that may rotate,
+// update or delete a key but not read it can still do so by ID. ok is false when the key has to be
+// read: it is passed by name, or --project-id was passed and the key must be checked against it.
+func kmsKeyIDOnly(cmd *cobra.Command, nameOrID string) (id string, ok bool) {
+	if cmd.Flags().Changed("project-id") {
+		return "", false
+	}
+	return pkiID(strings.TrimSpace(nameOrID))
 }
 
 // classifyKmsKeyError is classifyKmsError for a call about the key with this ID. It is nil for a nil err.
@@ -167,13 +236,15 @@ func writeKmsOutputFile(cmd *cobra.Command, flag, path string, contents []byte) 
 	info, err := os.Stat(resolved)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		created, writeErr := writeNewCertFile(path, string(contents))
+		created, writeErr := writeNewFile(path, string(contents))
 		if writeErr != nil {
 			if created {
-				os.Remove(resolved)
+				if removeErr := removeIfThere(resolved); removeErr != nil {
+					return outputFileError(flag, path, fmt.Errorf("%s, and the partly written file couldn't be removed (%s)", pathErrorReason(writeErr), pathErrorReason(removeErr)))
+				}
 			}
 			if errors.Is(writeErr, fs.ErrExist) {
-				return errOutputFileExists(flag, path)
+				return errKmsOutputFileAppeared(flag, path, true)
 			}
 			return outputFileError(flag, path, writeErr)
 		}
@@ -181,9 +252,9 @@ func writeKmsOutputFile(cmd *cobra.Command, flag, path string, contents []byte) 
 	case err != nil:
 		return outputFileError(flag, path, err)
 	case !info.Mode().IsRegular():
-		return errInvalidFlag(flag, fmt.Sprintf("%s isn't a regular file: pass the path of a file to write", quotedPath(path)))
+		return errKmsOutputFileAppeared(flag, path, false)
 	case !force:
-		return errOutputFileExists(flag, path)
+		return errKmsOutputFileAppeared(flag, path, true)
 	}
 
 	target, err := forcedTarget(path)
@@ -196,24 +267,29 @@ func writeKmsOutputFile(cmd *cobra.Command, flag, path string, contents []byte) 
 	return nil
 }
 
-// checkKmsOutputFile refuses, before anything is sent, a path that isn't a file to write, and an
+// errKmsOutputFileAppeared is for a file created while the request ran, after checkKmsOutputFile
+// found the path free: unlike errOutputFileExists, the request was sent.
+func errKmsOutputFileAppeared(flag, path string, file bool) *util.CLIError {
+	advice := "run the command again with --force to overwrite it, or with another path"
+	if !file {
+		advice = "it isn't a file, so run the command again with another path"
+	}
+	return &util.CLIError{Code: errCodeInvalidFlagValue,
+		Message: fmt.Sprintf("--%s %s was created while the request ran, so the result wasn't written: %s.", flag, quotedPath(path), advice)}
+}
+
+// checkKmsOutputFile refuses, before anything is sent, a path that can't be written as a file, and an
 // existing file without --force.
 func checkKmsOutputFile(cmd *cobra.Command, flag, path string) error {
-	resolved, err := osPath(path)
-	if err != nil {
-		return outputFileError(flag, path, err)
+	force, _ := cmd.Flags().GetBool("force")
+	if err := checkOutputFile(flag, path, force); err != nil {
+		return err
 	}
-	if _, err := os.Lstat(resolved); err != nil {
-		return nil
-	}
-	if force, _ := cmd.Flags().GetBool("force"); !force {
-		return errOutputFileExists(flag, path)
-	}
-	if _, err := forcedTarget(path); err != nil {
-		return errInvalidFlag(flag, fmt.Sprintf("%s can't be written: %s", quotedPath(path), util.SanitizeDisplay(pathErrorReason(err))))
-	}
-	if info, err := os.Stat(resolved); err == nil && !info.Mode().IsRegular() {
-		return errInvalidFlag(flag, fmt.Sprintf("%s isn't a regular file: pass the path of a file to write", quotedPath(path)))
+	// Only an existing file is replaced through forcedTarget; a missing one is created with its directory.
+	if _, err := os.Lstat(path); err == nil && force {
+		if _, err := forcedTarget(path); err != nil {
+			return errUnwritableOutput(flag, path, err)
+		}
 	}
 	return nil
 }
