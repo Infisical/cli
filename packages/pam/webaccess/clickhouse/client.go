@@ -15,6 +15,10 @@ import (
 	"github.com/google/uuid"
 )
 
+// Written with net/http rather than clickhouse-go: a statement is one POST, and the explorer has to send what the
+// platform's @clickhouse/client sent and read the answer the way it did, down to the JSON (jsjson.go) and the error
+// text (errors.go), so a driver would add a layer to work around rather than save code.
+
 const (
 	requestTimeout = 30 * time.Minute
 	connectTimeout = 30 * time.Second

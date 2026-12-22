@@ -17,6 +17,10 @@ import (
 	"github.com/google/uuid"
 )
 
+// A small client of Snowflake's REST API rather than gosnowflake: the explorer needs the values the platform's Node
+// driver produced (values.go) and keeps only the rows a browser is shown as a response arrives, and gosnowflake's file
+// transfers, keyring and on-disk OCSP and credential caches have no place in the worker's sandbox.
+
 const (
 	statementTimeout = 30 * time.Minute
 	loginTimeout     = 30 * time.Second

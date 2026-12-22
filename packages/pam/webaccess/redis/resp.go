@@ -15,6 +15,10 @@ import (
 	"github.com/Infisical/infisical-merge/packages/pam/webaccess"
 )
 
+// Replies are read here rather than with go-redis so they come out as the platform's ioredis gave them (RESP2,
+// integers as JavaScript numbers), and so a reply past the read budget is cut off as it arrives, where go-redis reads
+// every reply whole and speaks RESP3 by default.
+
 var (
 	errReplyTooLarge = errors.New("reply exceeds the read budget")
 	errProtocol      = errors.New("protocol error")
