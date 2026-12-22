@@ -472,3 +472,27 @@ func TestServeStatementTimeoutKillsQuery(t *testing.T) {
 	require.Less(t, time.Since(start), 5*time.Second)
 	require.Contains(t, srv.ran(), "KILL QUERY ?")
 }
+
+func TestServeClosedTabStillKillsItsStatement(t *testing.T) {
+	previous := statementTimeout
+	statementTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { statementTimeout = previous })
+
+	h, srv := startFake(t)
+	connectionID, _ := openFake(t, h)
+	h.Send(map[string]any{"type": "query", "id": uuid.NewString(), "connectionId": connectionID, "sql": "SELECT SLEEP(10)"})
+	require.Eventually(t, func() bool {
+		ran := srv.ran()
+		return len(ran) > 0 && ran[len(ran)-1] == "SELECT SLEEP(10)"
+	}, step, 10*time.Millisecond)
+
+	h.Send(map[string]any{"type": "close-connection", "connectionId": connectionID})
+	require.Eventually(t, func() bool {
+		for _, sql := range srv.ran() {
+			if sql == "KILL QUERY ?" {
+				return true
+			}
+		}
+		return false
+	}, 3*time.Second, 10*time.Millisecond)
+}

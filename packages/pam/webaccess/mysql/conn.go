@@ -388,8 +388,19 @@ func (tc *tabConn) stream(sql string) (*statementResult, error) {
 
 func (tc *tabConn) streamWithTimeout(sql string) (*statementResult, error) {
 	timer := time.AfterFunc(statementTimeout, tc.Cancel)
-	defer timer.Stop()
-	return tc.stream(sql)
+	out, err := tc.stream(sql)
+	// Closing a tab only drops this end of its connection while the server runs the statement on, so the kill still
+	// comes at the limit, as it did on the platform
+	if err == nil || !tc.isDisposing() {
+		timer.Stop()
+	}
+	return out, err
+}
+
+func (tc *tabConn) isDisposing() bool {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	return tc.disposing
 }
 
 func (tc *tabConn) Query(_ context.Context, sql string) (*webaccess.QueryResult, error) {

@@ -408,6 +408,29 @@ func TestMySQLWebAccess(t *testing.T) {
 		require.Equal(t, "1", mysqlRows(s.mustQuery(t, connectionID, "SELECT 1 AS ok"))[0]["ok"])
 	})
 
+	t.Run("a statement left running by a closed tab still stops at the time limit", func(t *testing.T) {
+		s := startMySQLSession(t, target)
+		connectionID, _ := s.open(t)
+		checker, _ := s.open(t)
+		s.mustQuery(t, checker, "CREATE TABLE slow_update (id INT PRIMARY KEY, v INT); INSERT INTO slow_update VALUES (1, 0)")
+
+		start := time.Now()
+		s.Send(map[string]any{"type": "query", "id": uuid.NewString(), "connectionId": connectionID, "sql": "UPDATE slow_update SET v = 1 + SLEEP(45)"})
+		time.Sleep(time.Second)
+		s.Send(map[string]any{"type": "close-connection", "connectionId": connectionID})
+
+		running := func() bool {
+			rows := mysqlRows(s.mustQuery(t, checker, "SELECT COUNT(*) AS n FROM information_schema.processlist WHERE info LIKE 'UPDATE slow_update%'"))
+			return rows[0]["n"] != "0"
+		}
+		require.True(t, running())
+		for running() {
+			require.Less(t, time.Since(start), 40*time.Second, "the UPDATE ran past the time limit")
+			time.Sleep(500 * time.Millisecond)
+		}
+		require.Equal(t, float64(0), mysqlRows(s.mustQuery(t, checker, "SELECT v FROM slow_update"))[0]["v"])
+	})
+
 	t.Run("termination and connection limits", func(t *testing.T) {
 		s := startMySQLSession(t, target)
 		killer, _ := s.open(t)
