@@ -129,13 +129,11 @@ type KmsVerifyMacResponse struct {
 	MacAlgorithm string `json:"macAlgorithm"`
 }
 
-// kmsChangingOperations change a key, so one that times out may still have been made, and running it
-// again can make it twice, such as a second rotation.
-var kmsChangingOperations = map[string]bool{
-	operationCallCreateKmsKey: true,
-	operationCallUpdateKmsKey: true,
-	operationCallDeleteKmsKey: true,
-	operationCallRotateKmsKey: true,
+// KmsTimeoutError is a KMS request that got no answer in time. A change that times out may still have
+// been made, so the command, which knows the key and the instance flags, says how to check it.
+type KmsTimeoutError struct {
+	*GenericRequestError
+	Timeout time.Duration
 }
 
 // kmsRequestTimeout bounds one KMS request, its retries included.
@@ -165,11 +163,7 @@ func kmsRequest[T any](httpClient *resty.Client, operation, method, endpoint str
 	response, err := request.Execute(method, endpoint)
 	// A dial timeout also matches context.DeadlineExceeded, so only this request's own deadline counts.
 	if err != nil && ctx.Err() == context.DeadlineExceeded {
-		message := fmt.Sprintf("Infisical didn't answer within %s", kmsRequestTimeout)
-		if kmsChangingOperations[operation] {
-			message += ", so the change may have been made: check the key with infisical kms keys get <key> before you run the command again"
-		}
-		return result, NewGenericRequestError(operation, errors.New(message))
+		return result, &KmsTimeoutError{NewGenericRequestError(operation, fmt.Errorf("Infisical didn't answer within %s", kmsRequestTimeout)), kmsRequestTimeout}
 	}
 	if err != nil {
 		return result, NewGenericRequestError(operation, err)

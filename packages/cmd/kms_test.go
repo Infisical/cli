@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/Infisical/infisical-merge/packages/util"
@@ -860,5 +861,31 @@ func TestKmsKeyByNameFromAnotherProjectIsRefused(t *testing.T) {
 	stderr, _, exited := runKmsKeys(t, fake, func() { writeTestFile(t, "card.txt", []byte("card")) }, kmsJSONArgs([]string{"encrypt", "payments", "--project-id", testOtherKmsProjectID, "--file", "card.txt"})...)
 	if !exited || errorCode(t, stderr) != errCodeKeyNotFound || fake.sentData() {
 		t.Errorf("exited=%v requests=%v stderr=%s", exited, fake.requests, stderr)
+	}
+}
+
+// A change that times out may have been made, so the error names the command that checks the key, with
+// the instance flags of the command that timed out.
+func TestKmsChangeThatTimesOutSuggestsTheFullCheck(t *testing.T) {
+	t.Setenv(util.INFISICAL_PROFILE_ENV_NAME, "")
+	t.Setenv(util.INFISICAL_ORG_ENV_NAME, "")
+	timedOut := &api.KmsTimeoutError{GenericRequestError: api.NewGenericRequestError("CallRotateKmsKey", errors.New("deadline")), Timeout: 2 * time.Minute}
+	cmd := &cobra.Command{Use: "rotate"}
+	cmd.Flags().String("domain", "", "")
+	if err := cmd.Flags().Set("domain", "https://eu.infisical.com"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, key, projectID, want string
+	}{
+		{"by ID", testKmsKeyID, "", "Run infisical kms keys get " + testKmsKeyID + " -o json --domain https://eu.infisical.com to check"},
+		{"created by name", "payments", testKmsProjectID, "Run infisical kms keys get payments --project-id " + testKmsProjectID + " -o json --domain https://eu.infisical.com to check"},
+	} {
+		if err := kmsChangeTimedOut(cmd, timedOut, tc.key, tc.projectID); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v", tc.name, err)
+		}
+	}
+	if err := kmsChangeTimedOut(cmd, errors.New("refused"), testKmsKeyID, ""); err != nil {
+		t.Errorf("another error: %v", err)
 	}
 }

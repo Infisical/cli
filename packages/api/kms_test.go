@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -124,8 +125,8 @@ func TestKmsDecryptAcceptsAnEmptyPlaintext(t *testing.T) {
 	}
 }
 
-// A change that timed out may have been made, so the error says to check before running it again.
-func TestKmsChangeThatTimesOutSaysItMayHaveHappened(t *testing.T) {
+// A request that times out is a KmsTimeoutError, so the command can say how to check the key.
+func TestKmsRequestThatTimesOutIsATimeoutError(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-release }))
 	t.Cleanup(srv.Close)
@@ -134,7 +135,8 @@ func TestKmsChangeThatTimesOutSaysItMayHaveHappened(t *testing.T) {
 	config.INFISICAL_URL, kmsRequestTimeout = srv.URL+"/api", 100*time.Millisecond
 	t.Cleanup(func() { config.INFISICAL_URL, kmsRequestTimeout = orig, origTimeout })
 	_, err := CallRotateKmsKey(resty.New(), "9b1d2c3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e")
-	if err == nil || !strings.Contains(err.Error(), "may have been made") {
+	var timeout *KmsTimeoutError
+	if !errors.As(err, &timeout) || timeout.Timeout != kmsRequestTimeout {
 		t.Fatalf("err = %v", err)
 	}
 }

@@ -202,6 +202,27 @@ func lookupKmsKey(client *resty.Client, ref kmsKeyRef) (api.KmsKey, error) {
 }
 
 // classifyKmsKeyError is classifyKmsError for a call about the key with this ID. It is nil for a nil err.
+// exitIfKmsChangeTimedOut stops with the command that checks the key when a change got no answer in
+// time: it may have been made, and running it again can make it twice, such as a second rotation.
+// projectID is only for a key passed by its name.
+func exitIfKmsChangeTimedOut(cmd *cobra.Command, err error, key, projectID string) {
+	if timedOut := kmsChangeTimedOut(cmd, err, key, projectID); timedOut != nil {
+		exitKmsError(cmd, timedOut)
+	}
+}
+
+func kmsChangeTimedOut(cmd *cobra.Command, err error, key, projectID string) error {
+	var timeout *api.KmsTimeoutError
+	if !errors.As(err, &timeout) {
+		return nil
+	}
+	check := kmsPrefix + " keys get " + util.SuggestedValue(key, "key")
+	if projectID != "" {
+		check += " --project-id " + util.SuggestedValue(projectID, "project-id")
+	}
+	return fmt.Errorf("Infisical didn't answer within %s, so the change may have been made. Run %s -o json%s to check the key before you run the command again", timeout.Timeout, check, instanceFlags(cmd))
+}
+
 func classifyKmsKeyError(err error, keyID, projectID string) error {
 	if err == nil {
 		return nil

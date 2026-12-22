@@ -337,6 +337,7 @@ func runKmsKeysCreate(cmd *cobra.Command, args []string) {
 
 	key, err := api.CallCreateKmsKey(kmsHTTPClient(cmd), request)
 	if err != nil {
+		exitIfKmsChangeTimedOut(cmd, err, request.Name, projectID)
 		exitKmsError(cmd, classifyKmsError(err, func(cause error) *util.CLIError {
 			return errKmsProjectNotFound(projectID, cause)
 		}), "Unable to create the key")
@@ -381,6 +382,7 @@ func runKmsKeysUpdate(cmd *cobra.Command, args []string) {
 	keyID := kmsKeyIDToChange(cmd, client, ref)
 	updated, err := api.CallUpdateKmsKey(client, keyID, request)
 	if err != nil {
+		exitIfKmsChangeTimedOut(cmd, err, keyID, "")
 		exitKmsError(cmd, classifyKmsKeyError(err, keyID, ref.ProjectID), "Unable to update the key")
 	}
 
@@ -431,6 +433,7 @@ func runKmsKeysDelete(cmd *cobra.Command, args []string) {
 func deleteKmsKey(cmd *cobra.Command, client *resty.Client, outputFormat, keyID, projectID string) {
 	deleted, err := api.CallDeleteKmsKey(client, keyID)
 	if err != nil {
+		exitIfKmsChangeTimedOut(cmd, err, keyID, "")
 		exitKmsError(cmd, classifyKmsKeyError(err, keyID, projectID), "Unable to delete the key")
 	}
 
@@ -449,6 +452,7 @@ func runKmsKeysRotate(cmd *cobra.Command, args []string) {
 	keyID := kmsKeyIDToChange(cmd, client, ref)
 	rotated, err := api.CallRotateKmsKey(client, keyID)
 	if err != nil {
+		exitIfKmsChangeTimedOut(cmd, err, keyID, "")
 		exitKmsError(cmd, classifyKmsKeyError(err, keyID, ref.ProjectID), "Unable to rotate the key")
 	}
 
