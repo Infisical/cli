@@ -5,9 +5,11 @@ package diagnostics
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -275,5 +277,40 @@ func TestMergeLiveLogLines(t *testing.T) {
 				t.Fatalf("got %q with %d added, want %q with %d", got, added, tc.want, tc.added)
 			}
 		})
+	}
+}
+
+type slowFile struct {
+	mu sync.Mutex
+	bytes.Buffer
+}
+
+func (f *slowFile) Write(p []byte) (int, error) {
+	time.Sleep(time.Duration(len(p)%7) * 100 * time.Microsecond)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.Buffer.Write(p)
+}
+
+func TestConcurrentWritesAreNotRepeatedByTheMerge(t *testing.T) {
+	b := NewLogBuffer(500)
+	file := &slowFile{}
+	if err := b.attachFile(file); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range 200 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = fmt.Fprintf(b, `{"message":"%d %s"}`, i, strings.Repeat("x", i%7))
+		}()
+	}
+	wg.Wait()
+
+	live := append(bytes.Join(b.Lines(), []byte("\n")), '\n')
+	merged, added := MergeLiveLogLines(file.Bytes(), live)
+	if added != 0 || bytes.Count(merged, []byte("\n")) != 200 {
+		t.Fatalf("every event is in the file once, but the merge added %d", added)
 	}
 }

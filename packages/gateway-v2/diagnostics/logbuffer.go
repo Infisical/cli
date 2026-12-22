@@ -41,13 +41,17 @@ func (b *LogBuffer) Write(p []byte) (int, error) {
 	copied := make([]byte, len(line))
 	copy(copied, line)
 
+	// Held for both writes: MergeLiveLogLines needs the buffer and the file in the same order.
+	b.fileMu.Lock()
+	defer b.fileMu.Unlock()
+
 	b.mu.Lock()
 	b.appendLocked(copied)
 	file := b.file
 	b.mu.Unlock()
 
 	if file != nil {
-		b.writeToFile(file, copied)
+		b.writeToFileLocked(file, copied)
 	}
 
 	return len(p), nil
@@ -61,13 +65,11 @@ func (b *LogBuffer) appendLocked(line []byte) {
 	}
 }
 
-func (b *LogBuffer) writeToFile(file io.Writer, line []byte) {
+func (b *LogBuffer) writeToFileLocked(file io.Writer, line []byte) {
 	scrubbed, ok := ScrubLogLine(line)
 	if !ok {
 		return
 	}
-	b.fileMu.Lock()
-	defer b.fileMu.Unlock()
 	entry := append(scrubbed, '\n')
 	if b.FileError() != "" {
 		// A write that failed on a full disk can leave part of a line behind.
