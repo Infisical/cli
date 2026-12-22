@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -66,6 +67,32 @@ func TestSandboxedWorkerAnswersTheLivenessCheck(t *testing.T) {
 	s.mu.Unlock()
 	require.NoError(t, err)
 	require.NoError(t, p.ping(wait))
+}
+
+// As gateways sharing a host do, each with its own worker
+func TestSandboxedWorkersStartSideBySide(t *testing.T) {
+	exe := cliExecutable(t)
+	errs := make([]error, 8)
+	var wg sync.WaitGroup
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s := NewSupervisor(Options{Executable: exe})
+			defer s.Close()
+			s.mu.Lock()
+			p, err := s.ensureLocked()
+			s.mu.Unlock()
+			if err == nil {
+				err = p.ping(wait)
+			}
+			errs[i] = err
+		}()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		assert.NoError(t, err, "worker %d", i)
+	}
 }
 
 func TestSandboxedWorkerOverItsMemoryLimitIsRestarted(t *testing.T) {

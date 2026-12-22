@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -16,9 +17,17 @@ import (
 // working. The probe needs its temporary file here.
 const fallbackProbeFile = ""
 
-// The worker runs in this AppContainer with no capabilities: no network, loopback included, and only the files and
+// The worker runs in an AppContainer with no capabilities: no network, loopback included, and only the files and
 // registry keys Windows opens to every less privileged app package, which the gateway's own aren't.
-const appContainerName = "Infisical.PamWebAccessWorker"
+const appContainerPrefix = "Infisical.PamWebAccessWorker"
+
+var appContainerStarts atomic.Uint64
+
+// newAppContainerName names the AppContainer for one start of the worker. Its profile exists only while the worker
+// starts, so gateways on one host sharing a name would delete it from under each other.
+func newAppContainerName() string {
+	return fmt.Sprintf("%s.%d.%d", appContainerPrefix, os.Getpid(), appContainerStarts.Add(1))
+}
 
 const (
 	procThreadAttributeSecurityCapabilities         = 0x00020009
@@ -52,14 +61,15 @@ func launch(exe string, env []string, memoryLimit uint64) (*child, error) {
 		return nil, err
 	}
 
-	sid, err := appContainerSID()
+	appContainer := newAppContainerName()
+	sid, err := appContainerSID(appContainer)
 	if err != nil {
 		return nil, err
 	}
 	defer windows.FreeSid(sid)
 	// CreateProcess needs the AppContainer's profile, but the profile holds a folder the worker could write to, so it
 	// only exists while the worker starts
-	defer deleteAppContainerProfile()
+	defer deleteAppContainerProfile(appContainer)
 
 	job, err := workerJob(memoryLimit)
 	if err != nil {
@@ -200,8 +210,8 @@ func launch(exe string, env []string, memoryLimit uint64) (*child, error) {
 	}, nil
 }
 
-func appContainerSID() (*windows.SID, error) {
-	name, err := windows.UTF16PtrFromString(appContainerName)
+func appContainerSID(appContainer string) (*windows.SID, error) {
+	name, err := windows.UTF16PtrFromString(appContainer)
 	if err != nil {
 		return nil, err
 	}
@@ -223,8 +233,8 @@ func appContainerSID() (*windows.SID, error) {
 	return sid, nil
 }
 
-func deleteAppContainerProfile() {
-	name, err := windows.UTF16PtrFromString(appContainerName)
+func deleteAppContainerProfile(appContainer string) {
+	name, err := windows.UTF16PtrFromString(appContainer)
 	if err != nil {
 		return
 	}
