@@ -21,25 +21,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var kmipCmd = &cobra.Command{
-	Example: `  infisical kmip
-  infisical kmip start <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>
-  sudo infisical kmip systemd install <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>`,
-	Short:                 "Used to manage KMIP servers",
-	Use:                   "kmip",
-	DisableFlagsInUseLine: true,
-	Args:                  cobra.NoArgs,
-}
-
-var kmipStartCmd = &cobra.Command{
-	Example:               `infisical kmip start <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>`,
-	Short:                 "Used to start a KMIP server",
-	Use:                   "start [server-name]",
-	DisableFlagsInUseLine: true,
-	Args:                  cobra.MaximumNArgs(1),
-	Run:                   startKmipServer,
-}
-
 // resolveKmipServerName resolves the KMIP server name from (in order) the positional argument,
 // the --server-name flag, or the INFISICAL_KMIP_SERVER_NAME env var. The name is required.
 func resolveKmipServerName(cmd *cobra.Command, args []string) string {
@@ -53,7 +34,7 @@ func resolveKmipServerName(cmd *cobra.Command, args []string) string {
 	}
 
 	if serverName == "" {
-		util.HandleError(errors.New("KMIP server name is required: pass it as an argument (e.g. 'infisical kmip start my-server') or via --server-name / INFISICAL_KMIP_SERVER_NAME"))
+		util.HandleError(errors.New("KMIP server name is required: pass it as an argument (e.g. 'infisical kms kmip start my-server') or via --server-name / INFISICAL_KMIP_SERVER_NAME"))
 	}
 
 	return serverName
@@ -301,173 +282,204 @@ func resolveKmipIdentityCredentials(cmd *cobra.Command) (string, string) {
 	return identityClientId, identityClientSecret
 }
 
-var kmipSystemdCmd = &cobra.Command{
-	Use:   "systemd",
-	Short: "Manage systemd service for Infisical KMIP server",
-	Long:  "Manage systemd service for Infisical KMIP server. Use 'systemd install' to install and enable the service.",
-	Example: `  sudo infisical kmip systemd install <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>
-  sudo infisical kmip systemd uninstall`,
-	DisableFlagsInUseLine: true,
-	Args:                  cobra.NoArgs,
+func runKmipSystemdInstall(cmd *cobra.Command, args []string) {
+	if runtime.GOOS != "linux" {
+		util.HandleError(fmt.Errorf("systemd service installation is only supported on Linux"))
+	}
+
+	if os.Geteuid() != 0 {
+		util.HandleError(fmt.Errorf("systemd service installation requires root/sudo privileges"))
+	}
+
+	serverName := resolveKmipServerName(cmd, args)
+
+	domain := resolveKmipDomain(cmd, serverName)
+	if domain != "" {
+		config.INFISICAL_URL = util.AppendAPIEndpoint(domain)
+	}
+
+	listenAddress, err := util.GetCmdFlagOrEnvWithDefaultValue(cmd, "listen-address", []string{INFISICAL_KMIP_LISTEN_ADDRESS_ENV_NAME}, "localhost:5696")
+	if err != nil {
+		util.HandleError(err, "Unable to parse listen address")
+	}
+
+	certificateTTL, err := util.GetCmdFlagOrEnvWithDefaultValue(cmd, "certificate-ttl", []string{INFISICAL_KMIP_CERTIFICATE_TTL_ENV_NAME}, "1y")
+	if err != nil {
+		util.HandleError(err, "Unable to parse certificate TTL")
+	}
+
+	hostnamesOrIps, err := util.GetCmdFlagOrEnvWithDefaultValue(cmd, "hostnames-or-ips", []string{INFISICAL_KMIP_HOSTNAMES_OR_IPS_ENV_NAME}, "")
+	if err != nil {
+		util.HandleError(err, "Unable to parse hostnames or IPs")
+	}
+
+	enrollMethod := resolveEnrollMethod(cmd)
+
+	switch enrollMethod {
+	case localkmip.EnrollMethodToken:
+		enrollToken, _ := cmd.Flags().GetString("token")
+		if enrollToken == "" {
+			util.HandleError(errors.New("--token is required when --enroll-method=token"))
+		}
+
+		httpClient, clientErr := util.GetRestyClientWithCustomHeaders()
+		if clientErr != nil {
+			util.HandleError(clientErr, "unable to create HTTP client")
+		}
+
+		log.Info().Msg("Enrolling KMIP server with enrollment token...")
+		enrollResp, enrollErr := api.CallKmipServerLogin(httpClient, api.KmipServerLoginRequest{
+			Method: localkmip.EnrollMethodToken,
+			Token:  enrollToken,
+		})
+		if enrollErr != nil {
+			util.HandleError(enrollErr, "enrollment failed")
+		}
+
+		if err := localkmip.InstallEnrolledKmipSystemdService(enrollResp.AccessToken, domain, listenAddress, serverName, certificateTTL, hostnamesOrIps); err != nil {
+			util.HandleError(err, "Failed to install systemd service")
+		}
+	case localkmip.EnrollMethodAws:
+		kmipServerID, _ := cmd.Flags().GetString("kmip-server-id")
+		if kmipServerID == "" {
+			kmipServerID = os.Getenv(localkmip.INFISICAL_KMIP_SERVER_ID_KEY)
+		}
+		if kmipServerID == "" {
+			util.HandleError(errors.New("--kmip-server-id is required when --enroll-method=aws"))
+		}
+
+		if err := localkmip.InstallAwsAuthKmipSystemdService(kmipServerID, domain, listenAddress, serverName, certificateTTL, hostnamesOrIps); err != nil {
+			util.HandleError(err, "Failed to install systemd service")
+		}
+	default:
+		identityClientId, idErr := util.GetCmdFlagOrEnv(cmd, "identity-client-id", []string{util.INFISICAL_UNIVERSAL_AUTH_CLIENT_ID_NAME})
+		if idErr != nil {
+			util.HandleError(idErr, "Unable to parse identity client ID")
+		}
+
+		identityClientSecret, secretErr := util.GetCmdFlagOrEnv(cmd, "identity-client-secret", []string{util.INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET_NAME})
+		if secretErr != nil {
+			util.HandleError(secretErr, "Unable to parse identity client secret")
+		}
+
+		if err := localkmip.InstallKmipSystemdService(identityClientId, identityClientSecret, domain, listenAddress, serverName, certificateTTL, hostnamesOrIps); err != nil {
+			util.HandleError(err, "Failed to install systemd service")
+		}
+	}
+
+	enableCmd := exec.Command("systemctl", "enable", "infisical-kmip")
+	if err := enableCmd.Run(); err != nil {
+		util.HandleError(err, "Failed to enable systemd service")
+	}
+
+	log.Info().Msg("Successfully installed and enabled infisical-kmip service")
+	log.Info().Msg("To start the service, run: sudo systemctl start infisical-kmip")
 }
 
-var kmipSystemdInstallCmd = &cobra.Command{
-	Use:                   "install [server-name]",
-	Short:                 "Install and enable systemd service for the KMIP server (requires sudo)",
-	Long:                  "Install and enable systemd service for the KMIP server. Must be run with sudo on Linux.",
-	Example:               "sudo infisical kmip systemd install <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>",
-	DisableFlagsInUseLine: true,
-	Args:                  cobra.MaximumNArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
-		if runtime.GOOS != "linux" {
-			util.HandleError(fmt.Errorf("systemd service installation is only supported on Linux"))
-		}
+func runKmipSystemdUninstall(cmd *cobra.Command, args []string) {
+	if runtime.GOOS != "linux" {
+		util.HandleError(fmt.Errorf("systemd service installation is only supported on Linux"))
+	}
 
-		if os.Geteuid() != 0 {
-			util.HandleError(fmt.Errorf("systemd service installation requires root/sudo privileges"))
-		}
+	if os.Geteuid() != 0 {
+		util.HandleError(fmt.Errorf("systemd service uninstallation requires root/sudo privileges"))
+	}
 
-		serverName := resolveKmipServerName(cmd, args)
-
-		domain := resolveKmipDomain(cmd, serverName)
-		if domain != "" {
-			config.INFISICAL_URL = util.AppendAPIEndpoint(domain)
-		}
-
-		listenAddress, err := util.GetCmdFlagOrEnvWithDefaultValue(cmd, "listen-address", []string{INFISICAL_KMIP_LISTEN_ADDRESS_ENV_NAME}, "localhost:5696")
-		if err != nil {
-			util.HandleError(err, "Unable to parse listen address")
-		}
-
-		certificateTTL, err := util.GetCmdFlagOrEnvWithDefaultValue(cmd, "certificate-ttl", []string{INFISICAL_KMIP_CERTIFICATE_TTL_ENV_NAME}, "1y")
-		if err != nil {
-			util.HandleError(err, "Unable to parse certificate TTL")
-		}
-
-		hostnamesOrIps, err := util.GetCmdFlagOrEnvWithDefaultValue(cmd, "hostnames-or-ips", []string{INFISICAL_KMIP_HOSTNAMES_OR_IPS_ENV_NAME}, "")
-		if err != nil {
-			util.HandleError(err, "Unable to parse hostnames or IPs")
-		}
-
-		enrollMethod := resolveEnrollMethod(cmd)
-
-		switch enrollMethod {
-		case localkmip.EnrollMethodToken:
-			enrollToken, _ := cmd.Flags().GetString("token")
-			if enrollToken == "" {
-				util.HandleError(errors.New("--token is required when --enroll-method=token"))
-			}
-
-			httpClient, clientErr := util.GetRestyClientWithCustomHeaders()
-			if clientErr != nil {
-				util.HandleError(clientErr, "unable to create HTTP client")
-			}
-
-			log.Info().Msg("Enrolling KMIP server with enrollment token...")
-			enrollResp, enrollErr := api.CallKmipServerLogin(httpClient, api.KmipServerLoginRequest{
-				Method: localkmip.EnrollMethodToken,
-				Token:  enrollToken,
-			})
-			if enrollErr != nil {
-				util.HandleError(enrollErr, "enrollment failed")
-			}
-
-			if err := localkmip.InstallEnrolledKmipSystemdService(enrollResp.AccessToken, domain, listenAddress, serverName, certificateTTL, hostnamesOrIps); err != nil {
-				util.HandleError(err, "Failed to install systemd service")
-			}
-		case localkmip.EnrollMethodAws:
-			kmipServerID, _ := cmd.Flags().GetString("kmip-server-id")
-			if kmipServerID == "" {
-				kmipServerID = os.Getenv(localkmip.INFISICAL_KMIP_SERVER_ID_KEY)
-			}
-			if kmipServerID == "" {
-				util.HandleError(errors.New("--kmip-server-id is required when --enroll-method=aws"))
-			}
-
-			if err := localkmip.InstallAwsAuthKmipSystemdService(kmipServerID, domain, listenAddress, serverName, certificateTTL, hostnamesOrIps); err != nil {
-				util.HandleError(err, "Failed to install systemd service")
-			}
-		default:
-			identityClientId, idErr := util.GetCmdFlagOrEnv(cmd, "identity-client-id", []string{util.INFISICAL_UNIVERSAL_AUTH_CLIENT_ID_NAME})
-			if idErr != nil {
-				util.HandleError(idErr, "Unable to parse identity client ID")
-			}
-
-			identityClientSecret, secretErr := util.GetCmdFlagOrEnv(cmd, "identity-client-secret", []string{util.INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET_NAME})
-			if secretErr != nil {
-				util.HandleError(secretErr, "Unable to parse identity client secret")
-			}
-
-			if err := localkmip.InstallKmipSystemdService(identityClientId, identityClientSecret, domain, listenAddress, serverName, certificateTTL, hostnamesOrIps); err != nil {
-				util.HandleError(err, "Failed to install systemd service")
-			}
-		}
-
-		enableCmd := exec.Command("systemctl", "enable", "infisical-kmip")
-		if err := enableCmd.Run(); err != nil {
-			util.HandleError(err, "Failed to enable systemd service")
-		}
-
-		log.Info().Msg("Successfully installed and enabled infisical-kmip service")
-		log.Info().Msg("To start the service, run: sudo systemctl start infisical-kmip")
-	},
+	if err := localkmip.UninstallKmipSystemdService(); err != nil {
+		util.HandleError(err, "Failed to uninstall systemd service")
+	}
 }
 
-var kmipSystemdUninstallCmd = &cobra.Command{
-	Use:                   "uninstall",
-	Short:                 "Uninstall and remove systemd service for the KMIP server (requires sudo)",
-	Long:                  "Uninstall and remove systemd service for the KMIP server. Must be run with sudo on Linux.",
-	Example:               "sudo infisical kmip systemd uninstall",
-	DisableFlagsInUseLine: true,
-	Args:                  cobra.NoArgs,
-	Run: func(cmd *cobra.Command, args []string) {
-		if runtime.GOOS != "linux" {
-			util.HandleError(fmt.Errorf("systemd service installation is only supported on Linux"))
-		}
+// buildKmipCmd builds the kmip command tree. It is registered twice, as `kms kmip` and as the hidden
+// top-level `kmip` that older scripts and installed systemd units run, and prefix is the command
+// path its examples show. `kms kmip` has install and uninstall directly under it, as CLI.md sets for
+// a service; the legacy tree keeps them under `systemd`.
+func buildKmipCmd(prefix string, legacy bool) *cobra.Command {
+	// CLI.md wants examples to start with infisical, so the new path's examples leave out sudo and
+	// carry a comment line saying to run them as root.
+	servicePath, sudo, asRoot := prefix, "", "# Run as root on Linux\n"
+	if legacy {
+		servicePath, sudo, asRoot = prefix+" systemd", "sudo ", ""
+	}
+	kmipCmd := &cobra.Command{
+		Use:   "kmip",
+		Short: "Run and install a KMIP server",
+		Example: prefix + ` start <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>
+` + asRoot + sudo + servicePath + ` install <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>`,
+		DisableFlagsInUseLine: true,
+		Args:                  cobra.NoArgs,
+	}
 
-		if os.Geteuid() != 0 {
-			util.HandleError(fmt.Errorf("systemd service uninstallation requires root/sudo privileges"))
-		}
-
-		if err := localkmip.UninstallKmipSystemdService(); err != nil {
-			util.HandleError(err, "Failed to uninstall systemd service")
-		}
-	},
-}
-
-func init() {
-	// KMIP start command flags
+	startCmd := &cobra.Command{
+		Use:                   "start [server-name]",
+		Short:                 "Start a KMIP server",
+		Example:               prefix + ` start <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>`,
+		DisableFlagsInUseLine: true,
+		Args:                  cobra.MaximumNArgs(1),
+		Run:                   startKmipServer,
+	}
 	// Defaults are applied in startKmipServer so the corresponding env vars (set by the systemd
 	// EnvironmentFile) take precedence; a non-empty flag default here would always shadow them.
-	kmipStartCmd.Flags().String("listen-address", "", "The address for the KMIP server to listen on. Defaults to localhost:5696")
-	kmipStartCmd.Flags().String("enroll-method", "", "Enrollment method for the KMIP server: 'token' or 'aws'. When set, machine-identity flags are ignored.")
-	kmipStartCmd.Flags().String("token", "", "Enrollment token (when --enroll-method=token)")
-	kmipStartCmd.Flags().String("kmip-server-id", "", "KMIP server ID (when --enroll-method=aws)")
-	kmipStartCmd.Flags().String("domain", "", "Domain of your self-hosted Infisical instance")
-	kmipStartCmd.Flags().String("identity-auth-method", string(util.AuthStrategy.UNIVERSAL_AUTH), "The auth method to use for authenticating the machine identity. Defaults to universal-auth.")
-	kmipStartCmd.Flags().String("identity-client-id", "", "Universal auth client ID of machine identity")
-	kmipStartCmd.Flags().String("identity-client-secret", "", "Universal auth client secret of machine identity")
-	kmipStartCmd.Flags().String("server-name", "", "The name of the KMIP server. Alternative to passing it as a positional argument; required if not passed positionally")
-	kmipStartCmd.Flags().String("certificate-ttl", "", "The TTL duration for the server certificate. Defaults to 1y")
-	kmipStartCmd.Flags().String("hostnames-or-ips", "", "Comma-separated list of hostnames or IPs")
+	startCmd.Flags().String("listen-address", "", "The address for the KMIP server to listen on. Defaults to localhost:5696")
+	startCmd.Flags().String("enroll-method", "", "Enrollment method for the KMIP server: 'token' or 'aws'. When set, machine-identity flags are ignored.")
+	startCmd.Flags().String("token", "", "Enrollment token (when --enroll-method=token)")
+	startCmd.Flags().String("kmip-server-id", "", "KMIP server ID (when --enroll-method=aws)")
+	startCmd.Flags().String("domain", "", "Domain of your self-hosted Infisical instance")
+	startCmd.Flags().String("identity-auth-method", string(util.AuthStrategy.UNIVERSAL_AUTH), "The auth method to use for authenticating the machine identity. Defaults to universal-auth.")
+	startCmd.Flags().String("identity-client-id", "", "Universal auth client ID of machine identity")
+	startCmd.Flags().String("identity-client-secret", "", "Universal auth client secret of machine identity")
+	startCmd.Flags().String("server-name", "", "The name of the KMIP server. Alternative to passing it as a positional argument; required if not passed positionally")
+	startCmd.Flags().String("certificate-ttl", "", "The TTL duration for the server certificate. Defaults to 1y")
+	startCmd.Flags().String("hostnames-or-ips", "", "Comma-separated list of hostnames or IPs")
 
-	// KMIP systemd install command flags
-	kmipSystemdInstallCmd.Flags().String("enroll-method", "", "Enrollment method for the KMIP server: 'token' or 'aws'. When set, machine-identity flags are ignored.")
-	kmipSystemdInstallCmd.Flags().String("token", "", "Enrollment token (when --enroll-method=token)")
-	kmipSystemdInstallCmd.Flags().String("kmip-server-id", "", "KMIP server ID (when --enroll-method=aws)")
-	kmipSystemdInstallCmd.Flags().String("identity-client-id", "", "Universal auth client ID of machine identity")
-	kmipSystemdInstallCmd.Flags().String("identity-client-secret", "", "Universal auth client secret of machine identity")
-	kmipSystemdInstallCmd.Flags().String("domain", "", "Domain of your self-hosted Infisical instance")
-	kmipSystemdInstallCmd.Flags().String("listen-address", "", "The address for the KMIP server to listen on")
-	kmipSystemdInstallCmd.Flags().String("server-name", "", "The name of the KMIP server. Alternative to passing it as a positional argument; required if not passed positionally")
-	kmipSystemdInstallCmd.Flags().String("certificate-ttl", "", "The TTL duration for the server certificate")
-	kmipSystemdInstallCmd.Flags().String("hostnames-or-ips", "", "Comma-separated list of hostnames or IPs")
+	systemdCmd := &cobra.Command{
+		Use:   "systemd",
+		Short: "Manage systemd service for Infisical KMIP server",
+		Long:  "Manage systemd service for Infisical KMIP server. Use 'systemd install' to install and enable the service.",
+		Example: `sudo ` + prefix + ` systemd install <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>
+sudo ` + prefix + ` systemd uninstall`,
+		DisableFlagsInUseLine: true,
+		Args:                  cobra.NoArgs,
+	}
 
-	// Wire up command hierarchy
-	kmipSystemdCmd.AddCommand(kmipSystemdInstallCmd)
-	kmipSystemdCmd.AddCommand(kmipSystemdUninstallCmd)
+	installCmd := &cobra.Command{
+		Use:                   "install [server-name]",
+		Short:                 "Install and enable systemd service for the KMIP server (requires sudo)",
+		Long:                  "Install and enable systemd service for the KMIP server. Must be run with sudo on Linux.",
+		Example:               asRoot + sudo + servicePath + " install <server-name> --enroll-method=token --token=<enrollment-token> --domain=<your-infisical-domain>",
+		DisableFlagsInUseLine: true,
+		Args:                  cobra.MaximumNArgs(1),
+		Run:                   runKmipSystemdInstall,
+	}
+	installCmd.Flags().String("enroll-method", "", "Enrollment method for the KMIP server: 'token' or 'aws'. When set, machine-identity flags are ignored.")
+	installCmd.Flags().String("token", "", "Enrollment token (when --enroll-method=token)")
+	installCmd.Flags().String("kmip-server-id", "", "KMIP server ID (when --enroll-method=aws)")
+	installCmd.Flags().String("identity-client-id", "", "Universal auth client ID of machine identity")
+	installCmd.Flags().String("identity-client-secret", "", "Universal auth client secret of machine identity")
+	installCmd.Flags().String("domain", "", "Domain of your self-hosted Infisical instance")
+	installCmd.Flags().String("listen-address", "", "The address for the KMIP server to listen on")
+	installCmd.Flags().String("server-name", "", "The name of the KMIP server. Alternative to passing it as a positional argument; required if not passed positionally")
+	installCmd.Flags().String("certificate-ttl", "", "The TTL duration for the server certificate")
+	installCmd.Flags().String("hostnames-or-ips", "", "Comma-separated list of hostnames or IPs")
 
-	kmipCmd.AddCommand(kmipStartCmd)
-	kmipCmd.AddCommand(kmipSystemdCmd)
-	RootCmd.AddCommand(kmipCmd)
+	uninstallCmd := &cobra.Command{
+		Use:                   "uninstall",
+		Short:                 "Uninstall and remove systemd service for the KMIP server (requires sudo)",
+		Long:                  "Uninstall and remove systemd service for the KMIP server. Must be run with sudo on Linux.",
+		Example:               asRoot + sudo + servicePath + " uninstall",
+		DisableFlagsInUseLine: true,
+		Args:                  cobra.NoArgs,
+		Run:                   runKmipSystemdUninstall,
+	}
+
+	kmipCmd.AddCommand(startCmd)
+	if legacy {
+		systemdCmd.AddCommand(installCmd)
+		systemdCmd.AddCommand(uninstallCmd)
+		kmipCmd.AddCommand(systemdCmd)
+	} else {
+		kmipCmd.AddCommand(installCmd)
+		kmipCmd.AddCommand(uninstallCmd)
+	}
+	return kmipCmd
 }

@@ -16,7 +16,8 @@ var (
 	crudActions      = map[string]bool{"get": true, "create": true, "update": true, "delete": true}
 	lifecycleActions = map[string]bool{"start": true, "stop": true, "install": true, "uninstall": true}
 	workflowCommands = map[string]bool{"run": true, "export": true, "proxy": true, "mcp-gateway": true, "connect": true, "access": true, "verify-device": true, "doctor": true, "diagnostics": true}
-	resourceActions  = map[string]bool{"revoke": true, "push": true, "pull": true, "issue": true, "renew": true}
+	resourceActions  = map[string]bool{"revoke": true, "push": true, "pull": true, "issue": true, "renew": true, "rotate": true,
+		"encrypt": true, "decrypt": true, "sign": true, "verify": true, "generate-mac": true, "verify-mac": true}
 )
 
 type conventionRule struct {
@@ -33,7 +34,7 @@ var conventionRules = []conventionRule{
 		if crudActions[name] || lifecycleActions[name] || workflowCommands[name] || resourceActions[name] {
 			return ""
 		}
-		return fmt.Sprintf("%q is not an action from CLI.md (get, create, update, delete, revoke, push, pull, issue, renew, or a lifecycle or workflow command)", name)
+		return fmt.Sprintf("%q is not an action from CLI.md (get, create, update, delete, a resource action such as revoke or encrypt, or a lifecycle or workflow command)", name)
 	}},
 	{"plural-resource", func(cmd *cobra.Command) string {
 		if !cmd.HasAvailableSubCommands() || cmd.Parent() == RootCmd || strings.HasSuffix(cmd.Name(), "s") || isService(cmd) {
@@ -130,6 +131,9 @@ var conventionRoots = [][]string{
 	{secretsManagerCommandName},
 	{"cert-manager", "applications"},
 	{"cert-manager", "certificates"},
+	{"kms", "keys"},
+	{"kms", "projects"},
+	{"kms", "kmip"},
 }
 
 func TestCommandConventions(t *testing.T) {

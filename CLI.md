@@ -18,7 +18,7 @@ infisical secrets-manager secrets get API_KEY --env prod
   - `create` fails if the item exists, and `update` fails if it doesn't. Don't add upserts like `set`.
 - **Workflow commands** act on a whole environment rather than one resource: `run` sits directly under the product, and `export` under the resource it writes out (`secrets-manager secrets export`). Agent Vault also has `agent-vault proxy`, which runs the proxy, `agent-vault mcp-gateway`, which runs an MCP gateway for AI apps, and `agent-vault connect`, which opens local ports to a session's database and SSH services. PAM has `pam access`, which opens a session on an account, and `pam verify-device`, which finishes a device check started in the browser. The gateway has `gateway doctor`, which checks each network hop from the gateway's host, and `gateway diagnostics`, which writes a support bundle to a local file.
 - **Lifecycle actions** are for long-running things such as agents and services: `start`, `stop`, `install`, `uninstall`. A service under a product is one thing, so its name is singular and it has only lifecycle actions (`secrets-manager airlock start`).
-- **Other resource actions** cover what CRUD can't say: `revoke` ends something that keeps existing (`agent-vault sessions revoke`, `cert-manager certificates revoke`), `push` uploads a local copy (`agent-vault skills push`), `pull` downloads one to edit and push back (`agent-vault skills pull`), `issue` asks an authority to create something under its rules (`cert-manager certificates issue`), and `renew` replaces something that expires with a fresh copy (`cert-manager certificates renew`).
+- **Other resource actions** cover what CRUD can't say: `revoke` ends something that keeps existing (`agent-vault sessions revoke`, `cert-manager certificates revoke`), `push` uploads a local copy (`agent-vault skills push`), `pull` downloads one to edit and push back (`agent-vault skills pull`), `issue` asks an authority to create something under its rules (`cert-manager certificates issue`), `renew` replaces something that expires with a fresh copy (`cert-manager certificates renew`), and `rotate` gives an encrypt-decrypt key new key material while it keeps its name and earlier versions (`kms keys rotate`). A key's operations on data are actions on the key, named as the API and other KMS tools name them: `encrypt`, `decrypt`, `sign`, `verify`, `generate-mac` and `verify-mac` (`kms keys encrypt <key-id> --file card.json`).
 
 Adding a word to any of these lists is a design decision. Raise it in the PR, and update this file and `conventions_test.go` together.
 
@@ -74,8 +74,8 @@ With `-o json`, the same error is JSON on stderr:
 | `permission_denied` | The role doesn't allow the action (403) |
 | `project_not_linked` | No `--projectId`, no `INFISICAL_PROJECT_ID`, and no `.infisical.yaml` |
 | `project_config_invalid` | The directory's `.infisical.yaml` (or a legacy `.infisical.json`) exists but can't be read. Suggests `infisical init` |
-| `project_not_found` | The project doesn't exist, or the caller isn't a member of it (404, or 403 `ProjectMembershipNotFound`). For Agent Vault, also a project that isn't an Agent Vault one |
-| `project_type_not_supported` | A project of another product was passed to a `secrets-manager` command |
+| `project_not_found` | The project doesn't exist, or the caller isn't a member of it (404, or 403 `ProjectMembershipNotFound`). For Agent Vault, also a project that isn't an Agent Vault one. For KMS, the project of `kms keys get` (listing) or `kms keys create`, or a `kms projects get` slug or ID, that doesn't exist; suggests `kms projects get`. A key name in a project that doesn't exist is `key_not_found` |
+| `project_type_not_supported` | A project of another product was passed to a `secrets-manager` command, or to `kms projects get` |
 | `environment_not_found` | The environment slug doesn't exist in the project (404) |
 | `environment_exists` | `environments create` (or `update --slug`) with a slug an active environment has. Nothing is written |
 | `environment_pending_deletion` | The slug belongs to an environment pending deletion, which keeps it until the grace period ends. Suggests `delete --force` |
@@ -84,8 +84,8 @@ With `-o json`, the same error is JSON on stderr:
 | `token_project_mismatch` | `secrets create` or `update` with a service token for a different project than the one selected. Nothing is written |
 | `invalid_argument` | An argument the command can't use, such as the same secret name given twice to `secrets create`, or a secret with no name or no value, or a name that starts with a number. Nothing is written |
 | `project_delete_protected` | `projects delete` on a project with delete protection on, read from its settings. Nothing is deleted |
-| `project_required` | A delete ran without `--projectId`. Deletes never use `INFISICAL_PROJECT_ID` or `.infisical.yaml`. For Agent Vault, no project from `--project-id`, `INFISICAL_AGENT_VAULT_PROJECT_ID` or `INFISICAL_PROJECT_ID`, or `agent-vault skills delete` without `--project-id` |
-| `invalid_project_id` | An Agent Vault project ID from `--project-id` or a variable isn't a project ID |
+| `project_required` | A delete ran without `--projectId`. Deletes never use `INFISICAL_PROJECT_ID` or `.infisical.yaml`. For Agent Vault, no project from `--project-id`, `INFISICAL_AGENT_VAULT_PROJECT_ID` or `INFISICAL_PROJECT_ID`, or `agent-vault skills delete` without `--project-id`. For KMS, listing or creating keys, or a key named by its name, with no project from `--project-id` or `INFISICAL_KMS_PROJECT_ID`, or `kms keys delete` by name without `--project-id` (a delete never uses the variable) |
+| `invalid_project_id` | An Agent Vault or KMS project ID from `--project-id` or a variable isn't a project ID. Nothing is sent |
 | `access_bundle_required` | `agent-vault sessions create` without `--access-bundle` or `INFISICAL_AGENT_VAULT_ACCESS_BUNDLE` |
 | `access_bundle_not_granted` | `agent-vault sessions create` with an access bundle the caller (or the user a session is on behalf of) can't use, or that doesn't exist (400 `AccessBundleNotGranted`) |
 | `invalid_access_bundle` | An access bundle name from `--access-bundle` or `INFISICAL_AGENT_VAULT_ACCESS_BUNDLE` isn't a valid name. Nothing is sent |
@@ -118,6 +118,9 @@ With `-o json`, the same error is JSON on stderr:
 | `folder_not_found` | `folders get`, `update` or `delete` on a folder that doesn't exist at `--path` |
 | `folder_exists` | `folders create` (or `update --name`) with a name another folder at `--path` has. Nothing is written |
 | `nothing_to_update` | `update` called without any change flags |
+| `key_not_found` | A `kms keys` command names a key, by ID or by name in a project, that doesn't exist or is in a project the caller isn't a member of (or in another organization than the one it's logged in to), or a key ID with `--project-id` that is in another project. When the command reads the key, a role that can't read an existing key gets `permission_denied` instead. Suggests `kms keys get` for the project when it knows the project |
+| `exportable_not_supported` | `kms keys create --exportable=false` ran against an Infisical that ignores the setting, so the key it created can be exported. Suggests `kms keys delete` for that key |
+| `signature_invalid` | `kms keys verify` or `verify-mac` checked a signature or MAC that doesn't match the data. The result still prints on stdout with `-o` |
 | `application_not_found` | A `cert-manager` command names an application, by name or ID, that doesn't exist or that the caller can't access |
 | `profile_not_found` | `cert-manager certificates issue` or `get --certificate-profile` names a profile that isn't attached to the application. The message lists the ones you can use |
 | `profile_not_api_enabled` | `cert-manager certificates issue --certificate-profile` names a profile attached to the application without API enrollment |

@@ -66,7 +66,7 @@ func everyConstructedError() []*util.CLIError {
 		errAirlockStopped(errors.New("accept tcp4 127.0.0.1:443: use of closed file")),
 		errConfirmationRequired(action, "infisical secrets-manager environments delete qa --yes"),
 		errConfirmationDeclined(action),
-	}, append(append(agentVaultConstructedErrors(), pamConstructedErrors()...), certManagerConstructedErrors()...)...)
+	}, append(append(append(agentVaultConstructedErrors(), pamConstructedErrors()...), certManagerConstructedErrors()...), kmsConstructedErrors()...)...)
 }
 
 func TestErrorCodesAreStableSnakeCaseAndUnique(t *testing.T) {

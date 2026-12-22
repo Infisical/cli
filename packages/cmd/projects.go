@@ -237,7 +237,7 @@ func secretsManagerHTTPClientRejecting(cmd *cobra.Command, what string, rejectSe
 	// The login below opens a browser and waits, which hangs a script or an agent: without a terminal,
 	// or when it asked for -o json or yaml, a missing or expired session is an error instead. So is one
 	// behind an ignored service token: whoever set INFISICAL_TOKEN expected it to be used, not a login.
-	if ignoredServiceToken || !stdinIsTerminal() || errorOutputFormat(cmd) != "" {
+	if ignoredServiceToken || !stdinIsTerminal() || errorOutputFormat(cmd) != "" || kmsStdoutIsSaved(cmd) {
 		details, err := util.GetCurrentLoggedInUserDetails(true)
 		if err != nil && !errors.Is(err, util.ErrUserNotLoggedIn) {
 			util.HandleError(err, "Unable to get your login details")

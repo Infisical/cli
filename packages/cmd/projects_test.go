@@ -28,6 +28,7 @@ type fakeProjectsAPI struct {
 	mu          sync.Mutex
 	requests    []string
 	patches     []string
+	posts       []string
 }
 
 func (f *fakeProjectsAPI) serve(t *testing.T) {
@@ -42,6 +43,9 @@ func (f *fakeProjectsAPI) serve(t *testing.T) {
 		f.requests = append(f.requests, line)
 		if r.Method == http.MethodPatch {
 			f.patches = append(f.patches, string(body))
+		}
+		if r.Method == http.MethodPost {
+			f.posts = append(f.posts, string(body))
 		}
 		f.mu.Unlock()
 
