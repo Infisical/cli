@@ -73,6 +73,8 @@ type fakeKmsAPI struct {
 	keepsExportable bool
 	// unnamed answers with a key whose name is empty.
 	unnamed bool
+	// denyRead refuses to read a key, as for a role that can use keys but not read them.
+	denyRead bool
 
 	mu       sync.Mutex
 	requests []string
@@ -112,6 +114,11 @@ func (f *fakeKmsAPI) serve(t *testing.T) {
 		reply := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 		switch request {
 		case "GET /key-name/payments", "GET /" + testKmsKeyID:
+			if f.denyRead {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"PermissionDenied","message":"You are not allowed to read on cmek","reqId":"req-test"}`))
+				return
+			}
 			reply(map[string]any{"key": key()})
 		case "GET ":
 			reply(map[string]any{"keys": []any{key()}, "totalCount": 1})
@@ -887,5 +894,22 @@ func TestKmsChangeThatTimesOutSuggestsTheFullCheck(t *testing.T) {
 	}
 	if err := kmsChangeTimedOut(cmd, errors.New("refused"), testKmsKeyID, ""); err != nil {
 		t.Errorf("another error: %v", err)
+	}
+}
+
+// A role that can't read keys can't have a key ID checked against --project-id, so the advice keeps
+// the check instead of telling it to drop the flag; a name still gets the advice to pass the ID.
+func TestKmsPermissionAdviceKeepsTheProjectCheck(t *testing.T) {
+	for _, tc := range []struct {
+		key, want, notWant string
+	}{
+		{testKmsKeyID, "Checking the key against --project-id needs permission to read the key", "without --project-id"},
+		{"payments", "without --project-id", "Checking the key against"},
+	} {
+		fake := &fakeKmsAPI{denyRead: true}
+		stderr, _, exited := runKmsKeys(t, fake, func() { writeTestFile(t, "card.txt", []byte("card")) }, kmsJSONArgs([]string{"encrypt", tc.key, "--project-id", testKmsProjectID, "--file", "card.txt"})...)
+		if !exited || errorCode(t, stderr) != errCodePermissionDenied || !strings.Contains(stderr, tc.want) || strings.Contains(stderr, tc.notWant) || fake.sentData() {
+			t.Errorf("%s: exited=%v stderr=%s", tc.key, exited, stderr)
+		}
 	}
 }

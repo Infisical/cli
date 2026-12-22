@@ -285,7 +285,11 @@ func kmsKeyFor(cmd *cobra.Command, ref kmsKeyRef, usage, operation string) (*res
 		key, err = lookupKmsKey(client, ref)
 		var cliErr *util.CLIError
 		if errors.As(err, &cliErr) && cliErr.Code == errCodePermissionDenied {
-			cliErr.Message += " A role that can use keys but not read them, such as Cryptographic Operator, needs the key's ID instead of its name, without --project-id."
+			if ref.ID != "" {
+				cliErr.Message += " Checking the key against --project-id needs permission to read the key: ask " + kmsPermissionAdminTarget + " to confirm the key's project or to grant that access."
+			} else {
+				cliErr.Message += " A role that can use keys but not read them, such as Cryptographic Operator, needs the key's ID instead of its name, without --project-id."
+			}
 		}
 		if err != nil {
 			exitKmsError(cmd, err, "Unable to get the key")
