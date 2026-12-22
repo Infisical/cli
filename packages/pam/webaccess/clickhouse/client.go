@@ -55,9 +55,9 @@ func newClient(dial func(ctx context.Context) (net.Conn, error), database, sessi
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return dial(ctx)
 		},
-		// A fresh proxied connection per request, so a failed one always means the proxy itself is gone and never
-		// a keep-alive connection that went stale between statements
-		DisableKeepAlives:      true,
+		// A tab's statements share one connection, and one left idle past @clickhouse/client's idle_socket_ttl is
+		// dropped, as that client did
+		IdleConnTimeout:        2500 * time.Millisecond,
 		DisableCompression:     true,
 		MaxConnsPerHost:        2,
 		MaxResponseHeaderBytes: 1 << 20,

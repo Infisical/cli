@@ -127,7 +127,22 @@ type fixture struct {
 	upstream *fakeClickHouse
 	logger   *webaccesstest.RecordingLogger
 	dials    *atomic.Int64
-	gone     *atomic.Bool
+	// Connections the proxy opened to the fake server
+	upstreamConns *atomic.Int64
+
+	mu    sync.Mutex
+	gone  bool
+	conns []net.Conn
+}
+
+// proxyGone ends every connection to the proxy and fails new ones, as when the session's gateway goes away.
+func (f *fixture) proxyGone() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.gone = true
+	for _, conn := range f.conns {
+		conn.Close()
+	}
 }
 
 type fixtureOptions struct {
@@ -141,7 +156,14 @@ type fixtureOptions struct {
 func startFixture(t *testing.T, opts fixtureOptions) *fixture {
 	t.Helper()
 	upstream := &fakeClickHouse{t: t, respond: opts.respond, slowStarted: opts.slow}
-	server := httptest.NewServer(upstream)
+	upstreamConns := &atomic.Int64{}
+	server := httptest.NewUnstartedServer(upstream)
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			upstreamConns.Add(1)
+		}
+	}
+	server.Start()
 	t.Cleanup(server.Close)
 
 	target := strings.TrimPrefix(server.URL, "http://")
@@ -164,27 +186,32 @@ func startFixture(t *testing.T, opts fixtureOptions) *fixture {
 		BlockedCommands: patterns,
 	})
 
-	dials := &atomic.Int64{}
-	gone := &atomic.Bool{}
+	f := &fixture{upstream: upstream, logger: logger, dials: &atomic.Int64{}, upstreamConns: upstreamConns}
 	viaProxy := webaccesstest.DialVia(proxy.HandleConnection)
 	dial := func(ctx context.Context) (net.Conn, error) {
-		dials.Add(1)
-		if gone.Load() {
+		f.dials.Add(1)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.gone {
 			client, server := net.Pipe()
 			server.Close()
 			return client, nil
 		}
-		return viaProxy(ctx)
+		conn, err := viaProxy(ctx)
+		if err == nil {
+			f.conns = append(f.conns, conn)
+		}
+		return conn, err
 	}
 
-	h := webaccesstest.Start(t, webaccesstest.Config{
+	f.h = webaccesstest.Start(t, webaccesstest.Config{
 		ResourceType: session.ResourceTypeClickhouse,
 		Init:         webaccess.Init{ResourceName: "analytics-ch", AccountType: "clickhouse"},
 		Credentials:  &session.PAMCredentials{Username: "pam_svc", Database: opts.database},
 		Dial:         dial,
 		Handler:      Serve,
 	})
-	return &fixture{h: h, upstream: upstream, logger: logger, dials: dials, gone: gone}
+	return f
 }
 
 func (f *fixture) ready(t *testing.T) webaccesstest.Message {
@@ -365,6 +392,19 @@ func TestBlockedStatementIsRefused(t *testing.T) {
 	assert.Contains(t, f.logger.Inputs(), "DROP TABLE events")
 }
 
+func TestScriptSharesOneConnection(t *testing.T) {
+	f := startFixture(t, fixtureOptions{})
+	f.ready(t)
+	connectionID := f.open(t)
+	dials, upstreamConns := f.dials.Load(), f.upstreamConns.Load()
+
+	_, msg := f.query(t, connectionID, strings.Repeat("SELECT 1;", 50))
+	require.Equal(t, "query-result", msg.Type(), "%v", msg)
+	assert.Len(t, f.upstream.bodies(), 52)
+	assert.LessOrEqual(t, f.dials.Load()-dials, int64(1))
+	assert.LessOrEqual(t, f.upstreamConns.Load()-upstreamConns, int64(1))
+}
+
 func TestCancelAbortsAndKills(t *testing.T) {
 	slow := make(chan string, 4)
 	f := startFixture(t, fixtureOptions{slow: slow})
@@ -439,7 +479,7 @@ func TestProxyGoneClosesTheTab(t *testing.T) {
 	f := startFixture(t, fixtureOptions{})
 	f.ready(t)
 	connectionID := f.open(t)
-	f.gone.Store(true)
+	f.proxyGone()
 	f.h.Send(map[string]any{"type": "query", "id": uuid.NewString(), "connectionId": connectionID, "sql": "SELECT 1"})
 	msg := f.h.Expect("connection-closed", wait)
 	assert.Equal(t, connectionID, msg.String("connectionId"))
@@ -654,5 +694,6 @@ func TestDriverOnlyTalksThroughDial(t *testing.T) {
 	assert.NotContains(t, sent, "never-sent")
 	assert.NotContains(t, sent, "root:")
 	assert.NotContains(t, sent, "CONNECT ")
-	assert.Equal(t, int64(len(upstream.requests())), dials.Load(), "one proxied connection per request, and none elsewhere")
+	assert.Positive(t, dials.Load())
+	assert.Equal(t, len(upstream.requests()), strings.Count(sent, "POST /?"), "every request goes through the session's dial, and none elsewhere")
 }
