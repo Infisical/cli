@@ -56,6 +56,9 @@ func (h *RelayHandler) Handle(ctx context.Context) error {
 	monitorMode := atomic.Bool{}
 	// A RESP2 connection only gets pubsub messages, which are plain arrays, while it is subscribed
 	subscribed := atomic.Bool{}
+	// Whether the command awaiting its reply subscribes or unsubscribes, since any other reply that looks like the
+	// server's answer to one, such as a script returning {'subscribe', 'news', 1}, says nothing about the connection
+	pubSubCommand := atomic.Bool{}
 	serverReplyCh := make(chan serverReply, 1)
 
 	go func(ch chan<- serverReply) {
@@ -98,8 +101,10 @@ func (h *RelayHandler) Handle(ctx context.Context) error {
 			} else if isPubSubConfirmation(v) {
 				// pubsub in resp2/resp3 mode will send a push as the confirmation instead of return anything,
 				// we need to treat that as a cmd reply otherwise the main loop will wait forever for the
-				// server reply to forward. Its count says whether the connection is still subscribed.
-				subscribed.Store(len(v.Elems) > 2 && v.Elems[2].Type == resp3.TypeNumber && v.Elems[2].Integer > 0)
+				// server reply to forward. On RESP2, its count says whether the connection is still subscribed.
+				if v.Type == resp3.TypeArray && (pubSubCommand.Load() || subscribed.Load()) {
+					subscribed.Store(len(v.Elems) > 2 && v.Elems[2].Type == resp3.TypeNumber && v.Elems[2].Integer > 0)
+				}
 			} else if v.Type == resp3.TypePush || (subscribed.Load() && isPubSubMessage(v)) {
 				err = h.clientToSelfConn.WriteValue(v, true)
 				if err != nil {
@@ -156,6 +161,7 @@ func (h *RelayHandler) Handle(ctx context.Context) error {
 				break
 			// Forward all other commands
 			default:
+				pubSubCommand.Store(isPubSubCommand(cmdStr))
 				err := h.selfToServerConn.WriteValue(value, true)
 				if err != nil {
 					h.writeLogEntry(LogTypeCmd, value, nil)
@@ -258,7 +264,11 @@ func isPubSubConfirmation(value *resp3.Value) bool {
 	if len(value.Elems) < 1 {
 		return false
 	}
-	switch strings.ToLower(value.Elems[0].Str) {
+	return isPubSubCommand(strings.ToLower(value.Elems[0].Str))
+}
+
+func isPubSubCommand(name string) bool {
+	switch name {
 	case "subscribe", "psubscribe", "ssubscribe", "unsubscribe", "punsubscribe", "sunsubscribe":
 		return true
 	}

@@ -156,3 +156,22 @@ func TestRelayTellsPubSubMessagesFromReplies(t *testing.T) {
 
 	e.command(t, lrange, list)
 }
+
+// Only the server's answer to a subscribe or unsubscribe command says a RESP2 connection is subscribed
+func TestRelayTellsSubscriptionsFromRepliesThatLookLikeThem(t *testing.T) {
+	lrange := "*4\r\n$6\r\nLRANGE\r\n$1\r\nk\r\n$1\r\n0\r\n$2\r\n-1\r\n"
+	list := "*2\r\n$7\r\nmessage\r\n$5\r\nhello\r\n"
+	t.Run("a script's reply", func(t *testing.T) {
+		e := startRelay(t)
+		e.command(t, "*3\r\n$4\r\nEVAL\r\n$1\r\nx\r\n$1\r\n0\r\n", "*3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n")
+		e.command(t, lrange, list)
+		e.command(t, "*1\r\n$4\r\nPING\r\n", "+PONG\r\n")
+	})
+	// RESP3 sends pubsub messages as pushes, so a subscribed connection still gets its arrays as replies
+	t.Run("a RESP3 subscription", func(t *testing.T) {
+		e := startRelay(t)
+		e.command(t, "*2\r\n$9\r\nSUBSCRIBE\r\n$4\r\nnews\r\n", ">3\r\n$9\r\nsubscribe\r\n$4\r\nnews\r\n:1\r\n")
+		e.command(t, lrange, list)
+		e.command(t, "*1\r\n$4\r\nPING\r\n", "+PONG\r\n")
+	})
+}
