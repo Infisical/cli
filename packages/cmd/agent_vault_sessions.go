@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"runtime"
 	"strings"
 
@@ -15,7 +14,6 @@ import (
 	"github.com/Infisical/infisical-merge/packages/util"
 	"github.com/go-resty/resty/v2"
 	"github.com/google/uuid"
-	"github.com/mattn/go-isatty"
 	"github.com/posthog/posthog-go"
 	"github.com/spf13/cobra"
 )
@@ -92,8 +90,7 @@ func runAgentVaultSessionsCreate(cmd *cobra.Command, args []string) {
 		exitWithError(cmd, err)
 	}
 
-	stdoutIsTerminal := isatty.IsTerminal(os.Stdout.Fd()) || isatty.IsCygwinTerminal(os.Stdout.Fd())
-	identity := resolveAgentVaultIdentity(cmd, stdoutIsTerminal)
+	identity := resolveAgentVaultIdentity(cmd, stdoutIsTerminal())
 	minted, err := mintAgentVaultSession(newAgentVaultAPIClient(identity), project, accessBundles, ttl, label, metadata)
 	if err != nil {
 		exitWithError(cmd, classifyAgentVaultAPIError(err, project, accessBundles[0]),

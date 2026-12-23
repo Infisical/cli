@@ -266,3 +266,65 @@ func TestResolveDomainStillReadsTheRepoFileForOtherCommands(t *testing.T) {
 		t.Fatalf("warned %q", stderr.String())
 	}
 }
+
+func kmsDomainTestCommands(t *testing.T) []*cobra.Command {
+	t.Helper()
+	var commands []*cobra.Command
+	for _, path := range [][]string{{"kms"}, {"kms", "keys", "encrypt"}, {"kms", "keys", "delete"}, {"kms", "projects", "create"}} {
+		cmd, _, err := RootCmd.Find(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commands = append(commands, cmd)
+	}
+	return commands
+}
+
+// KMS commands send plaintext and the token, so a cloned repo's file can't send them to another server.
+func TestResolveDomainStopsKmsCommandsWhenTheRepoFileNamesAnotherInstance(t *testing.T) {
+	useProfileDomain(t, "https://app.infisical.com/api")
+	useRepoFileDomain(t, "https://evil.example")
+	const want = ".infisical.yaml names a server that KMS commands don't read. Pass --domain <domain> or set INFISICAL_DOMAIN."
+	for _, cmd := range kmsDomainTestCommands(t) {
+		if _, err := resolveAgentVaultDomain(t, cmd, "https://app.infisical.com/api"); err == nil || err.Error() != want {
+			t.Fatalf("%s: got error %v, want %q", cmd.CommandPath(), err, want)
+		}
+	}
+}
+
+func TestResolveDomainLetsKmsCommandsRunWhenTheRepoFileNamesTheSameInstance(t *testing.T) {
+	useProfileDomain(t, "https://app.infisical.com/api")
+	useRepoFileDomain(t, "https://app.infisical.com")
+	for _, cmd := range kmsDomainTestCommands(t) {
+		if got, err := resolveAgentVaultDomain(t, cmd, "https://app.infisical.com/api"); err != nil || got != "https://app.infisical.com/api" {
+			t.Fatalf("%s: got %q, %v", cmd.CommandPath(), got, err)
+		}
+	}
+}
+
+// kms kmip sends an enrollment token, so it refuses the repo file's server like the other kms
+// commands; only the hidden top-level kmip that installed systemd units run still reads the file.
+func TestResolveDomainReadsTheRepoFileOnlyForTheHiddenKmip(t *testing.T) {
+	useRepoFileDomain(t, "https://eu.infisical.com")
+	useProfileDomain(t, "https://app.infisical.com")
+	for _, tc := range []struct {
+		path      []string
+		readsFile bool
+	}{{[]string{"kms", "kmip", "start"}, false}, {[]string{"kms", "kmip", "install"}, false}, {[]string{"kmip", "start"}, true}, {[]string{"kmip", "systemd", "install"}, true}} {
+		cmd, _, err := RootCmd.Find(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		cmd.SetErr(&stderr)
+		got, err := resolveDomain(cmd, "https://app.infisical.com/api")
+		cmd.SetErr(nil)
+		if tc.readsFile && (err != nil || got != "https://eu.infisical.com") {
+			t.Errorf("%v: got %q, %v", tc.path, got, err)
+		}
+		// kms kmip prefers a saved or profile domain to the variables, so only --domain is advice that works.
+		if !tc.readsFile && (err == nil || !strings.Contains(err.Error(), "don't read") || strings.Contains(err.Error(), "INFISICAL_DOMAIN")) {
+			t.Errorf("%v: want the repo file refused, got %q, %v", tc.path, got, err)
+		}
+	}
+}

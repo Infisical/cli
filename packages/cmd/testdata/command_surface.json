@@ -492,6 +492,129 @@
     "token": "|string|"
   },
   "infisical kmip systemd uninstall": {},
+  "infisical kms": {},
+  "infisical kms keys": {},
+  "infisical kms keys create": {
+    "algorithm": "|string|",
+    "description": "|string|",
+    "exportable": "|bool|true",
+    "output": "o|string|",
+    "project-id": "|string|",
+    "token": "|string|"
+  },
+  "infisical kms keys decrypt": {
+    "file": "|string|",
+    "force": "|bool|false",
+    "output": "o|string|",
+    "output-file": "|string|",
+    "project-id": "|string|",
+    "token": "|string|"
+  },
+  "infisical kms keys delete": {
+    "output": "o|string|",
+    "project-id": "|string|",
+    "token": "|string|",
+    "yes": "y|bool|false"
+  },
+  "infisical kms keys encrypt": {
+    "file": "|string|",
+    "force": "|bool|false",
+    "output": "o|string|",
+    "output-file": "|string|",
+    "project-id": "|string|",
+    "token": "|string|"
+  },
+  "infisical kms keys generate-mac": {
+    "file": "|string|",
+    "force": "|bool|false",
+    "output": "o|string|",
+    "output-file": "|string|",
+    "project-id": "|string|",
+    "token": "|string|"
+  },
+  "infisical kms keys get": {
+    "force": "|bool|false",
+    "output": "o|string|",
+    "output-public-key-file": "|string|",
+    "project-id": "|string|",
+    "token": "|string|"
+  },
+  "infisical kms keys rotate": {
+    "output": "o|string|",
+    "project-id": "|string|",
+    "token": "|string|"
+  },
+  "infisical kms keys sign": {
+    "digest": "|bool|false",
+    "file": "|string|",
+    "force": "|bool|false",
+    "output": "o|string|",
+    "output-file": "|string|",
+    "project-id": "|string|",
+    "signing-algorithm": "|string|",
+    "token": "|string|"
+  },
+  "infisical kms keys update": {
+    "description": "|string|",
+    "enabled": "|bool|true",
+    "name": "|string|",
+    "output": "o|string|",
+    "project-id": "|string|",
+    "token": "|string|"
+  },
+  "infisical kms keys verify": {
+    "digest": "|bool|false",
+    "file": "|string|",
+    "output": "o|string|",
+    "project-id": "|string|",
+    "signature": "|string|",
+    "signing-algorithm": "|string|",
+    "token": "|string|"
+  },
+  "infisical kms keys verify-mac": {
+    "file": "|string|",
+    "mac": "|string|",
+    "output": "o|string|",
+    "project-id": "|string|",
+    "token": "|string|"
+  },
+  "infisical kms kmip": {},
+  "infisical kms kmip install": {
+    "certificate-ttl": "|string|",
+    "domain": "|string|",
+    "enroll-method": "|string|",
+    "hostnames-or-ips": "|string|",
+    "identity-client-id": "|string|",
+    "identity-client-secret": "|string|",
+    "kmip-server-id": "|string|",
+    "listen-address": "|string|",
+    "server-name": "|string|",
+    "token": "|string|"
+  },
+  "infisical kms kmip start": {
+    "certificate-ttl": "|string|",
+    "domain": "|string|",
+    "enroll-method": "|string|",
+    "hostnames-or-ips": "|string|",
+    "identity-auth-method": "|string|universal-auth",
+    "identity-client-id": "|string|",
+    "identity-client-secret": "|string|",
+    "kmip-server-id": "|string|",
+    "listen-address": "|string|",
+    "server-name": "|string|",
+    "token": "|string|"
+  },
+  "infisical kms kmip uninstall": {},
+  "infisical kms projects": {},
+  "infisical kms projects create": {
+    "description": "|string|",
+    "output": "o|string|",
+    "token": "|string|"
+  },
+  "infisical kms projects get": {
+    "output": "o|string|",
+    "token": "|string|"
+  },
   "infisical login": {
     "clear-domains": "|bool|false",
     "client-id": "|string|",

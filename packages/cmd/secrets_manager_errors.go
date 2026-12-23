@@ -56,7 +56,7 @@ var errorCodes = append([]string{
 	errCodeReasonRequired, errCodeMFARequired, errCodeSessionExpired, errCodeCommandNotSupported,
 	errCodeCommandRemoved, errCodeDevicePostureFailed, errCodeDeviceInfoUnavailable, errCodeVerificationCode,
 	errCodeAirlockStartFailed,
-}, certManagerErrorCodes...)
+}, append(certManagerErrorCodes, kmsErrorCodes...)...)
 
 const secretsManagerPrefix = "infisical " + secretsManagerCommandName
 
