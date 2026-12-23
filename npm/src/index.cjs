@@ -1,9 +1,7 @@
 const childProcess = require("child_process");
 const fs = require("fs");
-const stream = require("node:stream");
 const tar = require("tar");
 const path = require("path");
-const zlib = require("zlib");
 const yauzl = require("yauzl");
 
 const packageJSON = require("../package.json");
@@ -145,19 +143,10 @@ async function main() {
       await extractZip(Buffer.from(buffer), outputDir);
     } else {
       // For tar.gz files, we stream
-      await new Promise((resolve, reject) => {
-        const outStream = stream.Readable.fromWeb(response.body)
-          .pipe(zlib.createGunzip())
-          .pipe(
-            tar.x({
-              C: path.join(outputDir),
-              filter: (path) => path === "infisical",
-            })
-          );
-
-        outStream.on("error", reject);
-        outStream.on("close", resolve);
-      });
+      await tar.extract(
+        { input: response.body, cwd: outputDir, strict: true },
+        ["infisical"]
+      );
     }
 
     // Platform-specific tasks
