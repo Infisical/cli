@@ -121,11 +121,25 @@ func TestSleepUntilWallClockSleepsUntilDeadline(t *testing.T) {
 	}
 }
 
-// The lifecycle waits in bounded chunks so that a machine suspend, during
-// which Go's monotonic timers freeze, cannot keep the goroutine asleep for the
-// entire suspend. One chunk is the most a deadline can overshoot after wake.
-func TestSleepUntilWallClockChunkIsBounded(t *testing.T) {
-	if tokenLifecycleMaxSleep > 30*time.Second {
-		t.Fatalf("tokenLifecycleMaxSleep = %s: a single monotonic chunk must stay short enough to notice wake-up quickly", tokenLifecycleMaxSleep)
+// A suspend freezes the timer of the current chunk while the wall clock runs on,
+// so the clock can be far past the deadline when that chunk returns.
+func TestSleepUntilDeadlineStopsAfterSuspend(t *testing.T) {
+	clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var sleeps []time.Duration
+	sleepUntilDeadline(clock.Add(time.Hour), func() time.Time { return clock }, func(d time.Duration) {
+		sleeps = append(sleeps, d)
+		clock = clock.Add(d)
+		if len(sleeps) == 2 {
+			clock = clock.Add(8 * time.Hour)
+		}
+	})
+
+	if len(sleeps) != 2 {
+		t.Fatalf("expected the wait to end with the chunk the suspend hit, got sleeps %v", sleeps)
+	}
+	for _, d := range sleeps {
+		if d > 30*time.Second {
+			t.Fatalf("one chunk slept %s, so a suspend during it would go unnoticed for that long", d)
+		}
 	}
 }

@@ -1857,15 +1857,19 @@ const tokenLifecycleMaxSleep = 30 * time.Second
 // tokenLifecycleMaxSleep so a machine suspend cannot oversleep the deadline by
 // more than one chunk.
 func sleepUntilWallClock(deadline time.Time) {
+	sleepUntilDeadline(deadline, time.Now, time.Sleep)
+}
+
+func sleepUntilDeadline(deadline time.Time, now func() time.Time, sleep func(time.Duration)) {
 	for {
-		remaining := time.Until(deadline)
+		remaining := deadline.Sub(now())
 		if remaining <= 0 {
 			return
 		}
 		if remaining > tokenLifecycleMaxSleep {
 			remaining = tokenLifecycleMaxSleep
 		}
-		time.Sleep(remaining)
+		sleep(remaining)
 	}
 }
 
