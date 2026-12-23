@@ -469,6 +469,48 @@ func TestWorkerThatCannotSandboxItselfSaysWhyOnce(t *testing.T) {
 	assert.Contains(t, lines[0], "the PAM web access worker exited: failed to install the seccomp filter: function not implemented")
 }
 
+func TestGatewayWithTooLittleMemoryLeavesBrowserSessionsToInfisical(t *testing.T) {
+	var logs bytes.Buffer
+	previous := log.Logger
+	log.Logger = zerolog.New(&logs)
+	t.Cleanup(func() { log.Logger = previous })
+
+	s, _ := newInProcessSupervisor(t)
+	var limits []uint64
+	launchInProcess := s.launch
+	s.launch = func(exe string, env []string, memoryLimit uint64) (*child, error) {
+		limits = append(limits, memoryLimit)
+		return launchInProcess(exe, env, memoryLimit)
+	}
+	setMemory := func(memory uint64) {
+		s.mu.Lock()
+		s.machineMemory = func() uint64 { return memory }
+		s.retryAt = time.Time{}
+		s.mu.Unlock()
+	}
+
+	// One check per heartbeat, each after the retry backoff
+	for range 3 {
+		setMemory(128 << 20)
+		assert.False(t, s.Available())
+	}
+	assert.Empty(t, limits)
+	lines := strings.Split(strings.TrimSpace(logs.String()), "\n")
+	require.Len(t, lines, 1, logs.String())
+	assert.Contains(t, lines[0], `"level":"info"`)
+	assert.Contains(t, lines[0], "will be run by Infisical, because the gateway has 128 MiB of memory and needs 512 MiB to run them itself")
+
+	// A session sent here anyway is refused with the reason
+	h := startEchoSession(t, s, newEchoResource())
+	msg := h.Expect(webaccess.TerminalOutput, wait)
+	assert.Contains(t, msg.String("data"), "Failed to connect: the gateway has 128 MiB of memory and needs 512 MiB to run browser sessions")
+	require.Error(t, h.WaitClosed(wait))
+
+	setMemory(512 << 20)
+	assert.True(t, s.Available())
+	assert.Equal(t, []uint64{256 << 20}, limits)
+}
+
 func TestIdleWorkerStopsAndStartsAgainForTheNextSession(t *testing.T) {
 	s, w := newInProcessSupervisor(t)
 	s.idleTimeout = 50 * time.Millisecond

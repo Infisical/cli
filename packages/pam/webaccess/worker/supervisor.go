@@ -26,7 +26,11 @@ import (
 
 const (
 	defaultMemoryLimit = 1 << 30
-	helloTimeout       = 20 * time.Second
+	// The worker gets half of the gateway's memory, and one session reading the largest results in four tabs at once
+	// takes it near 200 MiB. A worker over its limit is restarted, ending every session it runs, so a gateway with less
+	// memory than this runs no worker and Infisical keeps running its browser sessions.
+	minGatewayMemory = 512 << 20
+	helloTimeout     = 20 * time.Second
 	// A data explorer session holds at most 20 tabs, each with a connection or two
 	maxDialsPerSession = 64
 	maxStartBackoff    = time.Minute
@@ -46,7 +50,8 @@ type Options struct {
 	// The binary to start the worker from; the running one when empty
 	Executable string
 	// The most memory the worker may use before the gateway restarts it, ending its sessions. When zero, 1 GiB, or
-	// half of this machine's or container's memory limit when that is lower.
+	// half of this machine's or container's memory limit when that is lower. With less memory than minGatewayMemory,
+	// the worker doesn't start.
 	MemoryLimit uint64
 }
 
@@ -68,6 +73,7 @@ type Supervisor struct {
 	opts Options
 	// Replaced by tests that run the worker in-process, where nothing is sandboxed
 	launch           func(exe string, env []string, memoryLimit uint64) (*child, error)
+	machineMemory    func() uint64
 	checkSandbox     bool
 	idleTimeout      time.Duration
 	livenessInterval time.Duration
@@ -92,6 +98,7 @@ func NewSupervisor(opts Options) *Supervisor {
 	return &Supervisor{
 		opts:             opts,
 		launch:           launch,
+		machineMemory:    machineMemoryLimit,
 		checkSandbox:     true,
 		idleTimeout:      defaultIdleTimeout,
 		livenessInterval: defaultLivenessInterval,
@@ -146,7 +153,12 @@ func (s *Supervisor) Available() bool {
 		s.mu.Lock()
 		if s.reported != err.Error() {
 			s.reported = err.Error()
-			log.Warn().Err(err).Msg("Browser sessions to PAM resources through this gateway will be run by Infisical, because the gateway can't isolate them on this machine")
+			var lowMemory *lowMemoryError
+			if errors.As(err, &lowMemory) {
+				log.Info().Msgf("Browser sessions to PAM resources through this gateway will be run by Infisical, because the gateway has %d MiB of memory and needs %d MiB to run them itself", lowMemory.memory>>20, minGatewayMemory>>20)
+			} else {
+				log.Warn().Err(err).Msg("Browser sessions to PAM resources through this gateway will be run by Infisical, because the gateway can't isolate them on this machine")
+			}
 		}
 		s.mu.Unlock()
 		return false
@@ -346,21 +358,36 @@ func (s *Supervisor) ensureLocked() (*process, error) {
 	return p, nil
 }
 
-func (s *Supervisor) memoryLimit() uint64 {
+type lowMemoryError struct {
+	memory uint64
+}
+
+func (e *lowMemoryError) Error() string {
+	return fmt.Sprintf("the gateway has %d MiB of memory and needs %d MiB to run browser sessions", e.memory>>20, minGatewayMemory>>20)
+}
+
+func (s *Supervisor) memoryLimit() (uint64, error) {
 	if s.opts.MemoryLimit > 0 {
-		return s.opts.MemoryLimit
+		return s.opts.MemoryLimit, nil
 	}
-	limit := uint64(defaultMemoryLimit)
-	if machine := machineMemoryLimit(); machine > 0 && machine/2 < limit {
-		limit = machine / 2
+	machine := s.machineMemory()
+	if machine == 0 || machine/2 >= defaultMemoryLimit {
+		return defaultMemoryLimit, nil
 	}
-	return limit
+	if machine < minGatewayMemory {
+		return 0, &lowMemoryError{memory: machine}
+	}
+	return machine / 2, nil
 }
 
 func (s *Supervisor) start() (*process, error) {
+	limit, err := s.memoryLimit()
+	if err != nil {
+		return nil, err
+	}
+
 	exe := s.opts.Executable
 	if exe == "" {
-		var err error
 		if exe, err = defaultExecutable(); err != nil {
 			return nil, fmt.Errorf("failed to find the gateway's executable: %w", err)
 		}
@@ -372,7 +399,6 @@ func (s *Supervisor) start() (*process, error) {
 	}
 	defer probe.close()
 
-	limit := s.memoryLimit()
 	env := []string{
 		// The runtime collects harder as it nears this, so the watchdog below only fires on a real leak
 		"GOMEMLIMIT=" + strconv.FormatUint(limit/4*3, 10),
