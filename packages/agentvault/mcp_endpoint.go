@@ -20,6 +20,7 @@ import (
 
 	"github.com/Infisical/infisical-merge/packages/api"
 	"github.com/Infisical/infisical-merge/packages/util"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 )
@@ -170,10 +171,13 @@ type mcpEndpoint struct {
 	callMax   time.Duration
 	closing   chan struct{}
 	closeOnce sync.Once
+	// pgconn's setup for a database query's pipe, made once at start, or why it couldn't be.
+	dbPipe    *pgconn.Config
+	dbPipeErr error
 }
 
 func newMCPEndpoint(ps *proxyServer) *mcpEndpoint {
-	return &mcpEndpoint{
+	e := &mcpEndpoint{
 		ps:          ps,
 		budget:      newMCPMissBudget(),
 		upstreams:   newMCPUpstreamPool(),
@@ -192,6 +196,8 @@ func newMCPEndpoint(ps *proxyServer) *mcpEndpoint {
 		callMax:     mcpCallMaxDuration,
 		closing:     make(chan struct{}),
 	}
+	e.dbPipe, e.dbPipeErr = newPipeConfig()
+	return e
 }
 
 func (e *mcpEndpoint) close() {

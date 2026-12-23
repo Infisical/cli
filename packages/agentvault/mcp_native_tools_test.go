@@ -26,9 +26,13 @@ type fakeQueryServer struct {
 
 	mu sync.Mutex
 	// What the server answers with.
-	columns  []string
-	rows     [][]string
-	errCode  string
+	columns []string
+	rows    [][]string
+	errCode string
+	errMsg  string
+	// The CommandComplete tag's verb, "SELECT" when empty, or with tag the whole tag.
+	verb     string
+	tag      string
 	copyIn   bool
 	copyOut  bool
 	silent   bool
@@ -142,7 +146,11 @@ func (f *fakeQueryServer) serve(conn net.Conn) {
 			return
 		}
 		f.mu.Lock()
-		columns, rows, errCode, copyIn, copyOut, delay := f.columns, f.rows, f.errCode, f.copyIn, f.copyOut, f.delay
+		columns, rows, errCode, errMsg, copyIn, copyOut, delay := f.columns, f.rows, f.errCode, f.errMsg, f.copyIn, f.copyOut, f.delay
+		verb, tag := f.verb, f.tag
+		if verb == "" {
+			verb = "SELECT"
+		}
 		f.mu.Unlock()
 		switch m := msg.(type) {
 		case *pgproto3.Parse:
@@ -191,7 +199,10 @@ func (f *fakeQueryServer) serve(conn net.Conn) {
 					}
 				}
 			case errCode != "":
-				backend.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: errCode, Message: `relation "missing" does not exist`})
+				if errMsg == "" {
+					errMsg = `relation "missing" does not exist`
+				}
+				backend.Send(&pgproto3.ErrorResponse{Severity: "ERROR", Code: errCode, Message: errMsg})
 				failed = true
 			default:
 				sent := 0
@@ -212,7 +223,11 @@ func (f *fakeQueryServer) serve(conn net.Conn) {
 				if next < len(rows) {
 					backend.Send(&pgproto3.PortalSuspended{})
 				} else {
-					backend.Send(&pgproto3.CommandComplete{CommandTag: []byte(fmt.Sprintf("SELECT %d", len(rows)))})
+					// As Postgres does, the tag counts only the rows this Execute sent.
+					if tag == "" {
+						tag = fmt.Sprintf("%s %d", verb, sent)
+					}
+					backend.Send(&pgproto3.CommandComplete{CommandTag: []byte(tag)})
 				}
 			}
 		case *pgproto3.CopyFail:
@@ -368,6 +383,9 @@ func TestMCPDatabaseToolIsListedWithoutConnecting(t *testing.T) {
 	if sql["type"] != "string" || sql["maxLength"] != float64(mcpDBMaxSQLBytes) || query["title"] != "Query warehouse" {
 		t.Fatalf("query tool = %+v", query)
 	}
+	if got := fmt.Sprint(query["annotations"]); got != "map[destructiveHint:true idempotentHint:false openWorldHint:false readOnlyHint:false]" {
+		t.Fatalf("annotations = %s", got)
+	}
 	if got := db.snapshot().accepts; got != 0 {
 		t.Fatalf("listing opened %d database connections", got)
 	}
@@ -382,7 +400,7 @@ func TestMCPDatabaseQueryReturnsRowsAndBillsOnce(t *testing.T) {
 	}
 	rows := structured(t, reply)
 	if fmt.Sprint(rows["columns"]) != "[id name]" || fmt.Sprint(rows["rows"]) != "[[1 ada] [2 grace]]" || rows["rowCount"] != float64(2) ||
-		rows["truncated"] != false || rows["command"] != "SELECT 2" {
+		rows["truncated"] != false || rows["command"] != "SELECT" {
 		t.Fatalf("rows = %+v", rows)
 	}
 	boundary := regexp.MustCompile(`(?s)^` + regexp.QuoteMeta(mcpDBUntrustedNote) + `\n<(untrusted-data-[0-9a-f-]{36})>\n(\{.*\})\n</(untrusted-data-[0-9a-f-]{36})>$`)
@@ -425,7 +443,9 @@ func TestMCPDatabaseRowCapClosesThePortalAndCommits(t *testing.T) {
 	reply := callQuery(t, te, "warehouse__query", map[string]any{"sql": "UPDATE t SET x = 1 RETURNING *"})
 	text, isError := toolText(t, reply)
 	rows := structured(t, reply)
-	if isError || rows["rowCount"] != float64(mcpDBMaxRows) || rows["truncated"] != true || !strings.Contains(text, mcpDBTruncatedText) {
+	// The portal is closed before its CommandComplete, so there is no count or verb, as on the managed MCP gateway.
+	if isError || len(rows["rows"].([]any)) != mcpDBMaxRows || rows["rowCount"] != nil || rows["command"] != "" || rows["truncated"] != true ||
+		!strings.Contains(text, mcpDBTruncatedText) {
 		t.Fatalf("reply = %s", reply.body)
 	}
 	if s := db.snapshot(); !s.closedPortal || s.syncs != 1 || s.sentRows > mcpDBMaxRows+mcpDBMaxBatch {
@@ -435,7 +455,7 @@ func TestMCPDatabaseRowCapClosesThePortalAndCommits(t *testing.T) {
 	exact := many[:mcpDBMaxRows]
 	db.set(func(f *fakeQueryServer) { f.rows = exact })
 	rows = structured(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "SELECT 1"}))
-	if rows["rowCount"] != float64(mcpDBMaxRows) || rows["truncated"] != false || rows["command"] != "SELECT 1000" {
+	if rows["rowCount"] != float64(mcpDBMaxRows) || rows["truncated"] != false || rows["command"] != "SELECT" {
 		t.Fatalf("exactly %d rows isn't cut: %+v", mcpDBMaxRows, rows["truncated"])
 	}
 }
@@ -449,17 +469,114 @@ func TestMCPDatabaseReplyAndCellCaps(t *testing.T) {
 	db.set(func(f *fakeQueryServer) { f.rows = wide })
 	reply := callQuery(t, te, "warehouse__query", map[string]any{"sql": "SELECT * FROM wide"})
 	rows := structured(t, reply)
-	n := int(rows["rowCount"].(float64))
-	if rows["truncated"] != true || n == 0 || n >= 300 || len(reply.body) > 3*mcpDBMaxReplyBytes {
-		t.Fatalf("rowCount %v truncated %v, reply %d bytes", rows["rowCount"], rows["truncated"], len(reply.body))
+	n := len(rows["rows"].([]any))
+	if rows["truncated"] != true || n == 0 || n >= 300 || len(reply.body) > mcpDBMaxReplyBytes {
+		t.Fatalf("%d rows, truncated %v, reply %d bytes", n, rows["truncated"], len(reply.body))
 	}
 
-	db.set(func(f *fakeQueryServer) { f.rows = [][]string{{"1", strings.Repeat("é", 5000)}, {"2", "\x00"}} })
+	// Quotes and angle brackets grow once the text block's JSON is written as a string, and still fit.
+	escaped := make([][]string, 300)
+	for i := range escaped {
+		escaped[i] = []string{fmt.Sprint(i), strings.Repeat(`"<\`, 300)}
+	}
+	db.set(func(f *fakeQueryServer) { f.rows = escaped })
+	reply = callQuery(t, te, "warehouse__query", map[string]any{"sql": "SELECT * FROM escaped"})
+	if rows = structured(t, reply); rows["truncated"] != true || len(reply.body) > mcpDBMaxReplyBytes {
+		t.Fatalf("truncated %v, reply %d bytes", rows["truncated"], len(reply.body))
+	}
+
+	// Column names count even with no rows, and those past the reply's cap are left out.
+	wideNames := make([]string, 40)
+	for i := range wideNames {
+		wideNames[i] = fmt.Sprintf("%04d", i) + strings.Repeat("n", mcpDBMaxCellBytes)
+	}
+	db.set(func(f *fakeQueryServer) { f.columns, f.rows = wideNames, nil })
+	reply = callQuery(t, te, "warehouse__query", map[string]any{"sql": "SELECT * FROM empty"})
+	rows = structured(t, reply)
+	if columns := len(rows["columns"].([]any)); rows["truncated"] != true || columns == 0 || columns >= 40 || len(reply.body) > mcpDBMaxReplyBytes {
+		t.Fatalf("%d columns, truncated %v, reply %d bytes", columns, rows["truncated"], len(reply.body))
+	}
+
+	long := strings.Repeat("c", mcpDBMaxCellBytes+10)
+	db.set(func(f *fakeQueryServer) {
+		f.columns = []string{"id", long}
+		f.rows = [][]string{{"1", strings.Repeat("é", 5000)}, {"2", "\x00"}}
+	})
 	rows = structured(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "SELECT big"}))
 	got := rows["rows"].([]any)
 	cell := got[0].([]any)[1].(string)
-	if rows["truncated"] != true || len(cell) > mcpDBMaxCellBytes || len(cell) < mcpDBMaxCellBytes-1 || got[1].([]any)[1] != nil {
+	value := strings.TrimSuffix(cell, mcpDBCellTruncatedMarker)
+	if rows["truncated"] != true || value == cell || len(value) > mcpDBMaxCellBytes || len(value) < mcpDBMaxCellBytes-1 || !utf8.ValidString(value) ||
+		got[1].([]any)[1] != nil {
 		t.Fatalf("cell of %d bytes, truncated %v, null %v", len(cell), rows["truncated"], got[1])
+	}
+	if column := rows["columns"].([]any)[1]; column != long[:mcpDBMaxCellBytes]+mcpDBCellTruncatedMarker {
+		t.Fatalf("column name = %.40q...", column)
+	}
+}
+
+func TestMCPDatabaseRowCountCoversEveryBatch(t *testing.T) {
+	te, db, _, _ := databaseTestEndpoint(t)
+	forty := make([][]string, 40)
+	for i := range forty {
+		forty[i] = []string{fmt.Sprint(i), "x"}
+	}
+	db.set(func(f *fakeQueryServer) { f.rows = forty })
+	rows := structured(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "SELECT * FROM forty"}))
+	if rows["rowCount"] != float64(40) || rows["command"] != "SELECT" || len(rows["rows"].([]any)) != 40 {
+		t.Fatalf("select over several batches: %+v", rows)
+	}
+
+	db.set(func(f *fakeQueryServer) { f.verb = "UPDATE" })
+	rows = structured(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "UPDATE t SET x = 1 RETURNING *"}))
+	if rows["rowCount"] != float64(40) || rows["command"] != "UPDATE" {
+		t.Fatalf("update returning over several batches: %+v", rows)
+	}
+
+	// Rows the reply cap drops still count, since the database sent them: 70 rows arrive in batches of 10, 20 and 40,
+	// the cap falls inside the last, and its CommandComplete still arrives.
+	wide := make([][]string, 70)
+	for i := range wide {
+		wide[i] = []string{fmt.Sprint(i), strings.Repeat("w", 1000)}
+	}
+	db.set(func(f *fakeQueryServer) { f.rows = wide })
+	rows = structured(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "UPDATE wide SET x = 1 RETURNING *"}))
+	if kept := len(rows["rows"].([]any)); rows["truncated"] != true || kept >= 70 || rows["rowCount"] != float64(70) {
+		t.Fatalf("cut update returning: %d rows kept, rowCount %v", kept, rows["rowCount"])
+	}
+
+	db.set(func(f *fakeQueryServer) { f.columns, f.rows, f.tag = nil, nil, "UPDATE 7" })
+	rows = structured(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "UPDATE t SET x = 1"}))
+	if rows["rowCount"] != float64(7) || rows["command"] != "UPDATE" {
+		t.Fatalf("update without rows: %+v", rows)
+	}
+	db.set(func(f *fakeQueryServer) { f.tag = "CREATE TABLE" })
+	rows = structured(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "CREATE TABLE t (x int)"}))
+	if rows["rowCount"] != nil || rows["command"] != "CREATE" {
+		t.Fatalf("create table: %+v", rows)
+	}
+}
+
+func TestMCPDatabaseCommandTagMatchesTheManagedGateway(t *testing.T) {
+	for _, tc := range []struct {
+		tag, command string
+		rowCount     any
+	}{
+		{"SELECT 2", "SELECT", int64(2)},
+		{"INSERT 0 5", "INSERT", int64(5)},
+		{"UPDATE 3", "UPDATE", int64(3)},
+		{"CREATE TABLE", "CREATE", nil},
+		{"", "", nil},
+		{strings.Repeat("A", 100) + " 1", strings.Repeat("A", mcpDBMaxCommandBytes), int64(1)},
+	} {
+		command, rowCount := parseCommandTag(tc.tag)
+		var got any
+		if rowCount != nil {
+			got = *rowCount
+		}
+		if command != tc.command || got != tc.rowCount {
+			t.Errorf("%q: command %q rowCount %v", tc.tag, command, got)
+		}
 	}
 }
 
@@ -483,6 +600,47 @@ func TestMCPDatabaseSQLErrorCarriesItsCode(t *testing.T) {
 	text, isError := toolText(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "SELECT * FROM missing"}))
 	if !isError || text != `The database returned an error: relation "missing" does not exist (SQLSTATE 42P01)` {
 		t.Fatalf("error = %q %v", text, isError)
+	}
+
+	db.set(func(f *fakeQueryServer) {
+		f.errMsg = "line one\nline\x07 two\u200b " + strings.Repeat("x", 2*mcpDBMaxErrorBytes)
+	})
+	text, _ = toolText(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "SELECT * FROM missing"}))
+	message := strings.TrimSuffix(strings.TrimPrefix(text, "The database returned an error: "), " (SQLSTATE 42P01)")
+	if !strings.HasPrefix(message, "line one line two x") || len(message) > mcpDBMaxErrorBytes {
+		t.Fatalf("error = %q", text)
+	}
+}
+
+func TestMCPDatabaseBadLocalPostgresSettingsFailAtOnce(t *testing.T) {
+	old := mcpDBCallTimeout
+	mcpDBCallTimeout = 5 * time.Second
+	t.Cleanup(func() { mcpDBCallTimeout = old })
+	t.Setenv("PGSERVICE", "nope")
+	t.Setenv("PGSERVICEFILE", "/nonexistent/pg_service.conf")
+	te, db, _, records := databaseTestEndpoint(t)
+
+	start := time.Now()
+	text, isError := toolText(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "SELECT 1"}))
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("the call took %s", elapsed)
+	}
+	want := "The MCP gateway can't prepare its database connections: failed to read service (failed to read service file: /nonexistent/pg_service.conf). Check the PG environment variables (such as PGSERVICE) on the machine running it."
+	if !isError || text != want {
+		t.Fatalf("reply = %q", text)
+	}
+	if db.snapshot().accepts != 0 || te.ps.nativeTunnels.Load() != 0 || te.ps.usage.brokered.Load() != 0 {
+		t.Fatal("a query that can't be prepared connected, kept a tunnel slot or was billed")
+	}
+	all := databaseRecords(t, records, 1)
+	if len(all) != 1 || all[0].Decision != decisionError || all[0].Native.Note != want {
+		t.Fatalf("records = %+v", all)
+	}
+
+	t.Setenv("PGSERVICE", "")
+	te, _, _, _ = databaseTestEndpoint(t)
+	if text, isError := toolText(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "SELECT 1"})); isError {
+		t.Fatalf("with the setting fixed: %q", text)
 	}
 }
 
