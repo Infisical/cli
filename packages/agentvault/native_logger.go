@@ -51,10 +51,11 @@ type nativeOpenRow struct {
 // One per connection, implementing PAM's session.SessionLogger. PAM's SSH handler logs from several goroutines
 // and can log after it has called Close, so every method takes the lock and a late event is still recorded.
 type nativeSessionLogger struct {
-	ps  *proxyServer
-	key string
-	svc *resolvedService
-	now func() time.Time
+	ps     *proxyServer
+	origin nativeLogOrigin
+	key    string
+	svc    *resolvedService
+	now    func() time.Time
 
 	// Billed once per connection, however many queries or commands follow, and only once one arrives: PAM logs
 	// nothing until it has logged in to the service, so a connection the service turned away costs nothing.
@@ -77,8 +78,20 @@ type nativeSessionLogger struct {
 	closed        bool
 }
 
+// Where a connection came from: the cache whose grant its rows follow, and for the MCP gateway's query tools the
+// door and the app the session signed in from, which every row of the session carries.
+type nativeLogOrigin struct {
+	cache  *sessionCache
+	via    string
+	client *sessionLogClient
+}
+
 func newNativeSessionLogger(ps *proxyServer, key string, grant *sessionLogGrant, svc *resolvedService) *nativeSessionLogger {
-	return &nativeSessionLogger{ps: ps, key: key, grant: grant, svc: svc, now: time.Now}
+	return newOriginNativeSessionLogger(ps, nativeLogOrigin{cache: ps.cache}, key, grant, svc)
+}
+
+func newOriginNativeSessionLogger(ps *proxyServer, origin nativeLogOrigin, key string, grant *sessionLogGrant, svc *resolvedService) *nativeSessionLogger {
+	return &nativeSessionLogger{ps: ps, origin: origin, key: key, grant: grant, svc: svc, now: time.Now}
 }
 
 func (l *nativeSessionLogger) bill() {
@@ -349,8 +362,10 @@ func (l *nativeSessionLogger) flushRowLocked(row *nativeOpenRow) {
 // SSH line too, and a row still open while logs are off is dropped, so nothing from that time is written once they
 // are turned back on.
 func (l *nativeSessionLogger) loggingOnLocked() bool {
-	if grant, ok := l.ps.cache.currentGrant(l.key); ok {
-		l.grant = grant
+	if l.origin.cache != nil {
+		if grant, ok := l.origin.cache.currentGrant(l.key); ok {
+			l.grant = grant
+		}
 	}
 	return l.grant != nil && l.ps.sessionLogs != nil
 }
@@ -392,6 +407,8 @@ func (l *nativeSessionLogger) writeDecisionLocked(decision string, detail *nativ
 		ServiceType: &kind,
 		Native:      detail,
 		Hook:        hook,
+		Via:         l.origin.via,
+		Client:      l.origin.client,
 		at:          at,
 	}
 	if l.svc.accessBundleName != "" {

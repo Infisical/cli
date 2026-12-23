@@ -208,7 +208,7 @@ func (rc *mcpRequestCtx) callReply(svc *resolvedService, x mcpExchange) ([]byte,
 	outcome, message := classifyExchange(x, svc)
 	// The server refused the credential, so the call's own row records it as sent; this one records the refusal.
 	if x.outcome.upstreamAuth != nil && (outcome == listReconnect || outcome == listAdminBroken) {
-		rc.recordInbound(svc, rc.log.tool, decisionBlocked)
+		rc.recordInbound(svc, rc.log.tool, decisionBlocked, "")
 	}
 	switch outcome {
 	case listSessionEnded:
