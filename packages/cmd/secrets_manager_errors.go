@@ -345,6 +345,17 @@ func errSecretNotFound(names []string, scope errorScope) *util.CLIError {
 			Command: secretsManagerPrefix + " secrets create " + firstSecretName(names) + "=<value>" + scope.secretScopeFlags()}}}
 }
 
+// Infisical leaves a secret that the caller's role can't see out of the list without an error, so a
+// read can't tell it from one that doesn't exist.
+func errSecretNotFoundOnGet(names []string, environment, path string) *util.CLIError {
+	format := "Secret %s wasn't found at %s in environment %s, or you don't have access to it: check the name, --env, --path and --tags."
+	if len(names) > 1 {
+		format = "Secrets %s weren't found at %s in environment %s, or you don't have access to them: check the names, --env, --path and --tags."
+	}
+	return &util.CLIError{Code: errCodeSecretNotFound,
+		Message: fmt.Sprintf(format, listOf(names), quoted(path, "path"), quoted(environment, "env"))}
+}
+
 func errFolderNotFound(name string, scope errorScope, cause error) *util.CLIError {
 	path := scope.SecretPath
 	if path == "" {

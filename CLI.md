@@ -114,7 +114,7 @@ With `-o json`, the same error is JSON on stderr:
 | `verification_code_invalid` | `pam verify-device` with a code that matches no waiting check (404), has expired (400), was already used (409), or belongs to another user (403) |
 | `skill_not_found` | An Agent Vault skills command names a skill the project doesn't have, or that the caller can't see |
 | `secret_exists` | `secrets create` on a key that exists. Nothing is written |
-| `secret_not_found` | `secrets update` on a key that doesn't exist. Nothing is written |
+| `secret_not_found` | `secrets update` on a key that doesn't exist. Nothing is written. Also `secrets get --plain` with a name that doesn't exist, or that the caller can't see. No value is printed |
 | `folder_not_found` | `folders get`, `update` or `delete` on a folder that doesn't exist at `--path` |
 | `folder_exists` | `folders create` (or `update --name`) with a name another folder at `--path` has. Nothing is written |
 | `nothing_to_update` | `update` called without any change flags |

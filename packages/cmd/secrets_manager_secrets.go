@@ -18,14 +18,13 @@ func namespaceSecretsCmd(secretsCmd *cobra.Command) {
 	if err != nil || get == secretsCmd {
 		panic("secrets-manager secrets get is not registered")
 	}
-	getByNames := get.Run
 	get.Args = cobra.ArbitraryArgs
 	get.Run = func(cmd *cobra.Command, args []string) {
 		if len(args) == 0 {
 			listSecrets(cmd, true)
 			return
 		}
-		getByNames(cmd, args)
+		showSecretsByNames(cmd, args, true)
 	}
 
 	secretsCmd.AddCommand(buildSecretsWriteCmd("create", util.SecretWriteCreateOnly,
