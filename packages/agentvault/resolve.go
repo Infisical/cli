@@ -101,6 +101,7 @@ func (r *infisicalResolver) resolve(sessionToken string, held *sessionLogGrant) 
 			id:                     wire.ID,
 			name:                   wire.Name,
 			kind:                   kind,
+			description:            wire.Description,
 			accessBundleID:         derefString(wire.AccessBundleID),
 			accessBundleName:       wire.AccessBundleName,
 			hostPattern:            wire.HostPattern,

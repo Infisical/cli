@@ -127,6 +127,9 @@ type AgentVaultService struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 	Type string `json:"type"`
+	// The admin's description. Sent for database services, which an MCP gateway serves as a query tool; empty otherwise
+	// and from older servers.
+	Description string `json:"description"`
 	// Empty for a service sent inline with the session, which belongs to no bundle.
 	AccessBundleName string `json:"accessBundleName"`
 	// Null for a database or SSH service, which decodes to empty and so matches no HTTP traffic.
