@@ -47,6 +47,9 @@ const (
 // How long one query call may take, from admission to reply. A variable so tests can shorten it.
 var mcpDBCallTimeout = 35 * time.Second
 
+// How long a CancelRequest may take to dial and write, the managed MCP gateway's limit.
+const mcpDBCancelTimeout = 5 * time.Second
+
 // The pipe to PAM's handler needs no address. These only satisfy pgconn, which never resolves or dials them.
 const (
 	mcpDBPipeHost = "agent-vault-mcp-gateway.invalid"
@@ -282,9 +285,15 @@ func (e *mcpEndpoint) runDatabaseQuery(ctx context.Context, rc *mcpRequestCtx, s
 	stopClient := context.AfterFunc(ctx, func() { _ = client.Close() })
 	defer stopClient()
 
-	result, err := queryPostgres(ctx, client, e.dbPipe, svc.native.database, sql)
+	var key dbCancelKey
+	result, err := queryPostgres(ctx, client, e.dbPipe, svc.native.database, sql, &key)
 	if err == nil {
 		return result, nil
+	}
+	// Closing the pipe ends PAM's handler only once it next touches it; its connection to the server stays, and the
+	// server keeps running the statement, so the server is asked to stop it as the managed MCP gateway asks.
+	if key.secret != nil && (ctx.Err() != nil || isTimeout(err)) {
+		go sendPostgresCancel(*svc.native, key, svc.name, conn.key)
 	}
 	var startup *dbStartupError
 	if !errors.As(err, &startup) {
@@ -335,6 +344,41 @@ func ctxErr(ctx context.Context) error {
 func isTimeout(err error) bool {
 	var netErr net.Error
 	return errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+}
+
+// dbCancelKey is the server's BackendKeyData for a query's connection, which PAM's handler passes through from the
+// server. It is kept only once the statement was sent, since before that there is nothing to cancel.
+type dbCancelKey struct {
+	pid    uint32
+	secret []byte
+}
+
+// sendPostgresCancel sends a CancelRequest on a connection of its own to the service's server, in plaintext as
+// Postgres expects it. Best effort: the call has already ended, and a server that refuses it only goes on running the
+// statement.
+func sendPostgresCancel(target nativeTarget, key dbCancelKey, service, sessionKey string) {
+	failed := func(err error) {
+		log.Warn().Err(err).Str("door", "mcp").Str("service", service).Str("sessionKey", sessionKey).Uint32("pid", key.pid).
+			Msg("agent-vault: couldn't ask the database to stop a query that ran past its call")
+	}
+	packet, err := (&pgproto3.CancelRequest{ProcessID: key.pid, SecretKey: key.secret}).Encode(nil)
+	if err != nil {
+		failed(err)
+		return
+	}
+	conn, err := net.DialTimeout("tcp", target.addr(), mcpDBCancelTimeout)
+	if err != nil {
+		failed(err)
+		return
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(mcpDBCancelTimeout))
+	if _, err := conn.Write(packet); err != nil {
+		failed(err)
+		return
+	}
+	log.Debug().Str("door", "mcp").Str("service", service).Str("sessionKey", sessionKey).Uint32("pid", key.pid).
+		Msg("agent-vault: asked the database to stop a query that ran past its call")
 }
 
 type dbStartupError struct{ err error }
@@ -412,8 +456,9 @@ func pipeConfig(base *pgconn.Config, pipe net.Conn, database string) *pgconn.Con
 // read in batches up to mcpDBMaxRows and mcpDBMaxReplyBytes; past either the portal is closed rather than read to the
 // end, the same as the managed gateway's cursor, so a write whose returned rows are cut still commits. The result
 // comes back only once the server answered the Sync with ReadyForQuery, which is when the statement is committed;
-// any other end returns an error and the caller can't say whether it was applied.
-func queryPostgres(ctx context.Context, pipe net.Conn, base *pgconn.Config, database, sql string) (*dbResult, error) {
+// any other end returns an error and the caller can't say whether it was applied. Once the statement is sent,
+// cancelKey holds the server's key to cancel it, when the server gave one.
+func queryPostgres(ctx context.Context, pipe net.Conn, base *pgconn.Config, database, sql string, cancelKey *dbCancelKey) (*dbResult, error) {
 	pg, err := pgconn.ConnectConfig(ctx, pipeConfig(base, pipe, database))
 	if err != nil {
 		return nil, &dbStartupError{err}
@@ -433,6 +478,10 @@ func queryPostgres(ctx context.Context, pipe net.Conn, base *pgconn.Config, data
 	f.Send(&pgproto3.Describe{ObjectType: 'P'})
 	f.Send(&pgproto3.Execute{MaxRows: uint32(batch)})
 	f.Send(&pgproto3.Flush{})
+	// Kept before the write, which can end partway with the statement already on the server.
+	if len(hijacked.SecretKey) > 0 {
+		*cancelKey = dbCancelKey{pid: hijacked.PID, secret: hijacked.SecretKey}
+	}
 	if err := f.Flush(); err != nil {
 		return nil, err
 	}

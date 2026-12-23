@@ -46,7 +46,13 @@ type fakeQueryServer struct {
 	copyFailed   bool
 	statements   []string
 	held         []net.Conn
+	cancels      []pgproto3.CancelRequest
 }
+
+// The BackendKeyData the fake server gives every connection.
+const fakeQueryPID = 4242
+
+var fakeQuerySecret = []byte{0xde, 0xad, 0xbe, 0xef}
 
 func startFakeQueryServer(t *testing.T) *fakeQueryServer {
 	t.Helper()
@@ -97,13 +103,14 @@ type fakeQueryStats struct {
 	closedPortal bool
 	copyFailed   bool
 	statements   []string
+	cancels      []pgproto3.CancelRequest
 }
 
 func (f *fakeQueryServer) snapshot() fakeQueryStats {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return fakeQueryStats{accepts: f.accepts, sentRows: f.sentRows, syncs: f.syncs, closedPortal: f.closedPortal, copyFailed: f.copyFailed,
-		statements: append([]string(nil), f.statements...)}
+		statements: append([]string(nil), f.statements...), cancels: append([]pgproto3.CancelRequest(nil), f.cancels...)}
 }
 
 func (f *fakeQueryServer) serve(conn net.Conn) {
@@ -117,6 +124,12 @@ func (f *fakeQueryServer) serve(conn net.Conn) {
 		if _, isSSL := startup.(*pgproto3.SSLRequest); isSSL {
 			_, _ = conn.Write([]byte("N"))
 			continue
+		}
+		if cancel, ok := startup.(*pgproto3.CancelRequest); ok {
+			f.mu.Lock()
+			f.cancels = append(f.cancels, pgproto3.CancelRequest{ProcessID: cancel.ProcessID, SecretKey: append([]byte(nil), cancel.SecretKey...)})
+			f.mu.Unlock()
+			return
 		}
 		if msg, ok := startup.(*pgproto3.StartupMessage); !ok || msg.Parameters["user"] != f.user {
 			return
@@ -136,6 +149,7 @@ func (f *fakeQueryServer) serve(conn net.Conn) {
 		return
 	}
 	backend.Send(&pgproto3.AuthenticationOk{})
+	backend.Send(&pgproto3.BackendKeyData{ProcessID: fakeQueryPID, SecretKey: fakeQuerySecret})
 	backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
 	_ = backend.Flush()
 
@@ -748,6 +762,58 @@ func TestMCPDatabaseDeadlineFreesTheCallWhileTheHandlerIsStuck(t *testing.T) {
 	}
 	db.mu.Unlock()
 	waitForMCP(t, "the stuck handler to give back its slot", func() bool { return te.ps.nativeTunnels.Load() == 0 })
+}
+
+func TestMCPDatabaseDeadlineCancelsTheStatementOnTheServer(t *testing.T) {
+	old := mcpDBCallTimeout
+	mcpDBCallTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { mcpDBCallTimeout = old })
+	te, db, _, _ := databaseTestEndpoint(t)
+
+	text, isError := toolText(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "SELECT 1"}))
+	if isError {
+		t.Fatalf("query failed: %s", text)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := db.snapshot().cancels; len(got) != 0 {
+		t.Fatalf("a query that finished sent cancels %+v", got)
+	}
+
+	db.set(func(f *fakeQueryServer) { f.delay = 3 * time.Second })
+	start := time.Now()
+	text, isError = toolText(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "SELECT pg_sleep(60)"}))
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("the call took %s past its deadline", elapsed)
+	}
+	if !isError || text != mcpDBTimedOutText(&resolvedService{name: "warehouse"}) {
+		t.Fatalf("timeout = %q", text)
+	}
+	waitForMCP(t, "the server to get a CancelRequest", func() bool { return len(db.snapshot().cancels) > 0 })
+	s := db.snapshot()
+	if len(s.cancels) != 1 || s.cancels[0].ProcessID != fakeQueryPID || string(s.cancels[0].SecretKey) != string(fakeQuerySecret) {
+		t.Fatalf("cancels = %+v", s.cancels)
+	}
+	// One connection per query, and the cancel's own.
+	if s.accepts != 3 {
+		t.Fatalf("accepts = %d", s.accepts)
+	}
+}
+
+func TestMCPDatabaseNoCancelBeforeTheStatementIsSent(t *testing.T) {
+	old := mcpDBCallTimeout
+	mcpDBCallTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { mcpDBCallTimeout = old })
+	te, db, _, _ := databaseTestEndpoint(t)
+	db.set(func(f *fakeQueryServer) { f.silent = true })
+
+	text, isError := toolText(t, callQuery(t, te, "warehouse__query", map[string]any{"sql": "SELECT 1"}))
+	if !isError || text != mcpDBTimedOutText(&resolvedService{name: "warehouse"}) {
+		t.Fatalf("timeout = %q", text)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := db.snapshot().accepts; got != 1 {
+		t.Fatalf("accepts = %d, a cancel went out for a statement never sent", got)
+	}
 }
 
 func TestMCPDatabaseConnectFailureIsRecorded(t *testing.T) {
