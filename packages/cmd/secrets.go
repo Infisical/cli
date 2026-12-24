@@ -485,6 +485,12 @@ func runSecretsDelete(cmd *cobra.Command, args []string) {
 }
 
 func getSecretsByNames(cmd *cobra.Command, args []string) {
+	showSecretsByNames(cmd, args, false)
+}
+
+// The table and -o show a missing name as *not found*. With --plain it would leave no trace, so
+// plainNeedsAll makes that an error. The top-level `infisical secrets get` still leaves it out.
+func showSecretsByNames(cmd *cobra.Command, args []string, plainNeedsAll bool) {
 	environmentName := util.ResolveEnvironmentName(cmd)
 
 	token, err := util.GetInfisicalToken(cmd)
@@ -567,21 +573,26 @@ func getSecretsByNames(cmd *cobra.Command, args []string) {
 	}
 
 	requestedSecrets := []models.SingleEnvironmentVariable{}
+	missing := []string{}
 
 	secretsMap := getSecretsByKeys(secrets)
 
 	for _, secretKeyFromArg := range args {
 		if value, ok := secretsMap[secretKeyFromArg]; ok {
 			requestedSecrets = append(requestedSecrets, value)
-		} else {
-			if !plainOutput {
-				requestedSecrets = append(requestedSecrets, models.SingleEnvironmentVariable{
-					Key:   secretKeyFromArg,
-					Type:  "*not found*",
-					Value: "*not found*",
-				})
-			}
+		} else if !plainOutput {
+			requestedSecrets = append(requestedSecrets, models.SingleEnvironmentVariable{
+				Key:   secretKeyFromArg,
+				Type:  "*not found*",
+				Value: "*not found*",
+			})
+		} else if plainNeedsAll {
+			missing = append(missing, secretKeyFromArg)
 		}
+	}
+
+	if len(missing) > 0 {
+		exitWithError(cmd, errSecretNotFoundOnGet(missing, environmentName, secretsPath))
 	}
 
 	if outputFormat != "" && !plainOutput {
