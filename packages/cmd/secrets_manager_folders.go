@@ -62,6 +62,7 @@ infisical secrets-manager folders create api --path /backend/services --descript
 	createCmd.Flags().String("description", "", "Description of the folder")
 	addFoldersScopeFlags(createCmd, false)
 	addFoldersCommonFlags(createCmd, "Create the folder", "The output to format the created folder in")
+	createCmd.Flags().Bool("dry-run", false, "Show the folder that would be created without creating it")
 	foldersCmd.AddCommand(createCmd)
 
 	updateCmd := &cobra.Command{
@@ -77,12 +78,16 @@ infisical secrets-manager folders update api --description "" --path /backend`,
 	updateCmd.Flags().String("description", "", `New description of the folder. Pass "" to clear it`)
 	addFoldersScopeFlags(updateCmd, false)
 	addFoldersCommonFlags(updateCmd, "Update the folder", "The output to format the updated folder in")
+	updateCmd.Flags().Bool("dry-run", false, "Show the folder as it would be updated without changing it")
 	foldersCmd.AddCommand(updateCmd)
 
 	deleteCmd := &cobra.Command{
-		Use:                   "delete <name>",
-		Short:                 "Delete a folder and everything inside it",
-		Example:               `infisical secrets-manager folders delete api --env prod --path /backend --projectId <project-id>`,
+		Use:   "delete <name>",
+		Short: "Delete a folder and everything inside it",
+		Example: `infisical secrets-manager folders delete api --env prod --path /backend --projectId <project-id>
+
+# Check what would be deleted, without deleting anything or asking
+infisical secrets-manager folders delete api --env prod --path /backend --projectId <project-id> --dry-run`,
 		DisableFlagsInUseLine: true,
 		Args:                  cobra.ExactArgs(1),
 		Run:                   runFoldersManagerDelete,
@@ -90,6 +95,7 @@ infisical secrets-manager folders update api --description "" --path /backend`,
 	addConfirmFlags(deleteCmd)
 	addFoldersScopeFlags(deleteCmd, true)
 	addFoldersCommonFlags(deleteCmd, "Delete the folder", "The output to format the deleted folder in")
+	deleteCmd.Flags().Bool("dry-run", false, "Show the folder that would be deleted without deleting it or asking")
 	foldersCmd.AddCommand(deleteCmd)
 
 	return foldersCmd
@@ -282,13 +288,26 @@ func runFoldersManagerCreate(cmd *cobra.Command, args []string) {
 		description, _ := cmd.Flags().GetString("description")
 		request.Description = &description
 	}
+
+	dryRun, _ := cmd.Flags().GetBool("dry-run")
+	if dryRun {
+		folder := api.Folder{Name: name}
+		if request.Description != nil {
+			folder.Description = *request.Description
+		}
+		target.printFolder(cmd, folder, fmt.Sprintf("Would create folder %s %s", util.SanitizeDisplay(path.Join(target.path, name)), target.where()))
+		printDryRunNotice("created")
+		Telemetry.CaptureEvent("cli-command:folders create", posthog.NewProperties().Set("version", util.CLI_VERSION).Set("dryRun", true))
+		return
+	}
+
 	folder, err := api.CallCreateFolder(target.client, request)
 	if err != nil {
 		exitWithError(cmd, classifyAPIError(err, target.scope, nil), "Unable to create the folder")
 	}
 
 	target.printFolder(cmd, folder, fmt.Sprintf("Created folder %s %s", util.SanitizeDisplay(path.Join(target.path, folder.Name)), target.where()))
-	Telemetry.CaptureEvent("cli-command:folders create", posthog.NewProperties().Set("version", util.CLI_VERSION))
+	Telemetry.CaptureEvent("cli-command:folders create", posthog.NewProperties().Set("version", util.CLI_VERSION).Set("dryRun", false))
 }
 
 // folderUpdate reads the change flags. An explicitly empty --name is an error, while an empty
@@ -329,6 +348,18 @@ func runFoldersManagerUpdate(cmd *cobra.Command, args []string) {
 		request.Name = *newName
 	}
 
+	if dryRun, _ := cmd.Flags().GetBool("dry-run"); dryRun {
+		folder := existing
+		folder.Name = request.Name
+		if description != nil {
+			folder.Description = *description
+		}
+		target.printFolder(cmd, folder, fmt.Sprintf("Would update folder %s %s", util.SanitizeDisplay(path.Join(target.path, existing.Name)), target.where()))
+		printDryRunNotice("changed")
+		Telemetry.CaptureEvent("cli-command:folders update", posthog.NewProperties().Set("renamed", newName != nil && *newName != existing.Name).Set("version", util.CLI_VERSION).Set("dryRun", true))
+		return
+	}
+
 	folder, err := api.CallUpdateFolder(target.client, existing.ID, request)
 	if err != nil {
 		exitWithError(cmd, classifyAPIError(err, target.scope, func(cause error) *util.CLIError {
@@ -337,7 +368,7 @@ func runFoldersManagerUpdate(cmd *cobra.Command, args []string) {
 	}
 
 	target.printFolder(cmd, folder, fmt.Sprintf("Updated folder %s %s", util.SanitizeDisplay(path.Join(target.path, folder.Name)), target.where()))
-	Telemetry.CaptureEvent("cli-command:folders update", posthog.NewProperties().Set("renamed", newName != nil && *newName != existing.Name).Set("version", util.CLI_VERSION))
+	Telemetry.CaptureEvent("cli-command:folders update", posthog.NewProperties().Set("renamed", newName != nil && *newName != existing.Name).Set("version", util.CLI_VERSION).Set("dryRun", false))
 }
 
 func runFoldersManagerDelete(cmd *cobra.Command, args []string) {
@@ -347,6 +378,16 @@ func runFoldersManagerDelete(cmd *cobra.Command, args []string) {
 
 	folderPath := path.Join(target.path, existing.Name)
 	description := fmt.Sprintf("folder %s %s, with every secret, dynamic secret and folder inside it", util.SuggestedValue(folderPath, "path"), target.where())
+	if dryRun, _ := cmd.Flags().GetBool("dry-run"); dryRun {
+		if target.outputFormat != "" {
+			printFormattedOutput(target.outputFormat, target.output(existing))
+		} else {
+			printSuccessNotice(cmd, fmt.Sprintf("Would delete %s.", description))
+		}
+		printDryRunNotice("deleted")
+		Telemetry.CaptureEvent("cli-command:folders delete", posthog.NewProperties().Set("version", util.CLI_VERSION).Set("dryRun", true))
+		return
+	}
 	if err := confirmDestructive(cmd, args, destructiveAction{
 		Target:      "folder " + quoted(name, "name"),
 		Expected:    name,
@@ -373,5 +414,5 @@ func runFoldersManagerDelete(cmd *cobra.Command, args []string) {
 	} else {
 		printSuccessNotice(cmd, fmt.Sprintf("Deleted folder %s %s.", util.SanitizeDisplay(folderPath), target.where()))
 	}
-	Telemetry.CaptureEvent("cli-command:folders delete", posthog.NewProperties().Set("version", util.CLI_VERSION))
+	Telemetry.CaptureEvent("cli-command:folders delete", posthog.NewProperties().Set("version", util.CLI_VERSION).Set("dryRun", false))
 }

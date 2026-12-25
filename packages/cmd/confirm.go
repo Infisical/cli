@@ -230,6 +230,10 @@ func requireConfirmation(cmd *cobra.Command, describe func(cmd *cobra.Command, a
 	addConfirmFlags(cmd)
 	run := cmd.Run
 	cmd.Run = func(cmd *cobra.Command, args []string) {
+		if dryRun, _ := cmd.Flags().GetBool("dry-run"); dryRun {
+			run(cmd, args)
+			return
+		}
 		if action, ok := describe(cmd, args); ok {
 			if err := confirmDestructive(cmd, args, action); err != nil {
 				exitWithError(cmd, err)

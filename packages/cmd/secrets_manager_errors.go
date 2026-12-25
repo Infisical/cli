@@ -345,6 +345,19 @@ func errSecretNotFound(names []string, scope errorScope) *util.CLIError {
 			Command: secretsManagerPrefix + " secrets create " + firstSecretName(names) + "=<value>" + scope.secretScopeFlags()}}}
 }
 
+func errSecretNotFoundToDelete(names []string, scope errorScope) *util.CLIError {
+	message := fmt.Sprintf("Secret %s doesn't exist, so the delete would fail.", listOf(names))
+	if len(names) > 1 {
+		message = fmt.Sprintf("Secrets %s don't exist, so the delete would fail.", listOf(names))
+	}
+	// secrets get has no --type: it lists shared and personal secrets together.
+	listScope := scope
+	listScope.SecretType = ""
+	return &util.CLIError{Code: errCodeSecretNotFound, Message: message + " Nothing was deleted.",
+		Next: []util.NextStep{{Purpose: "To see the secrets there",
+			Command: secretsManagerPrefix + " secrets get" + listScope.secretScopeFlags()}}}
+}
+
 func errFolderNotFound(name string, scope errorScope, cause error) *util.CLIError {
 	path := scope.SecretPath
 	if path == "" {

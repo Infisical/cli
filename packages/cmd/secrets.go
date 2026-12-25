@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -252,6 +253,11 @@ func runSecretsWrite(cmd *cobra.Command, args []string, mode util.SecretWriteMod
 		util.HandleError(err, "Unable to parse flag")
 	}
 
+	dryRun, err := cmd.Flags().GetBool("dry-run")
+	if err != nil {
+		util.HandleError(err, "Unable to parse flag")
+	}
+
 	processedArgs := []string{}
 	for i, arg := range args {
 		splitKeyValue := strings.SplitN(arg, "=", 2)
@@ -320,7 +326,7 @@ func runSecretsWrite(cmd *cobra.Command, args []string, mode util.SecretWriteMod
 			util.PrintErrorMessageAndExit("When using service tokens or machine identities, you must set the --projectId flag")
 		}
 
-		secretOperations, err = util.WriteRawSecrets(mode, writeArgs, secretType, environmentName, secretsPath, projectId, token, tags)
+		secretOperations, err = util.WriteRawSecrets(mode, writeArgs, secretType, environmentName, secretsPath, projectId, token, tags, dryRun)
 
 		if err != nil {
 			exitWithError(cmd, secretWriteError(err, mode, errorScope{ProjectID: projectId, Environment: environmentName, SecretPath: secretsPath, SecretType: secretType}), "Unable to set secrets")
@@ -347,7 +353,7 @@ func runSecretsWrite(cmd *cobra.Command, args []string, mode util.SecretWriteMod
 		secretOperations, err = util.WriteRawSecrets(mode, writeArgs, secretType, environmentName, secretsPath, projectId, &models.TokenDetails{
 			Type:  "",
 			Token: loggedInUserDetails.UserCredentials.JTWToken,
-		}, tags)
+		}, tags, dryRun)
 
 		if err != nil {
 			exitWithError(cmd, secretWriteError(err, mode, errorScope{ProjectID: projectId, Environment: environmentName, SecretPath: secretsPath, SecretType: secretType}), "Unable to set secrets")
@@ -388,7 +394,16 @@ func runSecretsWrite(cmd *cobra.Command, args []string, mode util.SecretWriteMod
 	} else {
 		visualize.Table(headers, rows)
 	}
-	Telemetry.CaptureEvent(secretWriteEvents[mode], posthog.NewProperties().Set("version", util.CLI_VERSION))
+	if dryRun {
+		printDryRunNotice("written")
+	}
+	Telemetry.CaptureEvent(secretWriteEvents[mode], posthog.NewProperties().Set("version", util.CLI_VERSION).Set("dryRun", dryRun))
+}
+
+// printDryRunNotice goes to stderr even with --silent or -o json: it isn't a tip, and without it a
+// preview reads exactly like the change it describes.
+func printDryRunNotice(effect string) {
+	util.PrintfStderr("Dry run: nothing was %s. Run the same command without --dry-run to apply it.\n", effect)
 }
 
 func runSecretsDelete(cmd *cobra.Command, args []string) {
@@ -416,6 +431,11 @@ func runSecretsDelete(cmd *cobra.Command, args []string) {
 		util.HandleError(err, "Unable to parse flag")
 	}
 
+	dryRun, err := cmd.Flags().GetBool("dry-run")
+	if err != nil {
+		util.HandleError(err, "Unable to parse flag")
+	}
+
 	httpClient, err := util.GetRestyClientWithCustomHeaders()
 	if err != nil {
 		util.HandleError(err, "Unable to get resty client with custom headers")
@@ -431,7 +451,8 @@ func runSecretsDelete(cmd *cobra.Command, args []string) {
 		projectId = workspaceFile.WorkspaceId
 	}
 
-	if token != nil && (token.Type == util.SERVICE_TOKEN_IDENTIFIER || token.Type == util.UNIVERSAL_AUTH_TOKEN_IDENTIFIER) {
+	usesToken := token != nil && (token.Type == util.SERVICE_TOKEN_IDENTIFIER || token.Type == util.UNIVERSAL_AUTH_TOKEN_IDENTIFIER)
+	if usesToken {
 		httpClient.SetAuthToken(token.Token)
 	} else {
 		util.RequireLogin()
@@ -448,18 +469,36 @@ func runSecretsDelete(cmd *cobra.Command, args []string) {
 		httpClient.SetAuthToken(loggedInUserDetails.UserCredentials.JTWToken)
 	}
 
-	for _, secretName := range args {
-		request := api.DeleteSecretV3Request{
-			WorkspaceId: projectId,
-			Environment: environmentName,
-			SecretName:  secretName,
-			Type:        secretType,
-			SecretPath:  secretsPath,
+	if dryRun {
+		params := models.GetAllSecretsParameters{Environment: environmentName, SecretsPath: secretsPath, WorkspaceId: projectId,
+			IncludePersonalOverrides: secretType == util.SECRET_TYPE_PERSONAL}
+		if usesToken && token.Type == util.SERVICE_TOKEN_IDENTIFIER {
+			params.InfisicalToken = token.Token
+		} else if usesToken {
+			params.UniversalAuthAccessToken = token.Token
 		}
-
-		err = api.CallDeleteSecretsRawV3(httpClient, request)
+		missing, err := secretsMissingFromDelete(params, secretType, args)
+		scope := errorScope{ProjectID: projectId, Environment: environmentName, SecretPath: secretsPath, SecretType: secretType}
 		if err != nil {
-			util.HandleError(err, "Unable to complete your delete request")
+			exitWithError(cmd, classifyAPIError(err, scope, nil), "Unable to complete your delete request")
+		}
+		if len(missing) > 0 {
+			exitWithError(cmd, errSecretNotFoundToDelete(missing, scope))
+		}
+	} else {
+		for _, secretName := range args {
+			request := api.DeleteSecretV3Request{
+				WorkspaceId: projectId,
+				Environment: environmentName,
+				SecretName:  secretName,
+				Type:        secretType,
+				SecretPath:  secretsPath,
+			}
+
+			err = api.CallDeleteSecretsRawV3(httpClient, request)
+			if err != nil {
+				util.HandleError(err, "Unable to complete your delete request")
+			}
 		}
 	}
 
@@ -477,11 +516,40 @@ func runSecretsDelete(cmd *cobra.Command, args []string) {
 			util.HandleError(err, "Unable to format output")
 		}
 		util.PrintStdout(output)
+	} else if dryRun {
+		util.PrintfStderr("Secret(s) %s would be deleted from your project.\n", listOf(args))
 	} else {
 		util.PrintfStderr("secret name(s) [%v] have been deleted from your project \n", strings.Join(args, ", "))
 	}
+	if dryRun {
+		printDryRunNotice("deleted")
+	}
 
-	Telemetry.CaptureEvent("cli-command:secrets delete", posthog.NewProperties().Set("secretCount", len(args)).Set("version", util.CLI_VERSION))
+	Telemetry.CaptureEvent("cli-command:secrets delete", posthog.NewProperties().Set("secretCount", len(args)).Set("version", util.CLI_VERSION).Set("dryRun", dryRun))
+}
+
+// secretsMissingFromDelete returns the names a delete would fail on. It asks for names only, so a
+// role that can't read secret values can still preview a delete it's allowed to run.
+func secretsMissingFromDelete(params models.GetAllSecretsParameters, secretType string, names []string) ([]string, error) {
+	hideValues := false
+	params.ViewSecretValue = &hideValues
+	secrets, err := util.GetAllEnvironmentVariables(params, "")
+	if err != nil {
+		return nil, err
+	}
+	existing := make(map[string]bool, len(secrets))
+	for _, secret := range secrets {
+		if (secret.Type == util.SECRET_TYPE_PERSONAL) == (secretType == util.SECRET_TYPE_PERSONAL) {
+			existing[secret.Key] = true
+		}
+	}
+	var missing []string
+	for _, name := range names {
+		if !existing[name] && !slices.Contains(missing, name) {
+			missing = append(missing, name)
+		}
+	}
+	return missing, nil
 }
 
 func getSecretsByNames(cmd *cobra.Command, args []string) {
@@ -891,7 +959,10 @@ infisical secrets-manager secrets export --env prod --output-file .env`,
 		Short: "Delete secrets by name",
 		Example: `# --type defaults to personal, so shared secrets need --type shared
 infisical secrets-manager secrets delete API_KEY --type shared --env dev --projectId <project-id>
-infisical secrets-manager secrets delete API_KEY DB_URL --type shared --env prod --path /backend --projectId <project-id> --yes`,
+infisical secrets-manager secrets delete API_KEY DB_URL --type shared --env prod --path /backend --projectId <project-id> --yes
+
+# Check what would be deleted, without deleting anything or asking
+infisical secrets-manager secrets delete API_KEY --type shared --env prod --projectId <project-id> --dry-run`,
 		Use:                   "delete <name>...",
 		DisableFlagsInUseLine: true,
 		Args:                  cobra.MinimumNArgs(1),
@@ -925,12 +996,14 @@ infisical secrets-manager secrets delete API_KEY DB_URL --type shared --env prod
 	secretsSetCmd.Flags().String("file", "", "Load secrets from the specified file. File format: .env or YAML (comments: # or //). This option is mutually exclusive with command-line secrets arguments.")
 	secretsSetCmd.Flags().StringArray("tag", []string{}, "Tags to associate with the secret. Can be specified multiple times (e.g. --tag backend --tag production). When updating an existing secret, the provided tags will replace any existing tags")
 	secretsSetCmd.Flags().Bool("show-values", false, "reveal secret values in the output table instead of masking them")
+	secretsSetCmd.Flags().Bool("dry-run", false, "Show what would be written without writing anything")
 	util.AddOutputFlagsToCmd(secretsSetCmd, "The output to format the secrets in.")
 
 	secretsDeleteCmd.Flags().String("type", "personal", "the type of secret to delete: personal or shared  (default: personal)")
 	secretsDeleteCmd.Flags().String("token", "", "Fetch secrets using service token or machine identity access token")
 	secretsDeleteCmd.Flags().String("projectId", "", projectIDFallsBack)
 	secretsDeleteCmd.Flags().String("path", "/", "get secrets within a folder path")
+	secretsDeleteCmd.Flags().Bool("dry-run", false, "Show what would be deleted without deleting anything")
 	util.AddOutputFlagsToCmd(secretsDeleteCmd, "The output to format the secrets in.")
 	secretsCmd.AddCommand(secretsDeleteCmd)
 

@@ -34,11 +34,15 @@ func namespaceSecretsCmd(secretsCmd *cobra.Command) {
 infisical secrets-manager secrets create DB_URL=postgres://localhost/app SSH_KEY=@./id_rsa --env staging --path /backend
 
 # From a .env or YAML file
-infisical secrets-manager secrets create --file .env --env dev`))
+infisical secrets-manager secrets create --file .env --env dev
+
+# Check what would be created, without writing anything
+infisical secrets-manager secrets create --file .env --env dev --dry-run`))
 	secretsCmd.AddCommand(buildSecretsWriteCmd("update", util.SecretWriteUpdateOnly,
 		"Change the values of existing secrets, failing without writing anything if one doesn't exist",
 		`infisical secrets-manager secrets update API_KEY=new-value --env dev
-infisical secrets-manager secrets update DB_URL=postgres://db/app --tag backend --env prod`))
+infisical secrets-manager secrets update DB_URL=postgres://db/app --tag backend --env prod
+infisical secrets-manager secrets update DB_URL=postgres://db/app --env prod --dry-run`))
 	secretsCmd.AddCommand(buildExportCmd())
 
 	agentProxy, _, err := secretsCmd.Find([]string{"agent-proxy"})
@@ -66,6 +70,7 @@ func buildSecretsWriteCmd(action string, mode util.SecretWriteMode, short, examp
 	cmd.Flags().String("file", "", "Read the secrets from a .env or YAML file (comments: # or //) instead of arguments")
 	cmd.Flags().StringArray("tag", []string{}, "Tag the secrets (repeatable: --tag backend --tag production). On update, replaces the existing tags")
 	cmd.Flags().Bool("show-values", false, "Show secret values in the output table instead of masking them")
+	cmd.Flags().Bool("dry-run", false, "Show what would be written without writing anything")
 	util.AddOutputFlagsToCmd(cmd, "The output to format the written secrets in.")
 	return cmd
 }
