@@ -28,6 +28,7 @@ import (
 	"github.com/Infisical/infisical-merge/packages/pam"
 	"github.com/Infisical/infisical-merge/packages/pam/handlers/mongodb"
 	"github.com/Infisical/infisical-merge/packages/pam/session"
+	"github.com/Infisical/infisical-merge/packages/pam/webaccess/worker"
 	"github.com/Infisical/infisical-merge/packages/systemd"
 	"github.com/Infisical/infisical-merge/packages/util"
 	"github.com/go-resty/resty/v2"
@@ -45,6 +46,7 @@ const (
 	ForwardModeTCP             ForwardMode = "TCP"
 	ForwardModePAM             ForwardMode = "PAM"
 	ForwardModePAMRDPBrowser   ForwardMode = "PAM_RDP_BROWSER"
+	ForwardModePAMWebAccess    ForwardMode = "PAM_WEB_ACCESS"
 	ForwardModePAMCancellation ForwardMode = "PAM_CANCELLATION"
 	ForwardModePAMCapabilities ForwardMode = "PAM_CAPABILITIES"
 	ForwardModePing            ForwardMode = "PING"
@@ -159,6 +161,9 @@ type Gateway struct {
 	// PAM session uploader
 	pamSessionUploader *session.SessionUploader
 
+	// Runs browser sessions to PAM resources in a sandboxed process
+	pamWebAccessWorker *worker.Supervisor
+
 	// mTLS server components
 	tlsConfig atomic.Pointer[tls.Config]
 
@@ -237,6 +242,7 @@ func NewGateway(config *GatewayConfig) (*Gateway, error) {
 		cancel:                cancel,
 		pamCredentialsManager: pamCredentialsManager,
 		pamSessionUploader:    session.NewSessionUploader(httpClient, pamCredentialsManager),
+		pamWebAccessWorker:    worker.NewSupervisor(worker.Options{}),
 		pamSessions:           make(map[string][]*pamSessionEntry),
 		mongoProxies:          make(map[string]*mongoProxyEntry),
 		pkcs11Module:          pkcs11Module,
@@ -554,6 +560,10 @@ func (g *Gateway) sendHeartbeat(ctx context.Context, errCh chan error) error {
 	capabilities[CapabilityOutputMasking] = true
 	capabilities[CapabilityColumnMasking] = true
 	capabilities[CapabilityMaxRowsReturned] = true
+	// Only while the sandboxed worker starts and passes its checks; otherwise the platform runs them itself
+	if g.pamWebAccessWorker != nil && g.pamWebAccessWorker.Available() {
+		capabilities[CapabilityPamWebAccess] = true
+	}
 	capabilities[CapabilityCertificateScan] = true
 	capabilities[CapabilityWindowsCertificateScan] = true
 	capabilities[CapabilityAdcsKerberos] = true
@@ -773,6 +783,10 @@ func (g *Gateway) Stop() {
 		delete(g.mongoProxies, id)
 	}
 	g.mongoProxiesMu.Unlock()
+
+	if g.pamWebAccessWorker != nil {
+		g.pamWebAccessWorker.Close()
+	}
 
 	// Shutdown PAM session uploader and credentials manager
 	if g.pamSessionUploader != nil {
@@ -1349,7 +1363,7 @@ func (g *Gateway) handleGatewayConnection(conn net.Conn, onHandshakeSettled func
 			log.Info().Msg("TCP proxy handler completed")
 		}
 		return
-	} else if forwardConfig.Mode == ForwardModePAM || forwardConfig.Mode == ForwardModePAMRDPBrowser {
+	} else if forwardConfig.Mode == ForwardModePAM || forwardConfig.Mode == ForwardModePAMRDPBrowser || forwardConfig.Mode == ForwardModePAMWebAccess {
 		// RDP only: prior bridge must fully tear down before the new one starts,
 		// else overlapping drains write non-monotonic elapsedMs to the recording.
 		if forwardConfig.PAMConfig.ResourceType == session.ResourceTypeWindows {
@@ -1362,8 +1376,14 @@ func (g *Gateway) handleGatewayConnection(conn net.Conn, onHandshakeSettled func
 			g.DeregisterPAMSession(forwardConfig.PAMConfig.SessionId, tlsConn)
 		}()
 		forwardConfig.PAMConfig.OnActivity = touchSession
-		browserRDP := forwardConfig.Mode == ForwardModePAMRDPBrowser
-		if err := pam.HandlePAMProxy(sessionCtx, tlsConn, &forwardConfig.PAMConfig, g.httpClient, browserRDP); err != nil {
+		mode := pam.ProxyModeStandard
+		switch forwardConfig.Mode {
+		case ForwardModePAMRDPBrowser:
+			mode = pam.ProxyModeRDPBrowser
+		case ForwardModePAMWebAccess:
+			mode = pam.ProxyModeWebAccess
+		}
+		if err := pam.HandlePAMProxy(sessionCtx, tlsConn, &forwardConfig.PAMConfig, g.httpClient, mode); err != nil {
 			if err.Error() == "unexpected EOF" {
 				log.Debug().Err(err).Msg("PAM proxy handler ended with unexpected connection termination")
 			} else {
@@ -1494,6 +1514,10 @@ func (g *Gateway) parseForwardConfigFromALPN(tlsConn *tls.Conn, reader *bufio.Re
 		config.Mode = ForwardModePAMRDPBrowser
 		return config, nil
 
+	case "infisical-pam-web-access":
+		config.Mode = ForwardModePAMWebAccess
+		return config, nil
+
 	case "infisical-pam-session-cancellation":
 		config.Mode = ForwardModePAMCancellation
 		return config, nil
@@ -1622,6 +1646,7 @@ func (g *Gateway) parseDetailsFromCertificate(tlsConn *tls.Conn, config *Forward
 				CredentialsManager: g.pamCredentialsManager,
 				SessionUploader:    g.pamSessionUploader,
 				GetMongoProxy:      g.GetOrCreateMongoProxy,
+				WebAccessWorker:    g.pamWebAccessWorker,
 			}
 		}
 	}
@@ -1708,6 +1733,7 @@ func nextProtosForGateway(pkcs11Loaded bool) []string {
 		"infisical-ping",
 		"infisical-pam-proxy",
 		"infisical-pam-rdp-browser",
+		"infisical-pam-web-access",
 		"infisical-pam-session-cancellation",
 		"infisical-pam-capabilities",
 		"infisical-adcs",

@@ -83,7 +83,7 @@ func (p *RedisProxy) HandleConnection(ctx context.Context, clientConn net.Conn) 
 			return err
 		}
 
-		respValue, _, err := selfToClientRedisConn.Reader().ReadValue()
+		respValue, err := selfToClientRedisConn.ReadValue()
 		if err != nil {
 			return err
 		}

@@ -608,7 +608,7 @@ func (p *MssqlProxy) proxyToClient(server, client net.Conn, errCh chan error) {
 		}
 	}()
 
-	var responseBuf []byte
+	var outcome responseOutcome
 
 	for {
 		pkt, err := ReadPacket(server)
@@ -617,9 +617,8 @@ func (p *MssqlProxy) proxyToClient(server, client net.Conn, errCh chan error) {
 			return
 		}
 
-		// Accumulate response packets for TabularResult responses
 		if pkt.Type == PacketTypeTabularResult {
-			responseBuf = append(responseBuf, pkt.Payload...)
+			outcome.add(pkt.Payload)
 
 			if pkt.IsEOM() {
 				p.mu.Lock()
@@ -628,7 +627,7 @@ func (p *MssqlProxy) proxyToClient(server, client net.Conn, errCh chan error) {
 				p.mu.Unlock()
 
 				if pending != nil {
-					hasError, errorMsg, rowsAffected := ParseResponseOutcome(responseBuf)
+					hasError, errorMsg, rowsAffected := outcome.result()
 
 					var output string
 					if hasError {
@@ -649,7 +648,7 @@ func (p *MssqlProxy) proxyToClient(server, client net.Conn, errCh chan error) {
 						Output:    output,
 					})
 				}
-				responseBuf = nil
+				outcome = responseOutcome{}
 			}
 		}
 

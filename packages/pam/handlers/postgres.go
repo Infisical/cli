@@ -46,6 +46,7 @@ type PostgresProxy struct {
 	pendingRequests    map[string]*PendingRequest
 	preparedStatements map[string]string
 	activePortal       string
+	executes           uint64
 
 	describes     []describeEntry
 	copyIn        bool
@@ -77,6 +78,11 @@ type PendingRequest struct {
 	PreparedSQL    string
 	BoundParams    []string
 	PortalName     string
+	// An Execute of the portal awaits its reply, the order it was sent in, and whether the client closed the portal
+	// meanwhile
+	executing      bool
+	executeOrder   uint64
+	closeRequested bool
 }
 
 func NewPostgresProxy(config PostgresProxyConfig) *PostgresProxy {
@@ -580,6 +586,10 @@ func (p *PostgresProxy) handleSASLAuthenticationAsProxy(clientBackend *pgproto3.
 
 	case *pgproto3.ErrorResponse:
 		log.Error().Str("sessionID", p.config.SessionID).Str("error", finalMsg.Message).Msg("← SERVER: SCRAM authentication failed")
+		clientBackend.Send(finalMsg)
+		if err := clientBackend.Flush(); err != nil {
+			return fmt.Errorf("failed to send error to client: %w", err)
+		}
 		return fmt.Errorf("SCRAM authentication failed: %s", finalMsg.Message)
 
 	default:
@@ -863,7 +873,18 @@ func (p *PostgresProxy) trackClientMessage(msg pgproto3.FrontendMessage) {
 
 		p.mutex.Lock()
 		p.activePortal = m.Portal
+		if req, exists := p.pendingRequests[fmt.Sprintf("portal-%s", m.Portal)]; exists {
+			p.executes++
+			req.executing, req.executeOrder = true, p.executes
+		}
 		p.mutex.Unlock()
+
+	case *pgproto3.Close:
+		// A client reading a portal in batches, like the Data Explorer, can close it before the statement completes,
+		// and no CommandComplete would then record the statement
+		if m.ObjectType == 'P' {
+			p.closePortal(m.Name)
+		}
 
 	case *pgproto3.Terminate:
 		log.Debug().Str("sessionID", p.config.SessionID).Msg("← CLIENT Terminate")
@@ -911,6 +932,9 @@ func (p *PostgresProxy) trackServerMessage(msg pgproto3.BackendMessage) {
 	case *pgproto3.NoticeResponse:
 		// Just a notice, don't record
 		log.Debug().Str("sessionID", p.config.SessionID).Str("notice", m.Message).Msg("→ SERVER NoticeResponse")
+
+	case *pgproto3.PortalSuspended:
+		p.portalSuspended()
 
 	default:
 		log.Debug().Str("sessionID", p.config.SessionID).Str("msgType", fmt.Sprintf("%T", msg)).Msg("→ SERVER")
@@ -1007,6 +1031,62 @@ func (p *PostgresProxy) matchAndRecordResponseWithData(preferredType string, res
 			log.Error().Err(err).Str("sessionID", p.config.SessionID).Msg("Failed to write request-response pair to file")
 		}
 		delete(p.pendingRequests, matchedKey)
+	}
+}
+
+// closePortal records a statement whose portal the client closed before it completed. A Close sent along with the
+// portal's Execute, as sqlx sends one, waits for the Execute's reply, which says how the statement ended unless the
+// portal was suspended.
+func (p *PostgresProxy) closePortal(portal string) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	key := fmt.Sprintf("portal-%s", portal)
+	req, exists := p.pendingRequests[key]
+	if !exists {
+		return
+	}
+	if req.executing {
+		req.closeRequested = true
+		return
+	}
+	p.recordClosedPortal(key, req)
+}
+
+// A PortalSuspended answers the oldest Execute still awaiting its reply.
+func (p *PostgresProxy) portalSuspended() {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+
+	var key string
+	var suspended *PendingRequest
+	for k, req := range p.pendingRequests {
+		if req.executing && (suspended == nil || req.executeOrder < suspended.executeOrder) {
+			key, suspended = k, req
+		}
+	}
+	if suspended == nil {
+		return
+	}
+	suspended.executing = false
+	if suspended.closeRequested {
+		p.recordClosedPortal(key, suspended)
+	}
+}
+
+// recordClosedPortal must be called with the mutex held.
+func (p *PostgresProxy) recordClosedPortal(key string, req *PendingRequest) {
+	delete(p.pendingRequests, key)
+	if p.activePortal == req.PortalName {
+		p.activePortal = ""
+	}
+	pair := session.RequestResponsePair{
+		Timestamp: req.Timestamp,
+		Input:     req.Request,
+		Output:    "Closed before all rows were read",
+	}
+	if err := p.writePairToFile(pair); err != nil {
+		log.Error().Err(err).Str("sessionID", p.config.SessionID).Msg("Failed to write request-response pair to file")
 	}
 }
 

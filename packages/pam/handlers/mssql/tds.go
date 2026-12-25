@@ -500,17 +500,65 @@ func ContainsToken(payload []byte, token byte) bool {
 	return false
 }
 
-// ParseResponseOutcome analyzes a TDS response payload and returns the outcome.
-// Returns (hasError, errorMessage, rowsAffected).
-// The TDS token stream contains ERROR tokens (0xAA) for failures and DONE tokens (0xFD) for completion.
-func ParseResponseOutcome(payload []byte) (hasError bool, errorMsg string, rowsAffected int64) {
-	if len(payload) < 2 {
+// responseOutcome is how a TDS response ended, read a packet at a time: whether it failed, its last error's message, and
+// the row count of its last DONE token that has one. It finds the tokens by scanning for them, and holds only the start
+// of a token a packet cut off, so a large result passes through without being kept.
+type responseOutcome struct {
+	hasError     bool
+	errorMsg     string
+	rowsAffected int64
+
+	// The start of a token the packets so far cut off, and how long it has to get before it can be read
+	pending []byte
+	need    int
+	// The rest of an INFO token that ran past the packets so far
+	skip int
+	seen int
+}
+
+func (o *responseOutcome) add(payload []byte) {
+	o.seen += len(payload)
+	if o.skip > 0 {
+		n := min(o.skip, len(payload))
+		o.skip -= n
+		payload = payload[n:]
+	}
+	data := payload
+	if len(o.pending) > 0 {
+		o.pending = append(o.pending, payload...)
+		if len(o.pending) < o.need {
+			return
+		}
+		data = o.pending
+	}
+	consumed, need := o.scan(data, false)
+	o.pending = append([]byte(nil), data[consumed:]...)
+	o.need = need
+}
+
+// result is the outcome once the response has ended.
+func (o *responseOutcome) result() (hasError bool, errorMsg string, rowsAffected int64) {
+	if o.seen < 2 {
 		return false, "", 0
 	}
+	if len(o.pending) > 0 {
+		o.scan(o.pending, true)
+		o.pending = nil
+	}
+	return o.hasError, o.errorMsg, o.rowsAffected
+}
 
+// scan reads the tokens in data and returns how much of it they took. Until the response has ended, it stops at a
+// token that runs past data, and returns how many bytes from that token's start it needs to read it.
+func (o *responseOutcome) scan(data []byte, ended bool) (consumed int, need int) {
+	conclude := func(hasError bool, errorMsg string, rowsAffected int64) (int, int) {
+		o.hasError, o.errorMsg, o.rowsAffected = hasError, errorMsg, rowsAffected
+		return len(data), 0
+	}
 	i := 0
-	for i < len(payload) {
-		token := payload[i]
+	for i < len(data) {
+		start := i
+		token := data[i]
 		i++
 
 		switch token {
@@ -524,25 +572,28 @@ func ParseResponseOutcome(payload []byte) (hasError bool, errorMsg string, rowsA
 			// 2 bytes message length (in characters)
 			// variable message (UTF-16LE)
 			// ... more fields follow
-			if i+8 > len(payload) {
-				return true, "error parsing response", 0
+			if i+10 > len(data) {
+				if !ended {
+					return start, 11
+				}
+				return conclude(true, "error parsing response", 0)
 			}
-			length := int(binary.LittleEndian.Uint16(payload[i : i+2]))
-			if i+2+length > len(payload) {
-				return true, "error parsing response", 0
-			}
-
-			errorNum := binary.LittleEndian.Uint32(payload[i+2 : i+6])
-			// state := payload[i+6]
-			// class := payload[i+7]
-			msgLen := int(binary.LittleEndian.Uint16(payload[i+8 : i+10]))
-
-			if i+10+msgLen*2 > len(payload) {
-				return true, fmt.Sprintf("error %d", errorNum), 0
+			length := int(binary.LittleEndian.Uint16(data[i : i+2]))
+			errorNum := binary.LittleEndian.Uint32(data[i+2 : i+6])
+			msgLen := int(binary.LittleEndian.Uint16(data[i+8 : i+10]))
+			if i+2+length > len(data) || i+10+msgLen*2 > len(data) {
+				switch {
+				case !ended:
+					return start, 1 + max(2+length, 10+msgLen*2)
+				case i+2+length > len(data):
+					return conclude(true, "error parsing response", 0)
+				default:
+					return conclude(true, fmt.Sprintf("error %d", errorNum), 0)
+				}
 			}
 
 			// Extract UTF-16LE message
-			msgBytes := payload[i+10 : i+10+msgLen*2]
+			msgBytes := data[i+10 : i+10+msgLen*2]
 			runes := make([]rune, 0, msgLen)
 			for j := 0; j+1 < len(msgBytes); j += 2 {
 				r := rune(binary.LittleEndian.Uint16(msgBytes[j:]))
@@ -551,8 +602,8 @@ func ParseResponseOutcome(payload []byte) (hasError bool, errorMsg string, rowsA
 				}
 				runes = append(runes, r)
 			}
-			errorMsg = string(runes)
-			hasError = true
+			o.errorMsg = string(runes)
+			o.hasError = true
 			i += 2 + length
 
 		case TokenDone, TokenDoneProc, TokenDoneInProc:
@@ -561,33 +612,46 @@ func ParseResponseOutcome(payload []byte) (hasError bool, errorMsg string, rowsA
 			// 2 bytes status
 			// 2 bytes curcmd
 			// 8 bytes done row count (only if DONE_COUNT flag is set)
-			if i+4 > len(payload) {
+			if i+4 > len(data) {
+				if !ended {
+					return start, 5
+				}
 				break
 			}
-			status := binary.LittleEndian.Uint16(payload[i : i+2])
+			status := binary.LittleEndian.Uint16(data[i : i+2])
+			if status&0x10 != 0 && i+12 > len(data) && !ended {
+				return start, 13
+			}
 			i += 4 // skip status and curcmd
 
 			// Check if DONE_COUNT flag (0x10) is set
-			if status&0x10 != 0 && i+8 <= len(payload) {
-				rowsAffected = int64(binary.LittleEndian.Uint64(payload[i : i+8]))
+			if status&0x10 != 0 && i+8 <= len(data) {
+				o.rowsAffected = int64(binary.LittleEndian.Uint64(data[i : i+8]))
 				i += 8
 			}
 
 			// Check if DONE_ERROR flag (0x02) is set
 			if status&0x02 != 0 {
-				hasError = true
-				if errorMsg == "" {
-					errorMsg = "query failed"
+				o.hasError = true
+				if o.errorMsg == "" {
+					o.errorMsg = "query failed"
 				}
 			}
 
 		case TokenInfo:
 			// INFO token has same structure as ERROR, skip it
-			if i+2 > len(payload) {
-				return hasError, errorMsg, rowsAffected
+			if i+2 > len(data) {
+				if !ended {
+					return start, 3
+				}
+				return len(data), 0
 			}
-			length := int(binary.LittleEndian.Uint16(payload[i : i+2]))
+			length := int(binary.LittleEndian.Uint16(data[i : i+2]))
 			i += 2 + length
+			if i > len(data) {
+				o.skip = i - len(data)
+				return len(data), 0
+			}
 
 		default:
 			// Unknown token - we can't reliably skip it without knowing its length
@@ -595,8 +659,7 @@ func ParseResponseOutcome(payload []byte) (hasError bool, errorMsg string, rowsA
 			continue
 		}
 	}
-
-	return hasError, errorMsg, rowsAffected
+	return len(data), 0
 }
 
 // ExtractRPCText extracts readable text from an RPC request payload by
