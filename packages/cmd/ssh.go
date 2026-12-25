@@ -735,7 +735,7 @@ func sshConnect(cmd *cobra.Command, args []string) {
 			Size:  10,
 		}
 
-		hostIdx, _, err := hostPrompt.Run()
+		hostIdx, _, err := runSelect(hostPrompt)
 		if err != nil {
 			util.HandleError(err, "Prompt failed")
 		}
@@ -769,7 +769,7 @@ func sshConnect(cmd *cobra.Command, args []string) {
 			Items: loginUsers,
 			Size:  5,
 		}
-		loginIdx, _, err := loginPrompt.Run()
+		loginIdx, _, err := runSelect(loginPrompt)
 		if err != nil {
 			util.HandleError(err, "Prompt failed")
 		}

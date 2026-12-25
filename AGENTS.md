@@ -28,6 +28,10 @@ This file provides guidance to coding agents working in this repository.
 
 The short version: never remove or rename a command or flag (hide it instead), and record new ones in `packages/cmd/testdata/command_surface.json` with `-update-command-surface`.
 
+### Interactive pickers
+
+Run every `promptui.Select` through `runSelect` (`packages/cmd/select_prompt.go`), never `.Run()`: promptui repaints a picker one row per line, so a label or item wider than the terminal leaves stale rows on every keypress. `runSelect` keeps each line within the terminal width. `TestEverySelectPromptRunsThroughRunSelect` enforces this.
+
 ### Telemetry
 
 Short commands use `Telemetry.CaptureEvent`, which flushes before exiting. Use `CaptureEventAsync` only for commands that go on to run something long-lived; a short command that uses it loses the event. The opt-out (`--telemetry=false`, `INFISICAL_DISABLE_TELEMETRY`, `DO_NOT_TRACK`) is applied globally in `initTelemetry`.

@@ -601,7 +601,7 @@ func DomainOverridePrompt() (bool, error) {
 		Size:  2,
 	}
 
-	_, selectedOption, err := optionsPrompt.Run()
+	_, selectedOption, err := runSelect(optionsPrompt)
 	if err != nil {
 		return false, err
 	}
@@ -694,7 +694,7 @@ func askForDomain() error {
 		Size:  3,
 	}
 
-	_, selectedHostingOption, err := optionsPrompt.Run()
+	_, selectedHostingOption, err := runSelect(optionsPrompt)
 	if err != nil {
 		return err
 	}
@@ -723,7 +723,7 @@ func askForDomain() error {
 			Size:  5,
 		}
 
-		_, selectedOption, err := prompt.Run()
+		_, selectedOption, err := runSelect(prompt)
 		if err != nil {
 			return err
 		}
@@ -978,7 +978,7 @@ func userLoginMenu(currentLoggedInUserEmail string) (bool, error) {
 		Label: label,
 		Items: []string{ADD_USER, REPLACE_USER, EXIT_USER_MENU},
 	}
-	_, result, err := prompt.Run()
+	_, result, err := runSelect(prompt)
 	if err != nil {
 		return false, err
 	}

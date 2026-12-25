@@ -164,7 +164,7 @@ infisical init --project-id <project-id>`,
 			Size:  7,
 		}
 
-		index, _, err := prompt.Run()
+		index, _, err := runSelect(prompt)
 		if err != nil {
 			util.HandleError(err)
 		}
@@ -229,7 +229,7 @@ func offerDirectoryProfileBinding(profileName string) {
 		Label: fmt.Sprintf("Bind this directory to profile '%s'? Commands run here will then select it automatically. Select[Yes/No]", profileName),
 		Items: []string{"No", "Yes"},
 	}
-	_, result, err := prompt.Run()
+	_, result, err := runSelect(prompt)
 	if err != nil || result != "Yes" {
 		return
 	}
@@ -306,7 +306,7 @@ func pickOrganization(httpClient *resty.Client, label string, username string) (
 		Items: labels,
 		Size:  7,
 	}
-	index, _, err := prompt1.Run()
+	index, _, err := runSelect(prompt1)
 	if err != nil {
 		return "", nil, err
 	}
@@ -325,7 +325,7 @@ func pickOrganization(httpClient *resty.Client, label string, username string) (
 		Items: subLabels,
 		Size:  7,
 	}
-	subIndex, _, err := prompt2.Run()
+	subIndex, _, err := runSelect(prompt2)
 	if err != nil {
 		return "", nil, err
 	}
@@ -368,7 +368,7 @@ func shouldOverrideWorkspacePrompt() (bool, error) {
 		Label: "A workspace config file already exists here. Would you like to override? Select[Yes/No]",
 		Items: []string{"No", "Yes"},
 	}
-	_, result, err := prompt.Run()
+	_, result, err := runSelect(prompt)
 	if err != nil {
 		return false, err
 	}
