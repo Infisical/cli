@@ -37,6 +37,8 @@ type JobSpec struct {
 	LeaseSeconds     int     `json:"leaseSeconds"`
 	// Infisical stops the job after this long from its claim. Zero from a server that sets no limit.
 	MaxDurationSeconds int `json:"maxDurationSeconds"`
+	// False from a server that would show the engine's color codes as text.
+	SupportsColoredLogs bool `json:"supportsColoredLogs"`
 }
 
 type ClaimedJob struct {
