@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 
@@ -168,63 +169,24 @@ func (ps *proxyServer) handleNativeConnect(w http.ResponseWriter, r *http.Reques
 	// A probe only checks the service for `connect`, which says why it was refused, so only a real connection is
 	// recorded.
 	isProbe := r.Header.Get(NativeProbeHeader) != ""
-	refuse := func(body string) {
-		if isProbe {
-			ps.refuseNative(w, sessionToken, serviceName, body)
-			return
+	admitted, denied := ps.admitNative(nativeAdmit{cache: ps.cache, sessionToken: sessionToken, svc: svc, found: found, probe: isProbe})
+	if denied != nil {
+		switch {
+		case denied.gone != nil:
+			ps.denyAtGate(w, sessionToken, serviceName+NativeServiceSuffix, NativeServicePort, denied.gone)
+		case isProbe:
+			ps.refuseNative(w, sessionToken, serviceName, denied.refusal.body)
+		default:
+			ps.refuseNativeService(w, sessionToken, grant, svc, denied.refusal)
 		}
-		ps.refuseNativeService(w, sessionToken, grant, svc, serviceRefusal(body))
-	}
-	if svc.maskingUnavailable {
-		refuse(errResponseMaskingUnavailable(svc).Error())
-		return
-	}
-	if svc.personalValuesMissing {
-		refuse(errPersonalValuesMissing(svc).Error())
-		return
-	}
-	if err := checkSSHKey(svc); err != nil {
-		refuse(err.Error())
-		return
-	}
-	tlsConfig, err := nativeTLSConfig(*svc.native)
-	if err != nil {
-		refuse(fmt.Sprintf("the certificate authority stored on service %q can't be used: %s. Ask an admin to update the service", svc.name, err))
 		return
 	}
 	if isProbe {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-
-	if ps.nativeTunnels.Add(1) > int64(maxNativeTunnels) {
-		ps.nativeTunnels.Add(-1)
-		refuse(errNativeTunnelsFull.Error())
-		return
-	}
-	defer ps.nativeTunnels.Add(-1)
-
-	conn, err := ps.cache.registerNative(sessionToken, svc)
-	if errors.Is(err, errSessionGone) {
-		ps.denyAtGate(w, sessionToken, serviceName+NativeServiceSuffix, NativeServicePort, err)
-		return
-	}
-	if err != nil {
-		refuse(err.Error())
-		return
-	}
-	defer ps.cache.releaseNative(conn)
-
-	// After every local refusal, so the hook is only asked about a connection the proxy would open, and under the
-	// connection's context, so a revoke during the call cancels it.
-	var hook *hookOutcome
-	if svc.hook != nil {
-		hook = ps.askNativeHook(conn.ctx, svc, found)
-		if hook.Decision != hookAllow {
-			ps.refuseNativeService(w, sessionToken, grant, svc, nativeHookRefusal(hook))
-			return
-		}
-	}
+	defer admitted.release()
+	conn, tlsConfig, hook := admitted.conn, admitted.tlsConfig, admitted.hook
 
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
@@ -260,6 +222,90 @@ func (ps *proxyServer) handleNativeConnect(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	log.Info().Str("service", svc.name).Str("sessionKey", conn.key).Msg("agent-vault: native connection closed")
+}
+
+// nativeAdmit asks admitNative to open a connection to a database or SSH service, for the proxy's CONNECT and the
+// MCP gateway's query tools alike, so the two run the same checks in the same order.
+type nativeAdmit struct {
+	// The cache the session was looked up in, which closes the connection when the session ends or the service changes.
+	cache        *sessionCache
+	sessionToken string
+	svc          *resolvedService
+	found        cacheLookup
+	// Only the local checks run: nothing is registered and the hook isn't asked.
+	probe bool
+}
+
+type nativeAdmitted struct {
+	conn      *nativeConn
+	tlsConfig *tls.Config
+	hook      *hookOutcome
+	// Gives back the connection's registration and its tunnel slot. Safe to call more than once.
+	release func()
+}
+
+type nativeDenial struct {
+	// The session's cache entry is gone, which the caller answers as an ended session.
+	gone error
+	// Every tunnel slot is taken; refusal carries the proxy's text for it.
+	busy    bool
+	refusal nativeRefusal
+}
+
+// admitNative runs every check before a database or SSH connection opens, each refusal before the tunnel slot is
+// taken. The hook is asked last, about a connection the proxy would open, and under the connection's context, so a
+// revoke during the call cancels it.
+func (ps *proxyServer) admitNative(a nativeAdmit) (*nativeAdmitted, *nativeDenial) {
+	svc := a.svc
+	refuse := func(body string) (*nativeAdmitted, *nativeDenial) {
+		return nil, &nativeDenial{refusal: serviceRefusal(body)}
+	}
+	if svc.maskingUnavailable {
+		return refuse(errResponseMaskingUnavailable(svc).Error())
+	}
+	if svc.personalValuesMissing {
+		return refuse(errPersonalValuesMissing(svc).Error())
+	}
+	if err := checkSSHKey(svc); err != nil {
+		return refuse(err.Error())
+	}
+	tlsConfig, err := nativeTLSConfig(*svc.native)
+	if err != nil {
+		return refuse(fmt.Sprintf("the certificate authority stored on service %q can't be used: %s. Ask an admin to update the service", svc.name, err))
+	}
+	if a.probe {
+		return &nativeAdmitted{tlsConfig: tlsConfig, release: func() {}}, nil
+	}
+
+	if ps.nativeTunnels.Add(1) > int64(maxNativeTunnels) {
+		ps.nativeTunnels.Add(-1)
+		return nil, &nativeDenial{busy: true, refusal: serviceRefusal(errNativeTunnelsFull.Error())}
+	}
+	conn, err := a.cache.registerNative(a.sessionToken, svc)
+	if err != nil {
+		ps.nativeTunnels.Add(-1)
+		if errors.Is(err, errSessionGone) {
+			return nil, &nativeDenial{gone: err}
+		}
+		return refuse(err.Error())
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			a.cache.releaseNative(conn)
+			ps.nativeTunnels.Add(-1)
+		})
+	}
+
+	var hook *hookOutcome
+	if svc.hook != nil {
+		hook = ps.askNativeHook(conn.ctx, svc, a.found)
+		if hook.Decision != hookAllow {
+			release()
+			return nil, &nativeDenial{refusal: nativeHookRefusal(hook)}
+		}
+	}
+	return &nativeAdmitted{conn: conn, tlsConfig: tlsConfig, hook: hook, release: release}, nil
 }
 
 var errNativeTunnelsFull = errors.New("the proxy is serving as many database and SSH connections as it can. Close some and try again, or run another proxy")

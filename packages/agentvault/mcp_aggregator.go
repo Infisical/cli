@@ -80,14 +80,14 @@ func usableServiceName(name string) bool {
 		mcpPrefixedToolPattern.MatchString(name)
 }
 
-// endpointServices splits the session's services into those the endpoint serves and notes on those it can't.
-// Duplicates, by id or name, keep the first.
+// endpointServices splits the session's services into those the endpoint serves and notes on those it can't: MCP
+// servers, and the databases it has a query tool for. Duplicates, by id or name, keep the first.
 func endpointServices(services []*resolvedService) ([]*resolvedService, []string) {
 	var usable []*resolvedService
 	var notes []string
 	seenID, seenName := map[string]bool{}, map[string]bool{}
 	for _, svc := range services {
-		if svc.kind != serviceKindMCP || seenID[svc.id] {
+		if (svc.kind != serviceKindMCP && !isMCPDatabaseKind(svc.kind)) || seenID[svc.id] {
 			continue
 		}
 		if svc.id != "" {
@@ -99,6 +99,11 @@ func endpointServices(services []*resolvedService) ([]*resolvedService, []string
 		case svc.id == "":
 			// Without an id the forward can't be pinned to the service and would fall back to matching hosts.
 			notes = append(notes, svc.name+" (Infisical sent no id for it)")
+		case isMCPDatabaseKind(svc.kind) && svc.native == nil:
+			notes = append(notes, svc.name+" (Infisical sent no connection details for it)")
+		case isMCPDatabaseKind(svc.kind):
+			seenName[svc.name] = true
+			usable = append(usable, svc)
 		case svc.mcp == nil:
 			notes = append(notes, svc.name+" (Infisical sent no server URL for it)")
 		case svc.mcp.transport == mcpTransportSSE:
@@ -120,7 +125,7 @@ func credentialPending(svc *resolvedService) bool {
 }
 
 func (rc *mcpRequestCtx) instructions() string {
-	text := "Agent Vault brokers the MCP servers your organization connected for you. Each tool is named <service>__<tool>."
+	text := mcpInstructionsText
 	if rc.refused {
 		return text
 	}
@@ -285,6 +290,10 @@ func (rc *mcpRequestCtx) listService(ctx context.Context, svc *resolvedService) 
 			outcome = listLoginMissing
 		}
 		return serviceListing{svc: svc, outcome: outcome}
+	}
+	// A database's tool is the gateway's own, so listing it asks nothing upstream and takes no listing slot.
+	if isMCPDatabaseKind(svc.kind) {
+		return serviceListing{svc: svc, tools: databaseTools(svc), outcome: listOK}
 	}
 	wait := time.NewTimer(mcpListPerUpstream)
 	defer wait.Stop()
@@ -1047,14 +1056,14 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 	// Every refusal below gets a session log row, which no upstream request writes for it.
 	refuse := func(text string) {
 		rc.log.decision = decisionBlocked
-		rc.recordInbound(svc, name, decisionBlocked)
+		rc.recordInbound(svc, name, decisionBlocked, text)
 		rc.writeToolError(w, text)
 	}
 	arguments := rc.msg.params["arguments"]
 	if arguments != nil && !isJSONObject(arguments) && string(bytes.TrimSpace(arguments)) != "null" {
 		rc.log.decision = decisionBlocked
-		rc.recordInbound(svc, name, decisionBlocked)
-		writeMCPJSON(w, http.StatusOK, jsonrpcErrorBody(rc.msg.id, jsonrpcInvalidParams, "The tool's arguments must be an object.", nil))
+		rc.recordInbound(svc, name, decisionBlocked, mcpArgumentsNotObjectText)
+		writeMCPJSON(w, http.StatusOK, jsonrpcErrorBody(rc.msg.id, jsonrpcInvalidParams, mcpArgumentsNotObjectText, nil))
 		return
 	}
 	if rc.refused {
@@ -1078,6 +1087,26 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 	// and should hear why it can't be called rather than that it doesn't exist.
 	case svc.allowedTools != nil && !svc.allowedTools[tool] && tool != mcpConnectTool:
 		refuse(unlistedToolMessage(tool, svc.name))
+		return
+	}
+
+	// A database has only the gateway's query tool, so nothing below, which asks an MCP server, applies to it.
+	if isMCPDatabaseKind(svc.kind) {
+		switch tool {
+		case mcpDatabaseQueryTool:
+		case mcpConnectTool:
+			refuse(connectedNowText(svc))
+			return
+		default:
+			rc.unknownTool(w, svc, name)
+			return
+		}
+		if !e.calls.acquire(rc.found.sessionID) {
+			refuse(mcpTooManyCallsText)
+			return
+		}
+		defer e.calls.release(rc.found.sessionID)
+		e.callDatabase(w, r, rc, svc, arguments)
 		return
 	}
 
@@ -1107,7 +1136,7 @@ func (e *mcpEndpoint) serveToolsCall(w http.ResponseWriter, r *http.Request, rc 
 	}
 
 	if !e.calls.acquire(rc.found.sessionID) {
-		refuse("Too many tool calls are running for this sign-in. Try again when one finishes.")
+		refuse(mcpTooManyCallsText)
 		return
 	}
 	defer e.calls.release(rc.found.sessionID)
@@ -1123,16 +1152,21 @@ func (t *mcpServiceTools) byNameOrNil(name string) *mcpTool {
 
 func (rc *mcpRequestCtx) unknownTool(w http.ResponseWriter, svc *resolvedService, name string) {
 	rc.log.decision = decisionBlocked
-	rc.recordInbound(svc, name, decisionBlocked)
-	writeMCPJSON(w, http.StatusOK, jsonrpcErrorBody(rc.msg.id, jsonrpcInvalidParams, "Unknown tool: "+truncateLogged(name, mcpMaxLoggedTool), nil))
+	text := "Unknown tool: " + truncateLogged(name, mcpMaxLoggedTool)
+	rc.recordInbound(svc, name, decisionBlocked, text)
+	writeMCPJSON(w, http.StatusOK, jsonrpcErrorBody(rc.msg.id, jsonrpcInvalidParams, text, nil))
 }
 
 // recordInbound writes the session log row for a call the endpoint refused itself, which no upstream request
 // records. With the service known, the row names its server and the tool as the server calls it, the same as a row
-// for a call that went through.
-func (rc *mcpRequestCtx) recordInbound(svc *resolvedService, name string, decision string) {
+// for a call that went through. A database's row is a database row, with note as its reason, as its queries' rows are.
+func (rc *mcpRequestCtx) recordInbound(svc *resolvedService, name string, decision string, note string) {
 	grant := rc.found.sessionLog
 	if grant == nil {
+		return
+	}
+	if svc != nil && isMCPDatabaseKind(svc.kind) && svc.native != nil {
+		rc.databaseLogger(svc).recordRefusal(decision, note, nil)
 		return
 	}
 	host, port := endpointHostPort(rc.cfg.PublicURL)

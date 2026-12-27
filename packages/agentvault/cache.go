@@ -61,9 +61,11 @@ type substitution struct {
 }
 
 type resolvedService struct {
-	id               string
-	name             string
-	kind             string
+	id   string
+	name string
+	kind string
+	// The admin's description, added to a database service's query tool for the app. Empty for other services.
+	description      string
 	accessBundleID   string
 	accessBundleName string
 	// As Infisical sent it, so a credential refresh can name the destination the rejected token went to.

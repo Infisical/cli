@@ -698,6 +698,9 @@ func serveMCPGateway(opts Options, s startup, ps *proxyServer) error {
 		defer cancel()
 		ps.mcp.close()
 		_ = server.Shutdown(ctx)
+		// A database query's handler can outlive its call, so its last rows reach the session log only if shutdown
+		// waits for it, as the proxy's does.
+		ps.mcpCache.closeNative(nativeShutdownWait)
 		ps.closeReporting(ps.closeSessionLogs)
 		ps.cache.close()
 		ps.mcpCache.close()
