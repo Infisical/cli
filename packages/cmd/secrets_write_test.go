@@ -249,3 +249,35 @@ func TestPlainListingPrintsValues(t *testing.T) {
 		t.Errorf("top-level secrets --plain: exited=%v stdout=%q", exited, stdout)
 	}
 }
+
+// With --plain a missing name would leave no trace: `X=$(... get X --plain)` would go on with an empty
+// value, and with several names the later values would move up a line.
+func TestPlainGetFailsOnAMissingName(t *testing.T) {
+	fake := &fakeServiceTokenAPI{}
+	fake.serve(t)
+	get := func(build func() *cobra.Command, args ...string) (stderr, stdout string, exited bool) {
+		return runUnderSecretsManager(t, build, append([]string{"secrets", "get", "--projectId", tokenProjectID}, args...)...)
+	}
+
+	stderr, stdout, exited := get(buildNamespacedSecretsCmd, "EXISTING", "MISSING", "GONE", "--plain")
+	if !exited || stdout != "" || !strings.Contains(stderr, `Secrets "MISSING", "GONE" weren't found`) {
+		t.Errorf("exited=%v stdout=%q stderr=%q", exited, stdout, stderr)
+	}
+	stderr, stdout, exited = get(buildNamespacedSecretsCmd, "MISSING", "--plain", "-o", "json")
+	if !exited || stdout != "" || errorCode(t, stderr) != errCodeSecretNotFound {
+		t.Errorf("-o json: exited=%v stdout=%q stderr=%q", exited, stdout, stderr)
+	}
+
+	stderr, stdout, exited = get(buildNamespacedSecretsCmd, "EXISTING", "--plain")
+	if exited || stdout != "same\n" || stderr != "" {
+		t.Errorf("no missing name: exited=%v stdout=%q stderr=%q", exited, stdout, stderr)
+	}
+	_, stdout, exited = get(buildNamespacedSecretsCmd, "MISSING", "-o", "json")
+	if exited || !strings.Contains(stdout, "*not found*") {
+		t.Errorf("without --plain: exited=%v stdout=%q", exited, stdout)
+	}
+	_, stdout, exited = get(buildSecretsCmd, "EXISTING", "MISSING", "--plain")
+	if exited || stdout != "same\n" {
+		t.Errorf("top-level secrets get --plain: exited=%v stdout=%q", exited, stdout)
+	}
+}
