@@ -27,7 +27,7 @@ import (
 
 // Set by `agent-vault run` when it writes the proxy's CA for the agent, so a `connect` the agent starts can trust
 // the proxy without asking Infisical.
-const agentVaultCaFileEnv = "INFISICAL_AGENT_VAULT_CA_FILE"
+const agentVaultCaFileEnv = util.INFISICAL_AGENT_VAULT_CA_FILE_NAME
 
 const agentVaultFingerprintsTimeout = 15 * time.Second
 
@@ -401,6 +401,8 @@ func fetchAgentVaultSessionProxyCaFingerprints(sessionToken string) ([]string, e
 		return nil, err
 	}
 	client.RemoveProxy()
+	// Nor from anyone holding a certificate the proxy issued.
+	client.SetTLSClientConfig(nil)
 	ctx, cancel := context.WithTimeout(context.Background(), agentVaultFingerprintsTimeout)
 	defer cancel()
 	res, err := api.CallGetAgentVaultSessionProxyCaFingerprints(ctx, client, sessionToken)

@@ -338,6 +338,7 @@ func issueCredentials(cmd *cobra.Command, args []string) {
 		UserAgent:        api.USER_AGENT,
 		AutoTokenRefresh: false,
 		CustomHeaders:    customHeaders,
+		CaCertificate:    util.AgentVaultCACertificate(),
 	})
 	infisicalClient.Auth().SetAccessToken(infisicalToken)
 
@@ -583,6 +584,7 @@ func signKey(cmd *cobra.Command, args []string) {
 		UserAgent:        api.USER_AGENT,
 		AutoTokenRefresh: false,
 		CustomHeaders:    customHeaders,
+		CaCertificate:    util.AgentVaultCACertificate(),
 	})
 	infisicalClient.Auth().SetAccessToken(infisicalToken)
 
@@ -694,6 +696,7 @@ func sshConnect(cmd *cobra.Command, args []string) {
 		UserAgent:        api.USER_AGENT,
 		AutoTokenRefresh: false,
 		CustomHeaders:    customHeaders,
+		CaCertificate:    util.AgentVaultCACertificate(),
 	})
 	infisicalClient.Auth().SetAccessToken(infisicalToken)
 
@@ -1008,6 +1011,7 @@ func sshAddHost(cmd *cobra.Command, args []string) {
 		UserAgent:        api.USER_AGENT,
 		AutoTokenRefresh: false,
 		CustomHeaders:    customHeaders,
+		CaCertificate:    util.AgentVaultCACertificate(),
 	})
 	client.Auth().SetAccessToken(infisicalToken)
 

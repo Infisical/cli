@@ -192,6 +192,7 @@ func authenticateMachineIdentity(cmd *cobra.Command) (accessToken func() string,
 		SiteUrl:       config.INFISICAL_URL,
 		UserAgent:     api.USER_AGENT,
 		CustomHeaders: customHeaders,
+		CaCertificate: util.AgentVaultCACertificate(),
 	})
 
 	authenticator := util.NewSdkAuthenticator(client, cmd)

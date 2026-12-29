@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -41,7 +40,7 @@ func WriteToFile(fileName string, dataToWrite []byte, filePerm os.FileMode) erro
 }
 
 func ValidateInfisicalAPIConnection() (ok bool) {
-	_, err := http.Get(fmt.Sprintf("%v/status", config.INFISICAL_URL))
+	_, err := infisicalStatusHTTPClient().Get(fmt.Sprintf("%v/status", config.INFISICAL_URL))
 	return err == nil
 }
 
@@ -62,6 +61,9 @@ func GetRestyClientWithPolicy(policy RetryPolicy) (*resty.Client, error) {
 		}
 
 		httpClient.SetHeaders(headers)
+	}
+	if tlsConfig := agentVaultTLSConfig(); tlsConfig != nil {
+		httpClient.SetTLSClientConfig(tlsConfig)
 	}
 	return applyRetryPolicy(httpClient, policy), nil
 }
