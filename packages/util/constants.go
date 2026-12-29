@@ -26,6 +26,7 @@ const (
 	// Agent proxy (connect)
 	INFISICAL_AGENT_PROXY_ADDRESS_NAME                         = "INFISICAL_AGENT_PROXY_ADDRESS"
 	INFISICAL_AGENT_PROXY_ALLOW_READABLE_BROKERED_SECRETS_NAME = "INFISICAL_AGENT_PROXY_ALLOW_READABLE_BROKERED_SECRETS"
+	INFISICAL_AGENT_VAULT_CA_FILE_NAME                         = "INFISICAL_AGENT_VAULT_CA_FILE"
 	INFISICAL_VAULT_FILE_PASSPHRASE_ENV_NAME                   = "INFISICAL_VAULT_FILE_PASSPHRASE" // This works because we've forked the keyring package and added support for this env variable. This explains why you won't find any occurrences of it in the CLI codebase.
 
 	INFISICAL_BOOTSTRAP_EMAIL_NAME        = "INFISICAL_ADMIN_EMAIL"

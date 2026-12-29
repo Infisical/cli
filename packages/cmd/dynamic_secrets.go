@@ -88,6 +88,7 @@ func getDynamicSecretList(cmd *cobra.Command, args []string) {
 		UserAgent:        api.USER_AGENT,
 		AutoTokenRefresh: false,
 		CustomHeaders:    customHeaders,
+		CaCertificate:    util.AgentVaultCACertificate(),
 	})
 	infisicalClient.Auth().SetAccessToken(infisicalToken)
 
@@ -200,6 +201,7 @@ func createDynamicSecretLeaseByName(cmd *cobra.Command, args []string) {
 		UserAgent:        api.USER_AGENT,
 		AutoTokenRefresh: false,
 		CustomHeaders:    customHeaders,
+		CaCertificate:    util.AgentVaultCACertificate(),
 	})
 	infisicalClient.Auth().SetAccessToken(infisicalToken)
 
@@ -360,6 +362,7 @@ func renewDynamicSecretLeaseByName(cmd *cobra.Command, args []string) {
 		UserAgent:        api.USER_AGENT,
 		AutoTokenRefresh: false,
 		CustomHeaders:    customHeaders,
+		CaCertificate:    util.AgentVaultCACertificate(),
 	})
 	infisicalClient.Auth().SetAccessToken(infisicalToken)
 
@@ -472,6 +475,7 @@ func revokeDynamicSecretLeaseByName(cmd *cobra.Command, args []string) {
 		UserAgent:        api.USER_AGENT,
 		AutoTokenRefresh: false,
 		CustomHeaders:    customHeaders,
+		CaCertificate:    util.AgentVaultCACertificate(),
 	})
 	infisicalClient.Auth().SetAccessToken(infisicalToken)
 
@@ -581,6 +585,7 @@ func listDynamicSecretLeaseByName(cmd *cobra.Command, args []string) {
 		UserAgent:        api.USER_AGENT,
 		AutoTokenRefresh: false,
 		CustomHeaders:    customHeaders,
+		CaCertificate:    util.AgentVaultCACertificate(),
 	})
 	infisicalClient.Auth().SetAccessToken(infisicalToken)
 

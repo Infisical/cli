@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
@@ -386,5 +387,28 @@ func TestAServiceRefusalCapitalisesItsFirstLetterNotItsFirstByte(t *testing.T) {
 	err = classifyAgentVaultConnectError(&agentvault.ProxyRefusedError{Status: http.StatusForbidden}, "p:1")
 	if !errors.As(err, &cliErr) || cliErr.Message != "." {
 		t.Fatalf("an empty message got %v", err)
+	}
+}
+
+func TestFingerprintsRequestDoesNotTrustTheRunCA(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"fingerprints":["AA"]}`))
+	}))
+	defer server.Close()
+
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	if err := os.WriteFile(caFile, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(agentVaultCaFileEnv, caFile)
+
+	previousURL, previousSet := config.INFISICAL_URL, config.INFISICAL_DOMAIN_EXPLICITLY_SET
+	t.Cleanup(func() { config.INFISICAL_URL, config.INFISICAL_DOMAIN_EXPLICITLY_SET = previousURL, previousSet })
+	config.INFISICAL_URL, config.INFISICAL_DOMAIN_EXPLICITLY_SET = server.URL, true
+
+	fingerprints, err := fetchAgentVaultSessionProxyCaFingerprints("agv_test")
+	if err == nil || !strings.Contains(err.Error(), "certificate") {
+		t.Fatalf("an answer signed by the proxy's own CA must be refused, got %v, %v", fingerprints, err)
 	}
 }

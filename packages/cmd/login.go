@@ -121,6 +121,7 @@ profile that already exists.`,
 			UserAgent:        api.USER_AGENT,
 			AutoTokenRefresh: false,
 			CustomHeaders:    customHeaders,
+			CaCertificate:    util.AgentVaultCACertificate(),
 		})
 
 		loginMethod, err := cmd.Flags().GetString("method")
