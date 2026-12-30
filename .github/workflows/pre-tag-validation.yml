@@ -15,9 +15,14 @@ jobs:
         run: |
           set -e
 
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: Tag $GITHUB_REF_NAME is not a release version like v1.2.3"
+            exit 1
+          fi
+
           # Get the commit hash of the tag
-          TAG_COMMIT=$(git rev-parse ${{ github.ref_name }}^{commit})
-          echo "Tag ${{ github.ref_name }} points to commit: $TAG_COMMIT"
+          TAG_COMMIT=$(git rev-parse "$GITHUB_REF_NAME^{commit}")
+          echo "Tag $GITHUB_REF_NAME points to commit: $TAG_COMMIT"
 
           # Get the latest commit on main branch
           git fetch origin main
@@ -26,7 +31,7 @@ jobs:
 
           # Verify the tag commit is in main's history
           if ! git merge-base --is-ancestor $TAG_COMMIT origin/main; then
-            echo "ERROR: Tag ${{ github.ref_name }} commit is not in main branch history!"
+            echo "ERROR: Tag $GITHUB_REF_NAME commit is not in main branch history!"
             echo "Tag commit: $TAG_COMMIT"
             echo "This tag was created from a different branch lineage."
             exit 1
@@ -34,7 +39,7 @@ jobs:
 
           # Check if the tag commit is the same as the latest main commit
           if [ "$TAG_COMMIT" != "$MAIN_LATEST" ]; then
-            echo "ERROR: Tag ${{ github.ref_name }} is not on the latest main commit!"
+            echo "ERROR: Tag $GITHUB_REF_NAME is not on the latest main commit!"
             echo "Tag commit: $TAG_COMMIT"
             echo "Main latest: $MAIN_LATEST"
 
@@ -45,4 +50,4 @@ jobs:
             exit 1
           fi
 
-          echo "Tag validation passed: ${{ github.ref_name }} is on the latest main commit"
+          echo "Tag validation passed: $GITHUB_REF_NAME is on the latest main commit"
