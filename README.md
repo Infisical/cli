@@ -90,7 +90,7 @@ Download binaries from [GitHub Releases](https://github.com/Infisical/cli/releas
 
 ## Contributing
 
-We welcome contributions! Please see our [Contributing Guide](CONTRIBUTING.md) for details.
+We welcome bug reports, feature requests, and feedback. We no longer accept external pull requests. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ### Development Setup
 

@@ -1,7 +1,7 @@
-# Contributing to Infisical
+# Contributing to the Infisical CLI
 
-Thanks for taking the time to contribute! 😃 🚀
+We welcome bug reports, feature requests, and feedback from the community. We no longer accept external pull requests.
 
-Please refer to our [Contributing Guide](https://infisical.com/docs/contributing/getting-started/overview) for instructions on how to contribute.
+To report a bug in the CLI, [open an issue](https://github.com/Infisical/cli/issues/new). See our [contributing guide](https://infisical.com/docs/contributing/getting-started/overview) for why we made this decision and how you can contribute.
 
-We also have some 🔥amazing🔥 merch for our contributors. Please reach out to tony@infisical.com for more info 👀
+Please report security vulnerabilities privately through our [vulnerability disclosure policy](https://infisical.com/vulnerability-disclosure). Do not open a public issue.
